@@ -1,0 +1,41 @@
+# The node pulls on loopback. Publishers use an authenticated kubectl port-forward.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: motet-release
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: motet-release
+  name: registry
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: registry }
+  template:
+    metadata:
+      labels: { app: registry }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: kourai-ovh }
+      hostNetwork: true
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: registry
+          image: docker.io/library/registry@sha256:29172d09b5bc18e830ee72cb587f969766f6305b479daacab52575e1bbc27469
+          env:
+            - { name: REGISTRY_HTTP_ADDR, value: '127.0.0.1:5000' }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: images, mountPath: /var/lib/registry }
+      volumes:
+        - name: images
+          hostPath: { path: /var/motet/registry, type: DirectoryOrCreate }
