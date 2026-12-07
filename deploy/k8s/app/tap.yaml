@@ -1,0 +1,109 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: motet-tap
+  name: motet-tap
+  labels:
+    app.kubernetes.io/name: motet-tap
+    app.kubernetes.io/part-of: motet
+spec:
+  # Enable Tap only with the egress firewall init container in the rollout overlay.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: motet-tap
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: motet-tap
+        app.kubernetes.io/part-of: motet
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tap
+          image: ghcr.io/wieloswiat/motet-tap:main
+          imagePullPolicy: IfNotPresent
+          args: [run]
+          ports:
+            - name: http
+              containerPort: 2480
+          env:
+            - name: TAP_BIND
+              value: '0.0.0.0:2480'
+            - name: TAP_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: motet-tap-db
+                  key: database-url
+            - name: TAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: motet-tap-auth
+                  key: admin-password
+            - name: TAP_PLC_URL
+              value: 'https://plc.directory'
+            - name: TAP_RELAY_URL
+              value: 'https://relay1.us-east.bsky.network'
+            - name: TAP_FULL_NETWORK
+              value: 'false'
+            - name: TAP_SIGNAL_COLLECTIONS
+              value: 'group.opensocial.declaration,at.motet.pilot.post,at.motet.pilot.scene'
+            - name: TAP_COLLECTION_FILTERS
+              value: 'at.motet.pilot.*,group.opensocial.*,org.atgrp.declaration'
+            - name: TAP_DISABLE_ACKS
+              value: 'false'
+            - name: TAP_MAX_DB_CONNS
+              value: '8'
+            - name: TAP_RESYNC_PARALLELISM
+              value: '2'
+            - name: TAP_REPO_FETCH_TIMEOUT
+              value: '90s'
+            - name: TAP_OUTBOX_CAPACITY
+              value: '1000'
+            - name: RELAY_IDENT_CACHE_SIZE
+              value: '10000'
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 2
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: motet-tap
+  name: motet-tap
+  labels:
+    app.kubernetes.io/name: motet-tap
+    app.kubernetes.io/part-of: motet
+spec:
+  selector:
+    app.kubernetes.io/name: motet-tap
+  ports:
+    - name: http
+      port: 2480
+      targetPort: http

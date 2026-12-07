@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: motet-tap
+  labels:
+    # Baseline disallows NET_ADMIN, even in an init container.
+    pod-security.kubernetes.io/enforce: privileged
+    app.kubernetes.io/part-of: motet

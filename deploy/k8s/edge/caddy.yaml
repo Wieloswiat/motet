@@ -1,0 +1,82 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: motet-caddy
+spec:
+  capacity: { storage: 512Mi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ''
+  claimRef: { namespace: motet, name: motet-caddy }
+  hostPath: { path: /var/motet/data/caddy }
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - { key: kubernetes.io/hostname, operator: In, values: [kourai-ovh] }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: motet-caddy
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ''
+  volumeName: motet-caddy
+  resources:
+    requests: { storage: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-caddy
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: motet-caddy }
+  template:
+    metadata:
+      labels: { app: motet-caddy }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: caddy
+          image: docker.io/library/caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+          args: [caddy, run, --config, /etc/caddy/Caddyfile]
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: https, containerPort: 8443 }
+          readinessProbe:
+            tcpSocket: { port: https }
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/caddy, readOnly: true }
+            - { name: certificates, mountPath: /data }
+      volumes:
+        - name: config
+          configMap: { name: motet-caddy }
+        - name: certificates
+          persistentVolumeClaim: { claimName: motet-caddy }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: motet-caddy
+spec:
+  clusterIP: 10.96.0.16
+  selector: { app: motet-caddy }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+    - { name: https, port: 443, targetPort: https }

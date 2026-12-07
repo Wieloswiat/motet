@@ -1,0 +1,114 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: motet
+  name: motet-tenor
+  labels:
+    app.kubernetes.io/name: motet-tenor
+    app.kubernetes.io/part-of: motet
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: motet-tenor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: motet-tenor
+        app.kubernetes.io/part-of: motet
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tenor
+          image: ghcr.io/wieloswiat/motet-tenor:main
+          imagePullPolicy: IfNotPresent
+          args: [serve]
+          ports:
+            - name: http
+              containerPort: 2584
+          env:
+            - name: MOTET_S3_ALLOW_HTTP
+              value: 'true'
+            - name: MOTET_TENOR_S3_ENDPOINT
+              value: 'http://seaweedfs:8333'
+            - name: MOTET_TENOR_S3_BUCKET
+              value: 'motet-tenor'
+            - name: MOTET_TENOR_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: motet-tenor-s3
+                  key: access-key
+            - name: MOTET_TENOR_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: motet-tenor-s3
+                  key: secret-key
+            - name: MOTET_TENOR_LISTEN
+              value: '0.0.0.0:2584'
+            - name: MOTET_TENOR_PUBLIC_URL
+              value: 'https://tenor.motet.at'
+            - name: MOTET_TENOR_HANDLE_DOMAINS
+              value: '.worlds.motet.at'
+            - name: MOTET_TENOR_CRAWLERS
+              value: 'https://relay1.us-east.bsky.network'
+            - name: MOTET_TENOR_MASTER_KEY_FILE
+              value: '/run/motet-keys/master-key'
+            - name: RUST_LOG
+              value: 'info'
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 2
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /.well-known/did.json
+              port: http
+            periodSeconds: 5
+          volumeMounts:
+            - name: keys
+              mountPath: /run/motet-keys
+              readOnly: true
+      volumes:
+        - name: keys
+          secret:
+            secretName: motet-tenor-keys
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: motet
+  name: motet-tenor
+  labels:
+    app.kubernetes.io/name: motet-tenor
+    app.kubernetes.io/part-of: motet
+spec:
+  selector:
+    app.kubernetes.io/name: motet-tenor
+  ports:
+    - name: http
+      port: 2584
+      targetPort: http

@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: motet
+  name: motet-web
+  labels:
+    app.kubernetes.io/name: motet-web
+    app.kubernetes.io/part-of: motet
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: motet-web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: motet-web
+        app.kubernetes.io/part-of: motet
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: ghcr.io/wieloswiat/motet-web:main
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: HOST
+              value: '0.0.0.0'
+            - name: PORT
+              value: '3000'
+            - name: ORIGIN
+              value: 'https://motet.at'
+            - name: MOTET_APPVIEW_PUBLIC_ORIGIN
+              value: 'https://motet.at'
+            - name: MOTET_WORLD_HANDLE_DOMAIN
+              value: 'worlds.motet.at'
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 1
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: motet
+  name: motet-web
+  labels:
+    app.kubernetes.io/name: motet-web
+    app.kubernetes.io/part-of: motet
+spec:
+  selector:
+    app.kubernetes.io/name: motet-web
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http

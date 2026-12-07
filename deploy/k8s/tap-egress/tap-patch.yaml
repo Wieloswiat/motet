@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-tap
+  namespace: motet-tap
+spec:
+  replicas: 1
+  template:
+    spec:
+      hostNetwork: false
+      hostAliases:
+        # Verify the public TLS name without using the blocked node IP.
+        - ip: 10.96.0.16
+          hostnames: [tenor.motet.at]
+      initContainers:
+        - name: install-egress-firewall
+          image: docker.io/nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
+          command: [/usr/sbin/nft]
+          args:
+            - -D
+            - 'tap_node=$(TAP_NODE_IP)'
+            - -f
+            - /etc/tap-egress/tap-egress.nft
+          env:
+            - name: TAP_NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [NET_ADMIN]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: tap-egress
+              mountPath: /etc/tap-egress
+              readOnly: true
+      volumes:
+        - name: tap-egress
+          configMap:
+            name: tap-egress

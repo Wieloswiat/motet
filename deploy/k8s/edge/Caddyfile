@@ -1,0 +1,59 @@
+{
+	admin off
+	persist_config off
+	auto_https disable_redirects
+	http_port 8080
+	https_port 8443
+	on_demand_tls {
+		ask http://127.0.0.1:9080/allow
+	}
+}
+
+http:// {
+	redir https://{host}{uri} 308
+}
+
+# Caddy only requests a World certificate if the tenor has assigned that handle.
+http://:9080 {
+	bind 127.0.0.1
+	@world expression `path('/allow') && {query.domain}.matches('^[a-z0-9-]+[.]worlds[.]motet[.]at$')`
+	handle @world {
+		reverse_proxy motet-tenor:2584 {
+			header_up Host {query.domain}
+			rewrite /.well-known/atproto-did
+		}
+	}
+	respond 403
+}
+
+motet.at {
+	handle /.well-known/did.json {
+		header Content-Type application/did+ld+json
+		respond `{"@context":["https://www.w3.org/ns/did/v1"],"id":"did:web:motet.at","service":[{"id":"did:web:motet.at#motet_appview","type":"MotetAppView","serviceEndpoint":"https://motet.at"}]}`
+	}
+	@api path /oauth/* /xrpc/*
+	handle @api {
+		reverse_proxy motet-appview:2583
+	}
+	handle {
+		reverse_proxy motet-web:3000
+	}
+}
+
+tenor.motet.at {
+	reverse_proxy motet-tenor:2584
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	@identity {
+		host *.worlds.motet.at
+		path /.well-known/atproto-did
+	}
+	handle @identity {
+		reverse_proxy motet-tenor:2584
+	}
+	respond 404
+}
