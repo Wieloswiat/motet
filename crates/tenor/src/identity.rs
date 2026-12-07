@@ -166,7 +166,11 @@ impl Hosting {
 
     fn handle(&self, handle: &str) -> Result<String, IdentityError> {
         let handle = normalize_handle(handle)?;
-        if self.domains.iter().any(|domain| handle.ends_with(domain)) {
+        if self.domains.iter().any(|domain| {
+            handle
+                .strip_suffix(domain)
+                .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+        }) {
             Ok(handle)
         } else {
             Err(IdentityError::InvalidHandle)

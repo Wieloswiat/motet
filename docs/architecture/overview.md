@@ -120,7 +120,9 @@ Each implementation contract has one home in the workspace:
   later posts proceed.
 - **OAuth key custody**: `MOTET_APPVIEW_SERVICE_DID` names the AppView's
   service-auth audience, `MOTET_APPVIEW_PUBLIC_ORIGIN` sets the canonical HTTPS
-  origin, and `MOTET_APPVIEW_DEFAULT_PDS` selects the signup PDS.
+  origin, and `MOTET_APPVIEW_DEFAULT_PDS` selects the signup PDS or OAuth
+  entryway. After signup through an entryway, the new account's PDS must
+  confirm that the entryway is its authorization server.
   `MOTET_APPVIEW_OAUTH_SIGNING_KEY_FILE` (P-256 scalar) and
   `MOTET_APPVIEW_SESSION_KEY_FILE` (32-byte sealing key) must persist outside
   PostgreSQL across restarts.
@@ -139,7 +141,9 @@ Each implementation contract has one home in the workspace:
   ([ADR 0024](../adr/0024-durable-dice.md)).
 - **Outbound HTTP**: `net::Fetcher` enforces HTTPS, refuses redirects and
   non-public addresses after DNS resolution, and bounds time and response size
-  (opting into private addresses only in local development).
+  (opting into private addresses only in local development). To use HTTP for
+  the configured S3 endpoint without relaxing federation checks, set
+  `MOTET_S3_ALLOW_HTTP=true` and leave `MOTET_ALLOW_PRIVATE_NETWORK` unset.
 - **Rendering**: `render::worker::run` lowers OS `rlimit`s (`AS`, `CPU`,
   `NOFILE`, `CORE = 0`) to `Limits::CEILING` and bounds `stdin` to
   `Limits::MAX_INPUT_BYTES` before parsing JSON, then tightens `rlimit`s to the

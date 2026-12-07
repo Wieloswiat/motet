@@ -1047,8 +1047,8 @@ async fn world_creation_requires_the_bare_tenor_service_audience() {
     assert_eq!(f.plc.submission_count(), 1);
 }
 
-/// Creation rejects tokens for another audience and handles outside its DNS
-/// domain. Catches confusing the tenor service with a World or sibling domain.
+/// Creation rejects tokens for another audience and handles outside its wildcard.
+/// Catches using the wrong audience or accepting a handle that TLS cannot serve.
 #[tokio::test]
 async fn service_audiences_and_handle_domains_do_not_cross_scopes() {
     let f = Fixture::new().await;
@@ -1072,6 +1072,7 @@ async fn service_audiences_and_handle_domains_do_not_cross_scopes() {
     }
     for handle in [
         "alice.notmotet.test",
+        "alice.nested.motet.test",
         "alice.motet.test.evil.test",
         "-alice.motet.test",
         "at://alice.motet.test",

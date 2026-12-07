@@ -344,7 +344,7 @@ async fn sign_in(
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or(Error::Invalid)?;
-    start(&server, Some(identifier), query.return_to.as_deref(), false).await
+    start(&server, login::Start::SignIn(identifier), query.return_to.as_deref()).await
 }
 
 async fn sign_up(
@@ -358,21 +358,17 @@ async fn sign_up(
     if query.identifier.is_some() {
         return Err(Error::Invalid);
     }
-    start(&server, None, query.return_to.as_deref(), true).await
+    start(
+        &server,
+        login::Start::SignUp(&server.default_pds),
+        query.return_to.as_deref(),
+    )
+    .await
 }
 
-async fn start(
-    server: &Server,
-    identifier: Option<&str>,
-    return_to: Option<&str>,
-    signup: bool,
-) -> Result<Response, Error> {
+async fn start(server: &Server, target: login::Start<'_>, return_to: Option<&str>) -> Result<Response, Error> {
     let return_to = safe_return_path(&server.origin, return_to.unwrap_or("/"))?;
-    let started = server
-        .client
-        .start(identifier, &server.default_pds, signup)
-        .await
-        .map_err(|_| Error::Invalid)?;
+    let started = server.client.start(target).await.map_err(|_| Error::Invalid)?;
     let binding = generate_state();
     let name = login_cookie_name(&started.state)?;
     server

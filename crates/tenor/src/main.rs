@@ -41,7 +41,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .with_access_key_id(&config.s3_access_key)
         .with_secret_access_key(&config.s3_secret_key)
         .with_region(&config.s3_region)
-        .with_allow_http(config.allow_private_network)
+        .with_allow_http(config.s3_allow_http || config.allow_private_network)
         // Fencing needs create-only PUTs (see motet-log), and SlateDB needs
         // them for its manifest; one client serves both.
         .with_conditional_put(S3ConditionalPut::ETagMatch)

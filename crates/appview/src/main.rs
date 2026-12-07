@@ -71,7 +71,7 @@ async fn connect(config: &Config) -> anyhow::Result<(PgPool, Archive)> {
         .with_access_key_id(&config.s3_access_key)
         .with_secret_access_key(&config.s3_secret_key)
         .with_region(&config.s3_region)
-        .with_allow_http(config.allow_private_network)
+        .with_allow_http(config.s3_allow_http || config.allow_private_network)
         .with_conditional_put(S3ConditionalPut::ETagMatch)
         .build()
         .context("bucket configuration")?;

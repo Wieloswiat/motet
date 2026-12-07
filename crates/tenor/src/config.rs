@@ -26,6 +26,7 @@ pub struct Config {
     pub public_url: url::Url,
 
     /// Handle suffixes, including the leading dot (for example `.motet.test`).
+    /// A hosted handle adds one DNS label to a configured suffix.
     #[arg(long, env = "MOTET_TENOR_HANDLE_DOMAINS", value_delimiter = ',')]
     pub handle_domains: Vec<String>,
 
@@ -44,6 +45,9 @@ pub struct Config {
     pub s3_secret_key: String,
     #[arg(long, env = "MOTET_TENOR_S3_REGION", default_value = "us-east-1")]
     pub s3_region: String,
+    /// Allow plain HTTP for the configured S3 endpoint only.
+    #[arg(long, env = "MOTET_S3_ALLOW_HTTP")]
+    pub s3_allow_http: bool,
 
     /// The shard this process writes. One shard to start; more come with
     /// multi-node takeover (see docs/adr/0006-storage.md).
@@ -68,7 +72,7 @@ pub struct Config {
     #[arg(long, env = "MOTET_PLC_DIRECTORY", default_value = "https://plc.directory")]
     pub plc_directory: String,
 
-    /// Allow requests to private addresses (local PDS, local PLC). Development only.
+    /// Allow plain HTTP and private addresses, including federation requests. Development only.
     #[arg(long, env = "MOTET_ALLOW_PRIVATE_NETWORK")]
     pub allow_private_network: bool,
 }

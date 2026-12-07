@@ -21,10 +21,13 @@ pub struct Config {
     pub s3_secret_key: String,
     #[arg(long, env = "MOTET_APPVIEW_S3_REGION", default_value = "us-east-1")]
     pub s3_region: String,
+    /// Allow plain HTTP for the configured S3 endpoint only.
+    #[arg(long, env = "MOTET_S3_ALLOW_HTTP")]
+    pub s3_allow_http: bool,
     #[arg(long, env = "MOTET_APPVIEW_ARCHIVE_PREFIX", default_value = "archive")]
     pub archive_prefix: String,
 
-    /// Allow plain HTTP and private addresses (local S3, PDS, PLC). Development only.
+    /// Allow plain HTTP and private addresses, including federation requests. Development only.
     #[arg(long, env = "MOTET_ALLOW_PRIVATE_NETWORK")]
     pub allow_private_network: bool,
 
@@ -57,7 +60,7 @@ pub struct Serve {
     #[arg(long, env = "MOTET_APPVIEW_PUBLIC_ORIGIN")]
     pub public_origin: String,
 
-    /// PDS used for account creation.
+    /// HTTPS origin of the PDS or OAuth entryway used for account creation.
     #[arg(long, env = "MOTET_APPVIEW_DEFAULT_PDS")]
     pub default_pds: String,
 

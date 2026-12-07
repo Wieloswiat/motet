@@ -14,7 +14,9 @@ use atproto_identity::resolve::{HickoryDnsResolver, InputType, parse_input, reso
 use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_oauth::errors::OAuthClientError;
-use atproto_oauth::resources::{AuthorizationServer, oauth_protected_resource, validate_authorization_server};
+use atproto_oauth::resources::{
+    AuthorizationServer, OAuthProtectedResource, oauth_protected_resource, validate_authorization_server,
+};
 use atproto_oauth::scopes::{RepoAction, ScopesSet};
 use atproto_oauth::workflow::{OAuthClient, ParResponse, TokenResponse, bind_token_subject, generate_state};
 use chrono::Utc;
@@ -84,7 +86,7 @@ impl fmt::Debug for Started {
 pub struct Pending {
     expected_did: Option<String>,
     handle: Option<String>,
-    pds: String,
+    pds: Option<String>,
     issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
@@ -111,6 +113,11 @@ struct Metadata {
     revocation_endpoint: Option<String>,
 }
 
+pub(super) enum Start<'a> {
+    SignIn(&'a str),
+    SignUp(&'a str),
+}
+
 impl Client {
     #[must_use]
     pub fn new(
@@ -132,38 +139,19 @@ impl Client {
         }
     }
 
-    /// Start with an account, a PDS URL, or the configured PDS for signup.
-    /// Signup deliberately has no subject until the token response.
-    pub async fn start(&self, identifier: Option<&str>, default_pds: &str, signup: bool) -> Result<Started, Error> {
-        let (expected_did, handle, pds) = if signup {
-            (None, None, pds_url(&self.fetcher, default_pds)?)
-        } else if let Some(identifier) = identifier {
-            let identifier = identifier.trim();
-            if identifier
-                .split_once("://")
-                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-            {
-                (None, None, pds_url(&self.fetcher, identifier)?)
-            } else {
-                let (did, handle) = match parse_input(identifier)
-                    .map_err(|_| Error::Invalid("enter a valid handle, DID or PDS URL"))?
-                {
-                    InputType::Handle(handle) => {
-                        let did = self.resolve_account_handle(&handle).await?;
-                        (did, Some(handle))
-                    }
-                    InputType::Plc(did) | InputType::Web(did) => (did, None),
-                };
-                let document = self.document(&did).await?;
-                confirm_handle(&document, handle.as_deref())?;
-                let pds = pds_endpoint(&self.fetcher, &document)?.to_owned();
-                (Some(did), handle, pds)
+    /// Sign in against an account or PDS, or sign up at the configured provider.
+    pub(super) async fn start(&self, target: Start<'_>) -> Result<Started, Error> {
+        let (expected_did, handle, pds, metadata) = match target {
+            Start::SignIn(identifier) => {
+                let (did, handle, pds) = self.sign_in_pds(identifier.trim()).await?;
+                let metadata = self.discover(&pds).await?;
+                (did, handle, Some(pds), metadata)
             }
-        } else {
-            (None, None, pds_url(&self.fetcher, default_pds)?)
+            Start::SignUp(server) => {
+                let (pds, metadata) = self.discover_signup(server).await?;
+                (None, None, pds, metadata)
+            }
         };
-
-        let metadata = self.discover(&pds).await?;
         let (pkce_verifier, code_challenge) = atproto_oauth::pkce::generate();
         let state = generate_state();
         let private_dpop_key = generate_key(KeyType::P256Private).map_err(|_| Error::Internal)?;
@@ -179,7 +167,7 @@ impl Client {
             if let Some(hint) = handle.as_deref().or(expected_did.as_deref()) {
                 form.append_pair("login_hint", hint);
             }
-            if signup {
+            if matches!(target, Start::SignUp(_)) {
                 form.append_pair("prompt", "create");
             }
             form.finish()
@@ -289,18 +277,17 @@ impl Client {
         let document = self.document(&did).await?;
         confirm_handle(&document, pending.handle.as_deref())?;
         let pds = pds_endpoint(&self.fetcher, &document)?;
-        if pending.expected_did.is_some() && pds != pending.pds {
+        let selected = pending.pds.as_deref();
+        if pending.expected_did.is_some() && selected != Some(pds) {
             return Err(Error::Invalid("the identity authority changed during login"));
         }
 
-        // An entryway can authorize accounts on another PDS. Both the selected
-        // resource and the subject's current PDS must still name this issuer.
-        let selected = self.discover(&pending.pds).await?;
-        if !matches_pending(&selected, &pending) {
-            return Err(Error::Invalid("the identity authority changed during login"));
-        }
-        if pds != pending.pds && !matches_pending(&self.discover(pds).await?, &pending) {
-            return Err(Error::Invalid("the identity authority changed during login"));
+        // A signup entryway is not a resource server. The subject's PDS must
+        // still endorse the issuer; so must any other PDS selected at the start.
+        for resource in selected.filter(|selected| *selected != pds).into_iter().chain([pds]) {
+            if !matches_pending(&self.discover(resource).await?, &pending) {
+                return Err(Error::Invalid("the identity authority changed during login"));
+            }
         }
         let handle = self.verified_handle(&document).await?;
         if let Some(expected) = pending.handle.as_deref()
@@ -374,16 +361,47 @@ impl Client {
             .map_err(|_| Error::Invalid("the handle could not be resolved"))
     }
 
+    async fn sign_in_pds(&self, identifier: &str) -> Result<(Option<String>, Option<String>, String), Error> {
+        if identifier
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        {
+            let pds = permitted_endpoint(&self.fetcher, identifier)?;
+            return Ok((None, None, pds.as_str().trim_end_matches('/').to_owned()));
+        }
+        let (did, handle) =
+            match parse_input(identifier).map_err(|_| Error::Invalid("enter a valid handle, DID or PDS URL"))? {
+                InputType::Handle(handle) => {
+                    let did = self.resolve_account_handle(&handle).await?;
+                    (did, Some(handle))
+                }
+                InputType::Plc(did) | InputType::Web(did) => (did, None),
+            };
+        let document = self.document(&did).await?;
+        confirm_handle(&document, handle.as_deref())?;
+        let pds = pds_endpoint(&self.fetcher, &document)?.to_owned();
+        Ok((Some(did), handle, pds))
+    }
+
     async fn discover(&self, pds: &str) -> Result<Metadata, Error> {
         permitted_endpoint(&self.fetcher, pds)?;
         let resource = oauth_protected_resource(self.fetcher.client(), pds)
             .await
             .map_err(oauth_error)?;
-        let issuer = resource
-            .authorization_servers
-            .first()
-            .ok_or(Error::Invalid("the PDS names no authorization server"))?;
-        self.authorization_server(issuer).await
+        self.authorization_server(resource_issuer(&resource)?).await
+    }
+
+    async fn discover_signup(&self, server: &str) -> Result<(Option<String>, Metadata), Error> {
+        let url = permitted_endpoint(&self.fetcher, server)?;
+        let server = url.as_str().trim_end_matches('/');
+        let resource = oauth_protected_resource(self.fetcher.client(), server).await;
+        match signup_resource(resource, &url)? {
+            Some(resource) => Ok((
+                Some(server.to_owned()),
+                self.authorization_server(resource_issuer(&resource)?).await?,
+            )),
+            None => Ok((None, self.authorization_server(server).await?)),
+        }
     }
 
     async fn authorization_server(&self, issuer: &str) -> Result<Metadata, Error> {
@@ -414,9 +432,25 @@ impl Client {
     }
 }
 
-fn pds_url(fetcher: &Fetcher, input: &str) -> Result<String, Error> {
-    let url = permitted_endpoint(fetcher, input)?;
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+fn resource_issuer(resource: &OAuthProtectedResource) -> Result<&str, Error> {
+    resource
+        .authorization_servers
+        .first()
+        .map(String::as_str)
+        .ok_or(Error::Invalid("the PDS names no authorization server"))
+}
+
+fn signup_resource(
+    resource: Result<OAuthProtectedResource, OAuthClientError>,
+    server: &Url,
+) -> Result<Option<OAuthProtectedResource>, Error> {
+    match resource {
+        Ok(resource) => Ok(Some(resource)),
+        // A configured signup origin can be an issuer with no resource endpoint.
+        // Invalid metadata and other failures are not evidence of an entryway.
+        Err(OAuthClientError::ServerRefused { status: 404, .. }) if server.path() == "/" => Ok(None),
+        Err(error) => Err(oauth_error(error)),
+    }
 }
 
 fn permitted_endpoint(fetcher: &Fetcher, endpoint: &str) -> Result<Url, Error> {
@@ -516,7 +550,7 @@ mod tests {
         Pending {
             expected_did: None,
             handle: None,
-            pds: "https://pds.example.com".to_owned(),
+            pds: Some("https://pds.example.com".to_owned()),
             issuer: "https://issuer.example.com".to_owned(),
             authorization_endpoint: "https://issuer.example.com/authorize".to_owned(),
             token_endpoint: "https://issuer.example.com/token".to_owned(),
@@ -527,6 +561,61 @@ mod tests {
             dpop_private_key: Vec::new(),
             created_at: Utc::now().timestamp(),
         }
+    }
+
+    /// A missing resource endpoint can mean a signup entryway. A broken or
+    /// conflicting resource document must not be reinterpreted as an entryway.
+    #[tokio::test]
+    async fn only_missing_resource_metadata_allows_signup_without_a_selected_pds() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::{Json, Router, routing::get};
+        use serde_json::{Value, json};
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("test listener");
+        let origin = format!("http://{}", listener.local_addr().expect("listener address"));
+        let url = Url::parse(&origin).expect("test origin");
+        let reply = Arc::new(Mutex::new((StatusCode::NOT_FOUND, Value::Null)));
+        let router = Router::new()
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(|State(reply): State<Arc<Mutex<(StatusCode, Value)>>>| async move {
+                    let (status, body) = reply.lock().expect("test lock").clone();
+                    (status, Json(body))
+                }),
+            )
+            .with_state(Arc::clone(&reply));
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.expect("test server") });
+        let fetcher = Fetcher::new(Policy::default().allow_private()).expect("test fetcher");
+        let discover = || async { signup_resource(oauth_protected_resource(fetcher.client(), &origin).await, &url) };
+        assert!(discover().await.expect("an entryway need not be a PDS").is_none());
+
+        for (status, body) in [
+            (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+            (StatusCode::OK, json!({"invalid": "metadata"})),
+            (
+                StatusCode::OK,
+                json!({"resource": "https://another.example.com", "authorization_servers": ["https://issuer.example.com"]}),
+            ),
+            (
+                StatusCode::OK,
+                json!({"resource": origin, "authorization_servers": ["https://issuer.example.com", "https://another.example.com"]}),
+            ),
+        ] {
+            *reply.lock().expect("test lock") = (status, body);
+            assert!(
+                discover().await.is_err(),
+                "discovery must refuse an invalid PDS response"
+            );
+        }
+        *reply.lock().expect("test lock") = (
+            StatusCode::OK,
+            json!({"resource": origin, "authorization_servers": ["https://issuer.example.com"]}),
+        );
+        assert!(discover().await.expect("valid PDS metadata").is_some());
+        task.abort();
     }
 
     /// A substituted state or issuer must be rejected before any endpoint is contacted.
@@ -551,9 +640,10 @@ mod tests {
                 .await,
             Err(Error::Invalid("the callback does not match this login"))
         ));
+        let entryway = Pending { pds: None, ..pending() };
         assert!(matches!(
             client
-                .finish(pending(), "code", "expected-state", "https://other.example.com")
+                .finish(entryway, "code", "expected-state", "https://other.example.com")
                 .await,
             Err(Error::Invalid("the callback does not match this login"))
         ));
