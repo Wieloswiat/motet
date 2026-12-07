@@ -115,7 +115,7 @@ spec:
                 command: [sh, /etc/seaweedfs-bootstrap/buckets.sh]
           readinessProbe:
             exec:
-              command: [nc, -z, -w, "1", 127.0.0.1, "8334"]
+              command: [nc, -z, -w, '1', 127.0.0.1, '8334']
             periodSeconds: 5
           securityContext:
             allowPrivilegeEscalation: false
@@ -140,7 +140,7 @@ spec:
         # Forward only the S3 HTTP port out of loopback.
         - name: s3-listener
           image: docker.io/alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e
-          args: ["TCP4-LISTEN:8333,reuseaddr,fork", "TCP4:127.0.0.1:8334"]
+          args: ['TCP4-LISTEN:8333,reuseaddr,fork', 'TCP4:127.0.0.1:8334']
           ports:
             - name: s3
               containerPort: 8333

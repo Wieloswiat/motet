@@ -47,7 +47,7 @@ Keep optional in-browser `typst.ts` compilation strictly for live composer
 preview, pinned to the worker's exact Typst version.
 
 In `motet-render-worker`, apply hard-ceiling OS `rlimit`s and a bounded `stdin`
-byte cap *before* reading `stdin` or parsing the JSON `Job`, then tighten
+byte cap _before_ reading `stdin` or parsing the JSON `Job`, then tighten
 `rlimit`s to the job's requested limits (clamped to the ceiling) before
 compiling.
 

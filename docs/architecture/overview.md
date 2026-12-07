@@ -95,9 +95,9 @@ Each implementation contract has one home in the workspace:
   2. a verified `Caller::Service` bearer token addressed to
      `MOTET_APPVIEW_SERVICE_DID` with a bare account `iss` (no service fragment)
      and `lxm` matching the exact NSID.
-  `at.motet.pilot.auth.getSession` and `at.motet.pilot.getPostStatus` serve
-  both caller kinds directly (`getSession` resolves a verified handle or
-  returns `handle.invalid`).
+     `at.motet.pilot.auth.getSession` and `at.motet.pilot.getPostStatus` serve
+     both caller kinds directly (`getSession` resolves a verified handle or
+     returns `handle.invalid`).
 - **AppView write grants and delegation**: OAuth requests `atproto`, repo
   access for Motet posts, profiles and characters, and `rpc:` permissions with
   `aud=*` for each tenor method. AppView methods that delegate to a member's

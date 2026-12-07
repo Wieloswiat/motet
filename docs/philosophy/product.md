@@ -11,7 +11,7 @@ Forums are in Motet's DNA, both as the building block for gameplay and as a prim
 It needs to be an integrated but extensible platform. You shouldn't need to link to an external wiki, find some form provider to collect character sheets, go to random.org or deal with a million of separate tools.
 Not everything can be in core Motet of course, which is where the extensibility comes in, via support for some forms of user-generated apps like WebTiles.
 
-It has to provide control to the game masters and designers. Like Wieloświat before it, core to the ideas of Motet is that the worlds are not *the platforms*, they belong to their creators and they should be able to express their artistic intent when setting them up. We're here to facilitate their ideas the best we can, not force them into a narrow mold. It has to support varied kinds of games (including e.g. strategy games), systems (including just doing freeform RP) and themes, even if some of them will work better by necessity.
+It has to provide control to the game masters and designers. Like Wieloświat before it, core to the ideas of Motet is that the worlds are not _the platforms_, they belong to their creators and they should be able to express their artistic intent when setting them up. We're here to facilitate their ideas the best we can, not force them into a narrow mold. It has to support varied kinds of games (including e.g. strategy games), systems (including just doing freeform RP) and themes, even if some of them will work better by necessity.
 
 The issue then is that all of this has to be simple, intuitive to use and coherent. A delicate balance that we'll need to maintain if we want to succeed.
 

@@ -8,7 +8,7 @@ spec:
     storage: 20Gi
   accessModes: [ReadWriteOnce]
   persistentVolumeReclaimPolicy: Retain
-  storageClassName: ""
+  storageClassName: ''
   claimRef:
     namespace: motet
     name: motet-postgres
@@ -28,7 +28,7 @@ metadata:
   name: motet-postgres
 spec:
   accessModes: [ReadWriteOnce]
-  storageClassName: ""
+  storageClassName: ''
   volumeName: motet-postgres
   resources:
     requests:
@@ -43,7 +43,7 @@ spec:
     storage: 40Gi
   accessModes: [ReadWriteOnce]
   persistentVolumeReclaimPolicy: Retain
-  storageClassName: ""
+  storageClassName: ''
   claimRef:
     namespace: motet
     name: motet-seaweedfs
@@ -63,7 +63,7 @@ metadata:
   name: motet-seaweedfs
 spec:
   accessModes: [ReadWriteOnce]
-  storageClassName: ""
+  storageClassName: ''
   volumeName: motet-seaweedfs
   resources:
     requests:

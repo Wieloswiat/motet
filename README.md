@@ -73,6 +73,9 @@ owner's rotation key in the browser; sample design screens (including
 sets it); it never forwards session cookies to a request's Host header. The
 Theme Creator runs separately with `theme-creator`.
 
+The [OVH Kubernetes runbook](deploy/k8s/README.md) covers the single-node deployment,
+image delivery, public routing, and backup limits.
+
 ## Layout
 
 ```
@@ -97,7 +100,7 @@ packages/lexicons/ TypeScript types generated from lexicons/
 lexicons/          Motet's lexicons (at.motet.*), the source of truth for records
 tools/             Vendored Oxlint anti-slop rules and mutation-report gate
 nix/               Rust build and checks (crane), the dev environment (devenv)
-deploy/            The compose stack
+deploy/            Container stack and OVH Kubernetes manifests
 docs/              Architecture, development standards, testing, decisions
 ```
 
