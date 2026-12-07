@@ -89,7 +89,7 @@
 								name="world"
 								bind:value={actor}
 								type="text"
-								placeholder="your-world.motet.test or did:plc:…"
+								placeholder="your-world.example.com or did:plc:…"
 								autocomplete="off"
 								autocapitalize="none"
 								spellcheck="false"

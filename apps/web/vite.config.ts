@@ -7,13 +7,15 @@ import { sveltekit } from '@sveltejs/kit/vite';
 // depend on `playwright install` matching the npm package's browser build.
 const chromium = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined;
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
 	// Pre-bundle Ark UI entrypoints used across routes so Vitest Browser Mode never triggers mid-run reloads.
 	optimizeDeps: {
 		include: ['@ark-ui/svelte/dialog', '@ark-ui/svelte/popover', '@ark-ui/svelte/segment-group']
 	},
 	server: { allowedHosts: ['motet.test'] },
 	preview: { allowedHosts: ['motet.test'] },
+	// Ship adapter-node output without a separate node_modules tree.
+	ssr: command === 'build' ? { noExternal: [/.*/] } : undefined,
 	plugins: [
 		sveltekit({
 			compilerOptions: {
@@ -74,4 +76,4 @@ export default defineConfig({
 			}
 		]
 	}
-});
+}));

@@ -5,4 +5,4 @@
 	let { data }: PageProps = $props();
 </script>
 
-<StartWorld signedIn={data.session !== null} />
+<StartWorld signedIn={data.session !== null} worldHandleDomain={data.worldHandleDomain} />

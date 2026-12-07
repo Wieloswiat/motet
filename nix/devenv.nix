@@ -28,6 +28,7 @@ let
   networkState = "${config.devenv.state}/network";
   networkPassword = "motet-network-dev";
   relayAccountLimit = 1000000;
+  worldHandleDomain = "motet.test";
   # Leave readiness to the process manager; ready.timeout makes wrappers supervise dependencies.
   httpReady = port: path: {
     http.get = { inherit port path; };
@@ -391,7 +392,8 @@ in
     MOTET_APPVIEW_S3_ACCESS_KEY = s3Key;
     MOTET_APPVIEW_S3_SECRET_KEY = s3Secret;
     MOTET_TENOR_PUBLIC_URL = "https://tenor.motet.test";
-    MOTET_TENOR_HANDLE_DOMAINS = ".motet.test";
+    MOTET_TENOR_HANDLE_DOMAINS = ".${worldHandleDomain}";
+    MOTET_WORLD_HANDLE_DOMAIN = worldHandleDomain;
     MOTET_TENOR_CRAWLERS = "https://relay.motet.test";
     MOTET_TENOR_S3_ENDPOINT = "http://127.0.0.1:${toString s3Port}";
     MOTET_TENOR_S3_BUCKET = "motet-tenor";

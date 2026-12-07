@@ -166,7 +166,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        image: [appview, tenor]
+        image: [appview, tenor, tap, web]
     steps:
       - uses: actions/checkout@v5
         with:

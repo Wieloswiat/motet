@@ -12,7 +12,9 @@
 	import { signGenesis } from '#lib/plc/index.js';
 	import { world } from '#lib/motet/world.js';
 
-	let { signedIn }: { signedIn: boolean } = $props();
+	let { signedIn, worldHandleDomain }: { signedIn: boolean; worldHandleDomain: string | null } =
+		$props();
+
 	const pageRef = { world: 'motet' };
 
 	type Phase =
@@ -174,7 +176,9 @@
 
 	async function replaceBackupPassphrase(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
+
 		if (busy || !replacementPassphrase) return;
+
 		passphrase = replacementPassphrase;
 		replacementPassphrase = '';
 		verifyPassphrase = '';
@@ -403,7 +407,7 @@
 										id="world-handle"
 										type="text"
 										bind:value={handle}
-										placeholder="your-world.motet.test"
+										placeholder={`your-world.${worldHandleDomain ?? 'example.com'}`}
 										autocomplete="off"
 										autocapitalize="none"
 										disabled={attempt !== null}
@@ -413,8 +417,11 @@
 									/>
 								</div>
 								<p class="m-field__help" id="world-handle-help">
-									Enter the full handle under your tenor’s domain. On the local tenor, use a name
-									ending in .motet.test.
+									{#if worldHandleDomain}
+										Enter the full handle, ending in .{worldHandleDomain}.
+									{:else}
+										Enter the full handle, including a domain supported by your tenor.
+									{/if}
 								</p>
 							</div>
 							<div class="m-field__root">

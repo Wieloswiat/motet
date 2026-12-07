@@ -45,6 +45,10 @@
             inherit pkgs rustToolchain;
             crane = inputs.crane;
           };
+          web = import ./nix/web.nix {
+            inherit pkgs;
+            src = ./.;
+          };
         in
         {
           _module.args.pkgs = pkgs;
@@ -52,6 +56,7 @@
           packages =
             rust.packages
             // network.packages
+            // web.packages
             // {
               default = rust.packages.motet-appview;
               inherit kani;
