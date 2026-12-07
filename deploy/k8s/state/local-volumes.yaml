@@ -1,0 +1,70 @@
+# Dedicated directories on the same Talos disk; capacity fields are not quotas.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: motet-postgres
+spec:
+  capacity:
+    storage: 20Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: motet
+    name: motet-postgres
+  hostPath:
+    path: /var/motet/data/postgres
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [kourai-ovh]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: motet-postgres
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  volumeName: motet-postgres
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: motet-seaweedfs
+spec:
+  capacity:
+    storage: 40Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: motet
+    name: motet-seaweedfs
+  hostPath:
+    path: /var/motet/data/seaweedfs
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [kourai-ovh]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: motet-seaweedfs
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  volumeName: motet-seaweedfs
+  resources:
+    requests:
+      storage: 40Gi

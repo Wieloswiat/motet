@@ -1,0 +1,109 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  clusterIP: 10.96.0.15
+  selector:
+    app.kubernetes.io/name: motet-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: motet-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: motet-postgres
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/paradedb/paradedb:0.27.1-pg18@sha256:5b4acb9de782433c2c990d2285dcc66db7bf85a1f3b2bc2025ac4660408193e3
+          env:
+            - name: POSTGRES_PASSWORD_FILE
+              value: /run/db-admin/password
+            - name: POSTGRES_INITDB_ARGS
+              value: --auth-local=peer
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: scram-sha-256
+            - name: PDB_TUNE
+              value: 'false'
+          ports:
+            - name: postgres
+              containerPort: 5432
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  PGPASSWORD=$(cat "$POSTGRES_PASSWORD_FILE")
+                  export PGPASSWORD
+                  test "$(psql -XwAtq -h 127.0.0.1 -U postgres -d postgres -c \
+                    "SELECT count(*) FROM pg_database WHERE datname IN ('motet', 'tap')")" = 2
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, postgres]
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d/90-motet.sh
+              subPath: 90-motet.sh
+              readOnly: true
+            - name: admin
+              mountPath: /run/db-admin
+              readOnly: true
+            - name: roles
+              mountPath: /run/db-roles
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: motet-postgres
+        - name: init
+          configMap:
+            name: postgres-init
+        - name: admin
+          secret:
+            secretName: motet-postgres-admin
+        - name: roles
+          projected:
+            sources:
+              - secret:
+                  name: motet-postgres
+                  items:
+                    - key: password
+                      path: motet
+              - secret:
+                  name: motet-tap-db
+                  items:
+                    - key: password
+                      path: tap

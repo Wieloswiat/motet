@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: motet
+resources:
+  - local-volumes.yaml
+  - postgres.yaml
+  - seaweedfs.yaml
+configMapGenerator:
+  - name: postgres-init
+    files:
+      - 90-motet.sh=postgres-init.sh
+  - name: seaweedfs-bootstrap
+    files:
+      - buckets.sh=seaweedfs-buckets.sh

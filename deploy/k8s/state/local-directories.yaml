@@ -1,0 +1,45 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: motet-local-directories
+  namespace: motet-release
+spec:
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: kourai-ovh
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      volumes:
+        - name: local-state
+          hostPath:
+            path: /var/motet/data
+            type: DirectoryOrCreate
+      containers:
+        - name: make-directories
+          image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              mkdir -p -m 0700 /state/postgres /state/seaweedfs /state/caddy
+              chown 999:999 /state/postgres
+              chown 65534:65534 /state/seaweedfs /state/caddy
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN, DAC_OVERRIDE]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: local-state
+              mountPath: /state
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              memory: 32Mi
