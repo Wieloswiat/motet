@@ -1,0 +1,306 @@
+# Discover public player and World repositories without tracking the full relay.
+# Use exact collection signals for both live commits and relay backfill.
+--- a/cmd/tap/crawler.go
++++ b/cmd/tap/crawler.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"log/slog"
+ 	"net/http"
+@@ -19,29 +20,24 @@
+ 	db     *gorm.DB
+ 	logger *slog.Logger
+ 
+-	fullNetworkMode  bool
+-	relayUrl         string
+-	signalCollection string
++	fullNetworkMode   bool
++	relayUrl          string
++	signalCollections []string
+ }
+ 
+ func NewCrawler(logger *slog.Logger, db *gorm.DB, config *TapConfig) *Crawler {
+ 	return &Crawler{
+-		logger:           logger.With("component", "crawler"),
+-		db:               db,
+-		fullNetworkMode:  config.FullNetworkMode,
+-		relayUrl:         config.RelayUrl,
+-		signalCollection: config.SignalCollection,
++		logger:            logger.With("component", "crawler"),
++		db:                db,
++		fullNetworkMode:   config.FullNetworkMode,
++		relayUrl:          config.RelayUrl,
++		signalCollections: config.SignalCollections,
+ 	}
+ }
+ 
+ func (c *Crawler) Run(ctx context.Context) {
+ 	for {
+-		var err error
+-		if c.signalCollection != "" {
+-			err = c.EnumerateNetworkByCollection(ctx, c.signalCollection)
+-		} else if c.fullNetworkMode {
+-			err = c.EnumerateNetwork(ctx)
+-		}
++		err := c.enumerate(ctx)
+ 		var d time.Duration
+ 		if err != nil {
+ 			c.logger.Error("failed to enumerate network", "error", err)
+@@ -59,9 +55,31 @@
+ 	}
+ }
+ 
++func (c *Crawler) enumerate(ctx context.Context) error {
++	if len(c.signalCollections) == 0 {
++		if c.fullNetworkMode {
++			return c.EnumerateNetwork(ctx)
++		}
++		return nil
++	}
++
++	// A failed collection must not prevent discovery for the others.
++	var err error
++	for _, collection := range c.signalCollections {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		if cause := c.EnumerateNetworkByCollection(ctx, collection); cause != nil {
++			err = errors.Join(err, fmt.Errorf("collection %s: %w", collection, cause))
++		}
++	}
++	return err
++}
++
+ func (c *Crawler) GetCursor(ctx context.Context) (string, error) {
+-	if c.signalCollection != "" {
+-		return c.getCollectionCursor(ctx, c.signalCollection)
++	if len(c.signalCollections) != 0 {
++		// The existing stats endpoint reports one cursor; retain the first one.
++		return c.getCollectionCursor(ctx, c.signalCollections[0])
+ 	} else if c.fullNetworkMode {
+ 		return c.getListReposCursor(ctx)
+ 	}
+--- /dev/null
++++ b/cmd/tap/crawler_test.go
+@@ -0,0 +1,53 @@
++package main
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	comatproto "github.com/bluesky-social/indigo/api/atproto"
++)
++
++// A collection endpoint failing must not strand authors discovered through a
++// later signal, and it must not cause Tap to enumerate the entire relay.
++func TestCrawler_CollectionFailureDoesNotBlockOtherSignals(t *testing.T) {
++	te := newTestEnv(t, testEnvOpts{})
++	const author = "did:example:existing-player"
++	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/xrpc/com.atproto.sync.listReposByCollection" {
++			t.Errorf("unexpected enumeration endpoint %q", r.URL.Path)
++			http.NotFound(w, r)
++			return
++		}
++		switch r.URL.Query().Get("collection") {
++		case "group.opensocial.declaration":
++			http.Error(w, "collection temporarily unavailable", http.StatusServiceUnavailable)
++		case "at.motet.pilot.post":
++			w.Header().Set("Content-Type", "application/json")
++			if err := json.NewEncoder(w).Encode(comatproto.SyncListReposByCollection_Output{
++				Repos: []*comatproto.SyncListReposByCollection_Repo{{Did: author}},
++			}); err != nil {
++				t.Errorf("encode relay response: %v", err)
++			}
++		default:
++			t.Errorf("unexpected collection %q", r.URL.Query().Get("collection"))
++			http.NotFound(w, r)
++		}
++	}))
++	defer relay.Close()
++	crawler := NewCrawler(te.server.logger, te.db, &TapConfig{
++		RelayUrl:          relay.URL,
++		SignalCollections: []string{"group.opensocial.declaration", "at.motet.pilot.post"},
++	})
++	if err := crawler.enumerate(te.ctx); err == nil {
++		t.Error("expected the crawler to retry the unavailable collection")
++	}
++	repo, err := te.repos.GetRepoState(te.ctx, author)
++	if err != nil {
++		t.Fatalf("read author repo: %v", err)
++	}
++	if repo == nil {
++		t.Fatal("existing author was not enrolled by the second collection")
++	}
++}
+--- a/cmd/tap/firehose.go
++++ b/cmd/tap/firehose.go
+@@ -32,7 +32,7 @@
+ 
+ 	relayUrl           string
+ 	fullNetworkMode    bool
+-	signalCollection   string
++	signalCollections  []string
+ 	collectionFilters  []string
+ 	parallelism        int
+ 	cursorSaveInterval time.Duration
+@@ -49,7 +49,7 @@
+ 		repos:              repos,
+ 		relayUrl:           config.RelayUrl,
+ 		fullNetworkMode:    config.FullNetworkMode,
+-		signalCollection:   config.SignalCollection,
++		signalCollections:  config.SignalCollections,
+ 		collectionFilters:  config.CollectionFilters,
+ 		parallelism:        config.FirehoseParallelism,
+ 		cursorSaveInterval: config.FirehoseCursorSaveInterval,
+@@ -82,7 +82,7 @@
+ 	if err != nil {
+ 		return err
+ 	} else if curr == nil {
+-		shouldTrack := fp.fullNetworkMode || (fp.signalCollection != "" && evtHasSignalCollection(evt, fp.signalCollection))
++		shouldTrack := fp.fullNetworkMode || evtHasSignalCollection(evt, fp.signalCollections)
+ 		if shouldTrack {
+ 			if err := fp.repos.EnsureRepo(ctx, evt.Repo); err != nil {
+ 				fp.logger.Error("failed to auto-track repo", "did", evt.Repo, "error", err)
+--- a/cmd/tap/firehose_test.go
++++ b/cmd/tap/firehose_test.go
+@@ -68,6 +68,42 @@
+ 	}
+ 	if repo.State != models.RepoStatePending {
+ 		t.Fatalf("expected state=pending, got %s", repo.State)
++	}
++}
++
++// Only exact discovery signals may enroll untracked repos. Looking at output
++// filters instead, or checking only the first signal, breaks public discovery.
++func TestProcessCommit_MultipleSignalCollections(t *testing.T) {
++	te := newTestEnv(t, testEnvOpts{})
++	fp := NewFirehoseProcessor(te.server.logger, te.db, te.events, te.repos, &TapConfig{
++		SignalCollections: []string{"group.opensocial.declaration", "at.motet.pilot.post"},
++		CollectionFilters: []string{"group.opensocial.*", "at.motet.pilot.*"},
++	})
++
++	for _, tc := range []struct {
++		did        string
++		collection string
++		track      bool
++	}{
++		{"did:example:world", "group.opensocial.declaration", true},
++		{"did:example:player", "at.motet.pilot.post", true},
++		{"did:example:lookalike", "at.motet.pilot.postOther", false},
++		{"did:example:unrelated", "app.bsky.feed.post", false},
++	} {
++		err := fp.ProcessCommit(te.ctx, &comatproto.SyncSubscribeRepos_Commit{
++			Repo: tc.did,
++			Ops:  []*comatproto.SyncSubscribeRepos_RepoOp{{Action: "create", Path: tc.collection + "/key"}},
++		})
++		if err != nil {
++			t.Fatalf("process commit for %s: %v", tc.did, err)
++		}
++		repo, err := te.repos.GetRepoState(te.ctx, tc.did)
++		if err != nil {
++			t.Fatalf("read repo %s: %v", tc.did, err)
++		}
++		if (repo != nil) != tc.track {
++			t.Errorf("tracked %s: got %t, want %t", tc.did, repo != nil, tc.track)
++		}
+ 	}
+ }
+ 
+--- a/cmd/tap/main.go
++++ b/cmd/tap/main.go
+@@ -10,6 +10,8 @@
+ 	"syscall"
+ 	"time"
+ 
++	"github.com/bluesky-social/indigo/atproto/syntax"
++
+ 	"net/http"
+ 	_ "net/http/pprof"
+ 
+@@ -128,10 +130,11 @@
+ 						Usage:   "enumerate and sync all repos on the network",
+ 						Sources: cli.EnvVars("TAP_FULL_NETWORK"),
+ 					},
+-					&cli.StringFlag{
+-						Name:    "signal-collection",
+-						Usage:   "enumerate repos by collection (exact NSID)",
+-						Sources: cli.EnvVars("TAP_SIGNAL_COLLECTION"),
++					&cli.StringSliceFlag{
++						Name:    "signal-collections",
++						Aliases: []string{"signal-collection"},
++						Usage:   "discover repos by collection (comma-separated exact NSIDs)",
++						Sources: cli.EnvVars("TAP_SIGNAL_COLLECTIONS", "TAP_SIGNAL_COLLECTION"),
+ 					},
+ 					&cli.BoolFlag{
+ 						Name:    "disable-acks",
+@@ -202,6 +205,13 @@
+ 
+ 	if cmd.Bool("no-replay") && cmd.Bool("full-network") {
+ 		return fmt.Errorf("--no-replay cannot be used with --full-network")
++	}
++
++	signalCollections := cmd.StringSlice("signal-collections")
++	for _, collection := range signalCollections {
++		if _, err := syntax.ParseNSID(collection); err != nil {
++			return fmt.Errorf("invalid signal collection %q: %w", collection, err)
++		}
+ 	}
+ 
+ 	config := TapConfig{
+@@ -218,7 +228,7 @@
+ 		IdentityCacheSize:          int(cmd.Int("ident-cache-size")),
+ 		EventCacheSize:             int(cmd.Int("outbox-capacity")),
+ 		FullNetworkMode:            cmd.Bool("full-network"),
+-		SignalCollection:           cmd.String("signal-collection"),
++		SignalCollections:          signalCollections,
+ 		DisableAcks:                cmd.Bool("disable-acks"),
+ 		WebhookURL:                 cmd.String("webhook-url"),
+ 		CollectionFilters:          cmd.StringSlice("collection-filters"),
+--- a/cmd/tap/tap.go
++++ b/cmd/tap/tap.go
+@@ -45,7 +45,7 @@
+ 	IdentityCacheSize          int
+ 	EventCacheSize             int
+ 	FullNetworkMode            bool
+-	SignalCollection           string
++	SignalCollections          []string
+ 	DisableAcks                bool
+ 	WebhookURL                 string
+ 	CollectionFilters          []string // e.g., ["app.bsky.feed.post", "app.bsky.graph.*"]
+--- a/cmd/tap/util.go
++++ b/cmd/tap/util.go
+@@ -6,6 +6,7 @@
+ 	"fmt"
+ 	"math/rand"
+ 	"net/http"
++	"slices"
+ 	"strings"
+ 	"time"
+ 
+@@ -51,13 +52,17 @@
+ 
+ 	return false
+ }
+-func evtHasSignalCollection(evt *comatproto.SyncSubscribeRepos_Commit, signalColl string) bool {
++
++func evtHasSignalCollection(evt *comatproto.SyncSubscribeRepos_Commit, signalCollections []string) bool {
++	if len(signalCollections) == 0 {
++		return false
++	}
+ 	for _, op := range evt.Ops {
+ 		collection, _, err := syntax.ParseRepoPath(op.Path)
+ 		if err != nil {
+ 			continue
+ 		}
+-		if collection.String() == signalColl {
++		if slices.Contains(signalCollections, collection.String()) {
+ 			return true
+ 		}
+ 	}

@@ -16,7 +16,10 @@ buildGoModule {
   };
 
   vendorHash = "sha256-s1S+b+QbptqJ2mxqkvsn7M5VWfLrlwpWgRjg6lq2WVE=";
-  patches = [ ../patches/indigo-private-hosts.patch ];
+  patches = [
+    ../patches/indigo-private-hosts.patch
+    ../patches/indigo-signal-collections.patch
+  ];
   subPackages = [
     "cmd/relay"
     "cmd/tap"
