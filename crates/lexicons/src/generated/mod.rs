@@ -10,6 +10,7 @@ pub mod at_motet_pilot_closing;
 pub mod at_motet_pilot_createpost;
 pub mod at_motet_pilot_finishworld;
 pub mod at_motet_pilot_getpoststatus;
+pub mod at_motet_pilot_getrecordversion;
 pub mod at_motet_pilot_getscene;
 pub mod at_motet_pilot_getscenecontrols;
 pub mod at_motet_pilot_getworld;
@@ -32,8 +33,13 @@ pub mod at_motet_pilot_tenor_createworld;
 pub mod at_motet_pilot_tenor_reserveworld;
 pub mod com_atproto_label_defs;
 pub mod com_atproto_label_label;
+pub mod com_atproto_label_record;
+pub mod com_atproto_managedspace_policy;
+pub mod com_atproto_memberspace_policy;
 pub mod com_atproto_moderation_defs;
+pub mod com_atproto_personalspace_policy;
 pub mod com_atproto_repo_strongref;
+pub mod com_atproto_space_policy;
 pub mod group_opensocial_acceptance;
 pub mod group_opensocial_access;
 pub mod group_opensocial_canceljoinrequest;
@@ -65,6 +71,38 @@ pub mod group_opensocial_resolvesubject;
 pub mod group_opensocial_role;
 pub mod group_opensocial_rule;
 pub mod group_opensocial_space;
+pub mod org_atgrp_about;
+pub mod org_atgrp_authmanageadmin;
+pub mod org_atgrp_authmanagebasic;
+pub mod org_atgrp_authmanagemembers;
+pub mod org_atgrp_authmoderate;
+pub mod org_atgrp_authparticipate;
+pub mod org_atgrp_canceljoinrequest;
+pub mod org_atgrp_config;
+pub mod org_atgrp_confirmation;
+pub mod org_atgrp_declaration;
+pub mod org_atgrp_defs;
+pub mod org_atgrp_denyjoinrequest;
+pub mod org_atgrp_inbox;
+pub mod org_atgrp_invite;
+pub mod org_atgrp_labeler;
+pub mod org_atgrp_leavegroup;
+pub mod org_atgrp_listjoinrequests;
+pub mod org_atgrp_members;
+pub mod org_atgrp_membership;
+pub mod org_atgrp_meta;
+pub mod org_atgrp_mod_defs;
+pub mod org_atgrp_mod_queryselfhistory;
+pub mod org_atgrp_mod_querysubjecthistory;
+pub mod org_atgrp_mod_querysubjects;
+pub mod org_atgrp_mod_submitappeal;
+pub mod org_atgrp_mod_submitreport;
+pub mod org_atgrp_mod_updatesubject;
+pub mod org_atgrp_policy;
+pub mod org_atgrp_requestjoin;
+pub mod org_atgrp_role;
+pub mod org_atgrp_rule;
+pub mod org_atgrp_space;
 
 /// Every lexicon document, by NSID, as JSON text.
 pub const SCHEMAS: &[(&str, &str)] = &[
@@ -78,6 +116,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.createPost", include_str!("../../../../lexicons/at/motet/pilot/createPost.json")),
     ("at.motet.pilot.finishWorld", include_str!("../../../../lexicons/at/motet/pilot/finishWorld.json")),
     ("at.motet.pilot.getPostStatus", include_str!("../../../../lexicons/at/motet/pilot/getPostStatus.json")),
+    ("at.motet.pilot.getRecordVersion", include_str!("../../../../lexicons/at/motet/pilot/getRecordVersion.json")),
     ("at.motet.pilot.getScene", include_str!("../../../../lexicons/at/motet/pilot/getScene.json")),
     ("at.motet.pilot.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/getSceneControls.json")),
     ("at.motet.pilot.getWorld", include_str!("../../../../lexicons/at/motet/pilot/getWorld.json")),
@@ -100,8 +139,13 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.tenor.reserveWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/reserveWorld.json")),
     ("com.atproto.label.defs", include_str!("../../../../lexicons/com/atproto/label/defs.json")),
     ("com.atproto.label.label", include_str!("../../../../lexicons/com/atproto/label/label.json")),
+    ("com.atproto.label.record", include_str!("../../../../lexicons/com/atproto/label/record.json")),
+    ("com.atproto.managedspace.policy", include_str!("../../../../lexicons/com/atproto/managedspace/policy.json")),
+    ("com.atproto.memberspace.policy", include_str!("../../../../lexicons/com/atproto/memberspace/policy.json")),
     ("com.atproto.moderation.defs", include_str!("../../../../lexicons/com/atproto/moderation/defs.json")),
+    ("com.atproto.personalspace.policy", include_str!("../../../../lexicons/com/atproto/personalspace/policy.json")),
     ("com.atproto.repo.strongRef", include_str!("../../../../lexicons/com/atproto/repo/strongRef.json")),
+    ("com.atproto.space.policy", include_str!("../../../../lexicons/com/atproto/space/policy.json")),
     ("group.opensocial.acceptance", include_str!("../../../../lexicons/group/opensocial/acceptance.json")),
     ("group.opensocial.access", include_str!("../../../../lexicons/group/opensocial/access.json")),
     ("group.opensocial.cancelJoinRequest", include_str!("../../../../lexicons/group/opensocial/cancelJoinRequest.json")),
@@ -133,4 +177,36 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("group.opensocial.role", include_str!("../../../../lexicons/group/opensocial/role.json")),
     ("group.opensocial.rule", include_str!("../../../../lexicons/group/opensocial/rule.json")),
     ("group.opensocial.space", include_str!("../../../../lexicons/group/opensocial/space.json")),
+    ("org.atgrp.about", include_str!("../../../../lexicons/org/atgrp/about.json")),
+    ("org.atgrp.authManageAdmin", include_str!("../../../../lexicons/org/atgrp/authManageAdmin.json")),
+    ("org.atgrp.authManageBasic", include_str!("../../../../lexicons/org/atgrp/authManageBasic.json")),
+    ("org.atgrp.authManageMembers", include_str!("../../../../lexicons/org/atgrp/authManageMembers.json")),
+    ("org.atgrp.authModerate", include_str!("../../../../lexicons/org/atgrp/authModerate.json")),
+    ("org.atgrp.authParticipate", include_str!("../../../../lexicons/org/atgrp/authParticipate.json")),
+    ("org.atgrp.cancelJoinRequest", include_str!("../../../../lexicons/org/atgrp/cancelJoinRequest.json")),
+    ("org.atgrp.config", include_str!("../../../../lexicons/org/atgrp/config.json")),
+    ("org.atgrp.confirmation", include_str!("../../../../lexicons/org/atgrp/confirmation.json")),
+    ("org.atgrp.declaration", include_str!("../../../../lexicons/org/atgrp/declaration.json")),
+    ("org.atgrp.defs", include_str!("../../../../lexicons/org/atgrp/defs.json")),
+    ("org.atgrp.denyJoinRequest", include_str!("../../../../lexicons/org/atgrp/denyJoinRequest.json")),
+    ("org.atgrp.inbox", include_str!("../../../../lexicons/org/atgrp/inbox.json")),
+    ("org.atgrp.invite", include_str!("../../../../lexicons/org/atgrp/invite.json")),
+    ("org.atgrp.labeler", include_str!("../../../../lexicons/org/atgrp/labeler.json")),
+    ("org.atgrp.leaveGroup", include_str!("../../../../lexicons/org/atgrp/leaveGroup.json")),
+    ("org.atgrp.listJoinRequests", include_str!("../../../../lexicons/org/atgrp/listJoinRequests.json")),
+    ("org.atgrp.members", include_str!("../../../../lexicons/org/atgrp/members.json")),
+    ("org.atgrp.membership", include_str!("../../../../lexicons/org/atgrp/membership.json")),
+    ("org.atgrp.meta", include_str!("../../../../lexicons/org/atgrp/meta.json")),
+    ("org.atgrp.mod.defs", include_str!("../../../../lexicons/org/atgrp/mod/defs.json")),
+    ("org.atgrp.mod.querySelfHistory", include_str!("../../../../lexicons/org/atgrp/mod/querySelfHistory.json")),
+    ("org.atgrp.mod.querySubjectHistory", include_str!("../../../../lexicons/org/atgrp/mod/querySubjectHistory.json")),
+    ("org.atgrp.mod.querySubjects", include_str!("../../../../lexicons/org/atgrp/mod/querySubjects.json")),
+    ("org.atgrp.mod.submitAppeal", include_str!("../../../../lexicons/org/atgrp/mod/submitAppeal.json")),
+    ("org.atgrp.mod.submitReport", include_str!("../../../../lexicons/org/atgrp/mod/submitReport.json")),
+    ("org.atgrp.mod.updateSubject", include_str!("../../../../lexicons/org/atgrp/mod/updateSubject.json")),
+    ("org.atgrp.policy", include_str!("../../../../lexicons/org/atgrp/policy.json")),
+    ("org.atgrp.requestJoin", include_str!("../../../../lexicons/org/atgrp/requestJoin.json")),
+    ("org.atgrp.role", include_str!("../../../../lexicons/org/atgrp/role.json")),
+    ("org.atgrp.rule", include_str!("../../../../lexicons/org/atgrp/rule.json")),
+    ("org.atgrp.space", include_str!("../../../../lexicons/org/atgrp/space.json")),
 ];

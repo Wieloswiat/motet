@@ -54,3 +54,25 @@ Reapply these after a new export:
   module.
 - `src/demo/worlds.js`: the Mgławica Mocy World has no art, since the image is
   left out (see above).
+- `src/engine/motet.js` and `src/engine/motet.d.ts`:
+  - Applies authored ground/surface overrides before solving foregrounds (clamping
+    grounds for readable headroom), re-verifies `on-accent` contrast against 8-bit
+    quantized hex after boundary clamping and `accent` overrides, solves `status-ink`
+    against `status-soft`, includes `surface-overlay` in `grounds`, and checks high
+    contrast targets in `audit()`.
+  - Solves `chromePalette()` opacity and muted/accent colours across `chrome-ink`,
+    `chrome-ink-muted` (including `--chrome-hover`), and `chrome-accent`.
+  - Adds optional reader overrides (`plainDisplay`, `paragraphs`, `hideCounts`, `focus`)
+    and subtle dark-mode daytime art dimming (`--art-dark-dim`), respects
+    `prefers-contrast: more` and `prefers-reduced-transparency: reduce`, listens to live
+    OS media changes in `mountWorld()`, and returns `destroy()` to disconnect observers.
+  - Upgrades `enhance()` tooltips to top-layer `popover="manual"`, WCAG 1.4.13 hover
+    persistence, viewport clamping, and deduplicated `#m-tip` / Escape listeners.
+- `src/tokens.css`: syncs fixed chrome alpha/muted/accent and `contrast-dark`
+  `status-ink` colours, adds `color-scheme` to high-contrast themes, and adds
+  `@media (prefers-contrast: more)` and `@media (pointer: coarse)` defaults.
+- `src/panda/` (`global.ts`, `tokens.ts`, `recipes/*`): adds OS dark-mode defaults,
+  `.m-skip-link`, reader hooks (`[data-hide-counts=on]`, `[data-focus=on]`), `forced-colors`
+  focus/switch/slider rules, `[data-reduce-motion]` / reduced-transparency parity, 44px
+  coarse-pointer touch targets, top-layer `.m-tooltip`, fluid scene title clamp,
+  safe-area insets on `.m-world__page`, and dark-mode art dimming filter.

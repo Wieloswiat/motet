@@ -54,6 +54,7 @@ browser trust, DNS, service origins and how to reset state.
 | `tls-teardown`                   | Remove the local wildcard DNS route and dummy interface                                         |
 | `tests`                          | Pure, property and in-process tests; vitest. No services needed                                 |
 | `tests-integration`              | Service-backed tests and Playwright against the complete local stack (needs `devenv up`)        |
+| `spaces-interop`                 | Verify a private tenor archive with the pinned public beta JavaScript SDK (no services needed)  |
 | `network-smoke`                  | Two local PDS profiles reach the AppView through the relay and Tap (needs `devenv up`)          |
 | `lexgen`                         | Regenerate Rust and TypeScript types after editing `lexicons/`                                  |
 | `devenv test`                    | The whole CI gate, services included                                                            |
@@ -63,18 +64,21 @@ browser trust, DNS, service origins and how to reset state.
 | `mutants`, `mutants-web`, `soak` | Rust and TypeScript/Svelte mutation testing; larger Rust property runs                          |
 
 The web app and AppView share `https://motet.test`; the AppView is the OAuth
-client of the user's PDS. The web journey uses real World and scene reads and
-writes, and keeps the owner's rotation key in the browser. The web server
-requires `MOTET_APPVIEW_PUBLIC_ORIGIN` to name the trusted AppView origin
-(the dev shell sets it); it never forwards session cookies to a request's
-Host header. The Theme Creator runs separately with `theme-creator`.
+client of the user's PDS and accepts both browser session cookies and verified
+`atproto-proxy` service tokens on its XRPC API. `/` shows real sign-in state,
+World creation (`/new-world`) and World lookup (`/w/[world]`), keeping the
+owner's rotation key in the browser; sample design screens (including
+`/design/shelves`) live under `/design`. The web server requires
+`MOTET_APPVIEW_PUBLIC_ORIGIN` to name the trusted AppView origin (the dev shell
+sets it); it never forwards session cookies to a request's Host header. The
+Theme Creator runs separately with `theme-creator`.
 
 ## Layout
 
 ```
 crates/            Rust: the AppView, the tenor and the libraries they share
   rules/           The World's rules as a pure state machine (admission, places, roles)
-  dice/            Dice notation: parser, roller, limits
+  dice/            Dice notation: parser, seeded ChaCha20 roller, limits
   log/             Fenced, group-committed log segments in object storage
   xrpc/            XRPC serving: the fail-closed method registry and service auth
   net/             The one hardened outbound HTTP client; DID resolution
@@ -82,7 +86,7 @@ crates/            Rust: the AppView, the tenor and the libraries they share
   render/          Typst rendering in a sandboxed, resource-limited worker
   lexicons/        Rust types generated from lexicons/
   lexgen/          The lexicon code generator (Rust and TypeScript)
-  tenor/           The group host binary
+  tenor/           The group host binary (one binary + one S3 bucket, no Tap)
   appview/         The AppView binary: indexer, archive, projections, outbox, API
   testkit/         Test support: delivery orders, services from the environment
   acceptance/      Acceptance tests that span several parts
@@ -91,7 +95,7 @@ apps/theme-creator/ The Theme Creator, as exported: edits a World's theme record
 packages/design/   The design system: tokens, Panda preset, World engine, docs, contrast checks
 packages/lexicons/ TypeScript types generated from lexicons/
 lexicons/          Motet's lexicons (at.motet.*), the source of truth for records
-tools/             Vendored lint rules: anti-slop for Oxlint
+tools/             Vendored Oxlint anti-slop rules and mutation-report gate
 nix/               Rust build and checks (crane), the dev environment (devenv)
 deploy/            The compose stack
 docs/              Architecture, development standards, testing, decisions

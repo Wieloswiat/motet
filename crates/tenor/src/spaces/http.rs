@@ -2,27 +2,32 @@
 //!
 //! Wire shapes, pagination and MAC ordering follow atproto-pds
 //! `http/space_handlers.rs`, `space/reader.rs` and `http/space_mac.rs` at
-//! 09a868cd (MIT). Storage, authorization and mutations use Motet's shard.
+//! 4a8b9a4a (MIT). Storage, authorization and mutations use Motet's shard.
 //!
-//! `listRecords` applies one limit across ascending collections; `reverse`
-//! changes record order within each collection. Whole-Space cursors join the
-//! last collection and rkey with U+0001. A collection alone resumes at its start.
+//! `listRecords` applies one limit across ascending collections. Whole-Space
+//! cursors join the last collection and rkey with U+0001. A collection alone
+//! resumes at its start.
 //! Revocation notifications carry credential JTIs in the `credentials` array.
 
 use std::sync::Arc;
 
 use atproto_identity::traits::IdentityResolver;
+use atproto_lexicon::validation::syntax::{validate_did, validate_nsid, validate_record_key, validate_tid};
 use atproto_oauth::scopes::{SpaceAction, SpaceManageVerb};
 use atproto_record::tid::Tid;
 use atproto_space::commit::{Commit, CommitContext, create_commit};
 use atproto_space::credential::{DELEGATION_TOKEN_TTL_SECS, create_delegation_token};
 use atproto_space::kem::SharedSecret;
-use atproto_space::mac::{MAC_HEADER, MacType, WANT_MAC_HEADER, format_mac_header, record_mac};
+use atproto_space::mac::{
+    ACCEPT_SIGNATURE_HEADER, COMMIT_HEADER, MacHeaders, MacProfile, MacRequest, RECORD_HEADER, SIGNATURE_HEADER,
+    SIGNATURE_INPUT_HEADER, record_mac_headers,
+};
 use atproto_space::set_hash::{LtHash, SetHash};
 use atproto_space::space_repo::OpAction;
 use atproto_space::storage::{OplogCursor, RepoState, SpaceRepoStorage};
-use atproto_space::sync::RepoStarWriter;
-use atproto_space::{RecordUri, SpaceUri};
+use atproto_space::sync::{RepoStarWriter, STAR_MEDIA_TYPE};
+use atproto_space::types::SPACE_URI_PREFIX;
+use atproto_space::{LexBytes, RecordUri, SpaceUri};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::Request;
@@ -77,14 +82,14 @@ const fn procedure(nsid: &'static str, access: Access, max_body: usize) -> Metho
     }
 }
 
-// Simplespace create/update/putMember/removeMember are not declared: their
+// The standard create/update and membership mutations are not declared: their
 // imperative per-member ACL would compete with opensocial's role records.
 // Group creation/deletion and conditional access/membership record writes
 // remain the one management path; getSpace/listMembers derive their view.
 const METHODS: &[Method] = &[
-    procedure("com.atproto.space.getSpaceCredential", Access::Public, 64 * 1024),
+    procedure("com.atproto.space.authorizeSpaceSync", Access::Public, 64 * 1024),
     query("com.atproto.space.getDelegationToken", Access::Service),
-    query("com.atproto.space.listRepos", Access::SpaceCredential),
+    query("com.atproto.space.listWriters", Access::SpaceCredential),
     query("com.atproto.space.getRepo", Access::SpaceCredential),
     query("com.atproto.space.getLatestCommit", Access::SpaceCredential),
     query("com.atproto.space.listRepoOps", Access::SpaceCredential),
@@ -92,11 +97,8 @@ const METHODS: &[Method] = &[
     query("com.atproto.space.listRecords", Access::SpaceCredential),
     query("com.atproto.space.getBlob", Access::SpaceCredential),
     query("com.atproto.space.listBlobs", Access::SpaceCredential),
-    procedure("com.atproto.space.registerNotify", Access::SpaceCredential, 4096),
-    procedure("com.atproto.space.unregisterNotify", Access::SpaceCredential, 4096),
-    procedure("com.atproto.space.notifyWrite", Access::Service, 4096),
-    procedure("com.atproto.space.notifySpaceDeleted", Access::Service, 4096),
-    procedure("com.atproto.space.notifyCredentialRevoked", Access::Service, 64 * 1024),
+    procedure(notify::NOTIFY_REPO_UPDATE_NSID, Access::Service, 4096),
+    procedure(notify::NOTIFY_CREDENTIALS_REVOKED_NSID, Access::Service, 64 * 1024),
     procedure("com.atproto.space.createRecord", Access::Service, 2 * 1024 * 1024),
     procedure("com.atproto.space.putRecord", Access::Service, 2 * 1024 * 1024),
     procedure("com.atproto.space.deleteRecord", Access::Service, 4096),
@@ -104,9 +106,9 @@ const METHODS: &[Method] = &[
     query("com.atproto.space.listSpaces", Access::Service),
     procedure("group.opensocial.createSpace", Access::Service, 64 * 1024),
     procedure("group.opensocial.deleteSpace", Access::Service, 4096),
-    procedure("com.atproto.simplespace.deleteSpace", Access::Service, 4096),
-    query("com.atproto.simplespace.getSpace", Access::SpaceCredential),
-    query("com.atproto.simplespace.listMembers", Access::Service),
+    procedure("com.atproto.space.deleteSpace", Access::Service, 4096),
+    query("com.atproto.space.getSpace", Access::Service),
+    query("com.atproto.memberspace.listMembers", Access::Service),
 ];
 
 /// Adds every implemented Space method to the host's one fail-closed registry.
@@ -152,7 +154,7 @@ pub fn authenticate(next: Authenticate, state: Arc<State>) -> Authenticate {
 }
 
 /// Layer this outside the router so even authentication and query refusals
-/// vary on the request's MAC key share, as required by the alpha.
+/// vary on the request's MAC key share.
 pub async fn vary_mac(request: Request, next: Next) -> Response {
     let needs_mac = matches!(
         request.uri().path(),
@@ -165,20 +167,21 @@ pub async fn vary_mac(request: Request, next: Next) -> Response {
     if needs_mac {
         response
             .headers_mut()
-            .append(header::VARY, HeaderValue::from_static(WANT_MAC_HEADER));
-        response.headers_mut().append(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static(MAC_HEADER),
-        );
+            .append(header::VARY, HeaderValue::from_static(ACCEPT_SIGNATURE_HEADER));
+        for name in [COMMIT_HEADER, RECORD_HEADER, SIGNATURE_INPUT_HEADER, SIGNATURE_HEADER] {
+            response
+                .headers_mut()
+                .append(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(name));
+        }
     }
     response
 }
 
 async fn dispatch(state: Arc<State>, nsid: &str, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     match nsid {
-        "com.atproto.space.getSpaceCredential" => mint(&state, &input).await,
+        "com.atproto.space.authorizeSpaceSync" => authorize_sync(&state, &input).await,
         "com.atproto.space.getDelegationToken" => delegation(&state, caller, &input).await,
-        "com.atproto.space.listRepos" => list_repos(&state, &input).await,
+        "com.atproto.space.listWriters" => list_writers(&state, &input).await,
         "com.atproto.space.getRepo"
         | "com.atproto.space.getLatestCommit"
         | "com.atproto.space.listRepoOps"
@@ -186,12 +189,9 @@ async fn dispatch(state: Arc<State>, nsid: &str, caller: Caller, input: Input) -
         | "com.atproto.space.listRecords"
         | "com.atproto.space.getBlob"
         | "com.atproto.space.listBlobs" => read_repo(&state, nsid, input).await,
-        "com.atproto.space.registerNotify" | "com.atproto.space.unregisterNotify" => {
-            registration(&state, nsid, input).await
+        notify::NOTIFY_REPO_UPDATE_NSID | notify::NOTIFY_CREDENTIALS_REVOKED_NSID => {
+            receive_notify(&state, nsid, caller, &input).await
         }
-        "com.atproto.space.notifyWrite"
-        | "com.atproto.space.notifySpaceDeleted"
-        | "com.atproto.space.notifyCredentialRevoked" => receive_notify(&state, nsid, caller, &input).await,
         "com.atproto.space.createRecord"
         | "com.atproto.space.putRecord"
         | "com.atproto.space.deleteRecord"
@@ -199,9 +199,9 @@ async fn dispatch(state: Arc<State>, nsid: &str, caller: Caller, input: Input) -
         "com.atproto.space.listSpaces" => list_spaces(&state, caller, &input).await,
         "group.opensocial.createSpace" => create_space(&state, caller, &input).await,
         "group.opensocial.deleteSpace" => delete_space(&state, caller, &input, DeleteMode::Group).await,
-        "com.atproto.simplespace.deleteSpace" => delete_space(&state, caller, &input, DeleteMode::Simple).await,
-        "com.atproto.simplespace.getSpace" => describe_space(&state, &input).await,
-        "com.atproto.simplespace.listMembers" => list_members(&state, caller, &input).await,
+        "com.atproto.space.deleteSpace" => delete_space(&state, caller, &input, DeleteMode::Standard).await,
+        "com.atproto.space.getSpace" => describe_space(&state, caller, &input).await,
+        "com.atproto.memberspace.listMembers" => list_members(&state, caller, &input).await,
         _ => Err(XrpcError::MethodNotImplemented),
     }
 }
@@ -231,9 +231,10 @@ fn credential_error(error: CredentialError) -> XrpcError {
         | "InvalidDelegationToken"
         | "InvalidClientAttestation"
         | "InvalidRequest"
-        | "BadSpaceMac"
+        | "InvalidSpaceMac"
+        | "RegistrationNotConfirmed"
         | "InvalidSwap" => StatusCode::BAD_REQUEST,
-        "UserNotAuthorized" | "AppNotAuthorized" | "NotAuthorized" => StatusCode::FORBIDDEN,
+        "AccountNotAuthorized" | "AppNotAuthorized" | "NotAuthorized" => StatusCode::FORBIDDEN,
         "KemKeyUnavailable" => StatusCode::INTERNAL_SERVER_ERROR,
         "InternalError" | "InternalServerError" => return internal(error),
         _ => StatusCode::UNAUTHORIZED,
@@ -266,7 +267,6 @@ fn space_error(error: SpaceError) -> XrpcError {
 fn protocol_error(error: atproto_space::SpaceError) -> XrpcError {
     match error {
         atproto_space::SpaceError::Storage { .. } => internal(error),
-        atproto_space::SpaceError::OplogGap { .. } => protocol(StatusCode::BAD_REQUEST, "OplogGap", error.to_string()),
         _ => invalid(error.to_string()),
     }
 }
@@ -294,8 +294,9 @@ fn page_limit(input: &Input, default: u32, maximum: u32) -> Result<u32, XrpcErro
     parameter(input, "limit")?.map_or(Ok(default), |value| {
         value
             .parse::<u32>()
-            .map(|limit| limit.clamp(1, maximum))
-            .map_err(|_| invalid("invalid limit"))
+            .ok()
+            .filter(|limit| (1..=maximum).contains(limit))
+            .ok_or_else(|| invalid(format!("limit must be from 1 to {maximum}")))
     })
 }
 
@@ -310,8 +311,35 @@ fn parse_space(value: &str) -> Result<SpaceUri, XrpcError> {
 }
 
 fn parse_did(value: &str) -> Result<Did, XrpcError> {
-    atproto_lexicon::validation::syntax::validate_did(value).map_err(|_| invalid("invalid repo DID"))?;
+    validate_did(value).map_err(|_| invalid("invalid repo DID"))?;
     Ok(Did::new(value))
+}
+
+fn invalid_cursor() -> XrpcError {
+    protocol(StatusCode::BAD_REQUEST, "InvalidCursor", "malformed cursor")
+}
+
+fn oplog_cursor(input: &Input) -> Result<Option<OplogCursor>, XrpcError> {
+    let cursor = parameter(input, "cursor")?
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let (rev, idx) = value.split_once('/').ok_or_else(invalid_cursor)?;
+            validate_tid(rev).map_err(|_| invalid_cursor())?;
+            Ok::<_, XrpcError>(OplogCursor::new(rev.into(), idx.parse().map_err(|_| invalid_cursor())?))
+        })
+        .transpose()?;
+    let since = parameter(input, "since")?
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            validate_tid(value).map_err(|_| invalid("since must be a valid TID"))?;
+            Ok::<_, XrpcError>(OplogCursor::new(value.into(), u32::MAX))
+        })
+        .transpose()?;
+    // Both filters apply; a bare since rules out every operation at that revision.
+    Ok(cursor
+        .into_iter()
+        .chain(since)
+        .max_by(|a, b| (&a.rev, a.idx).cmp(&(&b.rev, b.idx))))
 }
 
 async fn verify(
@@ -327,43 +355,43 @@ async fn verify(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MintInput {
+struct AuthorizeInput {
     space: String,
-    credential_kid: String,
+    credential_key: String,
     delegation_token: Option<String>,
     client_attestation: Option<String>,
+    notify: Option<notify::NotifyRequest>,
 }
 
-async fn mint(state: &State, input: &Input) -> Result<Response, XrpcError> {
-    let input: MintInput = body(input)?;
+async fn authorize_sync(state: &State, input: &Input) -> Result<Response, XrpcError> {
+    let input: AuthorizeInput = body(input)?;
     let prepared = credentials::prepare_mint(
         state.shard.reader(),
         state.resolver.as_ref(),
         &state.fetcher,
         credentials::MintRequest {
             space: parse_space(&input.space)?,
-            credential_kid: input.credential_kid,
+            credential_key: input.credential_key,
+            notify: input.notify,
             delegation_token: input.delegation_token.filter(|value| !value.is_empty()),
             client_attestation: input.client_attestation.filter(|value| !value.is_empty()),
         },
     )
     .await
     .map_err(credential_error)?;
-    let minted = state
-        .shard
-        .run(prepared)
+    let authorized = credentials::authorize_sync(&state.shard, &state.fetcher, prepared)
         .await
         .map_err(internal)?
         .map_err(credential_error)?;
-    Ok(Json(json!({"credential": minted.token})).into_response())
+    Ok(Json(authorized).into_response())
 }
 
-async fn list_repos(state: &State, input: &Input) -> Result<Response, XrpcError> {
+async fn list_writers(state: &State, input: &Input) -> Result<Response, XrpcError> {
     let space = parse_space(required(input, "space")?)?;
     let credential = verify(state, input, &space, &Did::new(&space.space_did)).await?;
     let page = state
         .shard
-        .run(ListRepos {
+        .run(ListWriters {
             space,
             credential,
             cursor: parameter(input, "cursor")?.map(str::to_owned),
@@ -374,25 +402,27 @@ async fn list_repos(state: &State, input: &Input) -> Result<Response, XrpcError>
     Ok(Json(page).into_response())
 }
 
-struct ListRepos {
+struct ListWriters {
     space: SpaceUri,
     credential: VerifiedCredential,
     cursor: Option<String>,
     limit: usize,
 }
 
-impl Op for ListRepos {
-    type Output = notify::ReposPage;
+impl Op for ListWriters {
+    type Output = notify::WritersPage;
     type Error = XrpcError;
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, XrpcError> {
         credentials::recheck(txn, &self.credential)
             .await
             .map_err(credential_error)?;
-        notify::list_repos_txn(txn, &self.space, self.cursor.as_deref(), self.limit)
+        notify::list_writers_txn(txn, &self.space, self.cursor.as_deref(), self.limit)
             .await
             .map_err(space_error)
     }
 }
+
+type ResponseMac = (MacRequest, SharedSecret);
 
 enum ReadKind {
     Repo,
@@ -405,7 +435,6 @@ enum ReadKind {
         collection: Option<String>,
         cursor: Option<String>,
         limit: u32,
-        reverse: bool,
         exclude_values: bool,
     },
     Ops {
@@ -432,35 +461,33 @@ async fn read_repo(state: &State, nsid: &str, input: Input) -> Result<Response, 
     let kind = match nsid {
         "com.atproto.space.getRepo" => ReadKind::Repo,
         "com.atproto.space.getLatestCommit" => ReadKind::Commit,
-        "com.atproto.space.getRecord" => ReadKind::Record {
-            collection: required(&input, "collection")?.into(),
-            rkey: required(&input, "rkey")?.into(),
-        },
-        "com.atproto.space.listRecords" => ReadKind::Records {
-            collection: parameter(&input, "collection")?.map(str::to_owned),
-            cursor: parameter(&input, "cursor")?.map(str::to_owned),
-            limit: page_limit(&input, 50, 1000)?,
-            reverse: flag(&input, "reverse")?,
-            exclude_values: flag(&input, "excludeValues")?,
-        },
-        "com.atproto.space.listRepoOps" => {
-            let cursor = match (
-                parameter(&input, "cursor")?.filter(|value| !value.is_empty()),
-                parameter(&input, "since")?.filter(|value| !value.is_empty()),
-            ) {
-                (Some(cursor), _) => Some(
-                    OplogCursor::from_cursor_token(cursor)
-                        .map_err(|_| protocol(StatusCode::BAD_REQUEST, "MalformedCursor", "malformed cursor"))?,
-                ),
-                (None, Some(since)) => Some(OplogCursor::from_token(since).map_err(protocol_error)?),
-                (None, None) => None,
-            };
-            ReadKind::Ops {
-                cursor,
-                limit: page_limit(&input, 100, 1000)?,
+        "com.atproto.space.getRecord" => {
+            let collection = required(&input, "collection")?;
+            validate_nsid(collection).map_err(|_| invalid("invalid collection NSID"))?;
+            let rkey = required(&input, "rkey")?;
+            validate_record_key(rkey).map_err(|_| invalid("invalid rkey"))?;
+            ReadKind::Record {
+                collection: collection.into(),
+                rkey: rkey.into(),
+            }
+        }
+        "com.atproto.space.listRecords" => {
+            let collection = parameter(&input, "collection")?;
+            if let Some(collection) = collection {
+                validate_nsid(collection).map_err(|_| invalid("invalid collection NSID"))?;
+            }
+            ReadKind::Records {
+                collection: collection.map(str::to_owned),
+                cursor: parameter(&input, "cursor")?.map(str::to_owned),
+                limit: page_limit(&input, 50, 1000)?,
                 exclude_values: flag(&input, "excludeValues")?,
             }
         }
+        "com.atproto.space.listRepoOps" => ReadKind::Ops {
+            cursor: oplog_cursor(&input)?,
+            limit: page_limit(&input, 100, 1000)?,
+            exclude_values: flag(&input, "excludeValues")?,
+        },
         "com.atproto.space.getBlob" => {
             required(&input, "cid")?
                 .parse::<atproto_dasl::Cid>()
@@ -496,14 +523,22 @@ impl Op for ReadRepo {
         credentials::recheck(txn, &self.credential)
             .await
             .map_err(credential_error)?;
+        if txn
+            .get(&keys::world_info(&self.repo))
+            .await
+            .map_err(internal)?
+            .is_none()
+        {
+            return Err(repo_not_found());
+        }
         let mac = match &self.kind {
             ReadKind::Repo | ReadKind::Commit | ReadKind::Ops { .. } => Some(
-                credentials::response_secret(txn, &self.headers, &self.credential, MacType::Commit)
+                credentials::response_secret(txn, &self.headers, &self.credential, MacProfile::Commit)
                     .await
                     .map_err(credential_error)?,
             ),
             ReadKind::Record { .. } => Some(
-                credentials::response_secret(txn, &self.headers, &self.credential, MacType::Record)
+                credentials::response_secret(txn, &self.headers, &self.credential, MacProfile::Record)
                     .await
                     .map_err(credential_error)?,
             ),
@@ -524,14 +559,14 @@ impl Op for ReadRepo {
                     .get_record(&self.space, &collection, &rkey)
                     .await
                     .map_err(protocol_error)?
-                    .ok_or_else(|| protocol(StatusCode::NOT_FOUND, "RecordNotFound", "record not found"))?;
+                    .ok_or_else(|| protocol(StatusCode::BAD_REQUEST, "RecordNotFound", "record not found"))?;
                 let uri = RecordUri::new(self.space, self.repo.to_string(), collection, rkey).to_string();
                 let value = decode_record(&record.value)?;
                 let mut response = Json(json!({"uri": uri, "cid": record.cid, "value": value})).into_response();
-                if let Some(mac) = mac {
+                if let Some((request, secret)) = mac {
                     let cid = record.cid.parse().map_err(internal)?;
-                    let bytes = record_mac(&mac, &uri, &cid).map_err(internal)?;
-                    attach_mac(&mut response, MacType::Record, &bytes)?;
+                    let headers = record_mac_headers(&uri, &cid, &request, &secret).map_err(internal)?;
+                    attach_mac(&mut response, &headers)?;
                 }
                 Ok(response)
             }
@@ -539,7 +574,6 @@ impl Op for ReadRepo {
                 collection,
                 cursor,
                 limit,
-                reverse,
                 exclude_values,
             } => {
                 records_response(
@@ -548,7 +582,6 @@ impl Op for ReadRepo {
                     collection,
                     cursor.as_deref(),
                     limit,
-                    reverse,
                     exclude_values,
                 )
                 .await
@@ -569,7 +602,7 @@ impl Op for ReadRepo {
                 )
                 .await
             }
-            ReadKind::Blob => Err(protocol(StatusCode::NOT_FOUND, "BlobNotFound", "blob not found")),
+            ReadKind::Blob => Err(protocol(StatusCode::BAD_REQUEST, "BlobNotFound", "blob not found")),
             // write_as_world rejects blob references. This is the actual empty
             // blob set, not an unavailable storage service reported as success.
             ReadKind::Blobs => Ok(Json(json!({"cids": []})).into_response()),
@@ -581,7 +614,7 @@ async fn repo_response(
     storage: &TxnStorage<'_, '_>,
     space: &SpaceUri,
     repo: &Did,
-    mac: Option<&SharedSecret>,
+    mac: Option<&ResponseMac>,
 ) -> Result<Response, XrpcError> {
     let state = storage.current_state(space).await.map_err(protocol_error)?;
     let commit = current_commit(space, repo, state)?.ok_or_else(repo_not_found)?;
@@ -608,11 +641,11 @@ async fn repo_response(
             }
         }
     }
+    writer.write_end().map_err(internal)?;
     let mut response = Response::new(Body::from(writer.into_inner()));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(STAR_MEDIA_TYPE));
     attach_commit_mac(&mut response, mac, &commit)?;
     Ok(response)
 }
@@ -623,7 +656,6 @@ async fn records_response(
     collection: Option<String>,
     cursor: Option<&str>,
     limit: u32,
-    reverse: bool,
     exclude_values: bool,
 ) -> Result<Response, XrpcError> {
     let mut records = Vec::with_capacity(limit as usize);
@@ -635,10 +667,16 @@ async fn records_response(
             let (collection, rkey) = raw
                 .split_once('\u{1}')
                 .map_or((raw, None), |(collection, rkey)| (collection, Some(rkey)));
+            if collection.is_empty() {
+                return Err(invalid_cursor());
+            }
             (Some(collection), rkey)
         }
         _ => (None, cursor),
     };
+    if let Some(rkey) = resume_rkey {
+        validate_record_key(rkey).map_err(|_| invalid_cursor())?;
+    }
     let collections = match collection {
         Some(collection) => vec![collection],
         None => storage.list_collections(space).await.map_err(protocol_error)?,
@@ -656,7 +694,7 @@ async fn records_response(
             None
         };
         let page = storage
-            .list_records(space, &collection, within, remaining, reverse)
+            .list_records(space, &collection, within, remaining, true)
             .await
             .map_err(protocol_error)?;
         remaining -= u32::try_from(page.records.len()).map_err(internal)?;
@@ -696,11 +734,11 @@ async fn ops_response(
     cursor: Option<&OplogCursor>,
     limit: u32,
     exclude_values: bool,
-    mac: Option<&SharedSecret>,
+    mac: Option<&ResponseMac>,
 ) -> Result<Response, XrpcError> {
     let page = storage.read_oplog(space, cursor, limit).await.map_err(protocol_error)?;
-    let caught_up = page.ops.len() < limit as usize;
-    let next = if caught_up {
+    let commit = current_commit(space, repo, page.state)?.ok_or_else(repo_not_found)?;
+    let next = if page.ops.len() < limit as usize {
         None
     } else {
         page.ops
@@ -721,28 +759,15 @@ async fn ops_response(
         }
         ops.push(value);
     }
-    let commit = if caught_up {
-        current_commit(space, repo, page.state)?
-    } else {
-        None
-    };
-    let mut value = json!({"ops": ops});
+    let mut value = json!({"ops": ops, "commit": commit});
     if let Some(cursor) = next {
         value
             .as_object_mut()
             .ok_or(XrpcError::Internal)?
             .insert("cursor".into(), cursor.into());
     }
-    if let Some(commit) = &commit {
-        value
-            .as_object_mut()
-            .ok_or(XrpcError::Internal)?
-            .insert("commit".into(), serde_json::to_value(commit).map_err(internal)?);
-    }
     let mut response = Json(value).into_response();
-    if let Some(commit) = commit {
-        attach_commit_mac(&mut response, mac, &commit)?;
-    }
+    attach_commit_mac(&mut response, mac, &commit)?;
     Ok(response)
 }
 
@@ -754,7 +779,7 @@ fn repo_not_found() -> XrpcError {
     protocol(
         StatusCode::BAD_REQUEST,
         "RepoNotFound",
-        "repo has no commit in this Space",
+        "repo does not exist here or has no commit in this Space",
     )
 }
 
@@ -773,87 +798,25 @@ fn current_commit(space: &SpaceUri, repo: &Did, state: RepoState) -> Result<Opti
     }
 }
 
-fn attach_mac(response: &mut Response, kind: MacType, mac: &[u8]) -> Result<(), XrpcError> {
-    response.headers_mut().insert(
-        HeaderName::from_static(MAC_HEADER),
-        HeaderValue::from_str(&format_mac_header(kind, mac)).map_err(internal)?,
-    );
-    Ok(())
-}
-
-fn attach_commit_mac(response: &mut Response, mac: Option<&SharedSecret>, commit: &Commit) -> Result<(), XrpcError> {
-    if let Some(mac) = mac {
-        attach_mac(response, MacType::Commit, &commit.mac(mac).map_err(internal)?)?;
+fn attach_mac(response: &mut Response, headers: &MacHeaders) -> Result<(), XrpcError> {
+    for (name, value) in [
+        (headers.covered_name, &headers.covered),
+        (SIGNATURE_INPUT_HEADER, &headers.signature_input),
+        (SIGNATURE_HEADER, &headers.signature),
+    ] {
+        response.headers_mut().insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_str(value).map_err(internal)?,
+        );
     }
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct RegistrationInput {
-    space: String,
-    service: String,
-}
-
-struct Register {
-    space: SpaceUri,
-    credential: VerifiedCredential,
-    service: notify::ResolvedService,
-}
-
-impl Op for Register {
-    type Output = i64;
-    type Error = SpaceError;
-    async fn run(self, txn: &mut Txn<'_>) -> Result<i64, SpaceError> {
-        notify::register(txn, &self.space, &self.credential, self.service).await
+fn attach_commit_mac(response: &mut Response, mac: Option<&ResponseMac>, commit: &Commit) -> Result<(), XrpcError> {
+    if let Some((request, secret)) = mac {
+        attach_mac(response, &commit.mac_headers(request, secret).map_err(internal)?)?;
     }
-}
-
-struct Unregister {
-    space: SpaceUri,
-    credential: VerifiedCredential,
-    service: String,
-}
-
-impl Op for Unregister {
-    type Output = ();
-    type Error = SpaceError;
-    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
-        notify::unregister(txn, &self.space, &self.credential, &self.service).await
-    }
-}
-
-async fn registration(state: &State, nsid: &str, input: Input) -> Result<Response, XrpcError> {
-    let request: RegistrationInput = body(&input)?;
-    let space = parse_space(&request.space)?;
-    let credential = verify(state, &input, &space, &Did::new(&space.space_did)).await?;
-    if nsid == "com.atproto.space.unregisterNotify" {
-        state
-            .shard
-            .run(Unregister {
-                space,
-                credential,
-                service: request.service,
-            })
-            .await
-            .map_err(internal)?
-            .map_err(space_error)?;
-        return Ok(StatusCode::OK.into_response());
-    }
-    let service = notify::resolve_service(state.resolver.as_ref(), &request.service)
-        .await
-        .map_err(space_error)?;
-    let expires = state
-        .shard
-        .run(Register {
-            space,
-            credential,
-            service,
-        })
-        .await
-        .map_err(internal)?
-        .map_err(space_error)?;
-    let expires = chrono::DateTime::from_timestamp(expires, 0).ok_or(XrpcError::Internal)?;
-    Ok(Json(json!({"expiresAt": expires.to_rfc3339()})).into_response())
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -868,8 +831,7 @@ struct RevocationInput {
 }
 
 enum Notification {
-    Write(notify::NotifyWrite),
-    Deleted,
+    Write(notify::NotifyRepoUpdate),
     Revoked(Vec<String>),
 }
 
@@ -895,7 +857,6 @@ impl Op for Receive {
             Notification::Write(payload) => {
                 notify::receive_write(txn, &self.space, &self.issuer, &self.audience, payload).await
             }
-            Notification::Deleted => notify::receive_deletion(txn, &self.space, &self.issuer).await,
             Notification::Revoked(jtis) => notify::receive_revocation(txn, &self.space, &self.issuer, &jtis).await,
         }
     }
@@ -908,23 +869,16 @@ async fn receive_notify(state: &State, nsid: &str, caller: Caller, input: &Input
     else {
         return Err(XrpcError::AuthRequired);
     };
-    // Space notifications identify the signing account even when iss names
-    // one of its services. World-member mutations require a bare DID instead.
-    let issuer = issuer
-        .split_once('#')
-        .map_or(issuer.as_str(), |(did, _)| did)
-        .to_owned();
     let (space, notification) = match nsid {
-        "com.atproto.space.notifyWrite" => {
-            let value: notify::NotifyWrite = body(input)?;
+        notify::NOTIFY_REPO_UPDATE_NSID => {
+            let value: notify::NotifyRepoUpdate = body(input)?;
             (parse_space(&value.space)?, Notification::Write(value))
         }
-        "com.atproto.space.notifySpaceDeleted" => {
-            let value: SpaceInput = body(input)?;
-            (parse_space(&value.space)?, Notification::Deleted)
-        }
-        "com.atproto.space.notifyCredentialRevoked" => {
+        notify::NOTIFY_CREDENTIALS_REVOKED_NSID => {
             let value: RevocationInput = body(input)?;
+            if !(1..=100).contains(&value.credentials.len()) || value.credentials.iter().any(String::is_empty) {
+                return Err(invalid("credentials must name 1 to 100 nonempty credential IDs"));
+            }
             (parse_space(&value.space)?, Notification::Revoked(value.credentials))
         }
         _ => return Err(XrpcError::MethodNotImplemented),
@@ -970,6 +924,10 @@ impl Authority {
         {
             return Ok(true);
         }
+        Self::can_manage(policy, space)
+    }
+
+    fn can_manage(policy: &Policy, space: &SpaceUri) -> Result<bool, XrpcError> {
         for verb in [SpaceManageVerb::Update, SpaceManageVerb::Delete] {
             match policy.manage(space, verb) {
                 Ok(()) => return Ok(true),
@@ -1382,7 +1340,7 @@ async fn create_space(state: &State, caller: Caller, input: &Input) -> Result<Re
     let world = Actor::world(&caller).map_err(space_error)?;
     let authority = Authority::from_caller(caller, world.clone())?;
     let skey = request.skey.unwrap_or_else(|| Tid::new().to_string());
-    let space = parse_space(&format!("at://{world}/space/{}/{skey}", request.space_type))?;
+    let space = parse_space(&format!("{SPACE_URI_PREFIX}{world}/{}/{skey}", request.space_type))?;
     require_modality(&space)?;
     let result = state
         .shard
@@ -1399,7 +1357,7 @@ async fn create_space(state: &State, caller: Caller, input: &Input) -> Result<Re
 
 enum DeleteMode {
     Group,
-    Simple,
+    Standard,
 }
 
 struct Delete {
@@ -1424,7 +1382,7 @@ impl Op for Delete {
             return Err(XrpcError::AuthRequired);
         }
         match super::delete(txn, &self.space).await {
-            Err(SpaceError::Deleted) if matches!(self.mode, DeleteMode::Simple) => return Ok(()),
+            Err(SpaceError::Deleted) if matches!(self.mode, DeleteMode::Standard) => return Ok(()),
             result => result.map_err(space_error)?,
         }
         self.authority.audit(txn, "deleteSpace", &self.space.to_string()).await
@@ -1489,7 +1447,23 @@ impl Op for ListSpaces {
         };
         let mut spaces = Vec::with_capacity(entries.len());
         for info in entries {
-            spaces.push(json!({"uri": info.space.to_string(), "isOwner": true, "isMember": true, "createdAt": revision_time(&info.generation)?}));
+            let space = info.space;
+            let mut view = serde_json::Map::new();
+            view.insert("space".into(), space.to_string().into());
+            let state = super::storage::current_state_txn(txn, &self.authority.world, &space)
+                .await
+                .map_err(protocol_error)?;
+            if let Some(commit) = current_commit(&space, &self.authority.world, state)? {
+                view.insert("repoRev".into(), commit.rev.into());
+                view.insert(
+                    "data".into(),
+                    serde_json::to_value(LexBytes(commit.data)).map_err(internal)?,
+                );
+            }
+            if let Some(rev) = notify::space_rev(txn, &space).await.map_err(space_error)? {
+                view.insert("spaceRev".into(), rev.into());
+            }
+            spaces.push(view);
         }
         let mut value = json!({"spaces": spaces});
         if let Some(cursor) = next {
@@ -1505,16 +1479,27 @@ impl Op for ListSpaces {
 
 async fn list_spaces(state: &State, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
     let world = Actor::world(&caller).map_err(space_error)?;
-    if parameter(input, "did")?.is_some_and(|did| did != world.as_str()) {
-        return Err(XrpcError::AuthRequired);
+    if let Some(space_did) = parameter(input, "spaceDid")? {
+        validate_did(space_did).map_err(|_| invalid("invalid spaceDid"))?;
+        if space_did != world.as_str() {
+            return Err(XrpcError::AuthRequired);
+        }
+    }
+    let kind = parameter(input, "spaceType")?;
+    if let Some(kind) = kind {
+        validate_nsid(kind).map_err(|_| invalid("invalid spaceType"))?;
+    }
+    let cursor = parameter(input, "cursor")?;
+    if cursor.is_some_and(|value| SpaceUri::parse(value).is_err()) {
+        return Err(invalid_cursor());
     }
     let authority = Authority::from_caller(caller, world)?;
     let value = state
         .shard
         .run(ListSpaces {
             authority,
-            cursor: parameter(input, "cursor")?.map(str::to_owned),
-            kind: parameter(input, "spaceType")?.map(str::to_owned),
+            cursor: cursor.map(str::to_owned),
+            kind: kind.map(str::to_owned),
             limit: page_limit(input, 50, 100)? as usize,
         })
         .await
@@ -1522,56 +1507,50 @@ async fn list_spaces(state: &State, caller: Caller, input: &Input) -> Result<Res
     Ok(Json(value).into_response())
 }
 
-fn revision_time(rev: &str) -> Result<String, XrpcError> {
-    let tid = Tid::decode(rev).map_err(internal)?;
-    let micros = i64::try_from(tid.timestamp_micros()).map_err(internal)?;
-    let datetime = chrono::DateTime::from_timestamp_micros(micros).ok_or(XrpcError::Internal)?;
-    Ok(datetime.to_rfc3339())
-}
-
 struct Describe {
+    authority: Authority,
     space: SpaceUri,
-    credential: VerifiedCredential,
 }
 
 impl Op for Describe {
     type Output = Value;
     type Error = XrpcError;
+
     async fn run(self, txn: &mut Txn<'_>) -> Result<Value, XrpcError> {
-        credentials::recheck(txn, &self.credential)
-            .await
-            .map_err(credential_error)?;
+        let policy = self.authority.check(txn).await?;
+        if !Authority::can_manage(&policy, &self.space)? {
+            return Err(protocol(
+                StatusCode::BAD_REQUEST,
+                "NotAuthorized",
+                "not authorized for this Space",
+            ));
+        }
         let info = super::info_txn(txn, &self.space).await.map_err(space_error)?;
-        let public = super::access_txn(txn, &self.space, None)
+        super::require_live(&info).map_err(space_error)?;
+        let public_read = super::access_txn(txn, &self.space, None)
             .await
             .map_err(space_error)?
             .read;
-        // listMembers derives this member list's effective flags from the
-        // same role grants used at mint and notify ingress. It stores no ACL.
-        let read_policy = if public {
-            "com.atproto.simplespace.defs#publicPolicy"
-        } else {
-            "com.atproto.simplespace.defs#memberListPolicy"
-        };
-        let app_access = info.allowed_clients.map_or_else(
-            || json!({"$type": "com.atproto.simplespace.defs#open"}),
-            |allowed| json!({"$type": "com.atproto.simplespace.defs#allowList", "allowed": allowed}),
-        );
-        Ok(json!({
-            "uri": self.space.to_string(),
-            "readPolicy": {"$type": read_policy},
-            "writePolicy": {"$type": "com.atproto.simplespace.defs#memberListPolicy"},
-            "appAccess": app_access,
-        }))
+        // The effective member list is derived from opensocial grants. We do
+        // not store or publish any separate policy or ACL records.
+        let mut policy = json!({"$type": "com.atproto.memberspace.policy", "publicRead": public_read});
+        if let Some(clients) = info.allowed_clients {
+            policy
+                .as_object_mut()
+                .ok_or(XrpcError::Internal)?
+                .insert("allowedApps".into(), json!(clients));
+        }
+        self.authority.actor.check_fresh(txn).await.map_err(space_error)?;
+        Ok(json!({"space": self.space.to_string(), "policy": policy}))
     }
 }
 
-async fn describe_space(state: &State, input: &Input) -> Result<Response, XrpcError> {
+async fn describe_space(state: &State, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
     let space = parse_space(required(input, "space")?)?;
-    let credential = verify(state, input, &space, &Did::new(&space.space_did)).await?;
+    let authority = Authority::from_caller(caller, Did::new(&space.space_did))?;
     let result = state
         .shard
-        .run(Describe { space, credential })
+        .run(Describe { authority, space })
         .await
         .map_err(internal)??;
     Ok(Json(result).into_response())
@@ -1590,11 +1569,11 @@ impl Op for Members {
     async fn run(self, txn: &mut Txn<'_>) -> Result<Value, XrpcError> {
         let policy = self.authority.check(txn).await?;
         // A roster query must not distinguish an inaccessible Space from an absent one.
-        let info = match super::info_txn(txn, &self.space).await {
-            Ok(info) if !info.deleted => info,
+        match super::info_txn(txn, &self.space).await {
+            Ok(info) if !info.deleted => (),
             Ok(_) | Err(SpaceError::NotFound | SpaceError::Deleted) => return Err(XrpcError::AuthRequired),
             Err(error) => return Err(space_error(error)),
-        };
+        }
         if !self.authority.can_inspect(txn, &policy, &self.space).await? {
             return Err(XrpcError::AuthRequired);
         }
@@ -1603,13 +1582,6 @@ impl Op for Members {
             return Err(XrpcError::AuthRequired);
         }
         let mut members = std::collections::BTreeMap::new();
-        members.insert(
-            self.authority.world.to_string(),
-            json!({
-                "did": self.authority.world.as_str(), "read": true, "write": true,
-                "memberRev": info.generation, "addedAt": revision_time(&info.generation)?,
-            }),
-        );
         let mut cursor = None;
         loop {
             let page = {
@@ -1622,16 +1594,16 @@ impl Op for Members {
             for row in page.records {
                 let membership: motet_lexicons::group_opensocial_membership::Membership =
                     super::record_value(&row).map_err(space_error)?;
+                if membership.member == self.authority.world.as_str() {
+                    continue;
+                }
                 let access = super::access::granted_access_txn(txn, &self.space, &membership.member)
                     .await
                     .map_err(space_error)?;
                 if access.read || access.write {
                     members.insert(
                         membership.member.clone(),
-                        json!({
-                            "did": membership.member, "read": access.read, "write": access.write,
-                            "memberRev": row.repo_rev, "addedAt": membership.created_at,
-                        }),
+                        json!({"did": membership.member, "read": access.read, "write": access.write}),
                     );
                 }
             }
@@ -1668,12 +1640,16 @@ impl Op for Members {
 async fn list_members(state: &State, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
     let space = parse_space(required(input, "space")?)?;
     let authority = Authority::from_caller(caller, Did::new(&space.space_did))?;
+    let cursor = parameter(input, "cursor")?;
+    if cursor.is_some_and(|value| validate_did(value).is_err()) {
+        return Err(invalid_cursor());
+    }
     let result = state
         .shard
         .run(Members {
             authority,
             space,
-            cursor: parameter(input, "cursor")?.map(str::to_owned),
+            cursor: cursor.map(str::to_owned),
             limit: page_limit(input, 100, 1000)?,
         })
         .await

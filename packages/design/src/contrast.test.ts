@@ -1,15 +1,45 @@
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { contrast, themes } from './contrast.js';
+import type * as MotetEngine from './engine/motet.js';
 
 const css = readFileSync(new URL('./tokens.css', import.meta.url), 'utf8');
+const engineSource = readFileSync(new URL('./engine/motet.js', import.meta.url), 'utf8');
+
+function loadEngine(): typeof MotetEngine {
+	const mod: { exports: Partial<typeof MotetEngine> } = { exports: {} };
+
+	vm.runInNewContext(engineSource, { module: mod, exports: mod.exports });
+
+	// SAFETY: motet.js unconditionally assigns its complete public API to module.exports.
+	return mod.exports as typeof MotetEngine;
+}
+
+const motet = loadEngine();
+
+function compositeHex(topHexWithAlpha: string, underHex: string): string {
+	const clean = topHexWithAlpha.replace('#', '');
+	const under = underHex.replace('#', '');
+	const alpha = clean.length === 8 ? Number.parseInt(clean.slice(6, 8), 16) / 255 : 1;
+	const channels: number[] = [];
+
+	for (let i = 0; i < 6; i += 2) {
+		const top = Number.parseInt(clean.slice(i, i + 2), 16);
+		const bg = Number.parseInt(under.slice(i, i + 2), 16);
+
+		channels.push(Math.round(top * alpha + bg * (1 - alpha)));
+	}
+
+	return hex(channels);
+}
 
 const byte = fc.integer({ min: 0, max: 255 });
 const rgb = fc.tuple(byte, byte, byte);
 
 // Generate bytes, not arbitrary CSS: contrast accepts opaque #rrggbb colours.
-function hex(channels: readonly number[]): string {
+function hex(channels: readonly number[]): MotetEngine.Hex {
 	return `#${channels.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`;
 }
 
@@ -31,18 +61,25 @@ const text: [string, string][] = [
 	['ink', 'canvas'],
 	['ink-muted', 'surface'],
 	['ink-muted', 'surface-quiet'],
+	['ink-muted', 'surface-overlay'],
 	['accent-ink', 'surface'],
 	['on-accent', 'accent'],
 	['on-accent-soft', 'accent-soft'],
 	['danger-ink', 'surface'],
+	['danger-ink', 'danger-soft'],
 	['on-danger', 'danger'],
 	['caution-ink', 'surface'],
+	['caution-ink', 'caution-soft'],
 	['on-caution', 'caution'],
 	['positive-ink', 'surface'],
+	['positive-ink', 'positive-soft'],
 	['on-positive', 'positive'],
 	['info-ink', 'surface'],
+	['info-ink', 'info-soft'],
 	['on-info', 'info'],
-	['chrome-ink', 'chrome-bg-solid']
+	['chrome-ink', 'chrome-bg-solid'],
+	['chrome-ink-muted', 'chrome-bg-solid'],
+	['chrome-accent', 'chrome-bg-solid']
 ];
 
 // Borders and focus rings that carry meaning: WCAG's 3:1 for UI components.
@@ -269,5 +306,124 @@ describe('tokens.css', () => {
 			expect(colours[bg], bg).toBeDefined();
 			expect(contrast(colours[fg]!, colours[bg]!)).toBeGreaterThanOrEqual(3);
 		});
+	});
+});
+
+describe('World theme engine contrast guarantees', () => {
+	// Every shipped preset must meet AA (standard) and AAA (high) on every role,
+	// and audit() must enforce high-contrast targets rather than approving AA-only fills.
+	it.each(Object.entries(motet.presets))(
+		'preset %s passes standard and high contrast across light and dark modes',
+		(_key, record) => {
+			for (const mode of ['light', 'dark'] as const) {
+				for (const level of ['standard', 'high'] as const) {
+					const compiled = motet.compileWorld(record, {
+						mode,
+						contrast: level,
+						supports: { cornerShape: true, backdrop: true }
+					});
+
+					const textMin = level === 'high' ? 7 : 4.5;
+					const results = motet.audit(compiled.palette);
+
+					for (const check of results) {
+						expect(check.pass, `${_key} ${mode}/${level} ${check.role}`).toBe(true);
+					}
+
+					const hexMap = compiled.palette.hex;
+
+					expect(contrast(hexMap['on-accent']!, hexMap.accent!)).toBeGreaterThanOrEqual(textMin);
+					expect(contrast(hexMap['danger-ink']!, hexMap['danger-soft']!)).toBeGreaterThanOrEqual(
+						textMin
+					);
+					expect(contrast(hexMap['caution-ink']!, hexMap['caution-soft']!)).toBeGreaterThanOrEqual(
+						textMin
+					);
+					expect(
+						contrast(hexMap['positive-ink']!, hexMap['positive-soft']!)
+					).toBeGreaterThanOrEqual(textMin);
+					expect(contrast(hexMap['info-ink']!, hexMap['info-soft']!)).toBeGreaterThanOrEqual(
+						textMin
+					);
+
+					for (const backdrop of ['#000000', '#ffffff']) {
+						const chromeUnder = compositeHex(compiled.vars['chrome-bg']!, backdrop);
+
+						expect(contrast(compiled.vars['chrome-ink']!, chromeUnder)).toBeGreaterThanOrEqual(
+							textMin
+						);
+						expect(
+							contrast(compiled.vars['chrome-ink-muted']!, chromeUnder)
+						).toBeGreaterThanOrEqual(textMin);
+						expect(contrast(compiled.vars['chrome-accent']!, chromeUnder)).toBeGreaterThanOrEqual(
+							textMin
+						);
+					}
+				}
+			}
+		}
+	);
+
+	// Authored overrides on grounds, soft fills, or accent must never collapse text contrast
+	// below WCAG floors regardless of the chosen hex.
+	it('keeps text and button contrast above WCAG floors under arbitrary surface and accent overrides', () => {
+		fc.assert(
+			fc.property(
+				colour,
+				colour,
+				colour,
+				fc.constantFrom<'light' | 'dark'>('light', 'dark'),
+				fc.constantFrom<'standard' | 'high'>('standard', 'high'),
+				(surfaceHex, accentHex, softHex, mode, level) => {
+					const record: MotetEngine.WorldRecord = {
+						...motet.defaultRecord,
+						palette: {
+							...motet.defaultRecord.palette,
+							overrides: {
+								[mode]: {
+									surface: surfaceHex,
+									accent: accentHex,
+									'accent-soft': softHex
+								}
+							}
+						}
+					};
+
+					const palette = motet.buildPalette(record, mode, { contrast: level });
+					const textMin = level === 'high' ? 7 : 4.5;
+
+					expect(contrast(palette.hex.ink!, palette.hex.surface!)).toBeGreaterThanOrEqual(textMin);
+					expect(contrast(palette.hex['ink-muted']!, palette.hex.surface!)).toBeGreaterThanOrEqual(
+						textMin
+					);
+					expect(contrast(palette.hex['on-accent']!, palette.hex.accent!)).toBeGreaterThanOrEqual(
+						textMin
+					);
+					expect(
+						contrast(palette.hex['on-accent-soft']!, palette.hex['accent-soft']!)
+					).toBeGreaterThanOrEqual(textMin);
+				}
+			),
+			{ ...propertySettings, numRuns: 60 }
+		);
+	});
+
+	// Reader overrides for display typography, paragraph spacing, badge counts, and focus mode
+	// must override World styling without stripping the World's colour palette.
+	it('applies reader display, paragraph, count, and focus overrides while preserving World colours', () => {
+		const record = motet.presets.neon;
+		const plainDisplay = motet.compileWorld(record, {
+			mode: 'dark',
+			reader: { plainDisplay: true, paragraphs: 'spaced', hideCounts: true, focus: true }
+		});
+		const baseline = motet.compileWorld(record, { mode: 'dark' });
+
+		expect(plainDisplay.vars.accent).toBe(baseline.vars.accent);
+		expect(plainDisplay.vars['font-display']).toBe('var(--font-ui)');
+		expect(plainDisplay.vars['display-case']).toBe('none');
+		expect(plainDisplay.vars['name-case']).toBe('none');
+		expect(plainDisplay.attrs['data-paragraphs']).toBe('spaced');
+		expect(plainDisplay.attrs['data-hide-counts']).toBe('on');
+		expect(plainDisplay.attrs['data-focus']).toBe('on');
 	});
 });

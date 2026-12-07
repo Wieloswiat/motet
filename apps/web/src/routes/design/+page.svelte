@@ -9,7 +9,7 @@
 	const world = 'gilded-reach';
 
 	const screens = [
-		{ href: resolve('/'), label: 'Home: shelves' },
+		{ href: resolve('/design/shelves'), label: 'Home: shelves' },
 		{ href: resolve('/board'), label: 'Home: notice board (alternative)' },
 		{ href: resolve('/inbox'), label: 'Inbox' },
 		{ href: resolve('/search'), label: 'Search' },
@@ -38,6 +38,8 @@
 </svelte:head>
 
 <main
+	id="main-content"
+	tabindex="-1"
 	data-theme={theme}
 	class={css({
 		minHeight: '[100dvh]',

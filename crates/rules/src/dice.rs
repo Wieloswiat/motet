@@ -1,17 +1,15 @@
-//! Durable dice reservations, without entropy or publication I/O (ADR 0024).
+//! Durable dice reservations over sealed seeds, without entropy or publication I/O (ADR 0024).
 //!
-//! The shard serializes these transitions and persists the complete change before
-//! starting entropy or returning a published result. Adapters validate bounded
-//! envelopes, read-back CIDs and current authority in that same transaction.
+//! Each accepted request commits a nonempty `sealed_seed` alongside its frozen
+//! inputs and restricted-slot reservation. Restarting in [`Phase::Accepted`]
+//! evaluates that same seed deterministically instead of burning the slot.
+//! Adapters draw and seal entropy before [`Dice::reserve`], validate bounded
+//! envelopes and read-back CIDs in the same shard transaction, and expose
+//! terminal results only after [`Dice::publish`] commits.
 //! Receipts are never evicted: admission quotas must reject overload beforehand.
-//! Receipts grow with total requests, retry operation IDs and opportunities per
-//! World, as do checkpoint and export costs. Slice 2 quotas must count attempts,
-//! not only distinct requests. Pruning needs a separate reachability/compaction policy.
-//! Normal transitions use ordered indexes; takeover and recovery scan retained
-//! requests in O(requests) time at takeover. Recovery also checks each slot's
-//! receipt, costing O(requests + opportunities * log(requests + 1)).
-//! Publication is not fenced here: the shard must gate it on writer fencing and
-//! log reconciliation, never permit a stale worker to commit these transitions.
+//! Recovery advances the epoch and freezes pre-checkpoint [`SlotState::Open`]
+//! opportunities in `O(opportunities * log(requests + 1))` time while keeping
+//! accepted, recorded and published receipts intact.
 
 use std::collections::BTreeMap;
 
@@ -24,11 +22,7 @@ use crate::{Cid, Did, OperationId, RecordUri, SceneId, StrongRef};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Epoch(pub u32);
 
-/// A proven fenced writer generation. An HTTP timeout cannot advance it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Fence(pub u64);
-
-/// Adapters supply canonical Space AT-URIs, including authority, type and key.
+/// Adapters supply canonical Space `AT-URI`s, including authority, type and key.
 /// This pure module compares identities without parsing or normalization.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Audience {
@@ -95,6 +89,8 @@ pub struct Request {
     /// Full destination URI captured from the audience at acceptance. The
     /// adapter supplies its canonical repo/collection/rkey, not a later lookup.
     pub result_uri: RecordUri,
+    /// Master-key-sealed 32-byte seed committed atomically at acceptance.
+    pub sealed_seed: Vec<u8>,
 }
 
 /// The caller checks current cast, suspension and scene authority atomically.
@@ -110,9 +106,7 @@ pub enum Failure {
     Unsupported,
     LimitsExceeded,
     ArithmeticOverflow,
-    EntropyUnavailable,
     EntropyBudgetExhausted,
-    Interrupted,
 }
 
 /// Exact bounded, encoded result fields, including faces, trace and timestamps.
@@ -132,10 +126,8 @@ pub struct Publication {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     Accepted,
-    Drawing(Fence),
     Recorded(Outcome),
     Published { outcome: Outcome, publication: Publication },
-    RecoveryUnresolved,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,15 +165,14 @@ pub enum Refusal {
     Unknown,
     #[error("the transition is not valid in this phase")]
     WrongPhase,
-    #[error("the writer has not proved a newer fence")]
-    StaleFence,
+    #[error("the request has no sealed seed")]
+    EmptySeed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dice {
     world: Did,
     epoch: Epoch,
-    fence: Fence,
     #[serde(with = "entries")]
     requests: BTreeMap<RequestKey, Receipt>,
     operations: BTreeMap<OperationId, RequestKey>,
@@ -195,11 +186,10 @@ pub struct Dice {
 
 impl Dice {
     #[must_use]
-    pub const fn new(world: Did, epoch: Epoch, fence: Fence) -> Self {
+    pub const fn new(world: Did, epoch: Epoch) -> Self {
         Self {
             world,
             epoch,
-            fence,
             requests: BTreeMap::new(),
             operations: BTreeMap::new(),
             slots: BTreeMap::new(),
@@ -256,9 +246,10 @@ impl Dice {
         Ok(())
     }
 
-    /// Reserves only eligible, read-back requests. A retry can use a fresh
-    /// operation ID but cannot change any frozen input. Existing receipts survive
-    /// membership removal; returning their content still requires audience access.
+    /// Reserves only eligible, read-back requests with a nonempty `sealed_seed`.
+    /// A retry can use a fresh operation ID but cannot change any frozen input or
+    /// seed. Existing receipts survive membership removal; returning their content
+    /// still requires audience access.
     pub fn reserve(
         &mut self,
         op: OperationId,
@@ -273,7 +264,13 @@ impl Dice {
             if receipt.request != request {
                 return Err(Refusal::Conflict);
             }
+            if receipt.request.sealed_seed.is_empty() {
+                return Err(Refusal::EmptySeed);
+            }
         } else {
+            if request.sealed_seed.is_empty() {
+                return Err(Refusal::EmptySeed);
+            }
             if eligibility == Eligibility::Unauthorized {
                 return Err(Refusal::Unauthorized);
             }
@@ -316,45 +313,32 @@ impl Dice {
         self.requests.get(&request_key).ok_or(Refusal::Unknown)
     }
 
-    /// Claims entropy exactly once. A duplicate claim is refused, even with the
-    /// same fence: a retried worker must not interpret success as a second draw.
-    pub fn begin(&mut self, key: &RequestKey, fence: Fence) -> Result<(), Refusal> {
-        if fence != self.fence {
-            return Err(Refusal::StaleFence);
-        }
+    /// Stores the deterministic outcome evaluated from `sealed_seed`. Retries
+    /// with identical bytes succeed; differing bytes conflict.
+    pub fn record(&mut self, key: &RequestKey, outcome: Outcome) -> Result<(), Refusal> {
         let receipt = self.requests.get_mut(key).ok_or(Refusal::Unknown)?;
-        if receipt.phase != Phase::Accepted {
-            return Err(Refusal::WrongPhase);
+        if receipt.request.sealed_seed.is_empty() {
+            return Err(Refusal::EmptySeed);
         }
-        receipt.phase = Phase::Drawing(fence);
-        Ok(())
-    }
-
-    /// Stores the first complete outcome. Retries cannot replace its bytes.
-    pub fn record(&mut self, key: &RequestKey, fence: Fence, outcome: Outcome) -> Result<(), Refusal> {
-        if fence != self.fence {
-            return Err(Refusal::StaleFence);
-        }
-        let receipt = self.requests.get_mut(key).ok_or(Refusal::Unknown)?;
         match &receipt.phase {
-            Phase::Drawing(claim) if *claim == fence => (),
+            Phase::Accepted => {
+                receipt.phase = Phase::Recorded(outcome);
+                // Evaluation failures still keep the restricted slot reserved so
+                // a corrected attempt requires an explicit new GM action.
+                Ok(())
+            }
             Phase::Recorded(first) | Phase::Published { outcome: first, .. } => {
-                return if first == &outcome {
+                if first == &outcome {
                     Ok(())
                 } else {
                     Err(Refusal::Conflict)
-                };
+                }
             }
-            _ => return Err(Refusal::WrongPhase),
         }
-        receipt.phase = Phase::Recorded(outcome);
-        // ADR 0024 owner decision 2 keeps the slot reserved even for zero-face
-        // failures. A corrected attempt needs an explicit new action.
-        Ok(())
     }
 
     /// Stores exact signed bytes and reference after the publication transaction.
-    /// Only Published receipts may be exposed as terminal API responses.
+    /// Only `Published` receipts may be exposed as terminal API responses.
     pub fn publish(&mut self, key: &RequestKey, publication: Publication) -> Result<(), Refusal> {
         let receipt = self.requests.get_mut(key).ok_or(Refusal::Unknown)?;
         if publication.reference.uri != receipt.request.result_uri {
@@ -369,7 +353,7 @@ impl Dice {
                 };
             }
             Phase::Recorded(_) => (),
-            _ => return Err(Refusal::WrongPhase),
+            Phase::Accepted => return Err(Refusal::WrongPhase),
         }
         match std::mem::replace(&mut receipt.phase, Phase::Accepted) {
             Phase::Recorded(outcome) => {
@@ -383,52 +367,25 @@ impl Dice {
         }
     }
 
-    /// Requires external proof that the old writer cannot commit, and resolution
-    /// of ambiguous log appends. It is not a response to a client timeout.
-    pub fn takeover(&mut self, fence: Fence) -> Result<(), Refusal> {
-        if fence <= self.fence {
-            return Err(Refusal::StaleFence);
-        }
-        self.fence = fence;
-        for receipt in self.requests.values_mut() {
-            if matches!(receipt.phase, Phase::Drawing(_)) {
-                receipt.phase = Phase::Recorded(Outcome::Failed {
-                    code: Failure::Interrupted,
-                    details: Vec::new(),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Declares an older-checkpoint recovery after fencing. Every uncertain old
-    /// opportunity freezes, including those appearing open in the export.
-    /// Known outcomes and publication receipts remain byte-identical. Missing
-    /// old-epoch requests cannot enter through reserve as fresh free-form rolls.
-    pub fn recover(&mut self, epoch: Epoch, fence: Fence) -> Result<(), Refusal> {
+    /// Declares an older-checkpoint recovery. Pre-checkpoint [`SlotState::Open`]
+    /// slots freeze because a post-checkpoint reservation may be missing from the
+    /// export, while requests already [`Phase::Accepted`] retain their
+    /// `sealed_seed` and slot reservation so they can finish deterministically.
+    pub fn recover(&mut self, epoch: Epoch) -> Result<(), Refusal> {
         if epoch <= self.epoch {
             return Err(Refusal::Conflict);
         }
-        if fence <= self.fence {
-            return Err(Refusal::StaleFence);
-        }
-        self.fence = fence;
         self.epoch = epoch;
-        for receipt in self.requests.values_mut() {
-            // An older Drawing marker may hide a post-checkpoint success.
-            if matches!(receipt.phase, Phase::Accepted | Phase::Drawing(_)) {
-                receipt.phase = Phase::RecoveryUnresolved;
-            }
-        }
-        for slot in self.slots.values_mut() {
-            let known = match &slot.state {
-                SlotState::Reserved(key) => self
-                    .requests
-                    .get(key)
-                    .is_some_and(|receipt| matches!(receipt.phase, Phase::Recorded(_) | Phase::Published { .. })),
+        for (slot_key, slot) in &mut self.slots {
+            let consistent = match &slot.state {
+                SlotState::Reserved(key) => self.requests.get(key).is_some_and(|receipt| {
+                    !receipt.request.sealed_seed.is_empty()
+                        && receipt.request.opportunity.as_ref() == Some(&slot.opportunity.reference)
+                        && receipt.request.key.author == slot_key.actor
+                }),
                 SlotState::Open | SlotState::RecoveryUnresolved => false,
             };
-            if !known {
+            if !consistent {
                 slot.state = SlotState::RecoveryUnresolved;
             }
         }

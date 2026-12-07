@@ -77,6 +77,7 @@ export const toast = defineSlotRecipe({
       transition: 'opacity var(--dur-effects-default) var(--ease-effects-default), translate var(--dur-effects-default) var(--ease-effects-default)',
       '&[data-leaving]': { opacity: '0', translate: '0 8px' },
       '@supports (corner-shape: squircle)': { borderRadius: '24px' },
+      '[data-reduce-transparency] &': { backgroundColor: 'var(--chrome-bg-solid)', backdropFilter: 'none' },
       '@media (prefers-reduced-transparency: reduce)': { backgroundColor: 'var(--chrome-bg-solid)', backdropFilter: 'none' },
     },
     icon: {

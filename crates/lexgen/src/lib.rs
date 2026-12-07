@@ -60,6 +60,7 @@ pub enum Def {
     Space {
         #[serde(default)]
         description: Option<String>,
+        collections: Vec<String>,
     },
     PermissionSet {
         #[serde(default)]
@@ -294,7 +295,15 @@ pub fn load(dir: &Path) -> Result<BTreeMap<String, Doc>> {
                         }
                     }
                 }
-                Def::String { .. } | Def::Token { .. } | Def::Space { .. } | Def::PermissionSet { .. } => {}
+                Def::Space { collections, .. } => {
+                    for collection in collections {
+                        let main = docs.get(collection).and_then(|doc| doc.defs.get("main"));
+                        if !matches!(main, Some(Def::Record { .. })) {
+                            bail!("{at}: collection {collection} does not name a record lexicon");
+                        }
+                    }
+                }
+                Def::String { .. } | Def::Token { .. } | Def::PermissionSet { .. } => {}
                 Def::Unsupported => bail!("{at}: definition type not supported by motet-lexgen yet"),
             }
         }

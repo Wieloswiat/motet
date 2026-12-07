@@ -1,13 +1,15 @@
-//! Independent integer-key histories protect durable dice's no-reroll contract.
+//! Independent integer-key histories protect durable dice's sealed-seed contract.
 
 use std::collections::BTreeMap;
 
 use motet_rules::dice::{
-    Audience, Dice, Eligibility, Epoch, Failure, Fence, Inputs, Opportunity, Outcome, Phase, Publication, Refusal,
-    Request, RequestKey, SlotKey, SlotState,
+    Audience, Dice, Eligibility, Epoch, Failure, Inputs, Opportunity, Outcome, Phase, Publication, Refusal, Request,
+    RequestKey, SlotKey, SlotState,
 };
 use motet_rules::{Cid, Did, OperationId, RecordUri, SceneId, StrongRef};
 use proptest::prelude::*;
+
+const SEED_BYTES: usize = 32;
 
 fn reference(name: &str) -> StrongRef {
     StrongRef::new(RecordUri::new(format!("at://world/{name}")), Cid::new(name))
@@ -16,7 +18,7 @@ fn reference(name: &str) -> StrongRef {
 fn audience(private: bool) -> Audience {
     if private {
         Audience::Space {
-            space: RecordUri::new("at://world/space/scene"),
+            space: RecordUri::new("at:space/did:plc:world/at.motet.pilot.space.scene/scene"),
         }
     } else {
         Audience::Public
@@ -42,7 +44,7 @@ fn inputs(number: u8, private: bool) -> Inputs {
         grammar: "motet-dice/1".into(),
         rules_version: "game/1".into(),
         sheet: None,
-        algorithm_version: "os-csprng/1".into(),
+        algorithm_version: "motet-dice-chacha20/1".into(),
         limits_policy_version: "limits/1".into(),
     }
 }
@@ -56,7 +58,11 @@ fn opportunity(number: u8, private: bool) -> Opportunity {
     }
 }
 
-fn request(number: u8, cid: u8, epoch: u32, private: bool) -> Request {
+fn sealed_seed(tag: u8) -> Vec<u8> {
+    if tag == 0 { Vec::new() } else { vec![tag; SEED_BYTES] }
+}
+
+fn request(number: u8, cid: u8, epoch: u32, seed_tag: u8, private: bool) -> Request {
     Request {
         world: Did::new("world"),
         key: RequestKey {
@@ -71,6 +77,7 @@ fn request(number: u8, cid: u8, epoch: u32, private: bool) -> Request {
         inputs: inputs(number % 3, private),
         authority_revision: 9,
         result_uri: reference(&format!("result/{}", number % 5)).uri,
+        sealed_seed: sealed_seed(seed_tag),
     }
 }
 
@@ -85,7 +92,7 @@ fn publication(id: u8, value: u8) -> Publication {
 }
 
 fn fresh(private: bool) -> Dice {
-    let mut dice = Dice::new(Did::new("world"), Epoch(0), Fence(0));
+    let mut dice = Dice::new(Did::new("world"), Epoch(0));
     for number in 0..3 {
         dice.open(opportunity(number, private))
             .expect("fresh slots have distinct actions and valid bound inputs");
@@ -97,7 +104,7 @@ fn fresh(private: bool) -> Dice {
 enum Answer {
     Faces(Vec<u8>),
     Limit,
-    Interrupted,
+    Budget,
 }
 
 impl Answer {
@@ -108,9 +115,9 @@ impl Answer {
                 code: Failure::LimitsExceeded,
                 details: vec![9, 0, 9],
             },
-            Self::Interrupted => Outcome::Failed {
-                code: Failure::Interrupted,
-                details: Vec::new(),
+            Self::Budget => Outcome::Failed {
+                code: Failure::EntropyBudgetExhausted,
+                details: vec![4, 2],
             },
         }
     }
@@ -120,8 +127,7 @@ impl Answer {
 struct Accepted {
     cid: u8,
     epoch: u32,
-    claimed: bool,
-    uncertain: bool,
+    seed_tag: u8,
     answer: Option<Answer>,
     published: Option<u8>,
 }
@@ -129,7 +135,6 @@ struct Accepted {
 #[derive(Clone, Default)]
 struct Facts {
     epoch: u32,
-    fence: u64,
     accepted: BTreeMap<u8, Accepted>,
     aliases: BTreeMap<u8, u8>,
     winners: BTreeMap<u8, u8>,
@@ -138,15 +143,18 @@ struct Facts {
 }
 
 impl Facts {
-    fn reserve(&mut self, id: u8, cid: u8, op: u8, epoch: u32, authorized: bool) -> Result<(), Refusal> {
+    fn reserve(&mut self, id: u8, cid: u8, op: u8, epoch: u32, seed_tag: u8, authorized: bool) -> Result<(), Refusal> {
         if self.aliases.get(&op).is_some_and(|first| *first != id) {
             return Err(Refusal::Conflict);
         }
         if let Some(first) = self.accepted.get(&id) {
-            if (first.cid, first.epoch) != (cid, epoch) {
+            if (first.cid, first.epoch, first.seed_tag) != (cid, epoch, seed_tag) {
                 return Err(Refusal::Conflict);
             }
         } else {
+            if seed_tag == 0 {
+                return Err(Refusal::EmptySeed);
+            }
             if !authorized {
                 return Err(Refusal::Unauthorized);
             }
@@ -175,8 +183,7 @@ impl Facts {
                 Accepted {
                     cid,
                     epoch,
-                    claimed: false,
-                    uncertain: false,
+                    seed_tag,
                     answer: None,
                     published: None,
                 },
@@ -186,22 +193,7 @@ impl Facts {
         Ok(())
     }
 
-    fn begin(&mut self, id: u8, fence: u64) -> Result<(), Refusal> {
-        if fence != self.fence {
-            return Err(Refusal::StaleFence);
-        }
-        let first = self.accepted.get_mut(&id).ok_or(Refusal::Unknown)?;
-        if first.claimed || first.uncertain || first.answer.is_some() {
-            return Err(Refusal::WrongPhase);
-        }
-        first.claimed = true;
-        Ok(())
-    }
-
-    fn record(&mut self, id: u8, fence: u64, answer: Answer) -> Result<(), Refusal> {
-        if fence != self.fence {
-            return Err(Refusal::StaleFence);
-        }
+    fn record(&mut self, id: u8, answer: Answer) -> Result<(), Refusal> {
         let first = self.accepted.get_mut(&id).ok_or(Refusal::Unknown)?;
         if let Some(previous) = &first.answer {
             return if previous == &answer {
@@ -209,9 +201,6 @@ impl Facts {
             } else {
                 Err(Refusal::Conflict)
             };
-        }
-        if !first.claimed || first.uncertain {
-            return Err(Refusal::WrongPhase);
         }
         first.answer = Some(answer);
         Ok(())
@@ -233,73 +222,53 @@ impl Facts {
         Ok(())
     }
 
-    fn takeover(&mut self) {
-        self.fence += 1;
-        for first in self.accepted.values_mut() {
-            if first.claimed && !first.uncertain && first.answer.is_none() {
-                first.answer = Some(Answer::Interrupted);
-            }
+    fn recover(&mut self, epoch: u32) -> Result<(), Refusal> {
+        if epoch <= self.epoch {
+            return Err(Refusal::Conflict);
         }
-    }
-
-    fn recover(&mut self, epoch: u32, fence: u64) {
         self.epoch = epoch;
-        self.fence = fence;
         self.frozen = true;
-        for first in self.accepted.values_mut() {
-            if first.answer.is_none() {
-                first.uncertain = true;
-            }
-        }
+        Ok(())
     }
 
     fn check(&self, dice: &Dice, private: bool) {
         assert_eq!(dice.epoch(), Epoch(self.epoch));
         for id in 0..8 {
-            let key = request(id, 0, 0, private).key;
+            let key = request(id, 0, 0, 1, private).key;
             let actual = dice.receipt(&key);
             let Some(first) = self.accepted.get(&id) else {
                 assert!(actual.is_none());
                 continue;
             };
             let receipt = actual.expect("the model accepted this request");
-            assert_eq!(receipt.request, request(id, first.cid, first.epoch, private));
-            let expected = first.answer.as_ref().map_or_else(
-                || {
-                    if first.uncertain {
-                        Phase::RecoveryUnresolved
-                    } else if first.claimed {
-                        Phase::Drawing(Fence(self.fence))
-                    } else {
-                        Phase::Accepted
-                    }
-                },
-                |answer| {
-                    first.published.map_or_else(
-                        || Phase::Recorded(answer.outcome()),
-                        |value| Phase::Published {
-                            outcome: answer.outcome(),
-                            publication: publication(id, value),
-                        },
-                    )
-                },
+            assert_eq!(
+                receipt.request,
+                request(id, first.cid, first.epoch, first.seed_tag, private)
             );
+            assert_ne!(receipt.request.sealed_seed.as_slice(), b"".as_slice());
+            let expected = first.answer.as_ref().map_or(Phase::Accepted, |answer| {
+                first.published.map_or_else(
+                    || Phase::Recorded(answer.outcome()),
+                    |value| Phase::Published {
+                        outcome: answer.outcome(),
+                        publication: publication(id, value),
+                    },
+                )
+            });
             assert_eq!(receipt.phase, expected);
         }
         for number in 0..3 {
-            let winner = self
-                .winners
-                .get(&number)
-                .and_then(|id| self.accepted.get(id).map(|first| (*id, first)));
-            let expected = match winner {
-                Some((id, first)) if !first.uncertain => SlotState::Reserved(request(id, 0, 0, private).key),
-                _ if self.frozen => SlotState::RecoveryUnresolved,
-                _ => SlotState::Open,
+            let expected = if let Some(&id) = self.winners.get(&number) {
+                SlotState::Reserved(request(id, 0, 0, 1, private).key)
+            } else if self.frozen {
+                SlotState::RecoveryUnresolved
+            } else {
+                SlotState::Open
             };
             assert_eq!(dice.slot(&slot(number)), Some(&expected));
             let outcomes = (0u8..7)
                 .filter(|id| *id % 3 == number)
-                .filter_map(|id| dice.receipt(&request(id, 0, 0, private).key))
+                .filter_map(|id| dice.receipt(&request(id, 0, 0, 1, private).key))
                 .filter(|receipt| matches!(receipt.phase, Phase::Recorded(_) | Phase::Published { .. }))
                 .count();
             assert!(outcomes <= 1, "a restricted slot produced a second terminal outcome");
@@ -314,36 +283,44 @@ enum Action {
         cid: u8,
         op: u8,
         old_epoch: bool,
+        seed_tag: u8,
         authorized: bool,
-    },
-    Begin {
-        id: u8,
-        stale: bool,
     },
     Record {
         id: u8,
-        stale: bool,
         answer: Answer,
     },
     Publish {
         id: u8,
         value: u8,
     },
-    Takeover,
-    Recover,
+    Recover {
+        advance: bool,
+    },
     Checkpoint,
     Restore,
 }
 
 fn actions() -> impl Strategy<Value = Vec<Action>> {
+    let answer = prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..32).prop_map(Answer::Faces),
+        Just(Answer::Limit),
+        Just(Answer::Budget),
+    ];
     let action = prop_oneof![
-        6 => (0u8..8, 0u8..3, 0u8..12, any::<bool>(), any::<bool>()).prop_map(|(id, cid, op, old_epoch, authorized)| Action::Reserve { id, cid, op, old_epoch, authorized }),
-        4 => (0u8..8, any::<bool>()).prop_map(|(id, stale)| Action::Begin { id, stale }),
-        4 => (0u8..8, any::<bool>(), prop_oneof![proptest::collection::vec(any::<u8>(), 0..32).prop_map(Answer::Faces), Just(Answer::Limit)])
-            .prop_map(|(id, stale, answer)| Action::Record { id, stale, answer }),
+        6 => (0u8..8, 0u8..3, 0u8..12, any::<bool>(), 0u8..4, any::<bool>()).prop_map(
+            |(id, cid, op, old_epoch, seed_tag, authorized)| Action::Reserve {
+                id,
+                cid,
+                op,
+                old_epoch,
+                seed_tag,
+                authorized,
+            }
+        ),
+        4 => (0u8..8, answer).prop_map(|(id, answer)| Action::Record { id, answer }),
         3 => (0u8..8, any::<u8>()).prop_map(|(id, value)| Action::Publish { id, value }),
-        1 => Just(Action::Takeover),
-        1 => Just(Action::Recover),
+        1 => any::<bool>().prop_map(|advance| Action::Recover { advance }),
         1 => Just(Action::Checkpoint),
         1 => Just(Action::Restore),
     ];
@@ -353,51 +330,53 @@ fn actions() -> impl Strategy<Value = Vec<Action>> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// Request/slot uniqueness and exact receipts survive adversarial histories.
-    /// Catches op-ID-only deduplication, editable first CIDs, failure releasing a
-    /// slot, duplicate Drawing claims and older restores permitting fresh entropy.
-    /// JSON round-trips catch compound map keys breaking shard snapshots. Refusal
-    /// precedence matches the API contract so a conflict cannot consume a slot.
+    /// Request/slot uniqueness, nonempty seed commitment and exact receipts survive
+    /// adversarial histories, restarts and older checkpoint restores. Catches
+    /// op-ID-only deduplication, empty or mutable seeds, failure releasing a slot,
+    /// non-advancing recovery epochs, and older restores reopening `Open` slots.
     #[test]
-    fn histories_never_reroll_or_replace_terminal_bytes(history in actions(), private in any::<bool>()) {
+    fn histories_never_reroll_burn_accepted_slots_or_replace_terminal_bytes(
+        history in actions(),
+        private in any::<bool>(),
+    ) {
         let mut dice = fresh(private);
         let mut facts = Facts::default();
         let mut checkpoint = (dice.clone(), facts.clone());
         for action in history {
             match action {
-                Action::Reserve { id, cid, op, old_epoch, authorized } => {
+                Action::Reserve { id, cid, op, old_epoch, seed_tag, authorized } => {
                     let epoch = if old_epoch { 0 } else { facts.epoch };
-                    let expected = facts.reserve(id, cid, op, epoch, authorized);
-                    let actual = dice.reserve(OperationId::new(op.to_string()), request(id, cid, epoch, private),
-                        if authorized { Eligibility::Eligible } else { Eligibility::Unauthorized }).map(|_| ());
+                    let expected = facts.reserve(id, cid, op, epoch, seed_tag, authorized);
+                    let actual = dice
+                        .reserve(
+                            OperationId::new(op.to_string()),
+                            request(id, cid, epoch, seed_tag, private),
+                            if authorized { Eligibility::Eligible } else { Eligibility::Unauthorized },
+                        )
+                        .map(|_| ());
                     prop_assert_eq!(actual, expected);
                 }
-                Action::Begin { id, stale } => {
-                    let fence = if stale { facts.fence.saturating_sub(1) } else { facts.fence };
-                    prop_assert_eq!(dice.begin(&request(id, 0, 0, private).key, Fence(fence)), facts.begin(id, fence));
-                }
-                Action::Record { id, stale, answer } => {
-                    let fence = if stale { facts.fence.saturating_sub(1) } else { facts.fence };
-                    prop_assert_eq!(dice.record(&request(id, 0, 0, private).key, Fence(fence), answer.outcome()), facts.record(id, fence, answer));
+                Action::Record { id, answer } => {
+                    prop_assert_eq!(
+                        dice.record(&request(id, 0, 0, 1, private).key, answer.outcome()),
+                        facts.record(id, answer),
+                    );
                 }
                 Action::Publish { id, value } => {
-                    prop_assert_eq!(dice.publish(&request(id, 0, 0, private).key, publication(id, value)), facts.publish(id, value));
+                    prop_assert_eq!(
+                        dice.publish(&request(id, 0, 0, 1, private).key, publication(id, value)),
+                        facts.publish(id, value),
+                    );
                 }
-                Action::Takeover => {
-                    facts.takeover();
-                    dice.takeover(Fence(facts.fence)).unwrap();
-                }
-                Action::Recover => {
-                    facts.recover(facts.epoch + 1, facts.fence + 1);
-                    dice.recover(Epoch(facts.epoch), Fence(facts.fence)).unwrap();
+                Action::Recover { advance } => {
+                    let target = if advance { facts.epoch + 1 } else { facts.epoch };
+                    prop_assert_eq!(dice.recover(Epoch(target)), facts.recover(target));
                 }
                 Action::Checkpoint => checkpoint = (dice.clone(), facts.clone()),
                 Action::Restore => {
                     let epoch = facts.epoch + 1;
-                    let fence = facts.fence + 1;
                     (dice, facts) = checkpoint.clone();
-                    facts.recover(epoch, fence);
-                    dice.recover(Epoch(epoch), Fence(fence)).unwrap();
+                    prop_assert_eq!(dice.recover(Epoch(epoch)), facts.recover(epoch));
                 }
             }
             facts.check(&dice, private);
@@ -408,99 +387,152 @@ proptest! {
         prop_assert_eq!(restored, dice);
     }
 
-    /// First terminal bytes win across arbitrary retries and takeover. Catches
+    /// Empty `sealed_seed` is refused before consuming a slot, recording an operation
+    /// alias or mutating state. Catches accepting an unseeded request that cannot replay.
+    #[test]
+    fn empty_sealed_seed_is_refused_without_consuming_slot(
+        private in any::<bool>(),
+        id in 0u8..8,
+        authorized in any::<bool>(),
+    ) {
+        let mut dice = fresh(private);
+        let before = dice.clone();
+        let empty = request(id, 0, 0, 0, private);
+        let actual = dice.reserve(
+            OperationId::new("attempt"),
+            empty,
+            if authorized { Eligibility::Eligible } else { Eligibility::Unauthorized },
+        );
+        prop_assert_eq!(actual, Err(Refusal::EmptySeed));
+        prop_assert_eq!(dice, before);
+    }
+
+    /// Crash or older-checkpoint restore while a request is `Accepted` preserves its
+    /// `sealed_seed` and reserved slot so deterministic replay records the exact same
+    /// roll as an uninterrupted server. Catches burning `Accepted` slots on restart
+    /// or freezing already-reserved seeded requests during `recover`.
+    #[test]
+    fn restart_and_recovery_in_accepted_finish_deterministically_without_burning_slots(
+        private in any::<bool>(),
+        seed in proptest::collection::vec(any::<u8>(), 1..=64),
+        pub_byte in any::<u8>(),
+    ) {
+        let evaluate_from_receipt = |dice: &Dice, key: &RequestKey| -> Outcome {
+            let receipt = dice.receipt(key).expect("accepted receipt retained");
+            let mut encoded = receipt.request.sealed_seed.clone();
+            encoded.extend_from_slice(receipt.request.inputs.expression.as_bytes());
+            encoded.extend_from_slice(receipt.request.inputs.algorithm_version.as_bytes());
+            Outcome::Rolled(encoded)
+        };
+
+        let mut live = fresh(private);
+        let mut req = request(0, 0, 0, 1, private);
+        req.sealed_seed = seed;
+        live.reserve(OperationId::new("accept"), req.clone(), Eligibility::Eligible).unwrap();
+
+        // Simulate both an in-epoch process restart (JSON snapshot) and an older export restore.
+        let snapshot_bytes = serde_json::to_vec(&live).unwrap();
+        let mut restarted: Dice = serde_json::from_slice(&snapshot_bytes).unwrap();
+        let mut recovered_export = live.clone();
+
+        // Live node finishes before crash.
+        let live_outcome = evaluate_from_receipt(&live, &req.key);
+        live.record(&req.key, live_outcome).unwrap();
+        live.publish(&req.key, publication(0, pub_byte)).unwrap();
+
+        // Restarted node resumes from `Accepted` and produces identical bytes.
+        let restart_outcome = evaluate_from_receipt(&restarted, &req.key);
+        restarted.record(&req.key, restart_outcome).unwrap();
+        restarted.publish(&req.key, publication(0, pub_byte)).unwrap();
+        prop_assert_eq!(restarted.receipt(&req.key), live.receipt(&req.key));
+
+        // Older export restored in Epoch(1): Open slots freeze, but Accepted request 0 finishes identically.
+        recovered_export.recover(Epoch(1)).unwrap();
+        prop_assert_eq!(recovered_export.slot(&slot(0)), Some(&SlotState::Reserved(req.key.clone())));
+        prop_assert_eq!(recovered_export.slot(&slot(1)), Some(&SlotState::RecoveryUnresolved));
+        prop_assert_eq!(recovered_export.slot(&slot(2)), Some(&SlotState::RecoveryUnresolved));
+        let export_outcome = evaluate_from_receipt(&recovered_export, &req.key);
+        recovered_export.record(&req.key, export_outcome).unwrap();
+        recovered_export.publish(&req.key, publication(0, pub_byte)).unwrap();
+        prop_assert_eq!(recovered_export.receipt(&req.key), live.receipt(&req.key));
+    }
+
+    /// First terminal bytes win across arbitrary retries and recovery. Catches
     /// a later evaluator or publication attempt overwriting an unpublished roll.
     #[test]
     fn terminal_receipts_are_immutable(bytes in proptest::collection::vec(any::<u8>(), 0..256), other in any::<u8>()) {
         let mut dice = fresh(false);
-        let req = request(0, 0, 0, false);
+        let req = request(0, 0, 0, 1, false);
         dice.reserve(OperationId::new("first"), req.clone(), Eligibility::Eligible).unwrap();
-        dice.begin(&req.key, Fence(0)).unwrap();
-        let outcome = Outcome::Rolled(bytes);
-        dice.record(&req.key, Fence(0), outcome).unwrap();
-        dice.takeover(Fence(1)).unwrap();
+        let outcome = Outcome::Rolled(bytes.clone());
+        dice.record(&req.key, outcome.clone()).unwrap();
         let first = dice.receipt(&req.key).unwrap().clone();
-        let _ = dice.record(&req.key, Fence(1), Outcome::Rolled(vec![other]));
+
+        let conflicting = Outcome::Rolled(if bytes == vec![other] { vec![other.wrapping_add(1)] } else { vec![other] });
+        prop_assert_eq!(dice.record(&req.key, conflicting), Err(Refusal::Conflict));
+        prop_assert_eq!(dice.record(&req.key, outcome), Ok(()));
         prop_assert_eq!(dice.receipt(&req.key), Some(&first));
         prop_assert_eq!(dice.reserve(OperationId::new("fresh-op"), req.clone(), Eligibility::Unauthorized), Ok(&first));
+
         dice.publish(&req.key, publication(0, other)).unwrap();
         let published = dice.receipt(&req.key).unwrap().clone();
-        let _ = dice.publish(&req.key, publication(0, other.wrapping_add(1)));
+        prop_assert_eq!(dice.publish(&req.key, publication(0, other.wrapping_add(1))), Err(Refusal::Conflict));
+        prop_assert_eq!(dice.publish(&req.key, publication(0, other)), Ok(()));
         prop_assert_eq!(dice.receipt(&req.key), Some(&published));
-        dice.recover(Epoch(1), Fence(2)).unwrap();
+
+        dice.recover(Epoch(1)).unwrap();
         prop_assert_eq!(dice.receipt(&req.key), Some(&published));
         prop_assert_eq!(dice.reserve(OperationId::new("third-op"), req, Eligibility::Eligible), Ok(&published));
     }
 
-    /// Restoring an apparently open opportunity cannot erase an unseen outcome.
-    /// Catches epoch-in-slot keys and treating a missing old request as free-form.
+    /// Restoring an apparently open opportunity cannot erase an unseen outcome,
+    /// and recovery refuses non-advancing epochs. Catches epoch-in-slot keys,
+    /// non-monotonic recovery epochs, and treating a missing old request as free-form.
     #[test]
     fn older_checkpoint_freezes_open_slots_and_missing_requests(private in any::<bool>(), id in 0u8..7) {
         let mut live = fresh(private);
         let mut old = live.clone();
-        let req = request(id, 0, 0, private);
+        let req = request(id, 0, 0, 1, private);
         live.reserve(OperationId::new("lost"), req.clone(), Eligibility::Eligible).unwrap();
-        live.begin(&req.key, Fence(0)).unwrap();
-        live.record(&req.key, Fence(0), Outcome::Rolled(vec![6])).unwrap();
-        old.recover(Epoch(1), Fence(1)).unwrap();
+        live.record(&req.key, Outcome::Rolled(vec![6])).unwrap();
+
+        prop_assert_eq!(old.recover(Epoch(0)), Err(Refusal::Conflict));
+        old.recover(Epoch(1)).unwrap();
+        prop_assert_eq!(old.recover(Epoch(1)), Err(Refusal::Conflict));
         prop_assert_eq!(old.reserve(OperationId::new("retry"), req, Eligibility::Eligible), Err(Refusal::RecoveryUnresolved));
+
         let mut recreated = opportunity(id % 3, private);
         recreated.epoch = Epoch(1);
         recreated.reference = reference("new-opportunity");
         prop_assert_eq!(old.open(recreated), Err(Refusal::Conflict));
-        let free = request(7, 0, 0, private);
+
+        let free = request(7, 0, 0, 1, private);
         prop_assert_eq!(old.reserve(OperationId::new("free"), free, Eligibility::Eligible), Err(Refusal::RecoveryUnresolved));
     }
 
-    /// A fenced takeover interrupts once; an older checkpoint does not invent
-    /// an interrupted result. Catches restarting entropy from a Drawing marker
-    /// or overwriting an unseen success when restoring that marker.
+    /// Every deterministic evaluation failure consumes the restricted slot.
+    /// Catches cleanup that releases a slot after failed evaluation.
     #[test]
-    fn drawing_cannot_be_reclaimed_after_takeover_or_restore(private in any::<bool>(), bytes in proptest::collection::vec(any::<u8>(), 0..32)) {
-        let mut dice = fresh(private);
-        let req = request(0, 0, 0, private);
-        dice.reserve(OperationId::new("first"), req.clone(), Eligibility::Eligible).unwrap();
-        dice.begin(&req.key, Fence(0)).unwrap();
-        let mut checkpoint = dice.clone();
-        prop_assert_eq!(dice.begin(&req.key, Fence(0)), Err(Refusal::WrongPhase));
-        dice.takeover(Fence(1)).unwrap();
-        let interrupted = dice.receipt(&req.key).unwrap().clone();
-        prop_assert_eq!(&interrupted.phase, &Phase::Recorded(Outcome::Failed { code: Failure::Interrupted, details: Vec::new() }));
-        prop_assert_eq!(dice.begin(&req.key, Fence(1)), Err(Refusal::WrongPhase));
-        prop_assert_eq!(dice.record(&req.key, Fence(0), Outcome::Rolled(bytes.clone())), Err(Refusal::StaleFence));
-        prop_assert_eq!(dice.record(&req.key, Fence(1), Outcome::Rolled(bytes.clone())), Err(Refusal::Conflict));
-        dice.takeover(Fence(2)).unwrap();
-        prop_assert_eq!(dice.receipt(&req.key), Some(&interrupted));
-        checkpoint.recover(Epoch(1), Fence(1)).unwrap();
-        prop_assert_eq!(&checkpoint.receipt(&req.key).unwrap().phase, &Phase::RecoveryUnresolved);
-        prop_assert_eq!(checkpoint.begin(&req.key, Fence(1)), Err(Refusal::WrongPhase));
-        prop_assert_eq!(checkpoint.record(&req.key, Fence(1), Outcome::Rolled(bytes)), Err(Refusal::WrongPhase));
-    }
-
-    /// Every failure consumes the restricted slot, including zero-face entropy
-    /// failures. Catches cleanup that releases a slot after failed evaluation.
-    #[test]
-    fn failures_permanently_consume_the_winning_slot(code in 0u8..7, private in any::<bool>()) {
+    fn failures_permanently_consume_the_winning_slot(code in 0u8..5, private in any::<bool>()) {
         let failure = match code {
             0 => Failure::InvalidNotation,
             1 => Failure::Unsupported,
             2 => Failure::LimitsExceeded,
             3 => Failure::ArithmeticOverflow,
-            4 => Failure::EntropyUnavailable,
-            5 => Failure::EntropyBudgetExhausted,
-            _ => Failure::Interrupted,
+            _ => Failure::EntropyBudgetExhausted,
         };
         let mut dice = fresh(private);
-        let winner = request(0, 0, 0, private);
+        let winner = request(0, 0, 0, 1, private);
         dice.reserve(OperationId::new("winner"), winner.clone(), Eligibility::Eligible).unwrap();
-        dice.begin(&winner.key, Fence(0)).unwrap();
         let outcome = Outcome::Failed { code: failure, details: vec![0, 255, code] };
-        dice.record(&winner.key, Fence(0), outcome).unwrap();
+        dice.record(&winner.key, outcome).unwrap();
         let first = dice.receipt(&winner.key).unwrap().clone();
-        dice.takeover(Fence(1)).unwrap();
         prop_assert_eq!(dice.reserve(OperationId::new("retry"), winner.clone(), Eligibility::Eligible), Ok(&first));
-        prop_assert_eq!(dice.reserve(OperationId::new("competitor"), request(3, 1, 0, private), Eligibility::Eligible), Err(Refusal::SlotConsumed));
-        prop_assert_eq!(dice.begin(&winner.key, Fence(1)), Err(Refusal::WrongPhase));
+        prop_assert_eq!(
+            dice.reserve(OperationId::new("competitor"), request(3, 1, 0, 2, private), Eligibility::Eligible),
+            Err(Refusal::SlotConsumed),
+        );
+        prop_assert_eq!(dice.record(&winner.key, Outcome::Rolled(vec![1])), Err(Refusal::Conflict));
     }
 
     /// Stable identity includes audience, author, collection and rkey. Catches
@@ -508,34 +540,33 @@ proptest! {
     #[test]
     fn all_request_identity_dimensions_are_distinct(dimension in 0u8..5) {
         let mut dice = fresh(false);
-        let first = request(7, 0, 0, false);
+        let first = request(7, 0, 0, 1, false);
         let mut other = first.clone();
         match dimension {
             0 => other.key.audience = audience(true),
             1 => other.key.author = Did::new("another"),
             2 => other.key.collection = "another.request".into(),
             3 => other.key.rkey = "another".into(),
-            _ => other.key.audience = Audience::Space { space: RecordUri::new("at://world/space/other") },
+            _ => other.key.audience = Audience::Space { space: RecordUri::new("at:space/did:plc:world/at.motet.pilot.space.scene/other") },
         }
         other.inputs.audience = other.key.audience.clone();
         other.result_uri = reference("result/other").uri;
+        other.sealed_seed = sealed_seed(2);
         dice.reserve(OperationId::new("first"), first.clone(), Eligibility::Eligible).unwrap();
         dice.reserve(OperationId::new("other"), other.clone(), Eligibility::Eligible).unwrap();
-        dice.begin(&first.key, Fence(0)).unwrap();
-        dice.record(&first.key, Fence(0), Outcome::Rolled(vec![1])).unwrap();
-        dice.begin(&other.key, Fence(0)).unwrap();
-        dice.record(&other.key, Fence(0), Outcome::Rolled(vec![2])).unwrap();
+        dice.record(&first.key, Outcome::Rolled(vec![1])).unwrap();
+        dice.record(&other.key, Outcome::Rolled(vec![2])).unwrap();
         prop_assert_eq!(&dice.receipt(&first.key).unwrap().phase, &Phase::Recorded(Outcome::Rolled(vec![1])));
         prop_assert_eq!(&dice.receipt(&other.key).unwrap().phase, &Phase::Recorded(Outcome::Rolled(vec![2])));
     }
 
     /// One destination cannot represent two requests, while separate Spaces may
-    /// reuse an AT-URI. Catches result overwrites and URI-only private deduplication.
+    /// reuse an `AT-URI`. Catches result overwrites and URI-only private deduplication.
     #[test]
     fn destinations_are_unique_within_their_audience(separate_space in any::<bool>()) {
         let mut dice = fresh(false);
-        let first = request(7, 0, 0, false);
-        let mut other = request(6, 0, 0, false);
+        let first = request(7, 0, 0, 1, false);
+        let mut other = request(6, 0, 0, 2, false);
         other.opportunity = None;
         other.result_uri = first.result_uri.clone();
         if separate_space {
@@ -545,22 +576,24 @@ proptest! {
         dice.reserve(OperationId::new("first"), first, Eligibility::Eligible).unwrap();
         let before = dice.clone();
         let actual = dice.reserve(OperationId::new("other"), other, Eligibility::Eligible).map(|_| ());
-        if separate_space { prop_assert_eq!(actual, Ok(())); }
-        else {
+        if separate_space {
+            prop_assert_eq!(actual, Ok(()));
+        } else {
             prop_assert_eq!(actual, Err(Refusal::Conflict));
             prop_assert_eq!(dice, before);
         }
     }
 
-    /// Publication must use the captured repo, collection and rkey, but its CID
-    /// comes from the signed bytes. Catches publishing a correct roll elsewhere.
+    /// Publication requires a recorded outcome and matches the captured URI while
+    /// accepting the signed result CID. Catches publishing from `Accepted` or to another URI.
     #[test]
-    fn publication_matches_the_frozen_uri_not_the_request_cid(part in 0u8..3, value in any::<u8>()) {
+    fn publication_matches_the_frozen_uri_and_requires_recorded_outcome(part in 0u8..3, value in any::<u8>()) {
         let mut dice = fresh(false);
-        let req = request(0, 0, 0, false);
+        let req = request(0, 0, 0, 1, false);
         dice.reserve(OperationId::new("first"), req.clone(), Eligibility::Eligible).unwrap();
-        dice.begin(&req.key, Fence(0)).unwrap();
-        dice.record(&req.key, Fence(0), Outcome::Rolled(vec![value])).unwrap();
+        prop_assert_eq!(dice.publish(&req.key, publication(0, value)), Err(Refusal::WrongPhase));
+
+        dice.record(&req.key, Outcome::Rolled(vec![value])).unwrap();
         let before = dice.clone();
         let mut wrong = publication(0, value);
         wrong.reference.uri = RecordUri::new(match part {
@@ -573,36 +606,38 @@ proptest! {
         let mut valid = publication(0, value);
         valid.reference.cid = Cid::new("the-signed-result-cid");
         dice.publish(&req.key, valid.clone()).unwrap();
-        prop_assert!(matches!(&dice.receipt(&req.key).unwrap().phase, Phase::Published { publication, .. } if publication == &valid), "the pinned URI accepts the signed result CID");
+        prop_assert!(
+            matches!(&dice.receipt(&req.key).unwrap().phase, Phase::Published { publication, .. } if publication == &valid),
+            "the pinned URI accepts the signed result CID"
+        );
     }
 
-    /// Recovery freezes old actions, not legitimate new play. Catches using a
+    /// Recovery freezes old `Open` actions, not legitimate new play. Catches using a
     /// global recovery lock that also prevents a GM opening a new action.
     #[test]
-    fn new_epoch_actions_can_roll_while_old_slots_remain_frozen(private in any::<bool>()) {
+    fn new_epoch_actions_can_roll_while_old_open_slots_remain_frozen(private in any::<bool>()) {
         let mut dice = fresh(private);
-        dice.recover(Epoch(1), Fence(1)).unwrap();
+        dice.recover(Epoch(1)).unwrap();
         let mut new_opportunity = opportunity(3, private);
         new_opportunity.epoch = Epoch(1);
         dice.open(new_opportunity.clone()).unwrap();
-        let mut req = request(6, 0, 1, private);
+        let mut req = request(6, 0, 1, 1, private);
         req.opportunity = Some(new_opportunity.reference);
         req.inputs = new_opportunity.inputs;
         dice.reserve(OperationId::new("new-action"), req.clone(), Eligibility::Eligible).unwrap();
-        dice.begin(&req.key, Fence(1)).unwrap();
-        dice.record(&req.key, Fence(1), Outcome::Rolled(vec![6])).unwrap();
+        dice.record(&req.key, Outcome::Rolled(vec![6])).unwrap();
         dice.publish(&req.key, publication(6, 77)).unwrap();
         prop_assert!(matches!(dice.receipt(&req.key).unwrap().phase, Phase::Published { .. }), "new actions remain publishable after recovery");
         prop_assert_eq!(dice.slot(&slot(0)), Some(&SlotState::RecoveryUnresolved));
-        prop_assert_eq!(dice.reserve(OperationId::new("old-action"), request(0, 0, 0, private), Eligibility::Eligible), Err(Refusal::RecoveryUnresolved));
+        prop_assert_eq!(dice.reserve(OperationId::new("old-action"), request(0, 0, 0, 1, private), Eligibility::Eligible), Err(Refusal::RecoveryUnresolved));
     }
 
-    /// Changing a pinned context never creates a second result. Catches matching
-    /// only opportunity IDs while accepting a different actor, trace policy or CID.
+    /// Changing any pinned context or `sealed_seed` on retry conflicts without
+    /// mutation. Catches accepting a fresh seed or altered inputs for an existing request.
     #[test]
-    fn changed_bound_inputs_conflict_without_mutation(field in 0u8..13, private in any::<bool>()) {
+    fn changed_bound_inputs_or_seed_conflict_without_mutation(field in 0u8..15, private in any::<bool>()) {
         let mut dice = fresh(private);
-        let req = request(0, 0, 0, private);
+        let req = request(0, 0, 0, 1, private);
         dice.reserve(OperationId::new("first"), req.clone(), Eligibility::Eligible).unwrap();
         let before = dice.clone();
         let mut changed = req;
@@ -619,9 +654,29 @@ proptest! {
             9 => changed.inputs.scene = SceneId::new("other"),
             10 => changed.opportunity = Some(reference("other")),
             11 => changed.world = Did::new("other"),
-            _ => changed.result_uri = reference("result/other").uri,
+            12 => changed.result_uri = reference("result/other").uri,
+            13 => changed.sealed_seed = sealed_seed(2),
+            _ => changed.sealed_seed = Vec::new(),
         }
         prop_assert_eq!(dice.reserve(OperationId::new("retry"), changed, Eligibility::Eligible), Err(Refusal::Conflict));
         prop_assert_eq!(dice, before);
     }
+}
+
+/// Dangling slot reservations in a corrupted export freeze during `recover`
+/// instead of remaining spuriously `Reserved` without a backing seeded receipt.
+/// Catches `recover` trusting `SlotState::Reserved` without verifying its receipt.
+#[test]
+fn recover_freezes_inconsistent_reserved_slot_without_seeded_receipt() {
+    let mut dice = fresh(false);
+    let req = request(0, 0, 0, 1, false);
+    dice.reserve(OperationId::new("first"), req, Eligibility::Eligible)
+        .unwrap();
+
+    let mut raw: serde_json::Value = serde_json::to_value(&dice).unwrap();
+    raw["requests"].as_array_mut().unwrap().clear();
+    let mut inconsistent: Dice = serde_json::from_value(raw).unwrap();
+
+    inconsistent.recover(Epoch(1)).unwrap();
+    assert_eq!(inconsistent.slot(&slot(0)), Some(&SlotState::RecoveryUnresolved));
 }

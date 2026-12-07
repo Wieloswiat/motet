@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::State;
-use crate::auth::{self, pds::PdsError};
+use crate::auth::{pds::PdsError, store::SessionRef};
 use crate::writes::client::{ClientError, Target};
 
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
@@ -110,8 +110,7 @@ struct Begun<'a> {
 }
 
 async fn begin_world(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    require_session(&caller)?;
-    let session = auth::session_cookie(&input.headers)?;
+    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: BeginInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     atproto_record::record_key::check_record_key(&request.op).map_err(invalid)?;
     if request.name.len() > 640 {
@@ -121,7 +120,7 @@ async fn begin_world(state: Arc<State>, caller: Caller, input: Input) -> Result<
     let token = state
         .auth
         .pds()
-        .service_token(session, target.audience(), RESERVE_WORLD)
+        .service_token_by_ref(&session, target.audience(), RESERVE_WORLD)
         .await
         .map_err(pds_error)?;
     // The browser offers no recovery-delegation choice. Do not silently give
@@ -165,14 +164,13 @@ struct Created {
 }
 
 async fn finish_world(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    require_session(&caller)?;
-    let session = auth::session_cookie(&input.headers)?;
+    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: FinishInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     let target = state.client.default_target();
     let token = state
         .auth
         .pds()
-        .service_token(session, target.audience(), CREATE_WORLD)
+        .service_token_by_ref(&session, target.audience(), CREATE_WORLD)
         .await
         .map_err(pds_error)?;
     // The tenor remembers the reservation and signed genesis. Sending them
@@ -210,8 +208,7 @@ struct Opened {
 }
 
 async fn open_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    require_session(&caller)?;
-    let session = auth::session_cookie(&input.headers)?;
+    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: OpenInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     atproto_record::record_key::check_record_key(&request.op).map_err(invalid)?;
     if request.title.len() > 1200 {
@@ -225,7 +222,7 @@ async fn open_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<R
     let token = state
         .auth
         .pds()
-        .service_token(session, target.audience(), OPEN_SCENE)
+        .service_token_by_ref(&session, target.audience(), OPEN_SCENE)
         .await
         .map_err(pds_error)?;
     let request = json!({
@@ -288,7 +285,7 @@ struct CastInput {
 }
 
 async fn set_scene_cast(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    require_session(&caller)?;
+    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: CastInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     request.scene.validate()?;
     if request.cast.len() > 100 {
@@ -307,32 +304,31 @@ async fn set_scene_cast(state: Arc<State>, caller: Caller, input: Input) -> Resu
         "swapRecord": request.scene.swap_record,
         "cast": cast,
     });
-    change_scene(&state, &input, &target, &request.scene.world, SET_CAST, &body).await
+    change_scene(&state, &session, &target, &request.scene.world, SET_CAST, &body).await
 }
 
 async fn close_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    require_session(&caller)?;
+    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: SceneInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     request.validate()?;
     let target = state.client.world_target(&request.world).await.map_err(client_error)?;
     let body = serde_json::to_value(&request).map_err(invalid)?;
-    change_scene(&state, &input, &target, &request.world, CLOSE_SCENE, &body).await
+    change_scene(&state, &session, &target, &request.world, CLOSE_SCENE, &body).await
 }
 
 async fn change_scene(
     state: &State,
-    input: &Input,
+    session: &SessionRef,
     target: &Target,
     world: &str,
     method: &str,
     body: &Value,
 ) -> Result<Response, XrpcError> {
-    let session = auth::session_cookie(&input.headers)?;
     // Each attempt gets a fresh single-use token; the caller keeps its operation and swap unchanged.
     let token = state
         .auth
         .pds()
-        .service_token(session, target.audience(), method)
+        .service_token_by_ref(session, target.audience(), method)
         .await
         .map_err(pds_error)?;
     let response = state
@@ -358,19 +354,18 @@ struct Controls {
 }
 
 async fn get_scene_controls(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    require_session(&caller)?;
+    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let [(name, world)] = input.params.as_slice() else {
         return Err(invalid("world is required and must be the only parameter"));
     };
     if name != "world" {
         return Err(invalid("world is required"));
     }
-    let session = auth::session_cookie(&input.headers)?;
     let target = state.client.world_target(world).await.map_err(client_error)?;
     let token = state
         .auth
         .pds()
-        .service_token(session, target.audience(), GET_CONTROLS)
+        .service_token_by_ref(&session, target.audience(), GET_CONTROLS)
         .await
         .map_err(pds_error)?;
     let response = state
@@ -384,14 +379,6 @@ async fn get_scene_controls(state: Arc<State>, caller: Caller, input: Input) -> 
         Json(controls),
     )
         .into_response())
-}
-
-fn require_session(caller: &Caller) -> Result<(), XrpcError> {
-    if matches!(caller, Caller::AppviewSession { .. }) {
-        Ok(())
-    } else {
-        Err(XrpcError::AuthRequired)
-    }
 }
 
 fn invalid(error: impl std::fmt::Display) -> XrpcError {

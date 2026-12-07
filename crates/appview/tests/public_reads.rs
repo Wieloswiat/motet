@@ -64,13 +64,13 @@ fn world(did: &str) -> Event {
         "world-cid",
         json!({
             "$type": "group.opensocial.declaration",
-            "meta": format!("at://{did}/space/group.opensocial.meta/self")
+            "meta": meta(did)
         }),
     )
 }
 
 fn meta(did: &str) -> String {
-    format!("at://{did}/space/group.opensocial.meta/self")
+    format!("at:space/{did}/group.opensocial.meta/self")
 }
 
 fn space_record(

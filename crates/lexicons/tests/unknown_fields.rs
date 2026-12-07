@@ -64,7 +64,7 @@ proptest! {
         let subject = json!({
             "$type": tag,
             "did": "did:plc:subject",
-            "uri": "at://did:plc:world/space/group.opensocial.meta/self/did:plc:world/group.opensocial.rule/rule",
+            "uri": "at:space/did:plc:world/group.opensocial.meta/self/did:plc:world/group.opensocial.rule/rule",
             "future": future,
         });
         let value = json!({

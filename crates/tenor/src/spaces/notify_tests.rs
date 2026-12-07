@@ -12,7 +12,7 @@ use crate::spaces::{self, AccessRecord, GMS, ProfileInput};
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const OWNER: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
 const OUTSIDER: &str = "did:plc:cccccccccccccccccccccccc";
-const SYNCER: &str = "did:web:syncer.example#atproto_space_syncer";
+const SYNCER: &str = "test-syncer-registration";
 
 fn space() -> SpaceUri {
     spaces::world_space(&Did::new(WORLD), GMS).unwrap()
@@ -65,11 +65,17 @@ impl Op for Setup {
 }
 
 async fn subscribe(txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+    subscribe_until(txn, now_ms()? / 1000 + 600, "test-credential").await
+}
+
+async fn subscribe_until(txn: &mut Txn<'_>, expires: u64, jti: &str) -> Result<(), SpaceError> {
     let registration = Registration {
-        service: SYNCER.into(),
         endpoint: "https://syncer.example".into(),
+        token: "syncer-issued-secret".into(),
         generation: info_txn(txn, &space()).await?.generation,
-        expires: i64::try_from(now_ms()? / 1000).unwrap() + DEFAULT_REGISTER_NOTIFY_TTL_SECS,
+        credential_jti: jti.into(),
+        expires,
+        expiry_notified: false,
     };
     txn.put(
         keys::space_notify_registration(&space(), SYNCER),
@@ -78,19 +84,55 @@ async fn subscribe(txn: &mut Txn<'_>) -> Result<(), SpaceError> {
     Ok(())
 }
 
-fn payload(writer: &str, rev: &str, data: u8) -> NotifyWrite {
-    NotifyWrite {
+fn payload(writer: &str, rev: &str, data: u8) -> NotifyRepoUpdate {
+    NotifyRepoUpdate {
         space: space().to_string(),
         repo: writer.into(),
         repo_rev: rev.into(),
         data: LexBytes(vec![data; 32]),
-        // A sender cannot choose the authority's sequence, even on the first notification.
-        space_rev: Some("2222222222222".into()),
-        prev_space_rev: Some("2222222222222".into()),
     }
 }
 
-struct Receive(NotifyWrite);
+async fn list_writers(handle: &Handle, cursor: Option<&str>, limit: usize) -> WritersPage {
+    handle
+        .run(List {
+            cursor: cursor.map(str::to_owned),
+            limit,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+struct List {
+    cursor: Option<String>,
+    limit: usize,
+}
+
+impl Op for List {
+    type Output = WritersPage;
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<WritersPage, SpaceError> {
+        list_writers_txn(txn, &space(), self.cursor.as_deref(), self.limit).await
+    }
+}
+
+fn syncer_update(intent: Intent) -> SpaceUpdate {
+    let Notification::Syncer { update, .. } = intent.notification else {
+        panic!("expected syncer notification");
+    };
+    update
+}
+
+fn repo_revision(update: &SpaceUpdate) -> &str {
+    let SpaceUpdate::RepoWrite { repo_rev, .. } = update else {
+        panic!("expected repoWrite");
+    };
+    repo_rev
+}
+
+struct Receive(NotifyRepoUpdate);
 
 impl Op for Receive {
     type Output = ();
@@ -111,7 +153,7 @@ async fn pending(reader: &Reader) -> Vec<(Bytes, Bytes)> {
 #[tokio::test]
 async fn denied_notify_write_records_nothing() {
     let (_store, handle) = fixture(true).await;
-    let before = list_repos(handle.reader(), &space(), None, 100).await.unwrap();
+    let before = list_writers(&handle, None, 100).await;
     let result = handle
         .run(Receive(payload(OUTSIDER, &Tid::new().to_string(), 9)))
         .await
@@ -126,7 +168,7 @@ async fn denied_notify_write_records_nothing() {
             .is_none()
     );
     assert_eq!(pending(handle.reader()).await, []);
-    let after = list_repos(handle.reader(), &space(), None, 100).await.unwrap();
+    let after = list_writers(&handle, None, 100).await;
     assert_eq!(
         serde_json::to_value(before).unwrap(),
         serde_json::to_value(after).unwrap()
@@ -155,11 +197,11 @@ async fn duplicate_and_older_revisions_do_not_enqueue_again() {
             .unwrap();
     }
     assert_eq!(pending(handle.reader()).await, before);
-    let page = list_repos(handle.reader(), &space(), None, 1).await.unwrap();
+    let page = list_writers(&handle, None, 1).await;
     assert_eq!(page.repos.len(), 1);
-    assert_eq!(page.repos[0].repo_rev, rev.to_string());
-    assert_eq!(page.repos[0].data.0, vec![7; 32]);
-    assert_eq!(page.cursor.as_deref(), Some(page.repos[0].space_rev.as_str()));
+    assert_eq!(repo_revision(&page.repos[0]), rev.to_string());
+    assert!(matches!(&page.repos[0], SpaceUpdate::RepoWrite { data, .. } if data.0 == vec![7; 32]));
+    assert_eq!(page.cursor.as_deref(), page.repos[0].space_rev());
 
     let next = Tid::next_after(&rev);
     handle
@@ -171,21 +213,19 @@ async fn duplicate_and_older_revisions_do_not_enqueue_again() {
     assert_eq!(pending.len(), 2);
     let first: Intent = decode(&pending[0].1).unwrap();
     let second: Intent = decode(&pending[1].1).unwrap();
-    let (Notification::Write(first), Notification::Write(second)) = (first.notification, second.notification) else {
-        panic!("writes must queue write notifications");
-    };
-    assert_eq!(second.prev_space_rev, first.space_rev);
-    assert!(second.space_rev > first.space_rev);
-    assert_ne!(first.space_rev.as_deref(), Some("2222222222222"));
-    let page = list_repos(handle.reader(), &space(), page.cursor.as_deref(), 100)
-        .await
-        .unwrap();
+    let first = syncer_update(first);
+    let second = syncer_update(second);
+    assert!(
+        matches!(&second, SpaceUpdate::RepoWrite { prev_space_rev, .. } if prev_space_rev.as_deref() == first.space_rev())
+    );
+    assert!(second.space_rev() > first.space_rev());
+    let page = list_writers(&handle, page.cursor.as_deref(), 100).await;
     assert_eq!(
         page.repos.len(),
         1,
         "a previously seen writer is visible after its next advance"
     );
-    assert_eq!(page.repos[0].repo_rev, next.to_string());
+    assert_eq!(repo_revision(&page.repos[0]), next.to_string());
 }
 
 /// A crash after acknowledging a write cannot lose its undelivered notification.
@@ -200,8 +240,19 @@ async fn reopening_preserves_pending_notifications_and_writer_revisions() {
     drop(handle);
     let reopened = open(&store).await;
     assert_eq!(pending(&reopened.reader()).await, before);
-    let page = list_repos(&reopened.reader(), &space(), None, 100).await.unwrap();
-    assert_eq!(page.repos[0].repo_rev, rev);
+    let page = list_writers(
+        &shard::spawn(
+            reopened,
+            Options {
+                max_batch: 16,
+                checkpoint_every: Duration::from_secs(3600),
+            },
+        ),
+        None,
+        100,
+    )
+    .await;
+    assert_eq!(repo_revision(&page.repos[0]), rev);
 }
 
 /// A queued request may not be sent after its registration expires, even if it was due earlier.
@@ -262,9 +313,15 @@ async fn recreation_cancels_old_deletion_and_late_completion_keeps_new_deletion(
     assert_eq!(first.len(), 1);
     let first_key = first[0].0.to_vec();
     let old: Intent = decode(&first[0].1).unwrap();
-    assert!(matches!(old.notification, Notification::Deleted));
+    assert!(matches!(
+        old.notification,
+        Notification::Syncer {
+            update: SpaceUpdate::Deleted,
+            ..
+        }
+    ));
     handle.run(Recreate).await.unwrap().unwrap();
-    let current = info(handle.reader(), &space()).await.unwrap();
+    let current = spaces::info(handle.reader(), &space()).await.unwrap();
     assert!(!current.deleted);
     assert_ne!(current.generation, old.generation);
     let canceled = handle
@@ -379,36 +436,6 @@ async fn revocation_is_authority_authenticated_and_space_scoped() {
     assert!(!is_revoked(handle.reader(), &other, "same-jti").await.unwrap());
 }
 
-struct ReceiveDeletion {
-    issuer: &'static str,
-}
-
-impl Op for ReceiveDeletion {
-    type Output = ();
-    type Error = SpaceError;
-
-    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
-        receive_deletion(txn, &space(), self.issuer).await
-    }
-}
-
-/// A deletion notification cannot erase the repo host's own records, even after recreation.
-/// This catches the pre-alpha behavior that tombstoned a member-owned Space on notification.
-#[tokio::test]
-async fn receiving_deletion_preserves_member_owned_repo_data() {
-    let (_store, handle) = fixture(false).await;
-    let prefix = keys::space_records(&Did::new(WORLD), &space(), None);
-    let before = handle.reader().scan(&prefix, None, usize::MAX).await.unwrap();
-    assert_ne!(before, []);
-    assert!(matches!(
-        handle.run(ReceiveDeletion { issuer: OUTSIDER }).await.unwrap(),
-        Err(SpaceError::NotAuthorized)
-    ));
-    handle.run(ReceiveDeletion { issuer: WORLD }).await.unwrap().unwrap();
-    assert_eq!(handle.reader().scan(&prefix, None, usize::MAX).await.unwrap(), before);
-    assert!(!info(handle.reader(), &space()).await.unwrap().deleted);
-}
-
 struct QueueRevocation {
     expires: i64,
 }
@@ -468,6 +495,189 @@ async fn future_revision_is_refused_before_it_can_pin_the_writer() {
     assert_eq!(pending(handle.reader()).await, []);
     let honest = Tid::new().to_string();
     handle.run(Receive(payload(WORLD, &honest, 6))).await.unwrap().unwrap();
-    let page = list_repos(handle.reader(), &space(), None, 100).await.unwrap();
-    assert_eq!(page.repos[0].repo_rev, honest);
+    let page = list_writers(&handle, None, 100).await;
+    assert_eq!(repo_revision(&page.repos[0]), honest);
+}
+
+struct MembershipChange(bool);
+
+impl Op for MembershipChange {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        let write = if self.0 {
+            SpaceWrite::create(
+                Membership::NSID,
+                OWNER,
+                &Membership {
+                    created_at: atproto_record::datetime::Datetime::now().into_string(),
+                    member: OWNER.into(),
+                    roles: vec![spaces::OWNER_ROLE.into()],
+                    extra: serde_json::Map::new(),
+                },
+            )?
+        } else {
+            SpaceWrite {
+                action: atproto_space::space_repo::OpAction::Delete,
+                collection: Membership::NSID.into(),
+                rkey: OWNER.into(),
+                value: None,
+                swap: None,
+            }
+        };
+        let members = spaces::world_space(&Did::new(WORLD), spaces::MEMBERS)?;
+        spaces::write_as_world(txn, &members, vec![write]).await?;
+        Ok(())
+    }
+}
+
+/// Membership removal advances catch-up and replaces a live writer until a genuinely newer write.
+/// Catches merely hiding the row, leaking its old revision, or accepting a delayed duplicate.
+#[tokio::test]
+async fn removal_survives_catchup_and_delayed_duplicate_until_a_new_write() {
+    let (_store, handle) = fixture(true).await;
+    let old = Tid::new();
+    handle
+        .run(Receive(payload(OWNER, &old.to_string(), 1)))
+        .await
+        .unwrap()
+        .unwrap();
+    let before = list_writers(&handle, None, 100).await;
+    handle.run(MembershipChange(false)).await.unwrap().unwrap();
+    assert!(matches!(
+        handle.run(Receive(payload(OWNER, &old.to_string(), 1))).await.unwrap(),
+        Err(SpaceError::NotAuthorized)
+    ));
+    handle.run(MembershipChange(true)).await.unwrap().unwrap();
+    handle
+        .run(Receive(payload(OWNER, &old.to_string(), 1)))
+        .await
+        .unwrap()
+        .unwrap();
+    let removed = list_writers(&handle, before.cursor.as_deref(), 100).await;
+    assert!(removed.cursor > before.cursor);
+    let update = serde_json::json!({
+        "$type": "com.atproto.space.defs#repoRemoved",
+        "repo": OWNER,
+        "spaceRev": removed.cursor,
+    });
+    assert_eq!(
+        serde_json::to_value(&removed).unwrap(),
+        serde_json::json!({ "repos": [update], "cursor": removed.cursor })
+    );
+    let rows = pending(handle.reader()).await;
+    assert_eq!(rows.len(), 2);
+    let intent: Intent = decode(&rows[1].1).unwrap();
+    let mut update = update;
+    update["prevSpaceRev"] = serde_json::to_value(before.cursor).unwrap();
+    let notice: serde_json::Value = serde_json::from_slice(&intent.notification.body(&space()).unwrap()).unwrap();
+    assert_eq!(
+        notice,
+        serde_json::json!({ "space": space(), "token": "syncer-issued-secret", "update": update })
+    );
+    let fresh = Tid::next_after(&old).to_string();
+    handle.run(Receive(payload(OWNER, &fresh, 2))).await.unwrap().unwrap();
+    let updated = list_writers(&handle, removed.cursor.as_deref(), 100).await;
+    assert_eq!(updated.repos.len(), 1);
+    assert_eq!(repo_revision(&updated.repos[0]), fresh);
+}
+
+struct SubscribeUntil {
+    expires: u64,
+    jti: &'static str,
+}
+
+impl Op for SubscribeUntil {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        subscribe_until(txn, self.expires, self.jti).await
+    }
+}
+
+/// A lapsed registration gets a single reliable expiry notice and can still learn of deletion.
+/// Catches forwarding data on expiry, sending a notice on every write, or notifying only live syncers.
+#[tokio::test]
+async fn lapsed_registration_gets_one_expiry_notice_and_deletion() {
+    let (_store, handle) = fixture(false).await;
+    handle
+        .run(SubscribeUntil {
+            expires: 0,
+            jti: "expired",
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let first = Tid::new();
+    for rev in [first, Tid::next_after(&first)] {
+        handle
+            .run(Receive(payload(WORLD, &rev.to_string(), 7)))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let rows = pending(handle.reader()).await;
+    assert_eq!(rows.len(), 1);
+    let intent: Intent = decode(&rows[0].1).unwrap();
+    assert_eq!(intent.deadline_ms - intent.due_ms, NOTICE_RETENTION_MS);
+    assert!(matches!(syncer_update(intent), SpaceUpdate::RegistrationExpired { .. }));
+    handle.run(Delete).await.unwrap().unwrap();
+    let rows = pending(handle.reader()).await;
+    let notices = rows.iter().map(|(_, row)| syncer_update(decode(row).unwrap()));
+    assert!(notices.into_iter().any(|update| matches!(update, SpaceUpdate::Deleted)));
+}
+
+/// The refusal of an older expiry notice must not cancel a renewal with the same pair.
+/// Catches withdrawing by registration ID alone after network I/O crosses a renewal.
+#[tokio::test]
+async fn refused_expiry_notice_does_not_withdraw_a_renewed_registration() {
+    let (_store, handle) = fixture(false).await;
+    handle
+        .run(SubscribeUntil {
+            expires: 0,
+            jti: "expired",
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let first = Tid::new();
+    handle
+        .run(Receive(payload(WORLD, &first.to_string(), 1)))
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = pending(handle.reader()).await;
+    let intent = decode(&rows[0].1).unwrap();
+    handle
+        .run(SubscribeUntil {
+            expires: now_ms().unwrap() / 1000 + 60,
+            jti: "renewed",
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    handle
+        .run(Finish {
+            key: rows[0].0.to_vec(),
+            intent,
+            result: Delivery::Terminal("HTTP 400".into()),
+            now_ms: now_ms().unwrap(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let next = Tid::next_after(&first);
+    handle
+        .run(Receive(payload(WORLD, &next.to_string(), 2)))
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = pending(handle.reader()).await;
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(
+        syncer_update(decode(&rows[0].1).unwrap()),
+        SpaceUpdate::RepoWrite { .. }
+    ));
 }

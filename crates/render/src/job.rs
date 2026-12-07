@@ -32,15 +32,44 @@ pub struct Limits {
     pub max_output_bytes: usize,
 }
 
+impl Limits {
+    /// Hard upper bounds that no job may exceed.
+    ///
+    /// The worker applies these OS limits before reading stdin and clamps every
+    /// requested limit to them; the supervisor enforces the same ceiling.
+    pub const CEILING: Self = Self {
+        max_source_bytes: 64 * 1024,
+        max_memory_bytes: 512 * 1024 * 1024,
+        max_cpu_seconds: 2,
+        max_wall_millis: 5_000,
+        max_output_bytes: 8 * 1024 * 1024,
+    };
+
+    /// Maximum open file descriptors permitted in the worker process.
+    pub const MAX_OPEN_FILES: u64 = 64;
+
+    /// Maximum serialized [`Job`] size accepted on worker stdin.
+    ///
+    /// JSON escaping expands a UTF-8 byte by at most 6x (`\u00XX`), plus fixed
+    /// framing for the other fields.
+    pub const MAX_INPUT_BYTES: usize = Self::CEILING.max_source_bytes * 6 + 4096;
+
+    /// Returns a copy with every bound capped at [`Self::CEILING`].
+    #[must_use]
+    pub fn clamp_to_ceiling(self) -> Self {
+        Self {
+            max_source_bytes: self.max_source_bytes.min(Self::CEILING.max_source_bytes),
+            max_memory_bytes: self.max_memory_bytes.min(Self::CEILING.max_memory_bytes),
+            max_cpu_seconds: self.max_cpu_seconds.min(Self::CEILING.max_cpu_seconds),
+            max_wall_millis: self.max_wall_millis.min(Self::CEILING.max_wall_millis),
+            max_output_bytes: self.max_output_bytes.min(Self::CEILING.max_output_bytes),
+        }
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            max_source_bytes: 64 * 1024,
-            max_memory_bytes: 512 * 1024 * 1024,
-            max_cpu_seconds: 2,
-            max_wall_millis: 5_000,
-            max_output_bytes: 8 * 1024 * 1024,
-        }
+        Self::CEILING
     }
 }
 

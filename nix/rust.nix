@@ -80,11 +80,11 @@ let
 
   # OCI images for deploy/compose.yaml, built without Docker. Linux only.
   image =
-    name: bin:
+    name: bin: extraContents:
     pkgs.dockerTools.streamLayeredImage {
       inherit name;
       tag = "dev";
-      contents = [ pkgs.cacert ];
+      contents = [ pkgs.cacert ] ++ extraContents;
       config = {
         Entrypoint = [ (lib.getExe bin) ];
         User = "65534:65534";
@@ -96,8 +96,8 @@ in
   packages =
     binaries
     // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-      appview-image = image "motet-appview" binaries.motet-appview;
-      tenor-image = image "motet-tenor" binaries.motet-tenor;
+      appview-image = image "motet-appview" binaries.motet-appview [ binaries.motet-render-worker ];
+      tenor-image = image "motet-tenor" binaries.motet-tenor [ ];
     };
 
   checks = {

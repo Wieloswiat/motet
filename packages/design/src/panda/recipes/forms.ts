@@ -224,7 +224,8 @@ export const tags = defineSlotRecipe({
     remove: {
       position: 'relative', display: 'inline-grid', placeItems: 'center', width: '24px', height: '24px', padding: '0', border: '0',
       borderRadius: 'xs', backgroundColor: 'transparent', color: 'var(--ink-muted)', cursor: 'pointer',
-      '& .m-icon': { fontSize: '16px' }, ...stateLayer, ...coarseHitArea,
+      '& .m-icon': { fontSize: '16px' }, ...stateLayer,
+      '@media (pointer: coarse)': { '&::before': { content: '""', position: 'absolute', inset: '-10px', borderRadius: 'inherit' } },
       '&:focus-visible': { outline: '2px solid var(--focus)', outlineOffset: '0' },
     },
     control: {
@@ -246,10 +247,12 @@ export const calendar = defineSlotRecipe({
     grid: { borderCollapse: 'separate', borderSpacing: '2px' },
     weekday: {
       width: '36px', height: '28px', fontSize: '12px', fontWeight: '600', color: 'var(--ink-muted)', textAlign: 'center',
+      '@media (pointer: coarse)': { width: '44px' },
       '& abbr': { textDecoration: 'none' },
     },
     day: {
       position: 'relative', width: '36px', height: '36px', padding: '0', textAlign: 'center', verticalAlign: 'middle', cursor: 'pointer',
+      '@media (pointer: coarse)': { width: '44px', height: '44px' },
       borderRadius: 'control', cornerShape: 'var(--corner-shape-control)', fontSize: '13.5px', fontVariantNumeric: 'tabular-nums',
       transition: motion.effects('background-color, color'),
       '@media (hover: hover)': { '&:hover:not([aria-disabled=true])': { backgroundColor: 'color-mix(in oklab, var(--ink) 8%, transparent)' } },
@@ -276,6 +279,7 @@ export const slider = defineSlotRecipe({
     value: { fontSize: '13px', lineHeight: '18px', color: 'var(--ink)', fontVariantNumeric: 'tabular-nums' },
     control: {
       '--fill': '50%', appearance: 'none', width: '100%', height: '28px', margin: '0', backgroundColor: 'transparent', cursor: 'pointer',
+      '@media (pointer: coarse)': { height: '44px' },
       '&::-webkit-slider-runnable-track': {
         height: '6px', borderRadius: '3px', boxShadow: 'inset 0 0 0 1px var(--line)',
         background: 'linear-gradient(to right, var(--accent) var(--fill), var(--surface-quiet) var(--fill))',
@@ -387,6 +391,7 @@ export const colorpicker = defineSlotRecipe({
     hue: {
       '--track': 'linear-gradient(to right, red, red)',
       appearance: 'none', display: 'block', width: '100%', height: '24px', margin: '0', backgroundColor: 'transparent', cursor: 'pointer',
+      '@media (pointer: coarse)': { height: '44px' },
       '&::-webkit-slider-runnable-track': { height: '12px', borderRadius: '6px', background: 'var(--track)', boxShadow: 'inset 0 0 0 1px color-mix(in oklab, var(--ink) 16%, transparent)' },
       '&::-moz-range-track': { height: '12px', borderRadius: '6px', background: 'var(--track)' },
       '&::-webkit-slider-thumb': {
@@ -423,12 +428,12 @@ export const colorpicker = defineSlotRecipe({
       gridArea: 't', display: 'inline-flex', alignItems: 'center', gap: '3px', fontSize: '12px', lineHeight: '16px', color: 'var(--ink-muted)',
       '& .m-icon': { fontSize: '15px' }, '[data-pass=false] &': { color: 'var(--danger-ink)' },
     },
-    swatches: { display: 'flex', flexWrap: 'wrap', gap: '6px' },
+    swatches: { display: 'flex', flexWrap: 'wrap', gap: '6px', '@media (pointer: coarse)': { gap: '12px' } },
     swatchButton: {
       position: 'relative', width: '24px', height: '24px', padding: '0', border: '0', borderRadius: 'xs', cornerShape: 'var(--corner-shape-control)',
       backgroundColor: 'var(--pick)', cursor: 'pointer', boxShadow: 'inset 0 0 0 1px color-mix(in oklab, var(--ink) 22%, transparent)',
       '&:focus-visible': { outline: '2px solid var(--focus)', outlineOffset: '2px' },
-      ...coarseHitArea,
+      '@media (pointer: coarse)': { width: '32px', height: '32px', '&::before': { content: '""', position: 'absolute', inset: '-6px', borderRadius: 'inherit' } },
     },
   } as any,
 })

@@ -14,7 +14,7 @@
 
 <div {@attach world(data.pageRef)} class="m-page__root">
 	<Chrome account="iga" inbox={data.inboxCount} />
-	<main class="m-page__main">
+	<main id="main-content" tabindex="-1" class="m-page__main">
 		<div
 			class="m-drill"
 			data-pane={data.pane}

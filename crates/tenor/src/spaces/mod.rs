@@ -150,7 +150,7 @@ pub(crate) fn record_value<T: DeserializeOwned>(record: &RecordRow) -> Result<T,
 
 /// A well-known Space of this World, at the proposal's literal `self` key.
 pub fn world_space(world: &Did, kind: &str) -> Result<SpaceUri, SpaceError> {
-    format!("at://{world}/space/{kind}/self")
+    format!("at:space/{world}/{kind}/self")
         .parse()
         .map_err(SpaceError::from)
 }
@@ -210,18 +210,11 @@ pub async fn write_as_world(
 ) -> Result<SpaceCommitted, SpaceError> {
     require_live(&info_txn(txn, space).await?)?;
     validate_authority_records(txn, space, &writes).await?;
-    let affects_access = writes.iter().any(|write| {
-        matches!(
-            write.collection.as_str(),
-            "group.opensocial.access"
-                | "group.opensocial.membership"
-                | "group.opensocial.role"
-                | "group.opensocial.permissions"
-        )
-    });
+    let access_changes = notify::AccessChanges::from_writes(&writes);
     let committed = commit_records(txn, space, writes).await?;
-    if affects_access {
+    if access_changes.affects_access() {
         credentials::reconcile(txn, &Did::new(&space.space_did)).await?;
+        notify::reconcile_writers(txn, space, &access_changes).await?;
         if space.space_type.as_str() == META {
             sync_declaration(txn, space).await?;
         }

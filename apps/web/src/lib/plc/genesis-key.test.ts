@@ -9,6 +9,7 @@ import { isRepositoryKey } from './repository-key.js';
 const handle = 'world.motet.test';
 const tenor = 'https://tenor.motet.test';
 const rotationKey = 'did:key:zQ3shhCGUqDKjStzuDxPkTxN6ujddP4RkEKJJouJGRRkaLGbg';
+const p256Key = 'did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169';
 const limit = 2n ** 256n;
 
 const curves = [
@@ -59,10 +60,67 @@ describe('PLC genesis repository keys', () => {
 				examples: [
 					[0n, '02'],
 					[1n, '02'],
+					[field - 1n, '02'],
 					[field, '03']
 				]
 			}
 		);
+	});
+
+	// Accepting non-strings, non-base58btc prefixes, leading zero bytes, wrong
+	// multicodec headers or uncompressed/hybrid prefixes would admit malformed keys.
+	it('rejects non-canonical prefixes, invalid base58 characters, wrong tags, and wrong lengths', () => {
+		expect(isRepositoryKey(rotationKey)).toBe(true);
+		expect(isRepositoryKey(p256Key)).toBe(true);
+
+		const secpX = Buffer.from(base58btc.decode(`z${rotationKey.slice(9)}`))
+			.subarray(3)
+			.toString('hex');
+
+		const p256X = Buffer.from(base58btc.decode(`z${p256Key.slice(9)}`))
+			.subarray(3)
+			.toString('hex');
+
+		for (const candidate of [
+			null,
+			undefined,
+			42,
+			{},
+			['did:key:z'],
+			'',
+			'did:key:',
+			'did:key:z',
+			`X${rotationKey}`,
+			rotationKey.replace('did:key:z', 'did:key:f'),
+			// Prepending base58 '1' adds a leading 0x00 byte; ignoring it would accept non-canonical did:keys.
+			`did:key:z1${rotationKey.slice(9)}`,
+			// 48-character base58 strings whose integer value has != 70 hex digits (including a leading 0x00 byte before a valid secp256k1 header and x=157).
+			'did:key:z16DtMvZaUc4AfirYpDJ3n3pQUv2MW2yyZ81wzXNDnmg68m64',
+			`did:key:z${'1'.repeat(48)}`,
+			`did:key:z${'z'.repeat(48)}`,
+			// Base58btc excludes 0, O, I and l, including when (P + 1) * 58 - 1 would land on a valid curve point.
+			'did:key:zQ3shMQnkqiyfujhRPGFFqSEeD2yV9kUcmyBiu2fT2BXfFPQ0',
+			`did:key:z0${rotationKey.slice(10)}`,
+			`did:key:zO${rotationKey.slice(10)}`,
+			`did:key:zI${rotationKey.slice(10)}`,
+			`did:key:zl${rotationKey.slice(10)}`,
+			`did:key:z${'9'.repeat(51)}`,
+			// Wrong multicodec second or first byte using valid on-curve secp256k1 and P-256 x coordinates.
+			repositoryDidKey([0xe7, 0x02], `02${secpX}`),
+			repositoryDidKey([0xe6, 0x01], `02${secpX}`),
+			repositoryDidKey([0x80, 0x25], `02${p256X}`),
+			repositoryDidKey([0x81, 0x24], `02${p256X}`),
+			// SEC1 parity byte must be 0x02 or 0x03 even when x is on-curve.
+			repositoryDidKey([0xe7, 0x01], `00${secpX}`),
+			repositoryDidKey([0xe7, 0x01], `01${secpX}`),
+			repositoryDidKey([0xe7, 0x01], `04${secpX}`),
+			repositoryDidKey([0x80, 0x24], `04${p256X}`),
+			// Short (34-byte) and long (36-byte) payloads.
+			repositoryDidKey([0xe7, 0x01], `02${'01'.repeat(31)}`),
+			repositoryDidKey([0xe7, 0x01], `02${'01'.repeat(33)}`)
+		]) {
+			expect(isRepositoryKey(candidate)).toBe(false);
+		}
 	});
 
 	// Validation must gate the signer, or it could bind a World to a key that cannot verify commits.

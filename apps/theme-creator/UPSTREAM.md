@@ -38,4 +38,14 @@ rebuilt here from the design system's Panda preset.
   the export's `<link>` and `<script>` tags.
 - `src/main.js` and `src/frame.js` start with an import of `src/motet.js`,
   which loads the engine and the demo in the export's order. The rest of each
-  file is the inline script, byte for byte.
+  file is the inline script, with these local fixes:
+  - `index.html`: moves `<title>`, `<meta>`, `<link>`, and `<style>` inside
+    `<head>`, adds `lang="en"`, `charset="utf-8"`, a skip link, `<main>`, and `<h1>`,
+    and removes the hardcoded white background inline style.
+  - `src/main.js`: adds a Blob `<a download>` fallback for the Export Download
+    button when `window.claude` is absent, sets `aria-label` on toolbar buttons
+    whose text hides at `<= 520px`, adds `tabindex="0"` to swatch chips, revokes
+    replaced local art ObjectURLs, fixes the `measureArt()` undo snapshot race,
+    adds `Plain display text` and `Spaced paragraphs` toggles to the Reader
+    simulation popover, listens to `prefers-contrast: more`, and reports local
+    draft saves on `Cmd/Ctrl+S`.

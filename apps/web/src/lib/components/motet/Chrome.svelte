@@ -4,7 +4,9 @@
 	every World variable is reset to Motet's, so no World can restyle it.
 -->
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { tick } from 'svelte';
 	import { accounts, type AccountKey } from '#lib/demo/accounts.js';
 	import { marks } from '#lib/demo/art.js';
 
@@ -26,18 +28,114 @@
 	const person = $derived(accounts[account]);
 
 	let open: 'world' | 'account' | null = $state(null);
+	let rootEl = $state<HTMLElement | null>(null);
+	let worldBtn = $state<HTMLButtonElement | null>(null);
+	let accountBtn = $state<HTMLButtonElement | null>(null);
+	let worldMenu = $state<HTMLElement | null>(null);
+	let accountMenu = $state<HTMLElement | null>(null);
+
+	function close(restoreFocus = false): void {
+		const prev = open;
+		open = null;
+
+		if (restoreFocus) {
+			if (prev === 'world') worldBtn?.focus();
+			else if (prev === 'account') accountBtn?.focus();
+		}
+	}
 
 	function toggle(menu: 'world' | 'account'): void {
-		open = open === menu ? null : menu;
+		const next = open === menu ? null : menu;
+		open = next;
+
+		if (next) {
+			void tick().then(() => {
+				const container = next === 'world' ? worldMenu : accountMenu;
+				container?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus();
+			});
+		}
+	}
+
+	function handleMenuKeydown(event: KeyboardEvent): void {
+		const container = open === 'world' ? worldMenu : accountMenu;
+
+		if (!container) return;
+
+		const items = Array.from(
+			container.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])')
+		);
+
+		if (items.length === 0) return;
+
+		const currentIndex = items.findIndex((item) => item === document.activeElement);
+
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			close(true);
+		} else if (event.key === 'ArrowDown') {
+			event.preventDefault();
+			items[(currentIndex + 1 + items.length) % items.length]?.focus();
+		} else if (event.key === 'ArrowUp') {
+			event.preventDefault();
+			items[(currentIndex - 1 + items.length) % items.length]?.focus();
+		} else if (event.key === 'Home') {
+			event.preventDefault();
+			items[0]?.focus();
+		} else if (event.key === 'End') {
+			event.preventDefault();
+			items[items.length - 1]?.focus();
+		} else if (event.key === 'Tab') {
+			close(false);
+		}
+	}
+
+	function handleWindowKeydown(event: KeyboardEvent): void {
+		if (event.key === 'Escape' && open !== null) {
+			event.preventDefault();
+			close(true);
+
+			return;
+		}
+
+		if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+			const target = event.target;
+
+			if (
+				target instanceof HTMLElement &&
+				(target.isContentEditable ||
+					target.tagName === 'INPUT' ||
+					target.tagName === 'TEXTAREA' ||
+					target.tagName === 'SELECT')
+			) {
+				return;
+			}
+
+			event.preventDefault();
+			const existingSearch = document.querySelector<HTMLInputElement>('main input[type="search"]');
+
+			if (existingSearch) existingSearch.focus();
+			else void goto(resolve('/search'));
+		}
+	}
+
+	function handleWindowPointerDown(event: PointerEvent): void {
+		if (open === null) return;
+
+		if (rootEl && event.target instanceof Node && !rootEl.contains(event.target)) {
+			close(false);
+		}
 	}
 </script>
 
-<div class="m-chrome__root">
+<svelte:window onkeydown={handleWindowKeydown} onpointerdown={handleWindowPointerDown} />
+
+<div class="m-chrome__root" bind:this={rootEl}>
 	<nav class="m-chrome__island" aria-label="Motet">
 		<a class="m-chrome__home" href={resolve('/')} aria-label="Motet home">motet</a>
 		<span class="m-chrome__sep" aria-hidden="true"></span>
 		<div style="position: relative; display: flex">
 			<button
+				bind:this={worldBtn}
 				class="m-chrome__world"
 				type="button"
 				aria-haspopup="menu"
@@ -56,10 +154,13 @@
 			</button>
 			{#if open === 'world'}
 				<div
+					bind:this={worldMenu}
 					class="m-menu__root"
 					role="menu"
 					aria-label="Switch World"
-					style="position: absolute; top: 48px; left: -6px; z-index: 2; min-width: 300px"
+					tabindex="-1"
+					onkeydown={handleMenuKeydown}
+					style="position: absolute; top: 48px; left: -6px; z-index: 2; width: min(300px, calc(100vw - 24px))"
 				>
 					<div
 						class="m-menu__label"
@@ -68,42 +169,72 @@
 						Your Worlds
 					</div>
 					{#each person.worlds as w (w.key)}
-						<a
-							class="m-menu__item"
-							role="menuitem"
-							href={w.href}
-							aria-current={w.key === world}
-							style="min-height: 48px"
-						>
-							<span class="m-avatar m-avatar--kind_world m-avatar--size_sm" aria-hidden="true"
-								><img src={marks[w.key]} alt="" /></span
+						{#if w.href}
+							<a
+								class="m-menu__item"
+								role="menuitem"
+								href={w.href}
+								aria-current={w.key === world ? 'page' : undefined}
+								onclick={() => close(false)}
+								style="min-height: 48px"
 							>
-							<span style="display: grid; min-width: 0; flex: 1">
-								<span style="font-weight: 600">{w.name}</span>
-								<span
-									style="font-size: 12.5px; line-height: 16px; color: var(--menu-ink-muted, var(--ink-muted))"
-									>{w.as}</span
+								<span class="m-avatar m-avatar--kind_world m-avatar--size_sm" aria-hidden="true"
+									><img src={marks[w.key]} alt="" /></span
 								>
-							</span>
-							{#if w.turn}
-								<span class="m-flag m-flag--kind_turn"
-									><span class="m-icon m-icon--sm" aria-hidden="true">front_hand</span>Your turn</span
+								<span style="display: grid; min-width: 0; flex: 1">
+									<span style="font-weight: 600">{w.name}</span>
+									<span
+										style="font-size: 12.5px; line-height: 16px; color: var(--menu-ink-muted, var(--ink-muted))"
+										>{w.as}</span
+									>
+								</span>
+								{#if w.turn}
+									<span class="m-flag m-flag--kind_turn"
+										><span class="m-icon m-icon--sm" aria-hidden="true">front_hand</span>Your turn</span
+									>
+								{/if}
+							</a>
+						{:else}
+							<button
+								class="m-menu__item"
+								role="menuitem"
+								type="button"
+								disabled
+								style="min-height: 48px"
+							>
+								<span class="m-avatar m-avatar--kind_world m-avatar--size_sm" aria-hidden="true"
+									><img src={marks[w.key]} alt="" /></span
 								>
-							{/if}
-						</a>
+								<span style="display: grid; min-width: 0; flex: 1">
+									<span style="font-weight: 600">{w.name}</span>
+									<span
+										style="font-size: 12.5px; line-height: 16px; color: var(--menu-ink-muted, var(--ink-muted))"
+										>{w.as}</span
+									>
+								</span>
+							</button>
+						{/if}
 					{/each}
 					<hr class="m-menu__separator" />
-					<a class="m-menu__item" role="menuitem" href={resolve('/search')}
+					<a
+						class="m-menu__item"
+						role="menuitem"
+						href={resolve('/search')}
+						onclick={() => close(false)}
 						><span class="m-icon" aria-hidden="true">explore</span>Find a World</a
 					>
-					<a class="m-menu__item" role="menuitem" href={resolve('/new-world')}
+					<a
+						class="m-menu__item"
+						role="menuitem"
+						href={resolve('/new-world')}
+						onclick={() => close(false)}
 						><span class="m-icon" aria-hidden="true">add</span>Start a World</a
 					>
 				</div>
 			{/if}
 		</div>
 	</nav>
-	<div class="m-chrome__island" role="toolbar" aria-label="Account and activity">
+	<nav class="m-chrome__island" aria-label="Account and activity">
 		<a
 			class="m-chrome__search"
 			href={resolve('/search')}
@@ -126,6 +257,7 @@
 		>
 		<div style="position: relative; display: flex">
 			<button
+				bind:this={accountBtn}
 				class="m-icon-button m-icon-button--variant_standard"
 				type="button"
 				aria-haspopup="menu"
@@ -141,10 +273,13 @@
 			</button>
 			{#if open === 'account'}
 				<div
+					bind:this={accountMenu}
 					class="m-menu__root"
 					role="menu"
 					aria-label="Account"
-					style="position: absolute; top: 48px; right: -6px; z-index: 2; min-width: 260px"
+					tabindex="-1"
+					onkeydown={handleMenuKeydown}
+					style="position: absolute; top: 48px; right: -6px; z-index: 2; width: min(260px, calc(100vw - 24px))"
 				>
 					<div style="display: flex; gap: 10px; align-items: center; padding: 8px 10px 10px">
 						<span
@@ -166,13 +301,18 @@
 						class="m-menu__item"
 						role="menuitem"
 						href={resolve('/profile/[handle]', { handle: person.handle })}
+						onclick={() => close(false)}
 						><span class="m-icon" aria-hidden="true">person</span>Profile</a
 					>
-					<a class="m-menu__item" role="menuitem" href={resolve('/settings')}
+					<a
+						class="m-menu__item"
+						role="menuitem"
+						href={resolve('/settings')}
+						onclick={() => close(false)}
 						><span class="m-icon" aria-hidden="true">settings</span>Settings</a
 					>
 				</div>
 			{/if}
 		</div>
-	</div>
+	</nav>
 </div>

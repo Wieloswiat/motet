@@ -37,12 +37,13 @@ export interface ReaderPrefs {
   plain?: boolean; decoration?: 'on' | 'off'; reduceTransparency?: boolean; reduceMotion?: boolean; contrast?: 'standard' | 'high';
   readingFont?: 'world' | 'serif' | 'sans' | 'system'; textScale?: number; density?: 'comfortable' | 'standard' | 'compact'; coarse?: boolean;
   chromeMaterial?: 'solid' | 'veil' | 'frosted';
+  plainDisplay?: boolean; paragraphs?: 'world' | 'spaced' | 'indented'; hideCounts?: boolean; focus?: boolean;
 }
 export interface CompileOptions { mode?: Mode | 'world'; contrast?: 'standard' | 'high'; reader?: ReaderPrefs; supports?: { cornerShape: boolean; backdrop: boolean } }
 /** Every place the engine moved a colour away from what the record asked for, and why. */
 export interface Adjustment { role: string; kind: 'contrast' | 'chroma' | 'gamut' | 'hue' | 'override'; from: string | null; to: string; target: number | null; text: string }
 export interface Compiled { vars: Record<string, string>; attrs: Record<string, string>; palette: Palette; mode: Mode; notes: string[]; adjustments: Adjustment[] }
-export interface Palette { mode: Mode; hex: Record<string, string>; notes: string[]; adjustments: Adjustment[] }
+export interface Palette { mode: Mode; contrast: 'standard' | 'high'; hex: Record<string, string>; notes: string[]; adjustments: Adjustment[] }
 
 /** Motet's own appearance as a theme record. */
 export declare const defaultRecord: WorldRecord;
@@ -50,7 +51,7 @@ export declare const defaultRecord: WorldRecord;
 export declare const presets: { [key: string]: WorldRecord };
 export declare function compileWorld(record: WorldRecord, opts?: CompileOptions): Compiled;
 export declare function applyWorld(el: HTMLElement, record: WorldRecord, opts?: CompileOptions): Compiled;
-export declare function mountWorld(el: HTMLElement, record: WorldRecord, opts?: CompileOptions): { update(record?: WorldRecord, opts?: CompileOptions): Compiled; result: Compiled };
+export declare function mountWorld(el: HTMLElement, record: WorldRecord, opts?: CompileOptions): { update(record?: WorldRecord, opts?: CompileOptions): Compiled; destroy(): void; result: Compiled };
 /** Runs a state change as a view transition when the browser can and the reader allows motion; otherwise runs it at once.
  *  `types` ('forward', 'back', 'expand', 'collapse', 'post', 'roll'…) go to the transition and to <html data-vt>. */
 export declare function transition(update: () => void | Promise<unknown>, opts?: { types?: string[] }): { finished: Promise<unknown>; ready: Promise<unknown>; updateCallbackDone: Promise<unknown>; skipTransition(): void; skipped?: boolean };

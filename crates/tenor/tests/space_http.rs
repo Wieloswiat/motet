@@ -15,7 +15,8 @@ use atproto_space::credential::{DELEGATION_TOKEN_TTL_SECS, create_delegation_tok
 use atproto_space::http_signature::sign_credential_use;
 use atproto_space::kem::{Encapsulation, encapsulate};
 use atproto_space::mac::{
-    MAC_HEADER, MacType, WANT_MAC_HEADER, format_want_mac_header, parse_mac_header, verify_record_mac,
+    ACCEPT_SIGNATURE_HEADER, COMMIT_HEADER, MacProfile, MacResponse, RECORD_HEADER, SIGNATURE_HEADER,
+    SIGNATURE_INPUT_HEADER, format_mac_request, verify_commit_mac, verify_record_mac,
 };
 use atproto_space::space_repo::{Op as RecordOp, OpAction};
 use atproto_space::sync::{VerifyRepoParams, verify_repo_star_full};
@@ -59,11 +60,28 @@ fn varies_on_mac(headers: &HeaderMap) -> bool {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(str::trim)
-        .any(|value| value == "*" || value.eq_ignore_ascii_case(WANT_MAC_HEADER))
+        .any(|value| value == "*" || value.eq_ignore_ascii_case(ACCEPT_SIGNATURE_HEADER))
+}
+
+fn mac_response(headers: &HeaderMap, covered: &str) -> MacResponse {
+    let value = |name| {
+        headers
+            .get(name)
+            .map(|value| value.to_str().expect("structured MAC header is text").to_owned())
+    };
+    MacResponse {
+        covered: value(covered),
+        signature_input: value(SIGNATURE_INPUT_HEADER),
+        signature: value(SIGNATURE_HEADER),
+    }
 }
 
 fn space() -> SpaceUri {
     spaces::world_space(&Did::new(WORLD), spaces::META).expect("fixture World has a valid meta Space URI")
+}
+
+fn default_fetcher() -> Fetcher {
+    Fetcher::new(Policy::default()).expect("default outbound HTTP policy is valid")
 }
 
 fn document(did: &str, key: &KeyData) -> Document {
@@ -258,8 +276,19 @@ impl Op for PopulateRecords {
         // A second hosted repo has no authority access/profile records in this Space.
         let owner = Did::new(RECORD_REPO);
         txn.begin_world(owner.clone(), 1).expect("new fixture record repo");
-        txn.generate_key(&owner, Purpose::Signing)
+        let signing = txn
+            .generate_key(&owner, Purpose::Signing)
             .expect("fixture record repo signing key");
+        let info = WorldInfo {
+            did: owner.clone(),
+            owner: Did::new(OWNER),
+            handle: "records.test".into(),
+            epoch: 1,
+            status: Status::Active,
+            created: Datetime::now().into_string(),
+            document: document(RECORD_REPO, &signing),
+        };
+        txn.put(keys::world_info(&owner), serde_json::to_vec(&info)?.into());
         let mut writes = Vec::with_capacity(120);
         for collection in RECORD_COLLECTIONS {
             for index in 0..60 {
@@ -349,7 +378,7 @@ impl Fixture {
         let state = Arc::new(http::State {
             shard: handle.clone(),
             resolver: Arc::clone(&resolver),
-            fetcher: Fetcher::new(Policy::default()).expect("default outbound HTTP policy is valid"),
+            fetcher: default_fetcher(),
         });
         let auth = motet_xrpc::service_auth::authenticate(
             resolver,
@@ -394,11 +423,11 @@ impl Fixture {
     }
 
     async fn mint_token(&self, delegation: &str, space: &SpaceUri) -> axum::response::Response {
-        let request = Request::post("/xrpc/com.atproto.space.getSpaceCredential")
+        let request = Request::post("/xrpc/com.atproto.space.authorizeSpaceSync")
             .header("content-type", "application/json")
             .body(Body::from(
                 serde_json::to_vec(&json!({"space": space.to_string(), "delegationToken": delegation,
-                "credentialKid": to_public(&self.holder).expect("holder key has a public component").to_string()}))
+                "credentialKey": to_public(&self.holder).expect("holder key has a public component").to_string()}))
                 .expect("mint request JSON serializes"),
             ))
             .expect("mint request has valid HTTP fields");
@@ -413,10 +442,10 @@ impl Fixture {
         self.router
             .clone()
             .oneshot(
-                Request::post("/xrpc/com.atproto.space.getSpaceCredential")
+                Request::post("/xrpc/com.atproto.space.authorizeSpaceSync")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({"space": space.to_string(), "credentialKid": to_public(&self.holder).expect("holder key has a public component").to_string()})
+                        json!({"space": space.to_string(), "credentialKey": to_public(&self.holder).expect("holder key has a public component").to_string()})
                             .to_string(),
                     ))
                     .expect("public mint request has valid HTTP fields"),
@@ -425,11 +454,11 @@ impl Fixture {
             .expect("router is infallible")
     }
 
-    fn headers(&self, credential: &str, kind: MacType) -> HeaderMap {
+    fn headers(&self, credential: &str, kind: MacProfile) -> HeaderMap {
         self.headers_for(credential, WORLD, kind)
     }
 
-    fn headers_for(&self, credential: &str, audience: &str, kind: MacType) -> HeaderMap {
+    fn headers_for(&self, credential: &str, audience: &str, kind: MacProfile) -> HeaderMap {
         let signed = sign_credential_use(credential, audience, &self.holder).expect("holder key signs credential use");
         let mut headers = HeaderMap::new();
         for (name, value) in signed.iter() {
@@ -439,9 +468,9 @@ impl Fixture {
             );
         }
         headers.insert(
-            WANT_MAC_HEADER,
+            ACCEPT_SIGNATURE_HEADER,
             HeaderValue::from_str(
-                &format_want_mac_header(kind, &self.kem.key_share).expect("fixture key share encodes as a MAC request"),
+                &format_mac_request(kind, &self.kem.key_share).expect("fixture key share encodes as a MAC request"),
             )
             .expect("MAC request is a valid HTTP header"),
         );
@@ -463,20 +492,9 @@ impl Fixture {
             .expect("router is infallible")
     }
 
-    async fn record_page(
-        &self,
-        credential: &str,
-        collection: Option<&str>,
-        cursor: Option<&str>,
-        reverse: bool,
-    ) -> Value {
+    async fn record_page(&self, credential: &str, collection: Option<&str>, cursor: Option<&str>) -> Value {
         let uri = space().to_string();
-        let mut query = vec![
-            ("space", uri.as_str()),
-            ("repo", RECORD_REPO),
-            ("limit", "50"),
-            ("reverse", if reverse { "true" } else { "false" }),
-        ];
+        let mut query = vec![("space", uri.as_str()), ("repo", RECORD_REPO), ("limit", "50")];
         if let Some(collection) = collection {
             query.push(("collection", collection));
         }
@@ -487,7 +505,7 @@ impl Fixture {
             .get(
                 "com.atproto.space.listRecords",
                 &query,
-                self.headers_for(credential, RECORD_REPO, MacType::Record),
+                self.headers_for(credential, RECORD_REPO, MacProfile::Record),
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -612,13 +630,13 @@ async fn private_bytes_require_an_issued_bound_unrevoked_credential() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert!(varies_on_mac(response.headers()));
 
-    let mut missing = f.headers(&credential, MacType::Record);
+    let mut missing = f.headers(&credential, MacProfile::Record);
     missing.remove("signature");
     assert_eq!(
         f.get("com.atproto.space.getRecord", &query, missing).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    let mut malformed = f.headers(&credential, MacType::Record);
+    let mut malformed = f.headers(&credential, MacProfile::Record);
     malformed.insert(
         "authorization",
         HeaderValue::from_static("Atproto-Space-Credential not-a-jwt"),
@@ -627,7 +645,7 @@ async fn private_bytes_require_an_issued_bound_unrevoked_credential() {
         f.get("com.atproto.space.getRecord", &query, malformed).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    let mut wrong_audience = f.headers(&credential, MacType::Record);
+    let mut wrong_audience = f.headers(&credential, MacProfile::Record);
     wrong_audience.insert("atproto-space-audience", HeaderValue::from_static(MEMBER));
     assert_eq!(
         f.get("com.atproto.space.getRecord", &query, wrong_audience)
@@ -647,7 +665,7 @@ async fn private_bytes_require_an_issued_bound_unrevoked_credential() {
         f.get(
             "com.atproto.space.getRecord",
             &query,
-            f.headers(&forged, MacType::Record)
+            f.headers(&forged, MacProfile::Record)
         )
         .await
         .status(),
@@ -661,7 +679,7 @@ async fn private_bytes_require_an_issued_bound_unrevoked_credential() {
         f.get(
             "com.atproto.space.getLatestCommit",
             &[("space", &other_space), ("repo", WORLD)],
-            f.headers(&credential, MacType::Commit)
+            f.headers(&credential, MacProfile::Commit)
         )
         .await
         .status(),
@@ -671,20 +689,17 @@ async fn private_bytes_require_an_issued_bound_unrevoked_credential() {
         .get(
             "com.atproto.space.getRecord",
             &query,
-            f.headers(&credential, MacType::Record),
+            f.headers(&credential, MacProfile::Record),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let mac = parse_mac_header(
-        response.headers().get(MAC_HEADER).and_then(|value| value.to_str().ok()),
-        MacType::Record,
-    )
-    .unwrap();
+    let mac = mac_response(response.headers(), RECORD_HEADER);
     let record = json_body(response).await;
     verify_record_mac(
-        &f.kem.shared_secret,
         record["uri"].as_str().unwrap(),
         &record["cid"].as_str().unwrap().parse().unwrap(),
+        &f.kem.key_share,
+        &f.kem.shared_secret,
         &mac,
     )
     .unwrap();
@@ -695,12 +710,59 @@ async fn private_bytes_require_an_issued_bound_unrevoked_credential() {
         f.get(
             "com.atproto.space.getRecord",
             &query,
-            f.headers(&credential, MacType::Record)
+            f.headers(&credential, MacProfile::Record)
         )
         .await
         .status(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// A syncer can distinguish a repo it cannot find here from a credential it presented to the wrong DID.
+/// Catches rejecting a correctly addressed proof or deriving a MAC before checking the host.
+#[tokio::test]
+async fn space_reads_distinguish_missing_repo_from_wrong_signed_audience() {
+    let f = Fixture::new().await;
+    let credential = f.credential().await;
+    let uri = space().to_string();
+    let headers = f.headers_for(&credential, MEMBER, MacProfile::Commit);
+    for method in ["com.atproto.space.getLatestCommit", "com.atproto.space.listRecords"] {
+        let absent = f
+            .get(method, &[("space", &uri), ("repo", MEMBER)], headers.clone())
+            .await;
+        assert_eq!(absent.status(), StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(json_body(absent).await["error"], "RepoNotFound");
+
+        let wrong = f
+            .get(method, &[("space", &uri), ("repo", WORLD)], headers.clone())
+            .await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED, "{method}");
+        assert_eq!(json_body(wrong).await["error"], "BadSpaceAudience");
+    }
+}
+
+/// Fetching a missing record or blob reports an XRPC method error, not a missing route.
+/// Catches returning HTTP 404 rather than the beta PDS's structured HTTP 400 error.
+#[tokio::test]
+async fn missing_space_objects_report_xrpc_errors() {
+    let f = Fixture::new().await;
+    let credential = f.credential().await;
+    let uri = space().to_string();
+    let cid = atproto_dasl::cid::compute_cid(b"absent blob").to_string();
+    let base = [("space", uri.as_str()), ("repo", WORLD)];
+    for (name, field, error) in [
+        (
+            "com.atproto.space.getRecord",
+            vec![("collection", "group.opensocial.profile"), ("rkey", "not-here")],
+            "RecordNotFound",
+        ),
+        ("com.atproto.space.getBlob", vec![("cid", cid.as_str())], "BlobNotFound"),
+    ] {
+        let query: Vec<_> = base.into_iter().chain(field).collect();
+        let response = f.get(name, &query, f.headers(&credential, MacProfile::Record)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(json_body(response).await["error"], error);
+    }
 }
 
 /// The producer's `credentials` payload must invalidate every named credential,
@@ -717,7 +779,7 @@ async fn revocation_notification_wire_body_revokes_only_the_named_credentials() 
             f.get(
                 "com.atproto.space.getLatestCommit",
                 &query,
-                f.headers(credential, MacType::Commit),
+                f.headers(credential, MacProfile::Commit),
             )
             .await
             .status(),
@@ -733,7 +795,7 @@ async fn revocation_notification_wire_body_revokes_only_the_named_credentials() 
             payload["jti"].as_str().unwrap().to_owned()
         })
         .collect();
-    let method = "com.atproto.space.notifyCredentialRevoked";
+    let method = "com.atproto.space.notifyCredentialsRevoked";
     // This is the wire shape emitted by spaces::notify::Notification::body.
     let body = json!({"space": uri, "credentials": credentials});
     assert_eq!(
@@ -745,7 +807,7 @@ async fn revocation_notification_wire_body_revokes_only_the_named_credentials() 
             .get(
                 "com.atproto.space.getLatestCommit",
                 &query,
-                f.headers(credential, MacType::Commit),
+                f.headers(credential, MacProfile::Commit),
             )
             .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -755,7 +817,7 @@ async fn revocation_notification_wire_body_revokes_only_the_named_credentials() 
         f.get(
             "com.atproto.space.getLatestCommit",
             &query,
-            f.headers(&retained, MacType::Commit),
+            f.headers(&retained, MacProfile::Commit),
         )
         .await
         .status(),
@@ -783,41 +845,34 @@ async fn record_pages_are_bounded_complete_and_ordered_across_collections() {
     f.handle.run(PopulateRecords).await.unwrap().unwrap();
     let credential = f.credential().await;
     for collection in [None, Some(RECORD_COLLECTIONS[0]), Some(RECORD_COLLECTIONS[1])] {
-        for reverse in [false, true] {
-            let expected: Vec<_> = RECORD_COLLECTIONS
-                .into_iter()
-                .filter(|name| collection.is_none_or(|collection| *name == collection))
-                .flat_map(|collection| {
-                    (0..60).map(move |index| {
-                        let index = if reverse { index } else { 59 - index };
-                        (collection.to_owned(), format!("{index:03}"))
-                    })
-                })
-                .collect();
-            let mut actual = Vec::with_capacity(expected.len());
-            let mut cursor = None;
-            for _ in 0..=expected.len() / 50 {
-                let page = f.record_page(&credential, collection, cursor.as_deref(), reverse).await;
-                let records = page["records"].as_array().unwrap();
-                assert!(records.len() <= 50, "the limit covers all collections together");
-                actual.extend(records.iter().map(|record| {
-                    (
-                        record["collection"].as_str().unwrap().to_owned(),
-                        record["rkey"].as_str().unwrap().to_owned(),
-                    )
-                }));
-                let next = page.get("cursor").and_then(Value::as_str).map(str::to_owned);
-                if next.is_some() {
-                    assert_ne!(next, cursor, "a nonterminal page must advance");
-                }
-                cursor = next;
-                if cursor.is_none() {
-                    break;
-                }
+        let expected: Vec<_> = RECORD_COLLECTIONS
+            .into_iter()
+            .filter(|name| collection.is_none_or(|collection| *name == collection))
+            .flat_map(|collection| (0..60).map(move |index| (collection.to_owned(), format!("{index:03}"))))
+            .collect();
+        let mut actual = Vec::with_capacity(expected.len());
+        let mut cursor = None;
+        for _ in 0..=expected.len() / 50 {
+            let page = f.record_page(&credential, collection, cursor.as_deref()).await;
+            let records = page["records"].as_array().unwrap();
+            assert!(records.len() <= 50, "the limit covers all collections together");
+            actual.extend(records.iter().map(|record| {
+                (
+                    record["collection"].as_str().unwrap().to_owned(),
+                    record["rkey"].as_str().unwrap().to_owned(),
+                )
+            }));
+            let next = page.get("cursor").and_then(Value::as_str).map(str::to_owned);
+            if next.is_some() {
+                assert_ne!(next, cursor, "a nonterminal page must advance");
             }
-            assert!(cursor.is_none(), "paging must reach the end");
-            assert_eq!(actual, expected, "every record appears once in the requested order");
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
         }
+        assert!(cursor.is_none(), "paging must reach the end");
+        assert_eq!(actual, expected, "every record appears once in the ascending order");
     }
 }
 
@@ -829,7 +884,7 @@ async fn collection_only_cursors_skip_earlier_collections_and_resume_the_remaind
     f.handle.run(PopulateRecords).await.unwrap().unwrap();
     let credential = f.credential().await;
     for cursor in [RECORD_COLLECTIONS[1], "com.example.middle"] {
-        let first = f.record_page(&credential, None, Some(cursor), false).await;
+        let first = f.record_page(&credential, None, Some(cursor)).await;
         let records = first["records"].as_array().unwrap();
         assert_eq!(records.len(), 50);
         assert!(
@@ -837,10 +892,10 @@ async fn collection_only_cursors_skip_earlier_collections_and_resume_the_remaind
                 .iter()
                 .all(|record| record["collection"] == RECORD_COLLECTIONS[1])
         );
-        assert_eq!(records[0]["rkey"], "059");
-        assert_eq!(records[49]["rkey"], "010");
+        assert_eq!(records[0]["rkey"], "000");
+        assert_eq!(records[49]["rkey"], "049");
         let cursor = first["cursor"].as_str().unwrap();
-        let last = f.record_page(&credential, None, Some(cursor), false).await;
+        let last = f.record_page(&credential, None, Some(cursor)).await;
         let records = last["records"].as_array().unwrap();
         assert_eq!(records.len(), 10);
         assert!(
@@ -848,8 +903,8 @@ async fn collection_only_cursors_skip_earlier_collections_and_resume_the_remaind
                 .iter()
                 .all(|record| record["collection"] == RECORD_COLLECTIONS[1])
         );
-        assert_eq!(records[0]["rkey"], "009");
-        assert_eq!(records[9]["rkey"], "000");
+        assert_eq!(records[0]["rkey"], "050");
+        assert_eq!(records[9]["rkey"], "059");
         assert!(last.get("cursor").is_none());
     }
 }
@@ -886,18 +941,14 @@ async fn star_export_and_record_macs_interoperate_with_the_protocol_consumer() {
         .get(
             "com.atproto.space.getRepo",
             &[("space", &uri), ("repo", WORLD)],
-            f.headers(&credential, MacType::Commit),
+            f.headers(&credential, MacProfile::Commit),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["content-type"], "application/octet-stream");
-    let mac = parse_mac_header(
-        response.headers().get(MAC_HEADER).and_then(|value| value.to_str().ok()),
-        MacType::Commit,
-    )
-    .unwrap();
+    assert_eq!(response.headers()["content-type"], "application/vnd.dasl.star");
+    let mac = mac_response(response.headers(), COMMIT_HEADER);
     let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
-    let params = VerifyRepoParams::new(uri, WORLD, f.kem.shared_secret.clone(), mac);
+    let params = VerifyRepoParams::new(uri, WORLD, &f.kem.key_share, f.kem.shared_secret.clone(), mac);
     let verified = verify_repo_star_full(bytes.as_ref(), &params).await.unwrap();
     let records: BTreeMap<_, Value> = verified
         .records
@@ -922,6 +973,148 @@ async fn star_export_and_record_macs_interoperate_with_the_protocol_consumer() {
             ),
         ])
     );
+}
+
+/// A syncer can authenticate even a full or empty oplog page and apply both filters.
+/// Catches withholding the commit until the last page or discarding `since` when `cursor` is set.
+#[tokio::test]
+async fn every_oplog_page_carries_the_current_authenticated_commit() {
+    let f = Fixture::new().await;
+    let credential = f.credential().await;
+    let uri = space().to_string();
+    let method = "com.atproto.space.listRepoOps";
+    let mut query = vec![("space", uri.as_str()), ("repo", WORLD), ("limit", "1")];
+    let first = f.get(method, &query, f.headers(&credential, MacProfile::Commit)).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert!(varies_on_mac(first.headers()));
+    let mac = mac_response(first.headers(), COMMIT_HEADER);
+    let first_page = json_body(first).await;
+    let commit: atproto_space::Commit = serde_json::from_value(first_page["commit"].clone()).unwrap();
+    verify_commit_mac(&commit, &f.kem.key_share, &f.kem.shared_secret, &mac).unwrap();
+    assert_eq!(first_page["ops"].as_array().unwrap().len(), 1);
+    query.push(("cursor", first_page["cursor"].as_str().unwrap()));
+    query.push(("since", &commit.rev));
+    let last = f.get(method, &query, f.headers(&credential, MacProfile::Commit)).await;
+    assert_eq!(last.status(), StatusCode::OK);
+    let mac = mac_response(last.headers(), COMMIT_HEADER);
+    let last_page = json_body(last).await;
+    assert_eq!(last_page["ops"], json!([]));
+    assert_eq!(last_page["commit"], first_page["commit"]);
+    assert!(last_page.get("cursor").is_none());
+    verify_commit_mac(&commit, &f.kem.key_share, &f.kem.shared_secret, &mac).unwrap();
+}
+
+/// Start sync and writer discovery at the same authority revision with the World repo's actual commit.
+/// Catches missing repo state or a checkpoint that disagrees with writer discovery.
+#[tokio::test]
+async fn spaces_authorization_and_writer_discovery_agree_on_revisions() {
+    let f = Fixture::new().await;
+    let space = space();
+    let uri = space.to_string();
+    let response = f.mint_for(MEMBER, &f.member, &space).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let authorization = json_body(response).await;
+    let credential = authorization["credential"].as_str().unwrap();
+    let response = f
+        .get(
+            "com.atproto.space.listWriters",
+            &[("space", &uri)],
+            f.headers(credential, MacProfile::Commit),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let writers = json_body(response).await;
+    let writer = &writers["repos"][0];
+    assert_eq!(writer["$type"], "com.atproto.space.defs#repoWrite");
+    assert_eq!(writer["repo"], WORLD);
+    assert!(writer.get("prevSpaceRev").is_none());
+    assert!(authorization["spaceRev"].is_string());
+    assert_eq!(writer["spaceRev"], authorization["spaceRev"]);
+    assert_eq!(writers["cursor"], authorization["spaceRev"]);
+    let response = f
+        .service_get(
+            OWNER,
+            &f.owner,
+            "com.atproto.space.listSpaces",
+            &[("spaceDid", WORLD), ("spaceType", spaces::META)],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["spaces"],
+        json!([{
+            "space": uri, "spaceRev": authorization["spaceRev"], "repoRev": writer["repoRev"], "data": writer["data"],
+        }])
+    );
+}
+
+/// Only a current World manager can inspect a policy; a sync credential reads data, not settings.
+/// Catches retaining the old credential gate or reporting fixed values instead of current access records.
+#[tokio::test]
+async fn space_settings_report_the_current_policy_to_world_managers_only() {
+    let f = Fixture::new().await;
+    let credential = f.credential().await;
+    let uri = space().to_string();
+    let query = [("space", uri.as_str())];
+    let method = "com.atproto.space.getSpace";
+    let bound_read = f.get(method, &query, f.headers(&credential, MacProfile::Commit)).await;
+    assert_eq!(bound_read.status(), StatusCode::UNAUTHORIZED);
+    let member = f.service_get(MEMBER, &f.member, method, &query).await;
+    assert_eq!(member.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(member).await["error"], "NotAuthorized");
+    let private = f.service_get(OWNER, &f.owner, method, &query).await;
+    assert_eq!(private.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(private).await,
+        json!({
+            "space": uri, "policy": {"$type": "com.atproto.memberspace.policy", "publicRead": false},
+        })
+    );
+    f.handle.run(PublishMeta).await.unwrap().unwrap();
+    let public = f.service_get(OWNER, &f.owner, method, &query).await;
+    assert_eq!(public.status(), StatusCode::OK);
+    assert_eq!(json_body(public).await["policy"]["publicRead"], true);
+}
+
+/// Users cannot page or name wire targets with legacy spellings or invalid bounds.
+/// Catches lenient Space URI parsing at a request boundary, stale cursor syntax or silently clamped limits.
+#[tokio::test]
+async fn space_reads_reject_legacy_targets_and_malformed_paging_parameters() {
+    let f = Fixture::new().await;
+    let credential = f.credential().await;
+    let legacy = format!("at://{WORLD}/space/{}/self", spaces::META);
+    let uri = space().to_string();
+    for (method, query, error) in [
+        (
+            "com.atproto.space.listRecords",
+            vec![("space", legacy.as_str()), ("repo", WORLD)],
+            "InvalidRequest",
+        ),
+        (
+            "com.atproto.space.listRecords",
+            vec![("space", uri.as_str()), ("repo", WORLD), ("limit", "0")],
+            "InvalidRequest",
+        ),
+        (
+            "com.atproto.space.listRecords",
+            vec![
+                ("space", uri.as_str()),
+                ("repo", WORLD),
+                ("collection", "group.opensocial.profile"),
+                ("cursor", "invalid/key"),
+            ],
+            "InvalidCursor",
+        ),
+        (
+            "com.atproto.space.listRepoOps",
+            vec![("space", uri.as_str()), ("repo", WORLD), ("cursor", "not-a-revision/1")],
+            "InvalidCursor",
+        ),
+    ] {
+        let response = f.get(method, &query, f.headers(&credential, MacProfile::Commit)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {query:?}");
+        assert_eq!(json_body(response).await["error"], error);
+    }
 }
 
 /// A valid signature from the World or a read-only member does not bypass
@@ -970,26 +1163,27 @@ impl Op for RemoveKem {
     }
 }
 
-/// KEM availability is checked before parsing a required key share. Catches
-/// misclassifying a missing server key as the client's `BadSpaceMac` error.
+/// Refuse a missing MAC request before looking up the repo's key.
+/// Catches confusing a missing client header with a missing server-side key.
 #[tokio::test]
-async fn missing_kem_precedes_bad_mac_and_refusals_still_vary() {
+async fn a_valid_mac_request_still_needs_a_repo_kem_key_and_refusals_vary() {
     let f = Fixture::new().await;
     let credential = f.credential().await;
     let uri = space().to_string();
-    let mut headers = f.headers(&credential, MacType::Commit);
-    headers.remove(WANT_MAC_HEADER);
+    let headers = f.headers(&credential, MacProfile::Commit);
+    let mut missing = headers.clone();
+    missing.remove(ACCEPT_SIGNATURE_HEADER);
+    f.handle.run(RemoveKem).await.unwrap().unwrap();
     let refused = f
         .get(
             "com.atproto.space.getLatestCommit",
             &[("space", &uri), ("repo", WORLD)],
-            headers.clone(),
+            missing,
         )
         .await;
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     assert!(varies_on_mac(refused.headers()));
-    assert_eq!(json_body(refused).await["error"], "BadSpaceMac");
-    f.handle.run(RemoveKem).await.unwrap().unwrap();
+    assert_eq!(json_body(refused).await["error"], "InvalidSpaceMac");
     let unavailable = f
         .get(
             "com.atproto.space.getLatestCommit",
@@ -1019,13 +1213,13 @@ async fn bootstrap_spaces_admit_the_owner_and_refuse_nonmembers() {
             .get(
                 "com.atproto.space.getLatestCommit",
                 &[("space", &uri), ("repo", WORLD)],
-                f.headers(&credential, MacType::Commit),
+                f.headers(&credential, MacProfile::Commit),
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK, "{kind}");
         let refused = f.mint_for(MEMBER, &f.member, &space).await;
         assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{kind}");
-        assert_eq!(json_body(refused).await["error"], "UserNotAuthorized");
+        assert_eq!(json_body(refused).await["error"], "AccountNotAuthorized");
     }
 }
 
@@ -1073,14 +1267,15 @@ async fn prepare_local_delegation(
     credentials::prepare_mint(
         handle.reader(),
         &Directory(BTreeMap::new()),
-        &Fetcher::new(Policy::default()).expect("default outbound HTTP policy is valid"),
+        &default_fetcher(),
         credentials::MintRequest {
             space: target.clone(),
-            credential_kid: to_public(&f.holder)
+            credential_key: to_public(&f.holder)
                 .expect("holder key has a public component")
                 .to_string(),
             delegation_token: Some(token),
             client_attestation: None,
+            notify: None,
         },
     )
     .await
@@ -1097,10 +1292,10 @@ async fn assert_private_reads(f: &Fixture, credential: &str, expected: StatusCod
         ("rkey", "self"),
     ];
     for (method, query, mac) in [
-        ("com.atproto.space.getRecord", record.as_slice(), MacType::Record),
-        ("com.atproto.space.listRecords", common.as_slice(), MacType::Record),
-        ("com.atproto.space.getRepo", common.as_slice(), MacType::Commit),
-        ("com.atproto.space.listRepoOps", common.as_slice(), MacType::Commit),
+        ("com.atproto.space.getRecord", record.as_slice(), MacProfile::Record),
+        ("com.atproto.space.listRecords", common.as_slice(), MacProfile::Record),
+        ("com.atproto.space.getRepo", common.as_slice(), MacProfile::Commit),
+        ("com.atproto.space.listRepoOps", common.as_slice(), MacProfile::Commit),
     ] {
         assert_eq!(
             f.get(method, query, f.headers(credential, mac)).await.status(),
@@ -1118,7 +1313,7 @@ async fn assert_delegation_revocation_survives_recovery(f: &Fixture, credential:
     assert!(matches!(
         credentials::verify_http(
             &recovered.reader(),
-            &f.headers(credential, MacType::Commit),
+            &f.headers(credential, MacProfile::Commit),
             &target,
             &Did::new(WORLD)
         )
@@ -1134,11 +1329,10 @@ async fn assert_delegation_revocation_survives_recovery(f: &Fixture, credential:
     );
     let prepared = prepare_local_delegation(f, &recovered, &target, pending).await;
     assert!(matches!(
-        recovered
-            .run(prepared)
+        credentials::authorize_sync(&recovered, &default_fetcher(), prepared)
             .await
             .expect("recovered shard decides the pending mint"),
-        Err(CredentialError::UserNotAuthorized)
+        Err(CredentialError::AccountNotAuthorized)
     ));
 }
 
@@ -1169,7 +1363,7 @@ async fn removing_member_revokes_world_delegations_and_prepared_reads() {
     let owner = json_body(owner).await["credential"].as_str().unwrap().to_owned();
     let verified = credentials::verify_http(
         f.handle.reader(),
-        &f.headers(&credential, MacType::Commit),
+        &f.headers(&credential, MacProfile::Commit),
         &target,
         &Did::new(WORLD),
     )
@@ -1192,8 +1386,10 @@ async fn removing_member_revokes_world_delegations_and_prepared_reads() {
         Err(CredentialError::CredentialRevoked)
     ));
     assert!(matches!(
-        f.handle.run(prepared).await.unwrap(),
-        Err(CredentialError::UserNotAuthorized)
+        credentials::authorize_sync(&f.handle, &default_fetcher(), prepared)
+            .await
+            .unwrap(),
+        Err(CredentialError::AccountNotAuthorized)
     ));
     assert!(
         credentials::issued(f.handle.reader(), &target, jti)
@@ -1204,13 +1400,13 @@ async fn removing_member_revokes_world_delegations_and_prepared_reads() {
     );
     let pending_mint = f.mint_token(&pending, &target).await;
     assert_eq!(pending_mint.status(), StatusCode::FORBIDDEN);
-    assert_eq!(json_body(pending_mint).await["error"], "UserNotAuthorized");
+    assert_eq!(json_body(pending_mint).await["error"], "AccountNotAuthorized");
     assert_private_reads(&f, &credential, StatusCode::UNAUTHORIZED).await;
     assert_eq!(
         f.get(
             "com.atproto.space.getLatestCommit",
             &common,
-            f.headers(&owner, MacType::Commit)
+            f.headers(&owner, MacProfile::Commit)
         )
         .await
         .status(),
@@ -1255,7 +1451,7 @@ async fn legacy_unattributed_world_credentials_fail_authentication_and_recheck()
     let payload: Value =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(credential.split('.').nth(1).unwrap()).unwrap()).unwrap();
     let jti = payload["jti"].as_str().unwrap().to_owned();
-    let headers = f.headers(&credential, MacType::Commit);
+    let headers = f.headers(&credential, MacProfile::Commit);
     let verified = credentials::verify_http(f.handle.reader(), &headers, &space(), &Did::new(WORLD))
         .await
         .unwrap();
@@ -1348,7 +1544,7 @@ async fn discovered_spaces(f: &Fixture, issuer: &str, key: &KeyData) -> std::col
         assert!(entries.len() <= 1);
         for entry in entries {
             let uri = entry
-                .get("uri")
+                .get("space")
                 .and_then(Value::as_str)
                 .expect("each listed Space has a URI");
             assert!(discovered.insert(uri.to_owned()));
@@ -1363,12 +1559,12 @@ async fn discovered_spaces(f: &Fixture, issuer: &str, key: &KeyData) -> std::col
 }
 
 async fn assert_hidden_roster_is_concealed(f: &Fixture, uri: &str) {
-    let absent = format!("at://{WORLD}/space/{}/absent", spaces::GMS);
+    let absent = format!("at:space/{WORLD}/{}/absent", spaces::GMS);
     let hidden = f
         .service_get(
             MEMBER,
             &f.member,
-            "com.atproto.simplespace.listMembers",
+            "com.atproto.memberspace.listMembers",
             &[("space", uri)],
         )
         .await;
@@ -1376,7 +1572,7 @@ async fn assert_hidden_roster_is_concealed(f: &Fixture, uri: &str) {
         .service_get(
             MEMBER,
             &f.member,
-            "com.atproto.simplespace.listMembers",
+            "com.atproto.memberspace.listMembers",
             &[("space", &absent)],
         )
         .await;
@@ -1400,7 +1596,7 @@ async fn space_inventory_and_rosters_require_their_respective_current_grants() {
     assert_eq!(one.status(), StatusCode::OK);
     let one = json_body(one).await;
     assert_eq!(one["spaces"].as_array().unwrap().len(), 1);
-    assert_eq!(one["spaces"][0]["uri"], meta);
+    assert_eq!(one["spaces"][0]["space"], meta);
     assert!(one.get("cursor").is_none());
     assert_eq!(
         discovered_spaces(&f, OWNER, &f.owner).await,
@@ -1410,7 +1606,7 @@ async fn space_inventory_and_rosters_require_their_respective_current_grants() {
         f.service_get(
             MEMBER,
             &f.member,
-            "com.atproto.simplespace.listMembers",
+            "com.atproto.memberspace.listMembers",
             &[("space", &meta)]
         )
         .await
@@ -1421,7 +1617,7 @@ async fn space_inventory_and_rosters_require_their_respective_current_grants() {
         f.service_get(
             MEMBER,
             &f.member,
-            "com.atproto.simplespace.listMembers",
+            "com.atproto.memberspace.listMembers",
             &[("space", &gms)]
         )
         .await
@@ -1433,7 +1629,7 @@ async fn space_inventory_and_rosters_require_their_respective_current_grants() {
         f.service_get(
             OWNER,
             &f.owner,
-            "com.atproto.simplespace.listMembers",
+            "com.atproto.memberspace.listMembers",
             &[("space", &gms)]
         )
         .await
@@ -1451,7 +1647,7 @@ async fn space_inventory_and_rosters_require_their_respective_current_grants() {
             f.service_get(
                 MEMBER,
                 &f.member,
-                "com.atproto.simplespace.listMembers",
+                "com.atproto.memberspace.listMembers",
                 &[("space", uri)]
             )
             .await
@@ -1468,7 +1664,7 @@ async fn space_inventory_and_rosters_require_their_respective_current_grants() {
     f.handle.run(RemoveMember).await.unwrap().unwrap();
     for (method, query) in [
         ("com.atproto.space.listSpaces", Vec::new()),
-        ("com.atproto.simplespace.listMembers", vec![("space", gms.as_str())]),
+        ("com.atproto.memberspace.listMembers", vec![("space", gms.as_str())]),
     ] {
         assert_eq!(
             f.service_get(MEMBER, &f.member, method, &query).await.status(),
@@ -1518,19 +1714,19 @@ async fn group_mutation_tokens_are_single_use_and_failed_creates_do_not_spend_th
     assert_eq!(third.status(), StatusCode::OK);
     let third_uri = json_body(third).await["space"].as_str().unwrap().to_owned();
 
-    let simple = "com.atproto.simplespace.deleteSpace";
-    let token = Fixture::service_token(OWNER, &f.owner, WORLD, simple);
+    let standard = "com.atproto.space.deleteSpace";
+    let token = Fixture::service_token(OWNER, &f.owner, WORLD, standard);
     let deletion = json!({"space": first_uri});
     assert_eq!(
-        f.write_token(simple, deletion.clone(), &token).await.status(),
+        f.write_token(standard, deletion.clone(), &token).await.status(),
         StatusCode::OK
     );
     assert_eq!(
-        f.write_token(simple, deletion.clone(), &token).await.status(),
+        f.write_token(standard, deletion.clone(), &token).await.status(),
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        f.write(OWNER, &f.owner, simple, deletion).await.status(),
+        f.write(OWNER, &f.owner, standard, deletion).await.status(),
         StatusCode::OK
     );
 
@@ -1827,7 +2023,7 @@ async fn public_space_does_not_keep_removed_members_world_delegation_alive() {
     assert_private_reads(&f, &credential, StatusCode::UNAUTHORIZED).await;
     let refused = f.mint_token(&pending, &target).await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    assert_eq!(json_body(refused).await["error"], "UserNotAuthorized");
+    assert_eq!(json_body(refused).await["error"], "AccountNotAuthorized");
     let public = f.mint_public(&target).await;
     assert_eq!(public.status(), StatusCode::OK);
     let public = json_body(public).await["credential"].as_str().unwrap().to_owned();
@@ -1843,19 +2039,23 @@ async fn public_space_roster_requires_separate_roster_access_and_explicit_grants
     let uri = space().to_string();
     let query = [("space", uri.as_str())];
     assert_eq!(
-        f.service_get(MEMBER, &f.member, "com.atproto.simplespace.listMembers", &query)
+        f.service_get(MEMBER, &f.member, "com.atproto.memberspace.listMembers", &query)
             .await
             .status(),
         StatusCode::UNAUTHORIZED
     );
     let response = f
-        .service_get(OWNER, &f.owner, "com.atproto.simplespace.listMembers", &query)
+        .service_get(OWNER, &f.owner, "com.atproto.memberspace.listMembers", &query)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let roster = json_body(response).await;
     let members = roster["members"].as_array().unwrap();
     assert!(members.iter().any(|member| member["did"] == MEMBER));
-    assert!(!members.iter().any(|member| member["did"] == PUBLIC_ONLY));
+    assert!(
+        !members
+            .iter()
+            .any(|member| member["did"] == PUBLIC_ONLY || member["did"] == WORLD)
+    );
 }
 
 /// Permission to create a Space does not disclose existing private Spaces of that type.
@@ -1874,7 +2074,7 @@ async fn create_only_space_permission_does_not_disclose_existing_uris_or_rosters
         f.service_get(
             MEMBER,
             &f.member,
-            "com.atproto.simplespace.listMembers",
+            "com.atproto.memberspace.listMembers",
             &[("space", &secret)]
         )
         .await
@@ -1911,8 +2111,9 @@ async fn queued_space_queries_recheck_service_token_expiry_without_spending_jti(
     let target = space().to_string();
     for (method, query) in [
         ("com.atproto.space.getDelegationToken", vec![("space", target.as_str())]),
+        ("com.atproto.space.getSpace", vec![("space", target.as_str())]),
         ("com.atproto.space.listSpaces", Vec::new()),
-        ("com.atproto.simplespace.listMembers", vec![("space", target.as_str())]),
+        ("com.atproto.memberspace.listMembers", vec![("space", target.as_str())]),
     ] {
         assert_eq!(
             f.service_get(OWNER, &f.owner, method, &query).await.status(),
@@ -1982,7 +2183,7 @@ async fn cross_world_delegation_revokes_when_issuing_world_removes_requester() {
     let prepared = prepare_local_delegation(&f, &f.handle, &target, pending.clone()).await;
     let verified = credentials::verify_http(
         f.handle.reader(),
-        &f.headers(&credential, MacType::Commit),
+        &f.headers(&credential, MacProfile::Commit),
         &target,
         &Did::new(WORLD),
     )
@@ -1991,8 +2192,10 @@ async fn cross_world_delegation_revokes_when_issuing_world_removes_requester() {
     assert_private_reads(&f, &credential, StatusCode::OK).await;
     remove_world_member(&f, SECOND_WORLD, MEMBER).await;
     assert!(matches!(
-        f.handle.run(prepared).await.unwrap(),
-        Err(CredentialError::UserNotAuthorized)
+        credentials::authorize_sync(&f.handle, &default_fetcher(), prepared)
+            .await
+            .unwrap(),
+        Err(CredentialError::AccountNotAuthorized)
     ));
     assert!(matches!(
         f.handle.run(RecheckCredential(verified)).await.unwrap(),
@@ -2023,7 +2226,7 @@ async fn cross_world_delegation_revokes_when_space_authority_removes_issuing_wor
     assert_private_reads(&f, &credential, StatusCode::UNAUTHORIZED).await;
     let refused = f.mint_token(&pending, &space()).await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    assert_eq!(json_body(refused).await["error"], "UserNotAuthorized");
+    assert_eq!(json_body(refused).await["error"], "AccountNotAuthorized");
 }
 
 struct MarkLegacyCrossWorldCredential(String);
@@ -2056,7 +2259,7 @@ async fn legacy_cross_world_credentials_fail_closed_and_reconcile_when_encounter
     let jti = payload["jti"].as_str().unwrap().to_owned();
     let verified = credentials::verify_http(
         f.handle.reader(),
-        &f.headers(&credential, MacType::Commit),
+        &f.headers(&credential, MacProfile::Commit),
         &space(),
         &Did::new(WORLD),
     )
@@ -2113,7 +2316,7 @@ async fn cross_world_delegation_rechecks_the_requesters_surviving_role() {
     assert_private_reads(&f, &credential, StatusCode::UNAUTHORIZED).await;
     let refused = f.mint_token(&pending, &space()).await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    assert_eq!(json_body(refused).await["error"], "UserNotAuthorized");
+    assert_eq!(json_body(refused).await["error"], "AccountNotAuthorized");
 }
 
 /// Public target access cannot preserve a removed member's cross-World credential.
@@ -2130,3 +2333,7 @@ async fn public_cross_world_delegation_requires_current_origin_authority() {
     assert_eq!(f.mint_token(&pending, &space()).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(f.mint_public(&space()).await.status(), StatusCode::OK);
 }
+
+#[cfg(feature = "spaces-beta-interop")]
+#[path = "fixtures/spaces-beta/interop.rs"]
+mod spaces_beta;

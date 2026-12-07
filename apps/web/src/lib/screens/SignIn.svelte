@@ -54,7 +54,7 @@
 	style="box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 48px max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px))"
 >
 	<span style="font: 600 22px/1 var(--font-ui); letter-spacing: -0.02em">motet</span>
-	<main class="m-page__card">
+	<main id="main-content" tabindex="-1" class="m-page__card">
 		<h1 style="margin: 0; font: 600 26px/32px var(--font-ui)">Sign in</h1>
 		<form
 			action="/oauth/sign-in"

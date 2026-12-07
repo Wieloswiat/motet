@@ -16,8 +16,8 @@ tools/oxlint/anti-slop/
 
 # Vendored lexicons, byte-identical to their upstreams (lexicons/README.md).
 lexicons/group/opensocial/
-lexicons/com/atproto/label/
-lexicons/com/atproto/moderation/
+lexicons/org/atgrp/
+lexicons/com/atproto/
 
 # Package managers and build output
 pnpm-lock.yaml

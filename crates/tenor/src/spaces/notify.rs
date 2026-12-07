@@ -6,67 +6,136 @@
 //! Motet commits every intent with its state change, uses the shard's single
 //! writer instead of SQL, and delivers only through motet-net outside an Op.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_record::tid::Tid;
-use atproto_space::credential::{CLOCK_SKEW_SECS, SPACE_CREDENTIAL_MAX_AGE_SECS};
+use atproto_space::credential::{CLOCK_SKEW_SECS, SPACE_CREDENTIAL_MAX_AGE_SECS, SpaceCredential};
 use atproto_space::set_hash::{LtHash, SetHash};
 use atproto_space::{LexBytes, SpaceUri};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use motet_lexicons::Record;
+use motet_lexicons::group_opensocial_membership::Membership;
+use motet_lexicons::group_opensocial_permissions::Permissions;
+use motet_lexicons::group_opensocial_role::Role;
 use motet_net::Fetcher;
 use motet_rules::Did;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
+use url::Url;
 
-use super::credentials::{self, VerifiedCredential};
-use super::{SpaceError, access, access_txn, decode, encode, info, info_txn, storage};
+use super::{AccessRecord, SpaceError, SpaceInfo, SpaceWrite, access_txn, decode, encode, info_txn, storage};
 use crate::keys::Purpose;
 use crate::shard::{Handle, Op, SubmitError, Txn};
 use crate::store::{Reader, keys};
 
-pub const NOTIFY_WRITE_NSID: &str = "com.atproto.space.notifyWrite";
-pub const NOTIFY_SPACE_DELETED_NSID: &str = "com.atproto.space.notifySpaceDeleted";
-pub const NOTIFY_CREDENTIAL_REVOKED_NSID: &str = "com.atproto.space.notifyCredentialRevoked";
-/// Host policy: a subscription may outlive the credential that created it.
-pub const DEFAULT_REGISTER_NOTIFY_TTL_SECS: i64 = 60 * 24 * 60 * 60;
+pub const NOTIFY_REPO_UPDATE_NSID: &str = "com.atproto.space.notifyRepoUpdate";
+pub const NOTIFY_CREDENTIALS_REVOKED_NSID: &str = "com.atproto.space.notifyCredentialsRevoked";
+const NOTIFY_SPACE_UPDATE_NSID: &str = "com.atproto.space.notifySpaceUpdate";
+const CONFIRM_REGISTRATION_NSID: &str = "com.atproto.space.confirmRegistration";
+const NOTICE_RETENTION_MS: u64 = 72 * 60 * 60 * 1000;
 const REVOCATION_RETENTION_SECS: u64 = SPACE_CREDENTIAL_MAX_AGE_SECS + 2 * CLOCK_SKEW_SECS;
 const PAGE_SIZE: usize = 100;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NotifyWrite {
+pub struct NotifyRepoUpdate {
     pub space: String,
     pub repo: String,
     pub repo_rev: String,
     pub data: LexBytes,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub space_rev: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prev_space_rev: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RepoRef {
-    pub did: String,
-    pub repo_rev: String,
-    pub data: LexBytes,
-    pub space_rev: String,
+#[serde(tag = "$type", rename_all_fields = "camelCase")]
+enum SpaceUpdate {
+    #[serde(rename = "com.atproto.space.defs#repoWrite")]
+    RepoWrite {
+        repo: String,
+        repo_rev: String,
+        data: LexBytes,
+        space_rev: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prev_space_rev: Option<String>,
+    },
+    #[serde(rename = "com.atproto.space.defs#repoRemoved")]
+    RepoRemoved {
+        repo: String,
+        space_rev: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prev_space_rev: Option<String>,
+    },
+    #[serde(rename = "com.atproto.space.notifySpaceUpdate#spaceDeleted")]
+    Deleted,
+    #[serde(rename = "com.atproto.space.notifySpaceUpdate#registrationExpired")]
+    RegistrationExpired { space_rev: String },
+}
+
+impl SpaceUpdate {
+    fn space_rev(&self) -> Option<&str> {
+        match self {
+            Self::RepoWrite { space_rev, .. }
+            | Self::RepoRemoved { space_rev, .. }
+            | Self::RegistrationExpired { space_rev } => Some(space_rev),
+            Self::Deleted => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
-pub struct ReposPage {
-    pub repos: Vec<RepoRef>,
+pub struct WritersPage {
+    // Only RepoWrite and RepoRemoved appear here, without prevSpaceRev.
+    repos: Vec<SpaceUpdate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RepoRef {
+    did: String,
+    repo_rev: String,
+    data: LexBytes,
+    space_rev: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Writer {
     generation: String,
     repo: RepoRef,
+    // Keep the last repo revision so delayed writes cannot undo a removal.
+    #[serde(default)]
+    removed: bool,
+}
+
+impl Writer {
+    fn update(self, prev_space_rev: Option<String>) -> SpaceUpdate {
+        let RepoRef {
+            did: repo,
+            repo_rev,
+            data,
+            space_rev,
+        } = self.repo;
+        if self.removed {
+            SpaceUpdate::RepoRemoved {
+                repo,
+                space_rev,
+                prev_space_rev,
+            }
+        } else {
+            SpaceUpdate::RepoWrite {
+                repo,
+                repo_rev,
+                data,
+                space_rev,
+                prev_space_rev,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -75,54 +144,78 @@ struct Sequence {
     rev: String,
 }
 
-/// A service identity bound to its validated DID-document endpoint.
-/// Construct this outside the writer with [`resolve_service`].
-#[derive(Debug)]
-pub struct ResolvedService {
-    service: String,
-    endpoint: String,
+#[derive(Deserialize)]
+pub struct NotifyRequest {
+    pub endpoint: String,
+    pub token: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+impl std::fmt::Debug for NotifyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyRequest").finish_non_exhaustive()
+    }
+}
+
+pub(super) struct Subscription {
+    id: String,
+    endpoint: String,
+    token: String,
+}
+
+impl std::fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subscription").finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 struct Registration {
-    service: String,
     endpoint: String,
+    token: String,
     generation: String,
-    expires: i64,
+    credential_jti: String,
+    expires: u64,
+    expiry_notified: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 enum Notification {
-    Write(NotifyWrite),
-    Revoked { credentials: Vec<String> },
-    Deleted,
+    Syncer {
+        token: String,
+        credential_jti: String,
+        update: SpaceUpdate,
+    },
+    Revoked {
+        credentials: Vec<String>,
+    },
 }
 
 impl Notification {
     const fn method(&self) -> &'static str {
         match self {
-            Self::Write(_) => NOTIFY_WRITE_NSID,
-            Self::Revoked { .. } => NOTIFY_CREDENTIAL_REVOKED_NSID,
-            Self::Deleted => NOTIFY_SPACE_DELETED_NSID,
+            Self::Syncer { .. } => NOTIFY_SPACE_UPDATE_NSID,
+            Self::Revoked { .. } => NOTIFY_CREDENTIALS_REVOKED_NSID,
         }
     }
 
     fn body(&self, space: &SpaceUri) -> Result<Vec<u8>, SpaceError> {
         Ok(match self {
-            Self::Write(payload) => serde_json::to_vec(payload)?,
-            Self::Revoked { credentials } => serde_json::to_vec(&serde_json::json!({
-                "space": space.to_string(), "credentials": credentials,
+            Self::Syncer { token, update, .. } => serde_json::to_vec(&serde_json::json!({
+                "space": space, "token": token, "update": update,
             }))?,
-            Self::Deleted => serde_json::to_vec(&serde_json::json!({ "space": space.to_string() }))?,
+            Self::Revoked { credentials } => serde_json::to_vec(&serde_json::json!({
+                "space": space, "credentials": credentials,
+            }))?,
         })
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Intent {
     id: String,
     space: SpaceUri,
     generation: String,
+    /// A registration ID for syncers, or the writer DID for credential revocations.
     audience: String,
     /// `None` resolves a writer's current `#atproto_pds` at delivery time.
     endpoint: Option<String>,
@@ -143,104 +236,157 @@ fn deadline_ms(expires: i64) -> u64 {
     u64::try_from(expires).unwrap_or(0).saturating_mul(1000)
 }
 
-fn service_parts(service: &str) -> Result<(&str, Option<&str>), SpaceError> {
-    let (did, fragment) = service
-        .split_once('#')
-        .map_or((service, None), |(did, fragment)| (did, Some(fragment)));
-    if !(did.starts_with("did:plc:") || did.starts_with("did:web:"))
-        || did.contains(['/', '?', '\0'])
-        || fragment.is_some_and(|value| value.is_empty() || value.contains(['#', '/', '?', '\0']))
+fn callback_url(fetcher: &Fetcher, endpoint: &str, method: &str) -> Result<Url, SpaceError> {
+    let invalid = || SpaceError::Invalid("notify.endpoint must be a deliverable HTTP(S) base URL".into());
+    let mut url = Url::parse(endpoint).map_err(|_| invalid())?;
+    if !(url.scheme() == "https" || (fetcher.allows_private_network() && url.scheme() == "http"))
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
     {
-        return Err(SpaceError::Invalid(
-            "service must be a DID with an optional service fragment".into(),
-        ));
+        return Err(invalid());
     }
-    Ok((did, fragment))
+    fetcher.check_destination(&url).map_err(|_| invalid())?;
+    url.path_segments_mut()
+        .map_err(|()| invalid())?
+        .pop_if_empty()
+        .extend(["xrpc", method]);
+    Ok(url)
 }
 
-/// Resolve before submitting an Op. `resolver` must use motet-net's policy.
-/// Delivery repeats endpoint validation and its client rejects private DNS.
-pub async fn resolve_service(resolver: &dyn IdentityResolver, service: &str) -> Result<ResolvedService, SpaceError> {
-    let (did, fragment) = service_parts(service)?;
+pub(super) fn validate(fetcher: &Fetcher, request: NotifyRequest) -> Result<Subscription, SpaceError> {
+    if request.token.is_empty() || request.token.chars().count() > 512 {
+        return Err(SpaceError::Invalid("notify.token must be 1 to 512 characters".into()));
+    }
+    callback_url(fetcher, &request.endpoint, CONFIRM_REGISTRATION_NSID)?;
+    // Frame the pair without putting the secret in a store key.
+    let mut digest = Sha256::new();
+    digest.update((request.endpoint.len() as u64).to_be_bytes());
+    digest.update(request.endpoint.as_bytes());
+    digest.update(request.token.as_bytes());
+    Ok(Subscription {
+        id: URL_SAFE_NO_PAD.encode(digest.finalize()),
+        endpoint: request.endpoint,
+        token: request.token,
+    })
+}
+
+pub(super) async fn confirm(fetcher: &Fetcher, space: &SpaceUri, subscription: &Subscription) -> bool {
+    #[derive(Deserialize)]
+    struct Confirmation {
+        challenge: String,
+    }
+
+    let Ok(url) = callback_url(fetcher, &subscription.endpoint, CONFIRM_REGISTRATION_NSID) else {
+        return false;
+    };
+    let mut entropy = [0; 32];
+    if getrandom::fill(&mut entropy).is_err() {
+        return false;
+    }
+    let challenge = URL_SAFE_NO_PAD.encode(entropy);
+    let Ok(mut response) = fetcher
+        .client()
+        .post(url)
+        .header("content-type", "application/json")
+        .body(serde_json::json!({"space": space, "token": subscription.token, "challenge": challenge}).to_string())
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let limit = fetcher.max_response_bytes().min(1024);
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if (body.len() as u64).saturating_add(chunk.len() as u64) <= limit => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    serde_json::from_slice::<Confirmation>(&body).is_ok_and(|reply| reply.challenge == challenge)
+}
+
+pub(super) async fn registered(
+    txn: &Txn<'_>,
+    space: &SpaceUri,
+    generation: &str,
+    subscription: &Subscription,
+) -> Result<bool, SpaceError> {
+    Ok(registration(txn, space, &subscription.id)
+        .await?
+        .is_some_and(|row| row.generation == generation))
+}
+
+async fn registration(txn: &Txn<'_>, space: &SpaceUri, id: &str) -> Result<Option<Registration>, SpaceError> {
+    txn.get(&keys::space_notify_registration(space, id))
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()
+}
+
+pub(super) fn register(
+    txn: &mut Txn<'_>,
+    space: &SpaceUri,
+    generation: &str,
+    subscription: Subscription,
+    credential: &SpaceCredential,
+) -> Result<String, SpaceError> {
+    let row = Registration {
+        endpoint: subscription.endpoint,
+        token: subscription.token,
+        generation: generation.to_owned(),
+        credential_jti: credential.jti.clone(),
+        expires: credential.exp,
+        expiry_notified: false,
+    };
+    txn.put(keys::space_notify_registration(space, &subscription.id), encode(&row)?);
+    Ok(subscription.id)
+}
+
+pub(super) fn withdraw(txn: &mut Txn<'_>, space: &SpaceUri, subscription: &Subscription) {
+    txn.delete(keys::space_notify_registration(space, &subscription.id));
+}
+
+pub(super) async fn withdraw_revoked(
+    txn: &mut Txn<'_>,
+    space: &SpaceUri,
+    id: &str,
+    jti: &str,
+) -> Result<(), SpaceError> {
+    if registration(txn, space, id)
+        .await?
+        .is_some_and(|row| row.credential_jti == jti)
+    {
+        txn.delete(keys::space_notify_registration(space, id));
+    }
+    Ok(())
+}
+
+async fn resolve_repo_host(resolver: &dyn IdentityResolver, did: &str) -> Result<String, SpaceError> {
     let document = resolver
         .resolve(did)
         .await
-        .map_err(|error| SpaceError::ServiceNotResolvable(error.to_string()))?;
+        .map_err(|error| SpaceError::Invalid(error.to_string()))?;
     if document.id != did {
-        return Err(SpaceError::ServiceNotResolvable(
-            "DID document names another subject".into(),
-        ));
+        return Err(SpaceError::Invalid("DID document belongs to another account".into()));
     }
     let endpoint = document
         .service
         .iter()
-        .find_map(|entry| {
-            let entry_fragment = entry
-                .id
-                .strip_prefix('#')
-                .or_else(|| entry.id.strip_prefix(did).and_then(|suffix| suffix.strip_prefix('#')));
-            if entry_fragment.is_none() || fragment.is_some_and(|wanted| entry_fragment != Some(wanted)) {
-                return None;
-            }
-            entry.service_endpoint.as_uri()
-        })
-        .ok_or_else(|| SpaceError::ServiceNotResolvable("DID document has no matching service endpoint".into()))?;
+        .find(|entry| entry.id == "#atproto_pds" || entry.id.strip_prefix(did) == Some("#atproto_pds"))
+        .and_then(|entry| entry.service_endpoint.as_uri())
+        .ok_or_else(|| SpaceError::ServiceNotResolvable("DID document has no #atproto_pds endpoint".into()))?;
     validate_service_endpoint(endpoint).map_err(|error| SpaceError::Invalid(error.to_string()))?;
-    Ok(ResolvedService {
-        service: service.to_owned(),
-        endpoint: endpoint.trim_end_matches('/').to_owned(),
-    })
-}
-
-/// Register the whole Space, or renew its registration, after HTTP proof-of-possession verification.
-/// Rechecks the credential inside the writer; returns Unix seconds for `expiresAt`.
-pub async fn register(
-    txn: &mut Txn<'_>,
-    space: &SpaceUri,
-    credential: &VerifiedCredential,
-    service: ResolvedService,
-) -> Result<i64, SpaceError> {
-    check_credential(txn, space, credential).await?;
-    let current = info_txn(txn, space).await?;
-    if current.deleted {
-        return Err(SpaceError::Deleted);
-    }
-    let expires = i64::try_from(now_ms()? / 1000)
-        .map_err(|error| SpaceError::Invalid(error.to_string()))?
-        .saturating_add(DEFAULT_REGISTER_NOTIFY_TTL_SECS);
-    let registration = Registration {
-        service: service.service,
-        endpoint: service.endpoint,
-        generation: current.generation,
-        expires,
-    };
-    txn.put(
-        keys::space_notify_registration(space, &registration.service),
-        encode(&registration)?,
-    );
-    Ok(expires)
-}
-
-/// Withdraw a registration idempotently. A credential for another Space is refused.
-pub async fn unregister(
-    txn: &mut Txn<'_>,
-    space: &SpaceUri,
-    credential: &VerifiedCredential,
-    service: &str,
-) -> Result<(), SpaceError> {
-    check_credential(txn, space, credential).await?;
-    service_parts(service)?;
-    txn.delete(keys::space_notify_registration(space, service));
-    Ok(())
-}
-
-async fn check_credential(txn: &Txn<'_>, space: &SpaceUri, credential: &VerifiedCredential) -> Result<(), SpaceError> {
-    if credential.space() != space {
-        return Err(SpaceError::NotAuthorized);
-    }
-    credentials::recheck(txn, credential)
-        .await
-        .map_err(credentials::CredentialError::into_space_error)
+    Ok(endpoint.to_owned())
 }
 
 /// Record a local commit and its durable notification intents in the same Op.
@@ -264,7 +410,7 @@ pub async fn receive_write(
     space: &SpaceUri,
     issuer: &str,
     audience: &str,
-    payload: NotifyWrite,
+    payload: NotifyRepoUpdate,
 ) -> Result<(), SpaceError> {
     if issuer != payload.repo
         || payload.space != space.to_string()
@@ -272,7 +418,6 @@ pub async fn receive_write(
     {
         return Err(SpaceError::NotAuthorized);
     }
-    // Forwarded sequence fields are untrusted; only this authority assigns them.
     accept_write(txn, space, &payload.repo, &payload.repo_rev, payload.data.0).await
 }
 
@@ -303,15 +448,127 @@ async fn accept_write(
         }
         txn.delete(keys::space_notify_revision(space, &stored.repo.space_rev));
     }
-    let sequence_key = keys::space_notify_sequence(space);
-    let previous = txn
-        .get(&sequence_key)
+    sequence_writer(
+        txn,
+        space,
+        Writer {
+            generation: current.generation,
+            repo: RepoRef {
+                did: writer.to_owned(),
+                repo_rev: rev.to_owned(),
+                data: LexBytes(data),
+                space_rev: String::new(),
+            },
+            removed: false,
+        },
+        now,
+    )
+    .await
+}
+
+#[derive(Default)]
+pub(super) struct AccessChanges {
+    current_space: bool,
+    world: bool,
+    members: BTreeSet<String>,
+}
+
+impl AccessChanges {
+    pub(super) fn from_writes(writes: &[SpaceWrite]) -> Self {
+        let mut changes = Self::default();
+        for write in writes {
+            match write.collection.as_str() {
+                AccessRecord::NSID => changes.current_space = true,
+                Membership::NSID => {
+                    changes.members.insert(write.rkey.clone());
+                }
+                Role::NSID | Permissions::NSID => changes.world = true,
+                _ => {}
+            }
+        }
+        changes
+    }
+
+    pub(super) fn affects_access(&self) -> bool {
+        self.current_space || self.world || !self.members.is_empty()
+    }
+}
+
+/// Membership deltas check only the named members; a broad policy change checks existing writers.
+pub(super) async fn reconcile_writers(
+    txn: &mut Txn<'_>,
+    changed_space: &SpaceUri,
+    changes: &AccessChanges,
+) -> Result<(), SpaceError> {
+    if changes.world || !changes.members.is_empty() {
+        for (_, value) in txn
+            .scan(&keys::space_inventory(&Did::new(&changed_space.space_did)), usize::MAX)
+            .await?
+        {
+            let state: SpaceInfo = decode(&value)?;
+            if state.deleted {
+                continue;
+            }
+            if changes.world || (changes.current_space && state.space == *changed_space) {
+                reconcile_space_writers(txn, &state).await?;
+            } else {
+                for member in &changes.members {
+                    if let Some(value) = txn.get(&keys::space_notify_writer(&state.space, member)).await? {
+                        remove_denied_writer(txn, &state, decode(&value)?).await?;
+                    }
+                }
+            }
+        }
+    } else if changes.current_space {
+        let state = info_txn(txn, changed_space).await?;
+        reconcile_space_writers(txn, &state).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_space_writers(txn: &mut Txn<'_>, state: &SpaceInfo) -> Result<(), SpaceError> {
+    for (_, value) in txn.scan(&keys::space_notify_writers(&state.space), usize::MAX).await? {
+        remove_denied_writer(txn, state, decode(&value)?).await?;
+    }
+    Ok(())
+}
+
+async fn remove_denied_writer(txn: &mut Txn<'_>, state: &SpaceInfo, mut row: Writer) -> Result<(), SpaceError> {
+    if row.generation != state.generation
+        || row.removed
+        || row.repo.did == state.space.space_did
+        || access_txn(txn, &state.space, Some(&row.repo.did)).await?.write
+    {
+        return Ok(());
+    }
+    txn.delete(keys::space_notify_revision(&state.space, &row.repo.space_rev));
+    row.removed = true;
+    sequence_writer(txn, &state.space, row, now_ms()?).await
+}
+
+pub(super) async fn read_sequence(
+    txn: &Txn<'_>,
+    space: &SpaceUri,
+    generation: &str,
+) -> Result<Option<String>, SpaceError> {
+    Ok(txn
+        .get(&keys::space_notify_sequence(space))
         .await?
-        .map(|bytes| decode::<Sequence>(&bytes))
-        .transpose()?;
-    let previous = previous
-        .filter(|sequence| sequence.generation == current.generation)
-        .map(|sequence| sequence.rev);
+        .as_deref()
+        .map(decode::<Sequence>)
+        .transpose()?
+        .filter(|sequence| sequence.generation == generation)
+        .map(|sequence| sequence.rev))
+}
+
+/// Return the most recent writer-set revision of this Space generation.
+pub async fn space_rev(txn: &Txn<'_>, space: &SpaceUri) -> Result<Option<String>, SpaceError> {
+    let current = info_txn(txn, space).await?;
+    read_sequence(txn, space, &current.generation).await
+}
+
+async fn sequence_writer(txn: &mut Txn<'_>, space: &SpaceUri, mut row: Writer, now: u64) -> Result<(), SpaceError> {
+    let previous = read_sequence(txn, space, &row.generation).await?;
     let next = match previous.as_deref() {
         Some(previous) => {
             Tid::next_after(&Tid::decode(previous).map_err(|error| SpaceError::Invalid(error.to_string()))?)
@@ -319,114 +576,97 @@ async fn accept_write(
         None => Tid::new(),
     }
     .to_string();
-    let payload = NotifyWrite {
-        space: space.to_string(),
-        repo: writer.to_owned(),
-        repo_rev: rev.to_owned(),
-        data: LexBytes(data),
-        space_rev: Some(next.clone()),
-        prev_space_rev: previous,
-    };
-    let row = Writer {
-        generation: current.generation.clone(),
-        repo: RepoRef {
-            did: payload.repo.clone(),
-            repo_rev: payload.repo_rev.clone(),
-            data: payload.data.clone(),
-            space_rev: next.clone(),
-        },
-    };
+    row.repo.space_rev.clone_from(&next);
     let encoded = encode(&row)?;
-    txn.put(writer_key, encoded.clone());
+    txn.put(keys::space_notify_writer(space, &row.repo.did), encoded.clone());
     txn.put(keys::space_notify_revision(space, &next), encoded);
     txn.put(
-        sequence_key,
+        keys::space_notify_sequence(space),
         encode(&Sequence {
-            generation: current.generation.clone(),
-            rev: next,
+            generation: row.generation.clone(),
+            rev: next.clone(),
         })?,
     );
-    for (_, value) in txn.scan(&keys::space_notify_registrations(space), usize::MAX).await? {
-        let recipient: Registration = decode(&value)?;
-        if recipient.generation != current.generation || deadline_ms(recipient.expires) <= now {
+    let generation = row.generation.clone();
+    let update = row.update(previous);
+    for (key, value) in txn.scan(&keys::space_notify_registrations(space), usize::MAX).await? {
+        let mut recipient: Registration = decode(&value)?;
+        if recipient.generation != generation {
             continue;
         }
-        enqueue(
-            txn,
-            &Intent {
-                id: Tid::new().to_string(),
-                space: space.clone(),
-                generation: current.generation.clone(),
-                audience: recipient.service,
-                endpoint: Some(recipient.endpoint),
-                notification: Notification::Write(payload.clone()),
-                deadline_ms: deadline_ms(recipient.expires),
-                due_ms: now,
-                attempts: 0,
-            },
-        )?;
+        let (update, deadline) = if recipient.expires.saturating_mul(1000) > now {
+            (update.clone(), recipient.expires.saturating_mul(1000))
+        } else if recipient.expiry_notified {
+            continue;
+        } else {
+            recipient.expiry_notified = true;
+            txn.put(key.to_vec(), encode(&recipient)?);
+            (
+                SpaceUpdate::RegistrationExpired {
+                    space_rev: next.clone(),
+                },
+                now.saturating_add(NOTICE_RETENTION_MS),
+            )
+        };
+        let id = registration_id(space, &key)?;
+        queue_syncer(txn, space, id, recipient, update, now, deadline)?;
     }
     Ok(())
 }
 
-/// Read current authorized writers in increasing authority revision order.
-/// HTTP must first authenticate a credential for this Space. Every nonempty page has a cursor.
-pub async fn list_repos(
-    reader: &Reader,
+fn registration_id<'a>(space: &SpaceUri, key: &'a [u8]) -> Result<&'a str, SpaceError> {
+    let prefix = keys::space_notify_registrations(space);
+    key.strip_prefix(prefix.as_slice())
+        .and_then(|id| std::str::from_utf8(id).ok())
+        .ok_or_else(|| SpaceError::Invalid("invalid notification registration key".into()))
+}
+
+fn queue_syncer(
+    txn: &mut Txn<'_>,
     space: &SpaceUri,
-    cursor: Option<&str>,
-    limit: usize,
-) -> Result<ReposPage, SpaceError> {
-    let current = info(reader, space).await?;
-    if current.deleted {
-        return Err(SpaceError::Deleted);
-    }
-    if let Some(cursor) = cursor {
-        Tid::decode(cursor).map_err(|error| SpaceError::Invalid(error.to_string()))?;
-    }
-    let limit = limit.clamp(1, 1000);
-    let prefix = keys::space_notify_revisions(space);
-    let mut after = cursor.map(|cursor| keys::space_notify_revision(space, cursor));
-    let mut repos = Vec::with_capacity(limit);
-    loop {
-        let rows = reader.scan(&prefix, after.as_deref(), PAGE_SIZE).await?;
-        if rows.is_empty() {
-            break;
-        }
-        for (key, value) in rows {
-            after = Some(key.to_vec());
-            let writer: Writer = decode(&value)?;
-            if writer.generation == current.generation && access(reader, space, Some(&writer.repo.did)).await?.write {
-                repos.push(writer.repo);
-                if repos.len() == limit {
-                    let cursor = repos.last().map(|repo| repo.space_rev.clone());
-                    return Ok(ReposPage { repos, cursor });
-                }
-            }
-        }
-    }
-    let cursor = repos.last().map(|repo| repo.space_rev.clone());
-    Ok(ReposPage { repos, cursor })
+    id: &str,
+    recipient: Registration,
+    update: SpaceUpdate,
+    now: u64,
+    deadline: u64,
+) -> Result<(), SpaceError> {
+    enqueue(
+        txn,
+        &Intent {
+            id: Tid::new().to_string(),
+            space: space.clone(),
+            generation: recipient.generation,
+            audience: id.to_owned(),
+            endpoint: Some(recipient.endpoint),
+            notification: Notification::Syncer {
+                token: recipient.token,
+                credential_jti: recipient.credential_jti,
+                update,
+            },
+            deadline_ms: deadline,
+            due_ms: now,
+            attempts: 0,
+        },
+    )
 }
 
 /// Read a page in the same Op that rechecks its credential, with no revocation race.
-pub async fn list_repos_txn(
+pub async fn list_writers_txn(
     txn: &Txn<'_>,
     space: &SpaceUri,
     cursor: Option<&str>,
     limit: usize,
-) -> Result<ReposPage, SpaceError> {
+) -> Result<WritersPage, SpaceError> {
     let current = info_txn(txn, space).await?;
     if current.deleted {
         return Err(SpaceError::Deleted);
     }
-    if let Some(cursor) = cursor {
-        Tid::decode(cursor).map_err(|error| SpaceError::Invalid(error.to_string()))?;
+    if cursor.is_some_and(|cursor| Tid::decode(cursor).is_err()) {
+        return Err(SpaceError::Invalid("cursor is not a TID".into()));
     }
     let limit = limit.clamp(1, 1000);
     let mut repos = Vec::with_capacity(limit);
-    // Txn exposes prefix scans, not cursor seeks. Filtering stays inside this
-    // read-only Op so credential revocation and writer access share one view.
+    // Txn exposes prefix scans, not cursor seeks. Keep authorization in the same view as the page.
     for (_, value) in txn.scan(&keys::space_notify_revisions(space), usize::MAX).await? {
         let writer: Writer = decode(&value)?;
         if cursor.is_some_and(|cursor| writer.repo.space_rev.as_str() <= cursor)
@@ -434,19 +674,18 @@ pub async fn list_repos_txn(
         {
             continue;
         }
-        if access_txn(txn, space, Some(&writer.repo.did)).await?.write {
-            repos.push(writer.repo);
+        if writer.removed || access_txn(txn, space, Some(&writer.repo.did)).await?.write {
+            repos.push(writer.update(None));
             if repos.len() == limit {
                 break;
             }
         }
     }
-    let cursor = repos.last().map(|repo| repo.space_rev.clone());
-    Ok(ReposPage { repos, cursor })
+    let cursor = repos.last().and_then(SpaceUpdate::space_rev).map(str::to_owned);
+    Ok(WritersPage { repos, cursor })
 }
 
-/// Snapshot live syncers after the core writes its tombstone, before registrations are erased.
-/// Every intent retains this generation; recreation cancels it before delivery.
+/// Include lapsed syncers. Every intent retains the generation so recreation cancels it.
 pub async fn queue_deletion(txn: &mut Txn<'_>, space: &SpaceUri, generation: &str) -> Result<(), SpaceError> {
     let current = info_txn(txn, space).await?;
     if !current.deleted || current.generation != generation {
@@ -455,20 +694,15 @@ pub async fn queue_deletion(txn: &mut Txn<'_>, space: &SpaceUri, generation: &st
     let now = now_ms()?;
     for (key, value) in txn.scan(&keys::space_notify_registrations(space), usize::MAX).await? {
         let recipient: Registration = decode(&value)?;
-        if recipient.generation == generation && deadline_ms(recipient.expires) > now {
-            enqueue(
+        if recipient.generation == generation {
+            queue_syncer(
                 txn,
-                &Intent {
-                    id: Tid::new().to_string(),
-                    space: space.clone(),
-                    generation: generation.to_owned(),
-                    audience: recipient.service,
-                    endpoint: Some(recipient.endpoint),
-                    notification: Notification::Deleted,
-                    deadline_ms: deadline_ms(recipient.expires),
-                    due_ms: now,
-                    attempts: 0,
-                },
+                space,
+                registration_id(space, &key)?,
+                recipient,
+                SpaceUpdate::Deleted,
+                now,
+                now.saturating_add(NOTICE_RETENTION_MS),
             )?;
         }
         txn.delete(key.to_vec());
@@ -570,22 +804,6 @@ fn revoked_at(expires: Option<&[u8]>, now: u64) -> Result<bool, SpaceError> {
         .is_some_and(|expires| expires > now))
 }
 
-/// A repo host keeps its members' own records after an authority deletes a Space.
-///
-/// The October 22 alpha assigns purging to syncers, a role this host does not implement.
-/// HTTP verifies service auth and its hosted audience before this authority check.
-pub fn receive_deletion(
-    _txn: &mut Txn<'_>,
-    space: &SpaceUri,
-    issuer: &str,
-) -> impl Future<Output = Result<(), SpaceError>> + Send {
-    std::future::ready(if issuer == space.space_did {
-        Ok(())
-    } else {
-        Err(SpaceError::NotAuthorized)
-    })
-}
-
 fn enqueue(txn: &mut Txn<'_>, intent: &Intent) -> Result<(), SpaceError> {
     txn.put(keys::space_notify_outbox(intent.due_ms, &intent.id), encode(intent)?);
     Ok(())
@@ -674,6 +892,7 @@ impl Op for Prepare {
             return Ok(None);
         }
         let reason = if intent.deadline_ms <= self.now_ms {
+            retire_expiry_notice(txn, &intent).await?;
             Some("notification deadline expired")
         } else {
             stale_reason(txn, &intent, self.now_ms).await?
@@ -688,9 +907,12 @@ impl Op for Prepare {
 }
 
 async fn stale_reason(txn: &Txn<'_>, intent: &Intent, now: u64) -> Result<Option<&'static str>, SpaceError> {
-    if matches!(intent.notification, Notification::Revoked { .. }) {
+    let Notification::Syncer {
+        update, credential_jti, ..
+    } = &intent.notification
+    else {
         return Ok(None);
-    }
+    };
     let current = match info_txn(txn, &intent.space).await {
         Ok(current) => current,
         Err(SpaceError::NotFound) => return Ok(Some("Space no longer exists")),
@@ -699,32 +921,44 @@ async fn stale_reason(txn: &Txn<'_>, intent: &Intent, now: u64) -> Result<Option
     if current.generation != intent.generation {
         return Ok(Some("Space was recreated"));
     }
-    match &intent.notification {
-        Notification::Deleted if !current.deleted => Ok(Some("Space is live")),
-        Notification::Write(payload) => {
-            if current.deleted {
-                return Ok(Some("Space was deleted"));
-            }
-            if !access_txn(txn, &intent.space, Some(&payload.repo)).await?.write {
-                return Ok(Some("writer is no longer authorized"));
-            }
-            let Some(registration) = txn
-                .get(&keys::space_notify_registration(&intent.space, &intent.audience))
-                .await?
-            else {
-                return Ok(Some("registration was withdrawn"));
-            };
-            let registration: Registration = decode(&registration)?;
-            if registration.generation != intent.generation || deadline_ms(registration.expires) <= now {
-                return Ok(Some("registration expired"));
-            }
-            if intent.endpoint.as_deref() != Some(registration.endpoint.as_str()) {
-                return Ok(Some("registration endpoint changed"));
-            }
-            Ok(None)
-        }
-        Notification::Deleted | Notification::Revoked { .. } => Ok(None),
+    if matches!(update, SpaceUpdate::Deleted) {
+        return Ok((!current.deleted).then_some("Space is live"));
     }
+    if current.deleted {
+        return Ok(Some("Space was deleted"));
+    }
+    let Some(row) = registration(txn, &intent.space, &intent.audience).await? else {
+        return Ok(Some("registration was withdrawn"));
+    };
+    if row.generation != intent.generation || intent.endpoint.as_deref() != Some(row.endpoint.as_str()) {
+        return Ok(Some("registration changed"));
+    }
+    if let SpaceUpdate::RepoWrite { repo, .. } = update
+        && !access_txn(txn, &intent.space, Some(repo)).await?.write
+    {
+        return Ok(Some("writer is no longer authorized"));
+    }
+    let lapsed = row.expires.saturating_mul(1000) <= now;
+    match update {
+        SpaceUpdate::RegistrationExpired { .. } if !lapsed || row.credential_jti != *credential_jti => {
+            Ok(Some("registration was renewed"))
+        }
+        SpaceUpdate::RepoWrite { .. } | SpaceUpdate::RepoRemoved { .. } if lapsed => Ok(Some("registration expired")),
+        _ => Ok(None),
+    }
+}
+
+/// A failed expiry notice can withdraw only the authorization it was queued for.
+async fn retire_expiry_notice(txn: &mut Txn<'_>, intent: &Intent) -> Result<(), SpaceError> {
+    if let Notification::Syncer {
+        credential_jti,
+        update: SpaceUpdate::RegistrationExpired { .. },
+        ..
+    } = &intent.notification
+    {
+        withdraw_revoked(txn, &intent.space, &intent.audience, credential_jti).await?;
+    }
+    Ok(())
 }
 
 enum Delivery {
@@ -739,45 +973,41 @@ async fn deliver(
     resolver: &dyn IdentityResolver,
     intent: &Intent,
 ) -> Result<Delivery, SpaceError> {
-    let endpoint = match &intent.endpoint {
-        Some(endpoint) => endpoint.clone(),
-        None => match resolve_service(resolver, &format!("{}#atproto_pds", intent.audience)).await {
-            Ok(service) => service.endpoint,
+    let request = if let Some(endpoint) = &intent.endpoint {
+        let Ok(url) = callback_url(fetcher, endpoint, intent.notification.method()) else {
+            return Ok(Delivery::Terminal("notification endpoint refused".into()));
+        };
+        fetcher.client().post(url)
+    } else {
+        let endpoint = match resolve_repo_host(resolver, &intent.audience).await {
+            Ok(endpoint) => endpoint,
             Err(error) => return Ok(Delivery::Retry(format!("repo host resolution: {error}"))),
-        },
+        };
+        let Ok(url) = callback_url(fetcher, &endpoint, intent.notification.method()) else {
+            return Ok(Delivery::Terminal("repo host endpoint refused".into()));
+        };
+        let authority = Did::new(&intent.space.space_did);
+        let Some(key) = reader.key(&authority, Purpose::Signing).await? else {
+            return Ok(Delivery::Terminal("authority signing key no longer exists".into()));
+        };
+        let token = atproto_xrpcs::service_auth::mint_service_auth(
+            &key,
+            &intent.space.space_did,
+            &intent.audience,
+            intent.notification.method(),
+            Duration::from_secs(60),
+        )
+        .map_err(|error| SpaceError::Invalid(format!("cannot sign notification: {error}")))?;
+        fetcher.client().post(url).bearer_auth(token)
     };
-    if let Err(error) = validate_service_endpoint(&endpoint) {
-        return Ok(Delivery::Terminal(format!("endpoint refused: {error}")));
-    }
     if intent.deadline_ms <= now_ms()? {
         return Ok(Delivery::Terminal(
             "notification deadline expired during resolution".into(),
         ));
     }
-    let authority = Did::new(&intent.space.space_did);
-    let Some(key) = reader.key(&authority, Purpose::Signing).await? else {
-        return Ok(Delivery::Terminal("authority signing key no longer exists".into()));
-    };
-    let token = atproto_xrpcs::service_auth::mint_service_auth(
-        &key,
-        &intent.space.space_did,
-        &intent.audience,
-        intent.notification.method(),
-        Duration::from_secs(60),
-    )
-    .map_err(|error| SpaceError::Invalid(format!("cannot sign notification: {error}")))?;
-    let url = format!(
-        "{}/xrpc/{}",
-        endpoint.trim_end_matches('/'),
-        intent.notification.method()
-    );
-    let body = intent.notification.body(&intent.space)?;
-    let response = fetcher
-        .client()
-        .post(url)
-        .bearer_auth(token)
+    let response = request
         .header("content-type", "application/json")
-        .body(body)
+        .body(intent.notification.body(&intent.space)?)
         .send()
         .await;
     Ok(match response {
@@ -786,7 +1016,7 @@ async fn deliver(
             Delivery::Retry(format!("HTTP {}", response.status()))
         }
         Ok(response) => Delivery::Terminal(format!("HTTP {}", response.status())),
-        Err(error) => Delivery::Retry(format!("transport: {error}")),
+        Err(error) => Delivery::Retry(format!("transport: {}", error.without_url())),
     })
 }
 
@@ -794,11 +1024,11 @@ const fn retryable_status(status: u16) -> bool {
     matches!(status, 408 | 425 | 429) || (status >= 500 && status <= 599 && status != 501)
 }
 
-/// The alpha's backoff: one minute doubling to one hour, then 50–100% jitter.
+/// The alpha's backoff: one minute doubling to twelve hours, then 50–100% jitter.
 fn retry_delay_ms(attempts: u32) -> Result<u64, SpaceError> {
     let base = 60_000_u64
         .saturating_mul(1_u64 << attempts.saturating_sub(1).min(16))
-        .min(3_600_000);
+        .min(12 * 60 * 60 * 1000);
     let mut entropy = [0; 8];
     getrandom::fill(&mut entropy)
         .map_err(|error| SpaceError::Invalid(format!("retry jitter entropy unavailable: {error}")))?;
@@ -828,10 +1058,15 @@ impl Op for Finish {
         match self.result {
             Delivery::Delivered => {}
             Delivery::Terminal(reason) => {
+                retire_expiry_notice(txn, &current).await?;
                 tracing::warn!(space = %current.space, audience = %current.audience, reason, "Space notification refused permanently");
             }
             Delivery::Retry(reason) => {
-                if current.deadline_ms <= self.now_ms || stale_reason(txn, &current, self.now_ms).await?.is_some() {
+                if current.deadline_ms <= self.now_ms {
+                    retire_expiry_notice(txn, &current).await?;
+                    return Ok(());
+                }
+                if stale_reason(txn, &current, self.now_ms).await?.is_some() {
                     tracing::info!(space = %current.space, audience = %current.audience, reason, "Space notification retired after retry deadline or generation change");
                     return Ok(());
                 }

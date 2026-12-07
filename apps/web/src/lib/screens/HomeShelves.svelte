@@ -14,7 +14,8 @@
 
 <div {@attach world(data.pageRef)} class="m-page__root">
 	<Chrome account="iga" inbox={data.inboxCount} />
-	<main class="m-page__main">
+	<main id="main-content" tabindex="-1" class="m-page__main">
+		<h1 class="m-visually-hidden">Home</h1>
 		<p role="note">
 			Design demo: the Worlds, activity and account menu on this page are examples, not your
 			account.

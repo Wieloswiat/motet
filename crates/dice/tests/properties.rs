@@ -1,7 +1,8 @@
-//! Properties of dice notation and rolling.
+//! Properties of dice notation, deterministic `ChaCha20` seeding and rolling.
 
 use motet_dice::{
-    BinOp, CmpOp, Comparison, Dice, Die, Expr, Keep, Limits, MAX_LEN, ParseError, RollError, Source, parse,
+    BinOp, CmpOp, Comparison, Dice, Die, Expr, Keep, Limits, MAX_LEN, ParseError, RollError, SEED_LEN, SeededSource,
+    Source, SourceError, Value, chacha20_block, parse, uniform,
 };
 use proptest::prelude::*;
 
@@ -12,14 +13,28 @@ struct Scripted {
 }
 
 impl Source for Scripted {
-    fn roll(&mut self, sides: u32) -> u32 {
+    fn roll(&mut self, sides: u32, word_budget: &mut u32) -> Result<u32, SourceError> {
+        *word_budget = word_budget.checked_sub(1).ok_or(SourceError::EntropyBudgetExhausted)?;
         let raw = self
             .faces
             .get(self.next % self.faces.len().max(1))
             .copied()
             .unwrap_or(0);
         self.next += 1;
-        raw % sides + 1
+        Ok(raw % sides + 1)
+    }
+}
+
+/// Raw 32-bit word stream routed through real [`uniform`] rejection sampling.
+struct WordStream<I> {
+    words: I,
+}
+
+impl<I: Iterator<Item = Result<u32, SourceError>>> Source for WordStream<I> {
+    fn roll(&mut self, sides: u32, word_budget: &mut u32) -> Result<u32, SourceError> {
+        uniform(sides, word_budget, || {
+            self.words.next().unwrap_or(Err(SourceError::Failed))
+        })
     }
 }
 
@@ -324,7 +339,10 @@ proptest! {
             Ok(i64::from(count))
         };
         let script = if expected.is_ok() { vec![1; usize::try_from(count).unwrap()] } else { Vec::new() };
-        let actual = expr.roll(&mut Faces::new(&script), Limits { max_values, max_sides: 1 });
+        let actual = expr.roll(
+            &mut Faces::new(&script),
+            Limits { max_values, max_sides: 1, entropy_words: count },
+        );
         prop_assert_eq!(actual.map(|roll| roll.total), expected);
     }
 
@@ -353,7 +371,7 @@ proptest! {
                     Ok(i64::from(face) + offset)
                 };
                 let mut source = Faces::new(&[face.max(1)]);
-                let actual = expr.roll(&mut source, Limits { max_values: 1, max_sides });
+                let actual = expr.roll(&mut source, Limits { max_values: 1, max_sides, entropy_words: 1 });
                 prop_assert_eq!(source.0.is_empty(), expected.is_ok(), "{:?}, cap {}: draw count", die, max_sides);
                 prop_assert_eq!(actual.map(|roll| roll.total), expected, "{:?}, cap {}", die, max_sides);
             }
@@ -393,7 +411,7 @@ proptest! {
         let expected = finite_dice_total(&dice, &raw);
         let expr = Expr::Dice(dice);
         let actual = expr
-            .roll(&mut Faces::new(&raw), Limits { max_values: 8, max_sides: u32::MAX })
+            .roll(&mut Faces::new(&raw), Limits { max_values: 8, max_sides: u32::MAX, entropy_words: 8 })
             .expect("eight finite dice fit the explicit limits");
         prop_assert_eq!(actual.total, expected);
     }
@@ -412,7 +430,7 @@ proptest! {
             BinOp::Mul => i128::from(left) * i128::from(right),
         };
         let expr = Expr::Bin(Box::new(integer_expr(left)), op, Box::new(integer_expr(right)));
-        let actual = expr.roll(&mut Faces::new(&[]), Limits { max_values: 0, max_sides: 0 });
+        let actual = expr.roll(&mut Faces::new(&[]), Limits { max_values: 0, max_sides: 0, entropy_words: 0 });
         prop_assert_eq!(
             actual.map(|roll| roll.total),
             i64::try_from(expected).map_err(|_| RollError::Overflow),
@@ -427,7 +445,7 @@ proptest! {
     fn public_negation_boundaries_match_wide_integer_results(value in boundary_integer()) {
         let expr = Expr::Neg(Box::new(integer_expr(value)));
         let expected = -i128::from(value);
-        let actual = expr.roll(&mut Faces::new(&[]), Limits { max_values: 0, max_sides: 0 });
+        let actual = expr.roll(&mut Faces::new(&[]), Limits { max_values: 0, max_sides: 0, entropy_words: 0 });
         prop_assert_eq!(
             actual.map(|roll| roll.total),
             i64::try_from(expected).map_err(|_| RollError::Overflow),
@@ -451,6 +469,147 @@ proptest! {
             Err(RollError::Overflow),
         );
     }
+
+    /// Replaying the same 32-byte seed against any expression and limits yields
+    /// the identical roll or failure, and all successful totals stay in bounds.
+    /// Catches unseeded state leaking across evaluations or block-index drift.
+    #[test]
+    fn seeded_rolls_replay_identically_and_stay_within_bounds(
+        e in expr(),
+        seed in any::<[u8; SEED_LEN]>(),
+        max_values in 1..64u32,
+        entropy_words in 0..128u32,
+    ) {
+        let limits = Limits {
+            max_values,
+            entropy_words,
+            ..Limits::default()
+        };
+        let first = e.roll(&mut SeededSource::new(seed), limits);
+        let second = e.roll(&mut SeededSource::new(seed), limits);
+        prop_assert_eq!(&first, &second, "same seed produced different outcomes for {}", e);
+        match first {
+            Ok(roll) => prop_assert!(
+                e.bounds().contains(roll.total),
+                "{} = {} outside {:?}",
+                e,
+                roll.total,
+                e.bounds()
+            ),
+            Err(
+                RollError::TooManyValues(_)
+                | RollError::EntropyBudgetExhausted(_)
+                | RollError::Overflow,
+            ) => {}
+            Err(other) => prop_assert!(false, "unexpected error {other:?} for {e}"),
+        }
+    }
+
+    /// Rejection sampling rejects every word in the upper remainder zone and fails
+    /// with `EntropyBudgetExhausted` instead of falling back to biased modulo.
+    /// Catches off-by-one rejection thresholds or modulo fallback when budget hits zero.
+    #[test]
+    fn rejection_sampling_rejects_biased_zone_and_enforces_word_budget(
+        sides in prop_oneof![Just(1u32), Just(2), Just(3), Just(6), Just(100), Just(u32::MAX - 1), Just(u32::MAX), 2..=10_000u32],
+        rejected_prefix in 0..16usize,
+        accepted_offset in any::<u32>(),
+    ) {
+        let span = 1_u64 << 32;
+        let remainder = span % u64::from(sides);
+        let limit = span - remainder;
+        let accepted_word = u32::try_from(u64::from(accepted_offset) % limit).unwrap();
+        let expected_face = i64::from(accepted_word % sides + 1);
+        let expr = Expr::Dice(Dice {
+            count: 1,
+            die: Die::Sides(sides),
+            explode: false,
+            keep: None,
+            success: None,
+        });
+
+        if remainder > 0 {
+            let rejected_word = u32::try_from(limit + (u64::from(accepted_offset) % remainder)).unwrap();
+            // Insufficient budget fails without accepting a biased remainder word.
+            let mut short = WordStream {
+                words: std::iter::repeat_n(Ok(rejected_word), rejected_prefix)
+                    .chain(std::iter::once(Ok(accepted_word))),
+            };
+            let exhausted = expr.roll(
+                &mut short,
+                Limits {
+                    max_values: 1,
+                    max_sides: u32::MAX,
+                    entropy_words: u32::try_from(rejected_prefix).unwrap(),
+                },
+            );
+            prop_assert_eq!(
+                exhausted,
+                Err(RollError::EntropyBudgetExhausted(u32::try_from(rejected_prefix).unwrap())),
+            );
+
+            // Exact budget skips all rejected words and returns the unbiased face.
+            let needed = u32::try_from(rejected_prefix + 1).unwrap();
+            let mut exact = WordStream {
+                words: std::iter::repeat_n(Ok(rejected_word), rejected_prefix)
+                    .chain(std::iter::once(Ok(accepted_word))),
+            };
+            let roll = expr
+                .roll(
+                    &mut exact,
+                    Limits {
+                        max_values: 1,
+                        max_sides: u32::MAX,
+                        entropy_words: needed,
+                    },
+                )
+                .expect("exact word budget suffices");
+            prop_assert_eq!(roll.total, expected_face);
+        } else {
+            // Powers of two divide 2^32 evenly, so one word always suffices.
+            let mut exact = WordStream {
+                words: std::iter::once(Ok(accepted_word)),
+            };
+            let roll = expr
+                .roll(
+                    &mut exact,
+                    Limits {
+                        max_values: 1,
+                        max_sides: u32::MAX,
+                        entropy_words: 1,
+                    },
+                )
+                .expect("power-of-two die needs one word");
+            prop_assert_eq!(roll.total, expected_face);
+        }
+    }
+
+    /// Source failures and out-of-range faces fail closed as `RollError::SourceFailed`.
+    /// Catches panicking on broken sources or admitting impossible faces outside `1..=sides`.
+    #[test]
+    fn source_failures_and_out_of_range_faces_fail_closed(
+        sides in 1..=1000u32,
+        bad_face in prop_oneof![Just(0u32), 1001..=u32::MAX],
+    ) {
+        struct BadFace(u32);
+        impl Source for BadFace {
+            fn roll(&mut self, _sides: u32, _word_budget: &mut u32) -> Result<u32, SourceError> {
+                Ok(self.0)
+            }
+        }
+
+        let expr = Expr::Dice(Dice {
+            count: 1,
+            die: Die::Sides(sides),
+            explode: false,
+            keep: None,
+            success: None,
+        });
+        let mut failing = WordStream {
+            words: std::iter::once(Err(SourceError::Failed)),
+        };
+        prop_assert_eq!(expr.roll(&mut failing, Limits::default()), Err(RollError::SourceFailed));
+        prop_assert_eq!(expr.roll(&mut BadFace(bad_face), Limits::default()), Err(RollError::SourceFailed));
+    }
 }
 
 proptest! {
@@ -470,7 +629,7 @@ proptest! {
         let mut source = Scripted { faces, next: 0 };
         match e.roll(&mut source, Limits::default()) {
             Ok(roll) => prop_assert!(e.bounds().contains(roll.total), "{} = {} outside {:?}", e, roll.total, e.bounds()),
-            Err(RollError::TooManyValues(_) | RollError::Overflow) => {}
+            Err(RollError::TooManyValues(_) | RollError::EntropyBudgetExhausted(_) | RollError::Overflow) => {}
             Err(other) => prop_assert!(false, "unexpected error {other:?} for {e}"),
         }
     }
@@ -481,7 +640,10 @@ proptest! {
         // Always rolling the maximum face makes every exploding die explode.
         struct Max;
         impl Source for Max {
-            fn roll(&mut self, sides: u32) -> u32 { sides }
+            fn roll(&mut self, sides: u32, word_budget: &mut u32) -> Result<u32, SourceError> {
+                *word_budget = word_budget.checked_sub(1).ok_or(SourceError::EntropyBudgetExhausted)?;
+                Ok(sides)
+            }
         }
         let limits = Limits { max_values, ..Limits::default() };
         if let Ok(roll) = e.roll(&mut Max, limits) {
@@ -524,12 +686,80 @@ proptest! {
     }
 }
 
+/// Official RFC 8439 §2.3.2 test vector pins `chacha20_block` and `SeededSource`
+/// stream endianness across releases. Catches wrong round rotations, missing
+/// feedforward addition, or big-endian word serialization changing historical rolls.
+#[test]
+fn rfc_8439_section_2_3_2_test_vector_and_seeded_stream_are_pinned() {
+    let mut key = [0_u8; SEED_LEN];
+    for (idx, byte) in key.iter_mut().enumerate() {
+        *byte = u8::try_from(idx).unwrap();
+    }
+    let nonce = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00];
+    let expected: [u8; 64] = [
+        0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20, 0x71, 0xc4, 0xc7, 0xd1,
+        0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22, 0xaa, 0x9a, 0xc3, 0xd4, 0x6c, 0x4e, 0xd2, 0x82, 0x64, 0x46,
+        0x07, 0x9f, 0xaa, 0x09, 0x14, 0xc2, 0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2, 0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16,
+        0x4e, 0xb9, 0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
+    ];
+    assert_eq!(chacha20_block(&key, 1, &nonce), expected);
+
+    // Independent zero-seed vector (`key = 0`, `nonce = 0`): block 0 starts with
+    // [0xade0b876, 0x903df1a0, 0xe56a5d40, 0x28bd8653] -> d6 faces [1, 1, 1, 6],
+    // and block 1 starts at word 16 with 0xbee7079f.
+    let mut seeded = SeededSource::new([0; SEED_LEN]);
+    let roll = parse("4d6kh3")
+        .expect("valid notation")
+        .roll(&mut seeded, Limits::default())
+        .expect("zero seed rolls cleanly");
+    assert_eq!(roll.total, 8);
+    assert_eq!(
+        roll.groups[0].values,
+        vec![
+            Value {
+                face: 1,
+                exploded: false,
+                kept: false
+            },
+            Value {
+                face: 1,
+                exploded: false,
+                kept: true
+            },
+            Value {
+                face: 1,
+                exploded: false,
+                kept: true
+            },
+            Value {
+                face: 6,
+                exploded: false,
+                kept: true
+            },
+        ]
+    );
+    for _ in 4..16 {
+        assert!(seeded.next_u32().is_ok());
+    }
+    assert_eq!(seeded.next_u32(), Ok(0xbee7_079f));
+}
+
+/// Zero sides passed directly to `uniform` fail cleanly instead of panicking.
+/// Catches division/remainder by zero when a caller invokes `uniform` outside `Expr::roll`.
+#[test]
+fn uniform_zero_sides_returns_error_without_panicking() {
+    let mut budget = 4;
+    assert_eq!(uniform(0, &mut budget, || Ok(0)), Err(SourceError::Failed));
+    assert_eq!(budget, 4);
+}
+
 #[test]
 fn dice_that_cannot_stop_exploding_are_refused() {
     struct Max;
     impl Source for Max {
-        fn roll(&mut self, sides: u32) -> u32 {
-            sides
+        fn roll(&mut self, sides: u32, word_budget: &mut u32) -> Result<u32, SourceError> {
+            *word_budget = word_budget.checked_sub(1).ok_or(SourceError::EntropyBudgetExhausted)?;
+            Ok(sides)
         }
     }
     for text in ["1d1!", "4dF!"] {
@@ -571,10 +801,11 @@ impl Faces {
 }
 
 impl Source for Faces {
-    fn roll(&mut self, sides: u32) -> u32 {
+    fn roll(&mut self, sides: u32, word_budget: &mut u32) -> Result<u32, SourceError> {
+        *word_budget = word_budget.checked_sub(1).ok_or(SourceError::EntropyBudgetExhausted)?;
         let face = self.0.pop().expect("the test scripted enough faces");
         assert!((1..=sides).contains(&face), "scripted face {face} isn't on a d{sides}");
-        face
+        Ok(face)
     }
 }
 
@@ -614,6 +845,7 @@ fn side_limit_is_inclusive_for_every_notation() {
             let limits = Limits {
                 max_values: 1,
                 max_sides: sides,
+                entropy_words: 1,
             };
             assert!(expr.roll(&mut Faces::new(&[1]), limits).is_ok(), "{text}");
 

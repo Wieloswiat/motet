@@ -174,6 +174,26 @@ async fn maintain(hosting: Arc<identity::Hosting>, handle: shard::Handle) {
         }
         loop {
             match handle
+                .run(motet_tenor::spaces::credentials::SweepCredentials {
+                    now: SystemTime::now(),
+                    limit: 256,
+                })
+                .await
+            {
+                Ok(Ok(256)) => {}
+                Ok(Ok(_)) => break,
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "credential sweep failed");
+                    break;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "credential writer stopped");
+                    return;
+                }
+            }
+        }
+        loop {
+            match handle
                 .run(shard::SweepServiceTokens {
                     now: SystemTime::now(),
                     limit: 256,

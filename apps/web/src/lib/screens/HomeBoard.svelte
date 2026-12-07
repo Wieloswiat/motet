@@ -14,7 +14,8 @@
 
 <div {@attach world(data.pageRef)} class="m-page__root">
 	<Chrome account="nadia" inbox={data.inboxCount} />
-	<main class="m-page__main">
+	<main id="main-content" tabindex="-1" class="m-page__main">
+		<h1 class="m-visually-hidden">Home</h1>
 		<div style="display: flex; flex-wrap: wrap; gap: 32px; align-items: flex-start">
 			<div
 				style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 40px"
@@ -240,8 +241,9 @@
 					<div
 						style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; margin-inline-start: -8px"
 					>
-						<a class="m-button m-button--variant_text m-button--size_sm" href={resolve('/')}
-							><span>All your Worlds</span></a
+						<a
+							class="m-button m-button--variant_text m-button--size_sm"
+							href={resolve('/design/shelves')}><span>All your Worlds</span></a
 						>
 						<a
 							class="m-button m-button--variant_text m-button--size_sm"

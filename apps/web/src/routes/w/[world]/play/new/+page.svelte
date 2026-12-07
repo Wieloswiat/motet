@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { at_motet_pilot_openscene } from '@motet/lexicons';
 	import { procedure } from '#lib/api.js';
+	import { world } from '#lib/motet/world.js';
 	import { isSceneKey } from '../records.js';
 	import type { PageProps } from './$types';
 
@@ -15,10 +16,23 @@
 	let message = $state('');
 	let opened = $state(false);
 	let openedScene = $state<string | null>(null);
-	let operation = $state<string | null>(null);
+	let pendingOp = $state<{ op: string; title: string; cast: string[] } | null>(null);
+	const pageRef = { world: 'motet' };
 
 	function castMember(value: string): string {
 		return value.trim().replace(/^@/, '');
+	}
+
+	function samePayload(
+		a: { title: string; cast: string[] },
+		nextTitle: string,
+		nextCast: string[]
+	): boolean {
+		return (
+			a.title === nextTitle &&
+			a.cast.length === nextCast.length &&
+			a.cast.every((member, index) => member === nextCast[index])
+		);
 	}
 
 	function addCast(): void {
@@ -66,7 +80,11 @@
 			return;
 		}
 
-		operation ??= crypto.randomUUID();
+		if (!pendingOp || !samePayload(pendingOp, sceneTitle, cast)) {
+			pendingOp = { op: crypto.randomUUID(), title: sceneTitle, cast: [...cast] };
+		}
+
+		const currentOp = pendingOp;
 		submitting = true;
 		message = '';
 
@@ -76,9 +94,9 @@
 				at_motet_pilot_openscene.OpenSceneOutput
 			>(at_motet_pilot_openscene.OpenSceneNsid, {
 				world: data.world.did,
-				title: sceneTitle,
-				cast,
-				op: operation
+				title: currentOp.title,
+				cast: currentOp.cast,
+				op: currentOp.op
 			});
 
 			opened = true;
@@ -105,7 +123,7 @@
 					: 'Could not open the scene. Please try again.';
 
 			if (!openedScene)
-				message += ' Retry with the same details, or reload to start a different scene.';
+				message += ' Retry with the same details, or edit them to start a different scene.';
 		} finally {
 			submitting = false;
 		}
@@ -116,108 +134,213 @@
 	<title>Open a scene · Motet</title>
 </svelte:head>
 
-<main class="m-world__page scene-form">
-	<a href={resolve('/w/[world]/play', { world: worldParam })}>Back to scenes</a>
-	<h1>Open a scene</h1>
-	<p>World: {data.world.displayName ?? data.world.handle ?? data.world.did}</p>
+<div {@attach world(pageRef)} class="m-world__root">
+	<main class="m-world__page scene-form" id="main-content" tabindex="-1">
+		<a
+			class="m-button m-button--variant_text m-button--size_sm back-link"
+			href={resolve('/w/[world]/play', { world: worldParam })}>Back to scenes</a
+		>
+		<header class="form-heading">
+			<h1>Open a scene</h1>
+			<p class="world-label">
+				World: {data.world.displayName ?? data.world.handle ?? data.world.did}
+			</p>
+		</header>
 
-	{#if data.session}
-		<form onsubmit={openScene}>
-			<div class="m-field__root">
-				<label class="m-field__label" for="scene-title">Scene title</label>
-				<div class="m-input__root">
-					<input
-						class="m-input__control"
-						id="scene-title"
-						bind:value={title}
-						maxlength="1200"
-						disabled={operation !== null}
-						required
-					/>
-				</div>
-			</div>
-
-			<section aria-labelledby="cast-heading">
-				<h2 id="cast-heading">Cast</h2>
-				<p>Anyone in the cast can post. You are always included as the opener.</p>
-				<ul>
-					<li><span>{data.session.handle}</span> (<span>{data.session.did}</span>) — opener</li>
-					{#each cast as member (member)}
-						<li>
-							{member}
-							<button
-								type="button"
-								aria-label={`Remove ${member} from cast`}
-								disabled={operation !== null}
-								onclick={() => (cast = cast.filter((selected) => selected !== member))}
-								>Remove</button
-							>
-						</li>
-					{/each}
-				</ul>
+		{#if data.session}
+			<form class="scene-card" onsubmit={openScene}>
 				<div class="m-field__root">
-					<label class="m-field__label" for="cast-member">Add cast member</label>
-					<p class="m-field__help" id="cast-help">Enter a handle or DID.</p>
-					<div class="cast-input">
+					<label class="m-field__label" for="scene-title">Scene title</label>
+					<div class="m-input__root">
 						<input
 							class="m-input__control"
-							id="cast-member"
-							bind:value={castDraft}
-							aria-describedby="cast-help"
-							autocomplete="off"
-							disabled={operation !== null}
+							id="scene-title"
+							bind:value={title}
+							maxlength="1200"
+							disabled={submitting || opened}
+							required
 						/>
-						<button
-							type="button"
-							class="m-button m-button--variant_outline"
-							onclick={addCast}
-							disabled={operation !== null}
-						>
-							Add to cast
-						</button>
 					</div>
 				</div>
-			</section>
 
-			{#if message}<p role="alert">{message}</p>{/if}
-			{#if openedScene}<a
-					href={resolve('/w/[world]/play/[scene]', {
-						world: worldParam,
-						scene: encodeURIComponent(openedScene)
-					})}>Go to scene</a
-				>{/if}
-			<button
-				type="submit"
-				class="m-button m-button--variant_filled"
-				disabled={submitting || opened}
-			>
-				{submitting ? 'Opening scene…' : 'Open scene'}
-			</button>
-		</form>
-	{:else}
-		<p>Sign in to open a scene.</p>
-		<a href={resolve(`/sign-in?returnTo=${encodeURIComponent(data.returnTo)}`)}>Sign in</a>
-	{/if}
-</main>
+				<section class="cast-section" aria-labelledby="cast-heading">
+					<h2 id="cast-heading">Cast</h2>
+					<p class="help-copy">
+						Anyone in the cast can post. You are always included as the opener.
+					</p>
+					<ul class="cast-list">
+						<li class="cast-item">
+							<span class="cast-member"
+								><span>{data.session.handle}</span> (<span class="identifier"
+									>{data.session.did}</span
+								>) — opener</span
+							>
+						</li>
+						{#each cast as member (member)}
+							<li class="cast-item">
+								<span class="cast-member identifier">{member}</span>
+								<button
+									type="button"
+									class="m-button m-button--variant_text m-button--size_sm"
+									aria-label={`Remove ${member} from cast`}
+									disabled={submitting || opened}
+									onclick={() => (cast = cast.filter((selected) => selected !== member))}
+									>Remove</button
+								>
+							</li>
+						{/each}
+					</ul>
+					<div class="m-field__root">
+						<label class="m-field__label" for="cast-member">Add cast member</label>
+						<p class="m-field__help" id="cast-help">Enter a handle or DID.</p>
+						<div class="cast-input">
+							<div class="m-input__root cast-box">
+								<input
+									class="m-input__control"
+									id="cast-member"
+									bind:value={castDraft}
+									aria-describedby="cast-help"
+									autocomplete="off"
+									autocapitalize="none"
+									spellcheck="false"
+									disabled={submitting || opened}
+								/>
+							</div>
+							<button
+								type="button"
+								class="m-button m-button--variant_outline"
+								onclick={addCast}
+								disabled={submitting || opened}
+							>
+								Add to cast
+							</button>
+						</div>
+					</div>
+				</section>
+
+				{#if message}
+					<div
+						class="m-alert__root m-alert__root--tone_danger m-alert__root--variant_inline"
+						role="alert"
+					>
+						<span class="m-icon m-alert__icon" aria-hidden="true">error</span>
+						<div class="m-alert__content">
+							<div class="m-alert__description">{message}</div>
+						</div>
+					</div>
+				{/if}
+				{#if openedScene}
+					<a
+						class="m-button m-button--variant_tonal"
+						href={resolve('/w/[world]/play/[scene]', {
+							world: worldParam,
+							scene: encodeURIComponent(openedScene)
+						})}>Go to scene</a
+					>
+				{/if}
+				<div class="form-actions">
+					<button
+						type="submit"
+						class="m-button m-button--variant_filled"
+						disabled={submitting || opened}
+					>
+						{submitting ? 'Opening scene…' : 'Open scene'}
+					</button>
+				</div>
+			</form>
+		{:else}
+			<section class="scene-card">
+				<p class="help-copy">Sign in to open a scene.</p>
+				<div class="form-actions">
+					<a
+						class="m-button m-button--variant_filled"
+						href={resolve(`/sign-in?returnTo=${encodeURIComponent(data.returnTo)}`)}>Sign in</a
+					>
+				</div>
+			</section>
+		{/if}
+	</main>
+</div>
 
 <style>
 	.scene-form {
-		max-width: 48rem;
-		margin-inline: auto;
-	}
-
-	form {
+		max-width: 720px;
+		padding-top: 28px;
 		display: grid;
-		gap: 1.5rem;
+		gap: 16px;
 	}
-
+	.back-link {
+		justify-self: start;
+		margin-inline-start: -12px;
+	}
+	.form-heading h1 {
+		margin: 0;
+		font-family: var(--font-display);
+		font-weight: var(--display-weight, 600);
+		font-size: calc(32px * var(--display-adjust, 1));
+		line-height: 1.15;
+		color: var(--ink);
+	}
+	.world-label,
+	.help-copy {
+		margin: 4px 0 0;
+		font-size: 14px;
+		color: var(--ink-muted);
+		overflow-wrap: anywhere;
+	}
+	.scene-card {
+		display: grid;
+		gap: 24px;
+		padding: 24px;
+		background-color: var(--surface-raised);
+		border: 1px solid var(--line);
+		border-radius: var(--radius-xl);
+		corner-shape: var(--corner-shape);
+		box-shadow: var(--elevation-1), var(--edge-light);
+	}
+	.cast-section {
+		display: grid;
+		gap: 12px;
+	}
+	.cast-section h2 {
+		margin: 0;
+		font: 600 18px/24px var(--font-ui);
+		color: var(--ink);
+	}
+	.cast-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 8px;
+	}
+	.cast-item {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 8px 12px;
+		background-color: var(--surface-quiet);
+		border-radius: var(--radius-sm);
+		font-size: 13.5px;
+	}
+	.cast-member,
+	.identifier {
+		overflow-wrap: anywhere;
+		min-width: 0;
+	}
 	.cast-input {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.5rem;
+		gap: 8px;
+		align-items: stretch;
 	}
-
-	.cast-input input {
-		flex: 1 1 15rem;
+	.cast-box {
+		flex: 1 1 220px;
+	}
+	.form-actions {
+		display: flex;
+		justify-content: flex-end;
+		gap: 8px;
 	}
 </style>

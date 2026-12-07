@@ -1,0 +1,9 @@
+{
+	"name": "motet-spaces-beta-interop",
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"@atproto/crypto": "0.5.9",
+		"@atproto/space": "0.1.0"
+	}
+}

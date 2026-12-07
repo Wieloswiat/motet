@@ -77,7 +77,7 @@ fn document(doc: &Doc) -> String {
                 let _ = writeln!(body, "export const {ty} = '{identifier}' as const;");
                 let _ = writeln!(body, "export type {ty} = typeof {ty};");
             }
-            Def::Space { description } | Def::PermissionSet { description } => {
+            Def::Space { description, .. } | Def::PermissionSet { description } => {
                 doc_comment(&mut body, "", description.as_deref());
                 body.push_str("/** Host policy metadata, not a wire value; no data type is generated. The vendored schema is authoritative. */\n");
                 let _ = writeln!(

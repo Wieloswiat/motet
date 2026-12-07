@@ -224,6 +224,11 @@ fn build_catalog() -> Result<Catalog, String> {
     let mut catalog = Catalog::default();
     let mut legacy_rpc = BTreeSet::new();
     for &(nsid, source) in motet_lexicons::SCHEMAS {
+        // The AppView reads beta groups. Their permissions do not authorize
+        // operations on Worlds hosted under the older group contract.
+        if nsid.starts_with("org.atgrp.") {
+            continue;
+        }
         let schema: serde_json::Value = serde_json::from_str(source).map_err(|error| error.to_string())?;
         let Some(main) = schema.get("defs").and_then(|defs| defs.get("main")) else {
             continue;
@@ -311,7 +316,9 @@ fn build_catalog() -> Result<Catalog, String> {
 fn legacy_rpc_method(nsid: &str) -> bool {
     !nsid.starts_with("chat.bsky.")
         && !nsid.starts_with("com.atproto.space.")
-        && !nsid.starts_with("com.atproto.simplespace.")
+        && !nsid.starts_with("com.atproto.memberspace.")
+        && !nsid.starts_with("com.atproto.managedspace.")
+        && !nsid.starts_with("com.atproto.personalspace.")
         && !nsid.starts_with("com.atproto.identity.")
         && !matches!(
             nsid,

@@ -14,7 +14,7 @@
 
 <div {@attach world(data.pageRef)} class="m-page__root">
 	<Chrome account="iga" inbox={data.inboxCount} />
-	<main class="m-page__main" style="--page-max: 1040px">
+	<main id="main-content" tabindex="-1" class="m-page__main" style="--page-max: 1040px">
 		<div style="display: flex; flex-direction: column; gap: 28px">
 			<header style="display: flex; flex-wrap: wrap; gap: 20px 28px; align-items: flex-start">
 				<span

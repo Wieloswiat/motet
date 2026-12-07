@@ -16,7 +16,7 @@
 <div {@attach world(data.worldRef)} class="m-world__root">
 	<Chrome world="vellum" account="aurelia" inbox={data.inboxCount} />
 	<WorldHeader current="Manage" size="slim" role="gm" />
-	<main class="m-world__page" style="padding-top: 24px">
+	<main id="main-content" tabindex="-1" class="m-world__page" style="padding-top: 24px">
 		<div
 			class="m-drill"
 			data-pane={data.pane}
@@ -761,18 +761,19 @@
 												></span
 											>{/if}
 										{#if f.public}<span></span>{/if}
-										<label
+										<div
 											class="freq"
 											style="display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--ink-muted)"
-											><span>Required</span><button
+										>
+											<span aria-hidden="true">Required</span><button
 												class="m-switch__root"
 												type="button"
 												role="switch"
 												aria-checked={f.required}
 												aria-label={f.reqLabel}
 												disabled={f.fixed}><span class="m-switch__thumb"></span></button
-											></label
-										>
+											>
+										</div>
 										<button
 											class="m-icon-button m-icon-button--variant_standard m-icon-button--size_sm"
 											type="button"
@@ -1034,9 +1035,7 @@
 						</div>
 						<div style="display: flex; flex-direction: column; border-top: 1px solid var(--line)">
 							{#each data.members as m (m.id)}
-								<div
-									style="display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: center; padding: 10px 4px; border-bottom: 1px solid var(--line)"
-								>
+								<div class="member-role-row">
 									<span style="display: flex; gap: 12px; align-items: center; min-width: 0"
 										><span
 											class="m-avatar m-avatar--kind_account m-avatar--size_sm"
@@ -1184,25 +1183,27 @@
 				{#if data.is.theme}
 					<div style="display: flex; flex-direction: column; gap: 20px; max-width: 680px">
 						<h1 class="h-m">Theme</h1>
-						<div
-							style="display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 20px; align-items: center; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-lg)"
-						>
+						<div class="theme-summary">
 							<div
 								aria-hidden="true"
 								style="height: 120px; border-radius: var(--radius-md); background-image: var(--art); background-size: cover; background-position: var(--art-focus, 50% 50%)"
 							></div>
 							<div style="display: flex; flex-direction: column; gap: 10px">
-								<div style="display: flex; gap: 6px" aria-label="Palette">
+								<div style="display: flex; gap: 6px" role="group" aria-label="Palette">
 									<span
+										aria-hidden="true"
 										style="width: 28px; height: 28px; border-radius: 50%; background-color: var(--accent); box-shadow: inset 0 0 0 1px var(--line)"
 									></span>
 									<span
+										aria-hidden="true"
 										style="width: 28px; height: 28px; border-radius: 50%; background-color: var(--ornament); box-shadow: inset 0 0 0 1px var(--line)"
 									></span>
 									<span
+										aria-hidden="true"
 										style="width: 28px; height: 28px; border-radius: 50%; background-color: var(--surface); box-shadow: inset 0 0 0 1px var(--line-strong)"
 									></span>
 									<span
+										aria-hidden="true"
 										style="width: 28px; height: 28px; border-radius: 50%; background-color: var(--ink); box-shadow: inset 0 0 0 1px var(--line)"
 									></span>
 								</div>
@@ -1215,14 +1216,10 @@
 							</div>
 						</div>
 						<div style="display: flex; gap: 8px; flex-wrap: wrap">
-							<a
-								class="m-button m-button--variant_filled"
-								href="https://claude.ai/artifact/Vo1KybPbrkLnu2Pu7W1sC2"
-								target="_blank"
-								rel="noopener"
+							<button class="m-button m-button--variant_filled" type="button"
 								><span class="m-icon" aria-hidden="true">palette</span><span
 									>Open the theme editor</span
-								><span class="m-icon" aria-hidden="true">open_in_new</span></a
+								></button
 							>
 							<button class="m-button m-button--variant_text" type="button"
 								><span class="m-icon" aria-hidden="true">history</span><span>Earlier versions</span
@@ -1377,6 +1374,35 @@
 	.appitem[aria-current='true'] {
 		background-color: var(--accent-soft);
 		color: var(--on-accent-soft);
+	}
+	.member-role-row {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto auto;
+		gap: 12px;
+		align-items: center;
+		padding: 10px 4px;
+		border-bottom: 1px solid var(--line);
+	}
+	.theme-summary {
+		display: grid;
+		grid-template-columns: 200px minmax(0, 1fr);
+		gap: 20px;
+		align-items: center;
+		padding: 16px;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-lg);
+	}
+	@media (max-width: 600px) {
+		.member-role-row {
+			grid-template-columns: minmax(0, 1fr) auto;
+		}
+		.member-role-row > :global(.m-segmented__root) {
+			grid-column: 1 / -1;
+			justify-self: start;
+		}
+		.theme-summary {
+			grid-template-columns: minmax(0, 1fr);
+		}
 	}
 	.frow {
 		display: grid;

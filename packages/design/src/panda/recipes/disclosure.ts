@@ -155,13 +155,15 @@ export const breadcrumb = defineSlotRecipe({
     link: {
       display: 'inline-flex', alignItems: 'center', gap: '4px', paddingInline: '4px', paddingBlock: '3px', borderRadius: 'sm', color: 'var(--ink-muted)', textDecoration: 'none',
       '& .m-icon': { fontSize: '16px' },
+      '@media (pointer: coarse)': { minHeight: '44px' },
       '@media (hover: hover)': { '&:hover': { color: 'var(--ink)', textDecoration: 'underline', textUnderlineOffset: '0.2em' } },
     },
     separator: { fontSize: '16px !important', color: 'var(--ink-muted)' },
     current: { paddingInline: '4px', fontWeight: '600', color: 'var(--ink)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
     more: {
       position: 'relative', display: 'inline-grid', placeItems: 'center', width: '28px', height: '24px', padding: '0', border: '0', borderRadius: 'sm',
-      backgroundColor: 'transparent', color: 'var(--ink-muted)', cursor: 'pointer', '& .m-icon': { fontSize: '18px' }, ...stateLayer, ...coarseHitArea,
+      backgroundColor: 'transparent', color: 'var(--ink-muted)', cursor: 'pointer', '& .m-icon': { fontSize: '18px' }, ...stateLayer,
+      '@media (pointer: coarse)': { '&::before': { content: '""', position: 'absolute', inset: '-10px -8px', borderRadius: 'inherit' } },
     },
   } as any,
 })

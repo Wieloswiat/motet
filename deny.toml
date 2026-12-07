@@ -70,11 +70,23 @@ allow-wildcard-paths = true
 deny = [
   { crate = "openssl-sys", reason = "rustls only; one TLS stack" },
   { crate = "async-std", reason = "tokio only" },
+  # Every atproto-* crate must share one pinned revision (docs/adr/0004-atproto-crates.md).
+  { crate = "atproto-client", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-dasl", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-identity", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-lexicon", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-oauth", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-record", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-repo", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-space", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-space-client", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-tap", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
+  { crate = "atproto-xrpcs", deny-multiple-versions = true, reason = "all atproto-* crates must share one pinned revision (ADR 0004)" },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# atproto-crates' 0.15 line isn't released; every atproto crate comes from one
-# pinned revision of it (docs/adr/0004).
+# Keep all protocol crates on the same revision as the local Rust PDS
+# (docs/adr/0004), including crates also available on the registry.
 allow-git = ["https://tangled.org/ngerakines.me/atproto-crates"]

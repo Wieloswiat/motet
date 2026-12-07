@@ -13,13 +13,13 @@ use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_oauth::jwk::{WrappedJsonWebKey, WrappedJsonWebKeySet};
 use atproto_space::credential::{
-    CLOCK_SKEW_SECS, DelegationToken, MintedSpaceCredential, SPACE_CREDENTIAL_TTL_SECS, SpaceCredential,
+    CLOCK_SKEW_SECS, DelegationToken, SPACE_CREDENTIAL_MAX_AGE_SECS, SPACE_CREDENTIAL_TTL_SECS, SpaceCredential,
     create_space_credential, peek_delegation_token, space_host_audience, validate_cnf_kid, verify_delegation_token,
     verify_space_credential,
 };
 use atproto_space::http_signature::{self, SignedRequest};
 use atproto_space::kem::{SharedSecret, decapsulate};
-use atproto_space::mac::{MacType, WANT_MAC_HEADER, parse_want_mac_header};
+use atproto_space::mac::{ACCEPT_SIGNATURE_HEADER, MacProfile, MacRequest, parse_mac_request};
 use atproto_space::types::SpaceUri;
 use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -31,11 +31,13 @@ use thiserror::Error;
 
 use super::{SpaceError, SpaceInfo, access, access_txn, decode, encode, info, info_txn, notify};
 use crate::keys::Purpose;
-use crate::shard::{Op, Txn};
+use crate::shard::{Handle, Op, SubmitError, Txn};
 use crate::store::{Reader, keys};
 
 const ATTESTATION_TYP: &str = "atproto-client-attestation+jwt";
 const MAX_ATTESTATION_LIFETIME_SECS: u64 = 300;
+/// Retain issued credentials across maximum lifetime and clock skew so revocations stay observable.
+pub const REVOCATION_RETENTION_SECS: u64 = SPACE_CREDENTIAL_MAX_AGE_SECS + 2 * CLOCK_SKEW_SECS;
 
 /// A protocol refusal is distinct from a storage failure.
 #[derive(Debug, Error)]
@@ -55,7 +57,7 @@ pub enum CredentialError {
     #[error("could not verify client attestation: {0}")]
     AttestationUnavailable(String),
     #[error("the member cannot read this Space")]
-    UserNotAuthorized,
+    AccountNotAuthorized,
     #[error("the attested application is not allowed")]
     AppNotAuthorized,
     #[error("invalid credential: {0}")]
@@ -67,7 +69,9 @@ pub enum CredentialError {
     #[error("the signed audience is not the requested account")]
     BadSpaceAudience,
     #[error("unusable Space MAC request: {0}")]
-    BadSpaceMac(String),
+    InvalidSpaceMac(String),
+    #[error("notification endpoint did not confirm registration")]
+    RegistrationNotConfirmed,
     #[error("the hosted account has no usable KEM key")]
     KemKeyUnavailable,
 }
@@ -83,13 +87,14 @@ impl CredentialError {
             Self::InvalidDelegationToken(_) => "InvalidDelegationToken",
             Self::InvalidClientAttestation(_) => "InvalidClientAttestation",
             Self::AttestationUnavailable(_) | Self::Space(SpaceError::NotAuthorized) => "NotAuthorized",
-            Self::UserNotAuthorized => "UserNotAuthorized",
+            Self::AccountNotAuthorized => "AccountNotAuthorized",
             Self::AppNotAuthorized => "AppNotAuthorized",
             Self::InvalidToken(_) => "InvalidToken",
             Self::CredentialRevoked => "CredentialRevoked",
             Self::BadSpaceSignature(_) => "BadSpaceSignature",
             Self::BadSpaceAudience => "BadSpaceAudience",
-            Self::BadSpaceMac(_) => "BadSpaceMac",
+            Self::InvalidSpaceMac(_) => "InvalidSpaceMac",
+            Self::RegistrationNotConfirmed => "RegistrationNotConfirmed",
             Self::KemKeyUnavailable => "KemKeyUnavailable",
             Self::Space(SpaceError::Conflict) => "InvalidSwap",
             Self::Space(_) => "InternalError",
@@ -106,10 +111,11 @@ impl CredentialError {
             Self::InvalidCredentialKey(reason)
             | Self::InvalidDelegationToken(reason)
             | Self::InvalidClientAttestation(reason)
-            | Self::BadSpaceMac(reason) => SpaceError::Invalid(reason),
+            | Self::InvalidSpaceMac(reason) => SpaceError::Invalid(reason),
+            Self::RegistrationNotConfirmed => SpaceError::Invalid(self.to_string()),
             Self::KemKeyUnavailable => SpaceError::Invalid("hosted account has no usable KEM key".into()),
             Self::AttestationUnavailable(_)
-            | Self::UserNotAuthorized
+            | Self::AccountNotAuthorized
             | Self::AppNotAuthorized
             | Self::InvalidToken(_)
             | Self::CredentialRevoked
@@ -119,21 +125,23 @@ impl CredentialError {
     }
 }
 
-/// Untrusted input to `getSpaceCredential`. A DID in this input never authenticates a member.
+/// Untrusted input to `authorizeSpaceSync`. A DID in this input never authenticates a member.
 pub struct MintRequest {
     pub space: SpaceUri,
-    pub credential_kid: String,
+    pub credential_key: String,
     pub delegation_token: Option<String>,
     pub client_attestation: Option<String>,
+    pub notify: Option<notify::NotifyRequest>,
 }
 
 impl std::fmt::Debug for MintRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MintRequest")
             .field("space", &self.space)
-            .field("credential_kid", &self.credential_kid)
+            .field("credential_key", &self.credential_key)
             .field("delegation_token", &self.delegation_token.is_some())
             .field("client_attestation", &self.client_attestation.is_some())
+            .field("notify", &self.notify.is_some())
             .finish()
     }
 }
@@ -143,17 +151,85 @@ impl std::fmt::Debug for MintRequest {
 pub struct PreparedMint {
     space: SpaceUri,
     generation: String,
-    credential_kid: String,
+    credential_key: String,
     delegation: Option<DelegationToken>,
     attestation: Option<AttestationClaims>,
+    notification: Option<notify::Subscription>,
 }
 
-impl Op for PreparedMint {
-    type Output = MintedSpaceCredential;
+/// A credential and the authority's checkpoint at the same durable boundary.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedSync {
+    pub credential: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_rev: Option<String>,
+    #[serde(skip)]
+    pub claims: SpaceCredential,
+}
+
+impl std::fmt::Debug for AuthorizedSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedSync")
+            .field("space_rev", &self.space_rev)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The shard checks current access before a new callback and again after it.
+/// A policy denial commits withdrawal; other errors leave the registration untouched.
+pub async fn authorize_sync(
+    handle: &Handle,
+    fetcher: &Fetcher,
+    prepared: PreparedMint,
+) -> Result<Result<AuthorizedSync, CredentialError>, SubmitError> {
+    let prepared = match handle
+        .run(Authorize {
+            prepared,
+            confirmed: false,
+        })
+        .await?
+    {
+        Ok(MintOutcome::Confirm(prepared)) => *prepared,
+        Ok(MintOutcome::Decided(result)) => return Ok(result),
+        Err(error) => return Ok(Err(error)),
+    };
+    let Some(subscription) = &prepared.notification else {
+        return Ok(Err(CredentialError::RegistrationNotConfirmed));
+    };
+    if !notify::confirm(fetcher, &prepared.space, subscription).await {
+        return Ok(Err(CredentialError::RegistrationNotConfirmed));
+    }
+    let result = match handle
+        .run(Authorize {
+            prepared,
+            confirmed: true,
+        })
+        .await?
+    {
+        Ok(MintOutcome::Decided(result)) => result,
+        Ok(MintOutcome::Confirm(_)) => Err(CredentialError::RegistrationNotConfirmed),
+        Err(error) => Err(error),
+    };
+    Ok(result)
+}
+
+struct Authorize {
+    prepared: PreparedMint,
+    confirmed: bool,
+}
+
+enum MintOutcome {
+    Decided(Result<AuthorizedSync, CredentialError>),
+    Confirm(Box<PreparedMint>),
+}
+
+impl Op for Authorize {
+    type Output = MintOutcome;
     type Error = CredentialError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, Self::Error> {
-        mint(txn, self).await
+        mint(txn, self.prepared, self.confirmed).await
     }
 }
 
@@ -218,9 +294,12 @@ impl Op for SweepDelegationOrigins {
             .duration_since(UNIX_EPOCH)
             .map_err(|error| SpaceError::Invalid(error.to_string()))?
             .as_secs();
+        if self.limit == 0 {
+            return Ok(0);
+        }
         let mut removed = 0;
         for (key, origin_key) in txn.scan(keys::SPACE_DELEGATION_EXPIRY, self.limit).await? {
-            let expiry = delegation_expiry(&key, keys::SPACE_DELEGATION_EXPIRY)?;
+            let expiry = expiry_timestamp(&key, keys::SPACE_DELEGATION_EXPIRY)?;
             if expiry > now {
                 break;
             }
@@ -236,30 +315,93 @@ impl Op for SweepDelegationOrigins {
             txn.delete(key.to_vec());
             removed += 1;
         }
-        for (key, reverse_key) in txn
-            .scan(
-                keys::SPACE_DELEGATED_CREDENTIAL_EXPIRY,
-                self.limit.saturating_sub(removed),
-            )
-            .await?
-        {
-            if delegation_expiry(&key, keys::SPACE_DELEGATED_CREDENTIAL_EXPIRY)? > now {
-                break;
+        let remaining = self.limit.saturating_sub(removed);
+        if remaining > 0 {
+            for (key, reverse_key) in txn.scan(keys::SPACE_DELEGATED_CREDENTIAL_EXPIRY, remaining).await? {
+                if expiry_timestamp(&key, keys::SPACE_DELEGATED_CREDENTIAL_EXPIRY)? > now {
+                    break;
+                }
+                txn.delete(reverse_key.to_vec());
+                txn.delete(key.to_vec());
+                removed += 1;
             }
-            txn.delete(reverse_key.to_vec());
-            txn.delete(key.to_vec());
-            removed += 1;
         }
         Ok(removed)
     }
 }
 
-fn delegation_expiry(key: &[u8], prefix: &[u8]) -> Result<u64, SpaceError> {
+/// Reclaim expired issued credentials and spent mint-assertion replay rows in bounded batches.
+#[derive(Debug)]
+pub struct SweepCredentials {
+    pub now: SystemTime,
+    pub limit: usize,
+}
+
+impl Op for SweepCredentials {
+    type Output = usize;
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<usize, SpaceError> {
+        let now = self
+            .now
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| SpaceError::Invalid(error.to_string()))?
+            .as_secs();
+        if self.limit == 0 {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        for (key, ledger_key) in txn.scan(keys::SPACE_CREDENTIAL_EXPIRY, self.limit).await? {
+            let expiry = expiry_timestamp(&key, keys::SPACE_CREDENTIAL_EXPIRY)?;
+            if expiry > now {
+                break;
+            }
+            if let Some(value) = txn.get(&ledger_key).await? {
+                let issued: IssuedCredential = decode(&value)?;
+                if issued.claims.exp.saturating_add(REVOCATION_RETENTION_SECS) != expiry {
+                    return Err(SpaceError::Invalid(
+                        "credential expiry index disagrees with ledger".into(),
+                    ));
+                }
+                txn.delete(ledger_key.to_vec());
+            }
+            txn.delete(key.to_vec());
+            removed += 1;
+        }
+        for prefix in [
+            keys::SPACE_DELEGATION_REPLAY_EXPIRY,
+            keys::SPACE_ATTESTATION_REPLAY_EXPIRY,
+        ] {
+            let remaining = self.limit.saturating_sub(removed);
+            if remaining == 0 {
+                break;
+            }
+            for (key, replay_key) in txn.scan(prefix, remaining).await? {
+                let expiry = expiry_timestamp(&key, prefix)?;
+                if expiry > now {
+                    break;
+                }
+                if let Some(value) = txn.get(&replay_key).await? {
+                    let exp: u64 = decode(&value)?;
+                    if exp.saturating_add(CLOCK_SKEW_SECS) != expiry {
+                        return Err(SpaceError::Invalid("replay expiry index disagrees with entry".into()));
+                    }
+                    txn.delete(replay_key.to_vec());
+                }
+                txn.delete(key.to_vec());
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn expiry_timestamp(key: &[u8], prefix: &[u8]) -> Result<u64, SpaceError> {
     let expiry: [u8; 8] = key
         .strip_prefix(prefix)
         .and_then(|suffix| suffix.get(..8))
         .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| SpaceError::Invalid("invalid delegation expiry index".into()))?;
+        .ok_or_else(|| SpaceError::Invalid("invalid expiry index".into()))?;
     Ok(u64::from_be_bytes(expiry))
 }
 
@@ -279,6 +421,8 @@ pub struct IssuedCredential {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<CredentialOrigin>,
     pub claims: SpaceCredential,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<String>,
     pub revoked: bool,
 }
 
@@ -331,7 +475,7 @@ pub async fn prepare_mint(
     fetcher: &Fetcher,
     request: MintRequest,
 ) -> Result<PreparedMint, CredentialError> {
-    validate_cnf_kid(&request.credential_kid)
+    validate_cnf_kid(&request.credential_key)
         .map_err(|error| CredentialError::InvalidCredentialKey(error.to_string()))?;
     let state = info(reader, &request.space).await?;
     if state.deleted {
@@ -339,7 +483,7 @@ pub async fn prepare_mint(
     }
     let token = request.delegation_token.as_deref().filter(|token| !token.is_empty());
     // Conceal a private Space before consulting its application policy or documents.
-    if token.is_none() && !access(reader, &request.space, None).await?.read {
+    if request.notify.is_none() && token.is_none() && !access(reader, &request.space, None).await?.read {
         return Err(CredentialError::SpaceNotFound);
     }
     let delegation = match token {
@@ -358,12 +502,17 @@ pub async fn prepare_mint(
         Some(token) => Some(verify_attestation(fetcher, token, &request.space).await?),
         None => None,
     };
+    let notification = request
+        .notify
+        .map(|request| notify::validate(fetcher, request))
+        .transpose()?;
     Ok(PreparedMint {
         space: request.space,
         generation: state.generation,
-        credential_kid: request.credential_kid,
+        credential_key: request.credential_key,
         delegation,
         attestation,
+        notification,
     })
 }
 
@@ -438,14 +587,16 @@ async fn local_delegation_origin(
     Ok(Some((key, origin)))
 }
 
-async fn spend_mint_assertions(
+async fn check_mint_assertions(
     txn: &mut Txn<'_>,
     prepared: &PreparedMint,
     origin: Option<&(Vec<u8>, DelegationOrigin)>,
+    spend: bool,
 ) -> Result<(), CredentialError> {
     let now = now_secs();
     if let Some(claims) = &prepared.delegation {
-        if claims.exp.saturating_add(CLOCK_SKEW_SECS) <= now {
+        let replay_expiry = claims.exp.saturating_add(CLOCK_SKEW_SECS);
+        if replay_expiry <= now {
             return Err(CredentialError::InvalidDelegationToken(
                 "token expired before mint".into(),
             ));
@@ -454,14 +605,20 @@ async fn spend_mint_assertions(
         if txn.get(&replay_key).await.map_err(SpaceError::from)?.is_some() {
             return Err(CredentialError::InvalidDelegationToken("jti already used".into()));
         }
-        txn.put(replay_key, encode(&claims.exp)?);
-        if let Some((key, _)) = origin {
-            txn.delete(key.clone());
-            txn.delete(keys::space_delegation_expiry(
-                claims.exp.saturating_add(CLOCK_SKEW_SECS),
-                &Did::new(&claims.iss),
-                &claims.jti,
-            ));
+        if spend {
+            txn.put(
+                keys::space_delegation_replay_expiry(replay_expiry, &claims.iss, &claims.jti),
+                Bytes::copy_from_slice(&replay_key),
+            );
+            txn.put(replay_key, encode(&claims.exp)?);
+            if let Some((key, _)) = origin {
+                txn.delete(key.clone());
+                txn.delete(keys::space_delegation_expiry(
+                    replay_expiry,
+                    &Did::new(&claims.iss),
+                    &claims.jti,
+                ));
+            }
         }
     }
     if let Some(claims) = &prepared.attestation {
@@ -472,14 +629,23 @@ async fn spend_mint_assertions(
                 "issuer and jti already used".into(),
             ));
         }
-        txn.put(replay_key, encode(&claims.exp)?);
+        if spend {
+            txn.put(
+                keys::space_attestation_replay_expiry(
+                    claims.exp.saturating_add(CLOCK_SKEW_SECS),
+                    &claims.iss,
+                    &claims.jti,
+                ),
+                Bytes::copy_from_slice(&replay_key),
+            );
+            txn.put(replay_key, encode(&claims.exp)?);
+        }
     }
     Ok(())
 }
 
-/// Mint with the World's Signing key, only after current access and replay checks.
-/// All effects disappear if this operation fails.
-pub async fn mint(txn: &mut Txn<'_>, prepared: PreparedMint) -> Result<MintedSpaceCredential, CredentialError> {
+/// Only definitive policy refusals withdraw a callback. Check replay before contacting a new endpoint.
+async fn mint(txn: &mut Txn<'_>, prepared: PreparedMint, confirmed: bool) -> Result<MintOutcome, CredentialError> {
     let state = info_txn(txn, &prepared.space).await?;
     if state.deleted {
         return Err(CredentialError::SpaceDeleted);
@@ -488,17 +654,6 @@ pub async fn mint(txn: &mut Txn<'_>, prepared: PreparedMint) -> Result<MintedSpa
         return Err(SpaceError::Conflict.into());
     }
     let origin = local_delegation_origin(txn, &prepared, &state.generation).await?;
-    if let Some((_, origin)) = &origin
-        && !crate::authorization::member_can_read_space(
-            txn,
-            &Did::new(&origin.claims.iss),
-            &Did::new(&origin.member),
-            &prepared.space,
-        )
-        .await?
-    {
-        return Err(CredentialError::UserNotAuthorized);
-    }
     let member = origin
         .as_ref()
         .map(|(_, origin)| {
@@ -509,18 +664,23 @@ pub async fn mint(txn: &mut Txn<'_>, prepared: PreparedMint) -> Result<MintedSpa
             }
         })
         .or_else(|| prepared.delegation.as_ref().map(|claims| claims.iss.as_str()));
-    let current = access_txn(txn, &prepared.space, member).await?;
-    if member.is_none() && !current.read {
-        return Err(CredentialError::SpaceNotFound);
-    }
     let client = prepared.attestation.as_ref().map(|claims| claims.iss.as_str());
-    if !app_allowed(&state, client) {
-        return Err(CredentialError::AppNotAuthorized);
+    if let Some(denial) = mint_denial(txn, &state, member, origin.as_ref().map(|(_, origin)| origin), client).await? {
+        if let Some(subscription) = &prepared.notification {
+            check_mint_assertions(txn, &prepared, origin.as_ref(), false).await?;
+            notify::withdraw(txn, &prepared.space, subscription);
+        }
+        return Ok(MintOutcome::Decided(Err(denial)));
     }
-    if !current.read {
-        return Err(CredentialError::UserNotAuthorized);
+    let needs_confirmation = if let Some(subscription) = &prepared.notification {
+        !confirmed && !notify::registered(txn, &prepared.space, &state.generation, subscription).await?
+    } else {
+        false
+    };
+    check_mint_assertions(txn, &prepared, origin.as_ref(), !needs_confirmation).await?;
+    if needs_confirmation {
+        return Ok(MintOutcome::Confirm(Box::new(prepared)));
     }
-    spend_mint_assertions(txn, &prepared, origin.as_ref()).await?;
     let world = Did::new(&prepared.space.space_did);
     let key = txn
         .key(&world, Purpose::Signing)
@@ -530,12 +690,17 @@ pub async fn mint(txn: &mut Txn<'_>, prepared: PreparedMint) -> Result<MintedSpa
     let minted = create_space_credential(
         world.as_str(),
         &prepared.space,
-        &prepared.credential_kid,
+        &prepared.credential_key,
         client,
         &key,
         SPACE_CREDENTIAL_TTL_SECS,
     )
     .map_err(SpaceError::from)?;
+    let space_rev = notify::read_sequence(txn, &prepared.space, &state.generation).await?;
+    let registration = prepared
+        .notification
+        .map(|subscription| notify::register(txn, &prepared.space, &state.generation, subscription, &minted.claims))
+        .transpose()?;
     let ledger_key = keys::space_credential(&prepared.space.to_string(), &world, &minted.claims.jti);
     if txn.get(&ledger_key).await.map_err(SpaceError::from)?.is_some() {
         return Err(SpaceError::Conflict.into());
@@ -564,13 +729,47 @@ pub async fn mint(txn: &mut Txn<'_>, prepared: PreparedMint) -> Result<MintedSpa
         member,
         origin,
         claims: minted.claims,
+        registration,
         revoked: false,
     };
+    txn.put(
+        keys::space_credential_expiry(issued.claims.exp.saturating_add(REVOCATION_RETENTION_SECS), &ledger_key),
+        Bytes::copy_from_slice(&ledger_key),
+    );
     txn.put(ledger_key, encode(&issued)?);
-    Ok(MintedSpaceCredential {
-        token: minted.token,
+    Ok(MintOutcome::Decided(Ok(AuthorizedSync {
+        credential: minted.token,
+        space_rev,
         claims: issued.claims,
-    })
+    })))
+}
+
+async fn mint_denial(
+    txn: &Txn<'_>,
+    state: &SpaceInfo,
+    member: Option<&str>,
+    origin: Option<&DelegationOrigin>,
+    client: Option<&str>,
+) -> Result<Option<CredentialError>, SpaceError> {
+    if !access_txn(txn, &state.space, member).await?.read {
+        return Ok(Some(if member.is_none() {
+            CredentialError::SpaceNotFound
+        } else {
+            CredentialError::AccountNotAuthorized
+        }));
+    }
+    if let Some(origin) = origin
+        && !crate::authorization::member_can_read_space(
+            txn,
+            &Did::new(&origin.claims.iss),
+            &Did::new(&origin.member),
+            &state.space,
+        )
+        .await?
+    {
+        return Ok(Some(CredentialError::AccountNotAuthorized));
+    }
+    Ok((!app_allowed(state, client)).then_some(CredentialError::AppNotAuthorized))
 }
 
 /// Read the durable status of this exact JTI, not an aggregate Space credential cache.
@@ -683,6 +882,9 @@ pub async fn reconcile(txn: &mut Txn<'_>, world: &Did) -> Result<(), SpaceError>
             continue;
         }
         issued.revoked = true;
+        if let Some(id) = &issued.registration {
+            notify::withdraw_revoked(txn, &issued.space, id, &issued.claims.jti).await?;
+        }
         if let Some(origin) = &issued.origin {
             let world = Did::new(&origin.world);
             txn.delete(keys::space_delegated_credential(&world, &key));
@@ -810,8 +1012,8 @@ pub async fn authenticate_http(reader: &Reader, headers: &HeaderMap) -> Result<V
     verify_http(reader, headers, &space, &Did::new(audience)).await
 }
 
-/// Verify a local World credential, the HTTP Message Signature and its requested audience.
-/// No bearer fallback exists. Both the authority and audience must be hosted Worlds.
+/// Verify a locally issued credential and bind its HTTP Message Signature to the expected DID.
+/// The repo read checks whether this host serves that DID after authenticating the request.
 pub async fn verify_http(
     reader: &Reader,
     headers: &HeaderMap,
@@ -830,15 +1032,6 @@ pub async fn verify_http(
         .await
         .map_err(SpaceError::from)?
         .ok_or(CredentialError::SpaceNotFound)?;
-    if audience != &world
-        && reader
-            .key(audience, Purpose::Signing)
-            .await
-            .map_err(SpaceError::from)?
-            .is_none()
-    {
-        return Err(CredentialError::BadSpaceAudience);
-    }
     let public = to_public(&signing).map_err(|error| CredentialError::InvalidToken(error.to_string()))?;
     let claims = verify_space_credential(credential_token(headers)?, world.as_str(), space, &public)
         .map_err(|error| CredentialError::InvalidToken(error.to_string()))?;
@@ -876,13 +1069,18 @@ pub async fn verify_http(
 /// Derive the required response MAC secret after credential authentication, before reading data.
 ///
 /// The KEM key belongs to the signed audience, never implicitly to the Space authority.
-/// Callers MAC the response and set `Vary: Atproto-Space-Want-Mac`, including on errors.
+/// Callers MAC the response and set `Vary: Accept-Signature`, including on errors.
 pub async fn response_secret(
     txn: &Txn<'_>,
     headers: &HeaderMap,
     credential: &VerifiedCredential,
-    mac_type: MacType,
-) -> Result<SharedSecret, CredentialError> {
+    profile: MacProfile,
+) -> Result<(MacRequest, SharedSecret), CredentialError> {
+    let header = combined_header(headers, ACCEPT_SIGNATURE_HEADER)
+        .map_err(|error| CredentialError::InvalidSpaceMac(error.to_string()))?;
+    let request = parse_mac_request((!header.is_empty()).then_some(header.as_str()), profile)
+        .map_err(|error| CredentialError::InvalidSpaceMac(error.to_string()))?
+        .ok_or_else(|| CredentialError::InvalidSpaceMac(format!("missing {} MAC request", profile.tag())))?;
     let key = txn
         .key(credential.audience(), Purpose::Kem)
         .await
@@ -891,11 +1089,9 @@ pub async fn response_secret(
     if *key.key_type() != KeyType::P256Private {
         return Err(CredentialError::KemKeyUnavailable);
     }
-    let header =
-        combined_header(headers, WANT_MAC_HEADER).map_err(|error| CredentialError::BadSpaceMac(error.to_string()))?;
-    let share = parse_want_mac_header(Some(&header), mac_type)
-        .map_err(|error| CredentialError::BadSpaceMac(error.to_string()))?;
-    decapsulate(&key, &share).map_err(|error| CredentialError::BadSpaceMac(error.to_string()))
+    let secret =
+        decapsulate(&key, &request.key_share).map_err(|error| CredentialError::InvalidSpaceMac(error.to_string()))?;
+    Ok((request, secret))
 }
 
 #[derive(Deserialize)]

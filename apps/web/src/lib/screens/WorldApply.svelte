@@ -15,7 +15,7 @@
 <div {@attach world(data.worldRef)} class="m-world__root">
 	<Chrome world="vellum" account="nadia" inbox={data.inboxCount} />
 	<WorldHeader current="Overview" size="slim" role="applicant" />
-	<main class="m-world__page" style="padding-top: 28px">
+	<main id="main-content" tabindex="-1" class="m-world__page" style="padding-top: 28px">
 		<div
 			style="max-width: 780px; margin-inline: auto; display: flex; flex-direction: column; gap: 24px"
 		>
@@ -36,7 +36,12 @@
 					<ol class="m-steps__list">
 						{#each data.steps as s (s.title)}
 							<li class="m-steps__step" data-state={s.state} aria-current={s.current}>
-								<button class="stepbtn" type="button" disabled={s.locked} style="display: contents">
+								<button
+									class="stepbtn"
+									type="button"
+									disabled={s.locked}
+									style="display: inline-flex; align-items: center; gap: 10px; background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; text-align: start"
+								>
 									<span class="m-steps__marker" aria-hidden="true"
 										>{#if s.done}<span class="m-icon" aria-hidden="true">check</span
 											>{/if}{#if s.notDone}{s.n}{/if}</span
@@ -170,7 +175,7 @@
 												type="text"
 												value={data.name}
 												aria-invalid={data.nameInvalid}
-												aria-describedby="cname-help"
+												aria-describedby={data.nameMissing ? 'cname-help' : undefined}
 											/>
 										</div>
 										{#if data.nameMissing}<div

@@ -57,35 +57,45 @@ CREATE TABLE accounts (
     status text
 );
 
--- Only a declaration in the World's current public repo makes its canonical
--- meta Space eligible for public ingestion and display.
-CREATE VIEW public_world_meta AS
-SELECT did, record->>'meta' AS space
-FROM records
-WHERE collection = 'group.opensocial.declaration' AND rkey = 'self' AND cid IS NOT NULL
-    AND record->>'meta' = 'at://' || did || '/space/group.opensocial.meta/self';
+-- A legacy declaration or a public Motet scene identifies a World. A beta
+-- declaration alone could belong to any group (for example a photo club).
+CREATE VIEW world_dids AS
+SELECT DISTINCT did FROM records LEFT JOIN accounts USING (did)
+WHERE active IS DISTINCT FROM false AND cid IS NOT NULL AND (
+    (collection = 'group.opensocial.declaration' AND rkey = 'self'
+        AND jsonb_typeof(record->'meta') = 'string')
+    OR (collection = 'at.motet.pilot.scene' AND jsonb_typeof(record) = 'object')
+);
 
--- A declaration identifies a group with public metadata. A public scene also
--- identifies its author as a World, even when its metadata Space is private.
--- A freshly created World with no public records is not distinguishable from
--- a person's account on the public firehose.
+-- A declaration is a discovery hint, not permission to read. Prefer the
+-- beta declaration if both exist, even if its meta Space refuses access.
+CREATE VIEW public_world_meta AS
+SELECT DISTINCT ON (did) did, space, profile FROM (
+    SELECT did, 'at:space/' || did || '/org.atgrp.meta/self' AS space,
+           'org.atgrp.about' AS profile, 1 AS priority
+    FROM records
+    WHERE collection = 'org.atgrp.declaration' AND rkey = 'self' AND cid IS NOT NULL
+        AND record->>'$type' = collection
+    UNION ALL
+    SELECT did, 'at:space/' || did || '/group.opensocial.meta/self', 'group.opensocial.profile', 0
+    FROM records
+    WHERE collection = 'group.opensocial.declaration' AND rkey = 'self' AND cid IS NOT NULL
+        AND record->>'meta' IN (
+            'at:space/' || did || '/group.opensocial.meta/self',
+            'at://' || did || '/space/group.opensocial.meta/self'
+        )
+) candidates JOIN world_dids USING (did)
+ORDER BY did, priority DESC;
+
 CREATE VIEW worlds AS
 SELECT w.did, a.handle,
        CASE WHEN jsonb_typeof(p.record->'displayName') = 'string'
             THEN p.record->>'displayName' END AS display_name
-FROM (
-    SELECT DISTINCT did
-    FROM records
-    WHERE cid IS NOT NULL AND (
-        (collection = 'group.opensocial.declaration' AND rkey = 'self'
-            AND jsonb_typeof(record->'meta') = 'string')
-        OR (collection = 'at.motet.pilot.scene' AND jsonb_typeof(record) = 'object')
-    )
-) w
+FROM world_dids w
 LEFT JOIN accounts a ON a.did = w.did
 LEFT JOIN public_world_meta m ON m.did = w.did
 LEFT JOIN space_records p ON p.space = m.space AND p.did = w.did
-    AND p.collection = 'group.opensocial.profile' AND p.rkey = 'self' AND p.cid IS NOT NULL;
+    AND p.collection = m.profile AND p.rkey = 'self' AND p.cid IS NOT NULL;
 
 CREATE VIEW scenes AS
 SELECT did AS world_did, rkey, uri, cid, record,

@@ -101,6 +101,7 @@ test('only authorized readers control scenes, and lost cast/close responses retr
 
 		const closeAttempts = await loseFirstResponse(page, closeScene.CloseSceneNsid);
 		await page.getByRole('button', { name: 'Close scene', exact: true }).click();
+		await page.getByRole('button', { name: 'Confirm close', exact: true }).click();
 		await expect(page.getByRole('alert')).toContainText('Retry', { timeout: interactionTimeout });
 		await page.getByRole('button', { name: 'Retry scene change', exact: true }).click();
 		await expect(page.getByRole('status').filter({ hasText: 'Scene closed.' })).toBeVisible({

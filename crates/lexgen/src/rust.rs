@@ -1,6 +1,6 @@
 //! Rust output: one module per lexicon document, serde types, unknown fields kept.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::{BodySchema, Def, Doc, Field, Object, Rpc, Target, module_name, type_name};
@@ -110,7 +110,7 @@ fn document(doc: &Doc) -> String {
                 let identifier = Target::resolve(&doc.id, &format!("#{name}")).reference();
                 let _ = writeln!(out, "pub const {}: &str = {identifier:?};", snake(name).to_uppercase());
             }
-            Def::Space { description } | Def::PermissionSet { description } => {
+            Def::Space { description, .. } | Def::PermissionSet { description } => {
                 doc_comment(&mut out, "", description.as_deref());
                 let _ = writeln!(out, "pub const NSID: &str = {:?};", doc.id);
             }
@@ -162,14 +162,17 @@ fn object(out: &mut String, doc: &Doc, ty: &str, description: Option<&str>, o: &
     let _ = writeln!(out, "#[serde(rename_all = \"camelCase\")]");
     let _ = writeln!(out, "pub struct {ty} {{");
     let mut nested = String::new();
+    let struct_name = snake(ty);
+    let struct_name = struct_name.trim_start_matches('_');
     for (name, field) in &o.properties {
         doc_comment(out, "    ", field.description());
-        if name.eq_ignore_ascii_case(ty) {
+        let rust_name = snake(name);
+        // Clippy checks for whole words when the struct has at least three fields, including `extra`.
+        if o.properties.len() >= 2 && repeats_struct_name(&rust_name, struct_name) {
             out.push_str(
                 "    #[expect(clippy::struct_field_names, reason = \"the field name matches the lexicon property\")]\n",
             );
         }
-        let rust_name = snake(name);
         let mut ty = rust_type(&mut nested, doc, field, ty, name);
         if !o.required.contains(name) {
             ty = format!("Option<{ty}>");
@@ -180,6 +183,16 @@ fn object(out: &mut String, doc: &Doc, ty: &str, description: Option<&str>, o: &
     out.push_str("    /// Fields this version of Motet doesn't know. Kept and written back unchanged.\n");
     out.push_str("    #[serde(flatten)]\n    pub extra: serde_json::Map<String, serde_json::Value>,\n}\n");
     out.push_str(&nested);
+}
+
+fn repeats_struct_name(field_name: &str, struct_name: &str) -> bool {
+    field_name == struct_name
+        || field_name
+            .strip_prefix(struct_name)
+            .is_some_and(|rest| rest.starts_with('_'))
+        || field_name
+            .strip_suffix(struct_name)
+            .is_some_and(|rest| rest.ends_with('_'))
 }
 
 fn rust_type(nested: &mut String, doc: &Doc, field: &Field, object_name: &str, property_name: &str) -> String {
@@ -232,9 +245,27 @@ fn union(out: &mut String, doc: &Doc, ty: &str, refs: &[String], closed: bool) {
         })
         .collect();
     let suffix = shared_variant_suffix(&variants);
-    for (target, name) in &variants {
-        let variant = suffix.and_then(|suffix| name.strip_suffix(suffix)).unwrap_or(name);
-        let _ = writeln!(out, "    #[serde(rename = {:?})]", target.reference());
+    let names = variants
+        .iter()
+        .map(|(_, name)| suffix.and_then(|suffix| name.strip_suffix(suffix)).unwrap_or(name))
+        .collect::<Vec<_>>();
+    let mut reserved = BTreeSet::new();
+    let mut collisions = BTreeSet::new();
+    for &name in &names {
+        if !reserved.insert(name.to_owned()) {
+            collisions.insert(name);
+        }
+    }
+    for ((target, name), short) in variants.iter().zip(names) {
+        let tag = target.reference();
+        let qualified;
+        let variant = if collisions.contains(short) {
+            qualified = reserve_variant_name(&mut reserved, target, &tag);
+            &qualified
+        } else {
+            short
+        };
+        let _ = writeln!(out, "    #[serde(rename = {tag:?})]");
         let _ = write!(out, "    {variant}(");
         if target.doc != doc.id {
             let _ = write!(out, "super::{}::", module_name(&target.doc));
@@ -242,6 +273,26 @@ fn union(out: &mut String, doc: &Doc, ty: &str, refs: &[String], closed: bool) {
         let _ = writeln!(out, "{name}),");
     }
     out.push_str("}\n");
+}
+
+/// Different lexicons can give a union member the same short name, such as a
+/// `policy` defined in each Space namespace. Keep their wire tags unchanged.
+fn reserve_variant_name(reserved: &mut BTreeSet<String>, target: &Target, tag: &str) -> String {
+    let qualifier = target.doc.rsplit('.').nth(usize::from(target.def == "main"));
+    if let Some(qualifier) = qualifier {
+        let name = type_name("", qualifier);
+        if reserved.insert(name.clone()) {
+            return name;
+        }
+    }
+    let base = type_name("", &tag.replace(['.', '#'], "_"));
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while !reserved.insert(candidate.clone()) {
+        candidate = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    candidate
 }
 
 /// Keep variants concise when several referenced types share a trailing word.

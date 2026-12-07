@@ -13,7 +13,7 @@
 
 <div {@attach world(data.pageRef)} class="m-page__root">
 	<Chrome account="iga" inbox={data.needsCount} current="inbox" />
-	<main class="m-page__main">
+	<main id="main-content" tabindex="-1" class="m-page__main">
 		<div style="display: flex; flex-wrap: wrap; gap: 24px 32px; align-items: flex-start">
 			<nav
 				class="m-page__panel sidepanel inbox-filters"
@@ -95,7 +95,7 @@
 										class="m-menu__root"
 										role="menu"
 										aria-label="Notifications for this thread"
-										style="position: absolute; right: 8px; top: 48px; z-index: 5; width: 300px"
+										style="position: absolute; right: 8px; top: 48px; z-index: 5; width: min(300px, calc(100vw - 24px))"
 									>
 										<div
 											style="padding: 6px 10px 4px; font: 600 12.5px/16px var(--font-ui); color: var(--menu-ink-muted, var(--ink-muted))"
@@ -155,6 +155,7 @@
 			scrollbar-width: none;
 			padding: 4px !important;
 			gap: 4px;
+			mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 28px), transparent 100%);
 		}
 		.inbox-filters .m-page__navItem {
 			flex: 0 0 auto;

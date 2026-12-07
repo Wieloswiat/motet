@@ -14,7 +14,7 @@
 <div {@attach world(data.worldRef)} class="m-world__root">
 	<Chrome world="vellum" account="iga" inbox={data.inboxCount} />
 	<WorldHeader current="Lore" size="slim" role="player" />
-	<main class="m-world__page" style="padding-top: 24px">
+	<main id="main-content" tabindex="-1" class="m-world__page" style="padding-top: 24px">
 		<div style="display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start">
 			<nav
 				aria-label="Lore pages"

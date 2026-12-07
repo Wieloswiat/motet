@@ -14,7 +14,7 @@ function base64url(bytes: Uint8Array): string {
 
 	for (const byte of bytes) binary += String.fromCharCode(byte);
 
-	return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+	return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 }
 
 function decodeBase64url(value: string): Uint8Array<ArrayBuffer> {
@@ -31,13 +31,9 @@ function decodeBase64url(value: string): Uint8Array<ArrayBuffer> {
 
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters */
 function sameEndpoint(actual: unknown, trusted: string): boolean {
-	if (typeof actual !== 'string') return false;
+	if (typeof actual !== 'string' || !URL.canParse(actual) || !URL.canParse(trusted)) return false;
 
-	try {
-		return new URL(actual).href.replace(/\/$/, '') === new URL(trusted).href.replace(/\/$/, '');
-	} catch {
-		return false;
-	}
+	return new URL(actual).href.replace(/\/$/, '') === new URL(trusted).href.replace(/\/$/, '');
 }
 /* oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters */
 
@@ -48,23 +44,16 @@ export async function didOfSignedGenesis(operation: Record<string, unknown>): Pr
 	const bytes = Uint8Array.from(encode(operation));
 	const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
 	const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
-	let bits = 0;
-	let buffer = 0;
-	let output = '';
+	let value = 0n;
 
-	for (const byte of digest) {
-		buffer = (buffer << 8) | byte;
-		bits += 8;
+	for (const byte of digest.subarray(0, 15)) value = (value << 8n) | BigInt(byte);
 
-		while (bits >= 5 && output.length < 24) {
-			bits -= 5;
-			output += alphabet[(buffer >>> bits) & 31];
-		}
+	const suffix = Array.from(
+		{ length: 24 },
+		(_, index) => alphabet[Number((value >> BigInt((23 - index) * 5)) & 31n)]
+	).join('');
 
-		if (output.length === 24) break;
-	}
-
-	return `did:plc:${output}`;
+	return `did:plc:${suffix}`;
 }
 /* oxlint-enable anti-slop/no-unsafe-dictionary-type */
 
@@ -122,9 +111,7 @@ export async function signGenesis(
 		throw new Error('PLC signing bytes do not match operation');
 
 	// Preserve the validated operation even if the caller mutates its input during signing.
-	const snapshot: unknown = decode(canonical);
-
-	if (!record(snapshot)) throw new Error('Invalid PLC genesis');
+	const snapshot = decode<Record<string, unknown>>(canonical);
 
 	const sig = await sign(bytes);
 

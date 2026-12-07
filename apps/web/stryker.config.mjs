@@ -1,22 +1,24 @@
+const vitestRunner = new URL(
+	'../../packages/design/node_modules/@stryker-mutator/vitest-runner/dist/src/index.js',
+	import.meta.url
+).pathname;
+
+/** @type {import('@stryker-mutator/core').PartialStrykerOptions} */
 export default {
-	// Stryker 10.1.1 applies Svelte ranges inside each script, before adding
-	// the script's file offset. Local lines 5-10 cover the bindable selection
-	// and change handler; Panda's static styles start at local line 12.
-	// The module's `as const` catalogue is skipped as a TypeScript type node.
-	// Template expressions are outside this owned-script scope.
-	mutate: ['src/lib/components/ThemeSwitch.svelte:5-10'],
-	// The Vitest runner does not support Browser Mode. Keep the real browser
-	// and let the command runner consume the complete client suite's exit code.
-	testRunner: 'command',
-	coverageAnalysis: 'off',
-	commandRunner: { command: 'pnpm exec vitest run --project client --bail 1' },
-	// Stryker does not use a shell here; the package script sequences both generators.
-	buildCommand: 'pnpm run prepare',
-	concurrency: 1,
-	// SvelteKit 3 sync generates sandbox-local node_modules/$app aliases before
-	// Stryker links dependencies. Keep that directory private; normal Node/Vite
-	// resolution finds the installed packages in the ancestor app node_modules.
-	symlinkNodeModules: false,
+	// Bracketed SvelteKit route segments are character classes in Stryker globs;
+	// match `[world]` with `*` so `records.ts` is instrumented.
+	mutate: [
+		'src/lib/plc/repository-key.ts',
+		'src/lib/plc/index.ts',
+		'src/lib/owner-key/index.ts',
+		'src/routes/w/*/play/records.ts',
+		'src/routes/world-target.ts'
+	],
+	testRunner: 'vitest',
+	plugins: [vitestRunner],
+	vitest: { configFile: 'vitest.stryker.config.ts' },
+	coverageAnalysis: 'perTest',
+	concurrency: 2,
 	ignorePatterns: [
 		'build/**',
 		'.svelte-kit/**',

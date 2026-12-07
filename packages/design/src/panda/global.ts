@@ -9,6 +9,9 @@ const dark = '[data-theme=dark], [data-theme=contrast-dark]'
 
 export const globalCss = {
   ':root': { ...defaults.light, colorScheme: 'light' },
+  '@media (prefers-color-scheme: dark)': {
+    ':root:not([data-theme=light]):not([data-theme=contrast-light])': { ...defaults.dark, colorScheme: 'dark' },
+  },
   [dark]: { ...defaults.dark, colorScheme: 'dark' },
   '[data-world][data-mode=dark]': { colorScheme: 'dark' },
   '[data-world][data-mode=light]': { colorScheme: 'light' },
@@ -41,6 +44,19 @@ export const globalCss = {
     position: 'absolute !important', width: '1px', height: '1px', padding: '0', margin: '-1px', overflow: 'hidden',
     clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap', border: '0',
   },
+  '.m-skip-link': {
+    position: 'fixed', top: '12px', insetInlineStart: '12px', zIndex: '90',
+    paddingInline: '14px', paddingBlock: '10px', borderRadius: 'var(--radius-control)',
+    backgroundColor: 'var(--surface-raised)', color: 'var(--ink)', border: '1px solid var(--line-strong)',
+    boxShadow: 'var(--elevation-3)', fontFamily: 'var(--font-ui)', fontSize: '14px', fontWeight: '600', textDecoration: 'none',
+    transform: 'translateY(-180%)',
+    '&:focus-visible': { transform: 'translateY(0)' },
+  },
+  '[data-hide-counts=on] .m-icon-button__count': { display: 'none' },
+  '[data-focus=on] .m-world__layout': { gridTemplateColumns: 'minmax(0, 1fr)' },
+  '[data-focus=on] .m-world__rail': { display: 'none' },
+  '[data-focus=on] .m-chrome__root': { opacity: '0.18', transition: 'opacity var(--dur-effects-fast) var(--ease-effects-fast)' },
+  '[data-focus=on] .m-chrome__root:is(:hover, :focus-within)': { opacity: '1' },
 
   /* Reading: the prose of posts and lore. Readers own size and face; Worlds own rhythm. */
   '.m-prose': {
@@ -214,6 +230,7 @@ export const globalCss = {
   },
   '[data-reduce-motion], [data-reduce-motion] [data-world]': {
     '--dur-spatial-fast': '0ms !important', '--dur-spatial-default': '0ms !important', '--dur-spatial-slow': '0ms !important', '--dur-decor': '0ms !important',
+    '& .m-scroll-row, & .m-tabs__root': { animation: 'none' },
   },
 
   /* Forced colours: material, grain and ornament disappear; borders carry separation */
@@ -230,6 +247,11 @@ export const globalCss = {
     '.m-checkbox__control::after': { backgroundColor: 'HighlightText' },
     '.m-radio__control:checked': { borderColor: 'Highlight' },
     '.m-radio__control::after': { backgroundColor: 'Highlight' },
+    '.m-switch__root': { forcedColorAdjust: 'none', borderColor: 'CanvasText', backgroundColor: 'Canvas' },
+    '.m-switch__root[aria-checked=true]': { backgroundColor: 'Highlight', borderColor: 'Highlight' },
+    '.m-switch__thumb': { backgroundColor: 'CanvasText' },
+    '.m-switch__root[aria-checked=true] > .m-switch__thumb': { backgroundColor: 'HighlightText' },
+    '.m-slider__control': { forcedColorAdjust: 'auto' },
     '.m-progress__fill, .m-ring__arc': { forcedColorAdjust: 'none', backgroundColor: 'Highlight', stroke: 'Highlight' },
     '.m-calendar__day[aria-selected=true], .m-listbox__option[data-active], .m-tree__item[aria-selected=true] > .m-tree__row, .m-pagination__page[aria-current=page]': { forcedColorAdjust: 'none', backgroundColor: 'Highlight !important', color: 'HighlightText !important' },
     '.m-skeleton, .m-alert__root, .m-toast__root, .m-popover__root, .m-hovercard__root, .m-listbox__root, .m-calendar__popup, .m-drawer__root': { border: '1px solid CanvasText' },

@@ -64,6 +64,20 @@ fn oversized_sources_and_outputs_are_refused() {
     assert_eq!(render(&large, None), Err(Failure::TooLarge(100)));
 }
 
+/// Property: `render` enforces `Limits::CEILING.max_source_bytes` even when a
+/// job requests a higher source limit.
+/// Bug: omitting `clamp_to_ceiling` in `render` lets a caller bypass the 64 KiB
+/// source ceiling by passing a larger `max_source_bytes`.
+#[test]
+fn source_limit_above_ceiling_is_clamped() {
+    let mut oversize = job(&"a".repeat(Limits::CEILING.max_source_bytes + 1));
+    oversize.limits.max_source_bytes = Limits::CEILING.max_source_bytes * 2;
+    assert_eq!(
+        render(&oversize, None),
+        Err(Failure::TooLong(Limits::CEILING.max_source_bytes))
+    );
+}
+
 #[test]
 fn compile_errors_are_reported_and_deterministic() {
     let outcome = render(&job("#let x = "), None);

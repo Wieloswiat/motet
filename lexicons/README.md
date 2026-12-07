@@ -11,7 +11,14 @@ stale (`lexgen-check`, `nix flake check`).
 | `com/atproto/`      | Bluesky; exception below | Vendored, unmodified dependencies. `com.atproto.label.label` is an opensocial.group proposal-owned strawman, not an adopted Bluesky lexicon.                                                                     |
 | `group/opensocial/` | opensocial.group         | All 31 proposal lexicons at `2b41a9bf9171c03a1aa5ee26c6e39823ba27c79d` (2026-10-19). See [source and licence status](group/opensocial/UPSTREAM).                                                                 |
 
-The proposal has no LICENSE file at this pin. Its maintainers intend it to be
+The [Atmosphere Groups beta catalog](org/atgrp/UPSTREAM) contains all 32
+`org.atgrp` lexicons at `6bb0f3a81381722e627432a0d3473cc12e31f0a1`
+(2026-12-01), plus five baseline policy and label lexicons under
+`com/atproto/`. The Group lexicons use the included MIT licence. Catalog
+inclusion does not change how the tenor hosts existing `group.opensocial`
+Worlds or implements their authorization.
+
+The October opensocial.group proposal has no LICENSE file at its pin. Its maintainers intend it to be
 public; Motet's maintainer will ask for an explicit licence. The source note also
 records the revisions of the referenced label and moderation definitions.
 

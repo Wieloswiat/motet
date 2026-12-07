@@ -6,34 +6,38 @@ Status: Proposed
 
 The AppView needs to read private posts and show them only to people who still
 have access. The tenor already hosts Spaces, issues credentials, tracks writers
-and publishes private admissions outside the public repo. The AppView reads only
-public data. Its `SpaceRecordEvent` represents a public snapshot and must not
-carry private records.
+and publishes private admissions outside the public repo. The AppView currently
+reads only public data. Its `SpaceRecordEvent` represents a public snapshot and
+must not carry private records.
 
-This proposal would let the AppView copy a Space using one authorized member's
-session. It would check each reader's access separately, at least every 60
-seconds. Alice must lose access when removed, even if Bob's session continues
-syncing the Space. The requirements below remain proposed. Local reader-lease code now exists in
-`appview::private_spaces::access`, but it does not authenticate credentials, check
-the authority or coordinate invalidation across instances. Private ingestion and
-serving are not enabled. The [owner decisions](#owner-decisions-before-acceptance) remain open.
+This proposal lets the AppView sync a Space using a cached 1-hour credential
+obtained through one authorized member's session, while checking each reader's
+access separately. Observed role, membership and credential revocations take
+effect immediately; a lightweight stateless authority check renews each active
+reader's 60-second freshness lease without churning storage writes or keys.
+Alice loses access when removed, even while Bob's session keeps syncing the
+Space.
+
+Local reader-lease code exists in `appview::private_spaces::access`, but it
+does not yet query the authority or coordinate invalidation across instances.
+Private ingestion and serving remain disabled until the
+[owner decisions](#owner-decisions-before-acceptance) are accepted.
 
 This extends [0006](0006-storage.md) and [0007](0007-projections.md). It keeps
 member attribution from [0018](0018-world-service-auth.md) and
 [0021](0021-single-use-member-tokens.md), and the audience rules in
-[the plan](../plan.md#audience-lifecycle). An audience identifies who may read
-a record.
+[the plan](../plan.md#audience-lifecycle).
 
-If accepted, it would supersede ADR 0018's statement that the tenor “does not
-mint a World token for downstream services”. `getDelegationToken` already issues
-tokens with `iss=World`. The proposal would allow those tokens only when the
-local authority can enforce their link to the requesting member. It would refuse
-issuance to a remote authority that cannot check that link.
+If accepted, it supersedes ADR 0018's statement that the tenor "does not mint a
+World token for downstream services". `getDelegationToken` already issues
+tokens with `iss=World`. Keep those tokens restricted to the local authority,
+which can enforce their link to the requesting member, and refuse issuance to a
+remote authority that cannot check that link.
 
 This does not introduce World OAuth sessions or end-to-end encryption. Space
 hosts, the tenor and the AppView can read private content. Space message
-authentication codes (MACs) authenticate reads but allow deniability: they are not
-publicly verifiable author signatures.
+authentication codes (MACs) authenticate reads while preserving deniability:
+they are not publicly verifiable author signatures.
 
 ### What upstream supplies and what Motet must check
 
@@ -41,441 +45,329 @@ These observations use atproto-crates revision
 `09a868cdde938c789326f1db16ffc30bbf38c15e`, pinned in `Cargo.lock`:
 
 - `atproto-space-client::{credential,attestation}` supplies member-PDS
-  delegation, client attestation, credentials tied to a key, and notification
-  registration. A delegation lets the AppView request access on a member's
-  behalf; the client attestation identifies the AppView. `SpaceHosts` distinguishes
-  the member's PDS from the Space authority.
+  delegation, client attestation, key-bound credentials and notification
+  registration. `SpaceHosts` separates the member's PDS from the Space
+  authority.
 - `sync` supplies `SpaceCheckpoint`, `list_repos`, `list_repo_ops`, snapshot
-  reads in Spaces’ STAR format, and `OplogGap`. A STAR snapshot contains a repo’s
-  complete record set. `listRepos` learns from notifications; it is not a complete
-  list of members. `catch_up` keeps all pages in memory, so a durable worker needs
-  bounded paging instead.
+  reads in Spaces' STAR format, and `OplogGap`. `listRepos` learns from
+  notifications; it is not a complete member list. `catch_up` holds all pages
+  in memory, so a durable worker needs bounded paging.
 - Credential-based `get_repo` verifies the commit MAC and the digest of the
-  complete record set. `get_repo_streaming` is complete only when its record stream
-  ends. Its response byte limit does not bound the whole stream; Motet must do so.
-- `list_repo_ops` authenticates the supplied final commit, not each operation.
-  Motet must check that applying the operations produces the set that commit
-  describes. Motet must also hash fetched blobs to verify their CIDs (content
-  identifiers); the blob fetcher does not do this.
-- `tenor::spaces::credentials` remembers which member requested a locally issued
-  World delegation. Another authority cannot read that information.
-  `tenor::spaces::http::Delegation` currently allows remote targets.
-- `appview::{archive,indexer,projection}` archives data before projecting it and
-  acknowledges delivery only afterward. It does not yet check every record
-  against its lexicon, implement private retention, or authorize private queries.
+  complete record set. `get_repo_streaming` is complete only when its record
+  stream ends, and its per-response byte cap does not bound the whole stream;
+  Motet must enforce a total stream cap.
+- `list_repo_ops` authenticates the supplied final commit, not individual
+  operations. Motet must verify that applying the operations produces the set
+  described by that commit, and must hash fetched blobs against their CIDs.
+- `tenor::spaces::credentials` records which member requested a locally issued
+  World delegation. A remote authority cannot read that binding, and
+  `tenor::spaces::http::Delegation` currently permits remote targets.
+- `appview::{archive,indexer,projection}` archives data before projecting it
+  and acknowledges delivery only afterward. It does not yet validate every
+  record against its lexicon, implement private retention, or authorize private
+  queries.
 
 ## Proposed approach
 
-### Obtain credentials through a member’s own PDS
+### Cache 1-hour sync credentials obtained through a member’s PDS
 
-The tenor decides access and admission. `motet-spaces` keeps the pure identity
-and serving decisions. An `appview::private_spaces` worker would renew credentials,
-discover repos and ingest verified data. It must use `motet-net` for all outbound
-requests. The browser continues to talk only to the AppView.
+The tenor decides access and admission. `motet-spaces` holds the pure audience
+and freshness decisions. An `appview::private_spaces` worker renews sync
+credentials, discovers repos and ingests verified data using `motet-net`. The
+browser talks only to the AppView.
 
-For a private read, the AppView must:
+To obtain a sync credential for a Space, the AppView must:
 
-1. Use the signed-in person's OAuth grant to call
-   `com.atproto.space.getDelegationToken` on **that person's own PDS**.
+1. Use a signed-in member's OAuth grant to call
+   `com.atproto.space.getDelegationToken` on **that member's own PDS**.
 2. Present that delegation and an AppView client attestation to the World's
    Space authority at `getSpaceCredential`.
-3. Require the delegation issuer to be the person, not the World. The authority
-   checks that person's current opensocial roles and Space grants. App identity
-   satisfies the application's access policy; it cannot replace membership.
+3. Require the delegation issuer to be the member, not the World. The authority
+   checks that member's current opensocial roles and Space grants. Application
+   identity satisfies client policy; it never replaces membership.
 
-Add the Space OAuth scopes explicitly. Ask members to consent again when their
-existing sessions lack those scopes. Never forward their OAuth bearer tokens to
-the tenor. World mutations keep their exact-method, single-use service tokens.
-Adapt the SDK's credential helper to the AppView's serialized session refresh and
-nonce handling; do not start a second refresh loop.
+Request the Space OAuth scopes explicitly and ask members to re-consent when an
+older session lacks them. Never forward OAuth bearer tokens to the tenor. World
+mutations keep their exact-method, single-use service tokens. Reuse the
+AppView's serialized session refresh and DPoP nonce handling rather than a
+second refresh loop.
 
-Verify the returned credential's authority signature, Space, expiry and binding
-key. Constructing a `SpaceCredentialGrant` does not verify its signature. Generate
-a new binding key each time a credential is issued. Seal credentials and keys in
-service storage, bound to their identity and purpose; keep them outside the
-archive. Persist the delegating member, session reference, credential JTI (token
-identifier), expiry and subscription expiry. Never log tokens, keys or private
-record bodies.
+Verify the returned credential's authority signature, Space URI, expiry and
+binding key. Generate a fresh P-256 binding key only when minting a credential,
+not on every sync tick or reader check. Seal credentials and binding keys in
+service storage outside the archive, bound to their identity and purpose.
+Persist the delegating member (**sponsor**), session reference, credential JTI,
+expiry (`SPACE_CREDENTIAL_TTL_SECS`, 1 hour) and notification-registration
+expiry. Never log tokens, keys or private record bodies.
 
-One authorized member with a usable session may supply the credentials for
-syncing a Space. Call that member its **sponsor**. On renewal, the worker may
-choose another currently authorized member with a live, consented session. This
-does not renew any reader's access check.
-
-Renew before expiry, with fresh single-use delegation and attestation tokens.
-Refresh notification registration separately. If credential issuance may have
-succeeded but its response was lost, use new assertions rather than replaying
-possibly spent ones. Losing the last usable session stops both syncing and
-serving that Space, even if a cached credential has not expired. Whether to keep
-the cached content is a separate retention decision.
+Cache the valid sync credential for each Space and re-mint near its 1-hour
+expiry, or immediately on `401` or `CredentialRevoked`, using fresh single-use
+delegation and attestation tokens. On renewal, the worker may switch to another
+authorized member with a live, consented session. Sponsor renewal never renews
+any reader's access lease. Losing the last usable member session stops both
+syncing and serving that Space, even if a cached sync credential has not yet
+expired.
 
 ### Find repos without reusing deleted Spaces
 
-A World DID or invite tells the AppView where to look, not who may read. A private
-World must work without a public declaration. Use a member credential to read the
-known `members` Space, then its verified Space index, memberships, roles and
-permissions. Read a scene's access facts only with a credential for that scene's
-Space. Resolve each author's current PDS from its DID, using the destination
-checks in `public_space`.
+A World DID or invite tells the AppView where to look, not who may read. A
+private World must work without a public declaration. Use a member credential
+to read the `members` Space, then its verified Space index, memberships, roles
+and permissions. Read a scene's access facts only with a credential for that
+scene's Space. Resolve each author's current PDS from its DID with
+`public_space`'s destination checks.
 
-Keep a private inventory of repos that may need reading. Build it from current
-and historical membership and access facts, observed writers, World admissions
-and previous syncs. Include members who have never written and former writers.
-`listRepos` can add candidates and revisions but cannot remove inventory entries.
-The tenor needs its own durable inventory for admission and owner recovery; it
-cannot depend on the AppView being available. Do not publish privileged inventory
-in the members-visible index.
+Maintain a durable private inventory of candidate repos from current and
+historical memberships, access grants, observed writers, World admissions and
+prior syncs, including never-writers and former writers. `listRepos` adds
+candidates and revisions but never removes inventory entries. The tenor keeps
+its own durable inventory for admission and owner recovery without depending on
+the AppView, and keeps privileged inventory out of the members-visible index.
 
-Identify a record by `(Space URI, generation, repo DID, collection, rkey)` and a
-version by that identity plus its CID. Here `rkey` is the record's key within its
-collection; a generation distinguishes lifetimes of a Space internally. Keep
-operations separate from content. Identical content in two Spaces must not share
-access, deletion or cache state. Tie every job, subscription and verification to
-its generation.
+Identify a record by `(Space URI, generation, repo DID, collection, rkey)` and
+a version by that identity plus its CID. Keep operations separate from content:
+identical CIDs in two Spaces never share access, deletion or cache state. Bind
+every job, subscription and verification to its Space generation.
 
-For First World, the tenor must never reuse a deleted Space key:
+In First World, the tenor never reuses a deleted Space key:
 
-- A new private scene gets a fresh scene rkey and therefore a fresh Space URI.
-- Keep an irreversible inventory of retired keys across restart, export and
-  recovery. Client-supplied creation keys cannot bypass it.
-- The standard Space reference needs no new lifecycle descriptor. The internal
-  generation is an extra safeguard; it does not change reader lease rules.
-- The well-known `meta` and `members` Spaces use `self`. Refuse deletion and
-  recreation of those Spaces in First World; update their records instead.
+- A new private scene receives a fresh scene `rkey` and Space URI.
+- Retired Space keys persist across restart, export and recovery; client-chosen
+  keys cannot reuse them.
+- Refuse deletion and recreation of the well-known `meta` and `members` Spaces
+  at `self`; update their records in place instead.
 
-Restoring the same logical Space from an export is not recreation. Preserve its
-identity and retired keys, declare the recovery epoch separately, and invalidate
-old leases. Recovery must reconcile missing retirement evidence before creating
-Spaces. Keys with uncertain histories remain unavailable. Reusing a URI in the
-future would need an authenticated lifecycle descriptor and a separate decision.
+Restoring the same logical Space from an owner export preserves its identity
+and retired-key set, declares a new recovery epoch, and invalidates old reader
+leases. Keys with uncertain history stay unavailable. A delayed deletion notice
+names its retired URI and generation, so it cannot erase a replacement scene.
+Never move content implicitly between public and private storage or widen its
+audience. Ordinary private scenes expose their cast to World members through
+role records; secret casts wait for a separate access extension.
 
-A deleted Space remains denied. A delayed deletion notice names its retired URI,
-so it cannot erase a replacement scene with a new URI. Do not implicitly move
-content between public and private storage or widen its audience. Ordinary private
-scenes reveal their cast through roles. Secret scenes remain unsupported until
-their separate access extension exists.
+### Use create-only author TIDs now; wait for upstream conditional edits
 
-### Require PDS writes that check for concurrent changes
+First World private scenes create posts the same way public `createPost`
+already does (`appview::writes::post`):
 
-Private posting must wait for atomic `swapRecord`/`swapCommit` checks on the
-applicable `createRecord`, `putRecord` and `applyWrites` Space endpoints. These
-checks prevent a write from silently overwriting a concurrent change. The pinned
-atproto-pds does not implement the required checks.
+1. Allocate an author-scoped TID in the AppView outbox and persist the
+   `publishing` stage before calling `createRecord` on the author's Space repo.
+2. If the PDS response is lost or ambiguous, read back that exact
+   `(Space URI, author DID, collection, rkey)` and verify its contents before
+   submitting `at.motet.pilot.play.submitAdmission` with the pinned `(uri, cid)`.
+3. Reject a pre-existing conflicting record at that key instead of overwriting
+   it or requesting admission for unknown bytes.
 
-Require a documented capability contract and tests with real concurrent clients.
-The AppView must refuse hosts without this support. Plan slice 4a owns the work.
-A temporary PDS patch needs recorded upstream provenance and a new ADR
-superseding ADR 0017's relay-only patch scope. Prefer an upstream fix and a
-coordinated pin update, not a permanent private protocol fork.
+The tenor already enforces conditional Space writes (`SpaceWrite::swap`) for
+World-authored records. Personal-PDS Space endpoints in the pinned
+`atproto-pds` do not yet enforce `swapRecord` or `swapCommit` preconditions.
+Rather than carrying a local `pds-rs` protocol fork that would break
+[ADR 0017](0017-rust-pds-local-network.md)'s relay-only patch scope, First
+World restricts personal Space writes to create-only records reconciled by
+read-back. In-place private post edits and autosaved Space drafts wait for
+upstream `atproto-crates` conditional Space writes and a coordinated workspace
+pin update ([ADR 0004](0004-atproto-crates.md)).
 
 ### Verify records, then archive and project them
 
 #### Verify a complete snapshot before using it
 
 Start with bounded full STAR snapshots of each Space repo. Authenticate the
-request to the actual repo owner and obtain its current key encapsulation
-mechanism (KEM) key. Verify the commit's Space, repo, revision and MAC, every
-record, and the digest of the final record set. Check record bytes, CIDs,
-lexicons and audience references between records.
+request to the repo owner, fetch its current KEM key, and verify the commit's
+Space, repo, revision, MAC, every record, CID, lexicon schema, audience
+references, and final set digest. Stage incomplete streams where readers cannot
+reach them; never advance a checkpoint or expose partial state. Reject older
+revisions and conflicting contents at the same revision.
 
-Keep incomplete snapshots in temporary storage that cannot serve readers. Do not
-advance a cursor or expose part of a snapshot. Reject older revisions and
-inconsistent contents at the same revision; mark the repo unresolved. A verified
-current snapshot establishes current state, not every change made during an outage.
+Incremental sync may later apply operation pages to a staged copy of the last
+verified set, verify the resulting digest against the authenticated final
+commit, and fall back to a full STAR snapshot on `OplogGap`, missing values or
+a digest mismatch.
 
-Later, incremental sync may apply pages of operations to a staged copy of the
-last verified set. Check previous CIDs and record hashes, then compare the final
-set digest with the authenticated final commit. Fall back to a full STAR snapshot
-on a gap, missing values or a mismatch.
-
-Never substitute today's content for an admitted version. Missing dependencies
-remain unresolved. A post becomes visible only through an exact World-authored
-admission in the same Space and generation. Order posts by the World’s epoch,
-then by the admission’s position (`place`) within that epoch. Former members’
-admitted posts remain, but their new edits need admission.
+A post becomes visible only through an exact World-authored admission in the
+same Space and generation, ordered by recovery epoch and `place`. Never
+substitute current record text for an admitted version. Former members'
+admitted posts stay visible to the Space's current readers, while new edits by
+former members are not admitted.
 
 #### Store private content separately and encrypted
 
-Keep private payloads **out of the public archive log and public tables**. Store
-them under a separate private object-store prefix with restricted credentials and
-application-layer authenticated encryption. A separate prefix alone does not
-encrypt anything.
+Keep private payloads out of the public archive log and public tables. Store
+them under a separate object-store prefix with restricted credentials and
+per-object authenticated encryption; wrap each object's data key under a
+persistent archive master key held outside PostgreSQL and the bucket, binding
+object identity, Space URI and generation in the AEAD associated data.
 
-The existing fenced AppView archive writer remains the single source of ordering.
-Its versioned log entries reference encrypted objects containing private evidence
-and payloads. Make those objects durable before appending the reference. Project
-only committed entries. Log entries must not contain private prose, member names
-or scene titles. Keep private evidence objects access-restricted too.
-
-Use a distinct encryption key for each payload object that may need erasure.
-Wrap those keys with a persistent archive master key kept outside PostgreSQL and
-the bucket. Include object identity, Space and generation in the encryption's
-authenticated data. Keep removable key references separate from immutable evidence.
-Do not deduplicate plaintext or keys across audiences. Private PostgreSQL
-projections and backups need encrypted disks and restricted access: encrypting
-objects does not protect plaintext SQL data.
+The fenced AppView archive writer remains the single source of ordering. Write
+encrypted payload and evidence objects before appending their log reference,
+and keep private prose, member names and scene titles out of log metadata.
+Encrypt disks and restrict access for PostgreSQL projections and backups as
+well.
 
 #### Delete content without losing the evidence needed for replay
 
-Keep admissions, version identities, observed deletions and policy decisions as
-replay evidence, separate from erasable prose and media. By default, deletion
-removes content and leaves a tombstone at its place. A World-authored copy may
-remain only under an explicit retention policy shown before joining. Removing
-membership does not erase content.
+Separate erasable prose and media from replay evidence (admissions, version
+identities, observed deletions and policy decisions). By default, deletion
+removes the content and leaves a tombstone at its place; a World-authored copy
+remains only under an explicit retention policy shown before joining. Removing
+a member revokes future access without erasing their admitted posts. Space
+deletion purges retained Space content and derived copies, keeping only minimal
+erasure receipts.
 
-Space deletion must remove its retained data and derived copies as the protocol
-requires. Keep only minimal permitted erasure receipts, not a hidden recoverable
-archive of deleted content.
+For closed alpha and invite-only beta, handle erasure by deleting the live
+payload object and wrapped key in S3, appending a tombstone event to the
+archive, removing renders, search rows and caches, and expiring raw backups on
+a short fixed lifecycle TTL. Never restore a backup older than that TTL, and
+apply recorded tombstones before exposing a restored deployment.
 
-An erasure ledger must take precedence over every replay and restore. Its entries
-can only advance. Store them in an append-only hash chain in a dedicated,
-versioned object-store bucket, under a separate administrative account from the
-AppView archive and PostgreSQL backups. The application may append and read, but
-cannot roll back or delete entries. Each entry records the deployment identity,
-ledger epoch, increasing sequence, previous-entry hash and erased payload or
-generation identities, without prose.
-
-A separate off-box **witness service** must durably remember the latest
-`(deployment, epoch, sequence, head hash)`. It accepts only compare-and-swap
-advances, so a stale writer cannot replace the current head. Keep its account and
-signing key outside the application's backups and restore process. A new epoch
-needs explicit operator authorization and a link to the previous witnessed head;
-resetting a database cannot create one.
-
-Acknowledge erasure only after both the ledger entry and witness advance are
-durable. If an advance is uncertain, stop acknowledgement and serving until it
-is reconciled. Never roll the witness back.
-
-Before a restore can serve traffic:
-
-1. Query the witness directly over authenticated TLS.
-2. Read the ledger through that witnessed head and verify its hash chain.
-3. Apply every erasure before exposing projections or unwrapping restored
-   payload keys.
-
-Missing entries, an older head, an epoch/hash mismatch or an unreachable witness
-must block traffic. PostgreSQL may cache the ledger but cannot establish that it
-is current. An old signed witness receipt can be replayed; it does not establish
-the current head. An offline rebuild may use a fixed, verified ledger cut, but
-serving still requires the online check above.
-
-Test restoring old data **and an old ledger** while the witness remembers a later
-erasure. Restore must refuse to serve until it fetches and applies the missing
-entries.
-
-Erasure removes live payload keys, objects, renders, search rows and caches.
-Storage versions and backups need an explicit purge schedule. Deleting a live key
-is not cryptographic erasure if a backup can restore it. Disclose that window
-until backup purge completes, and require the current ledger before any restore
-serves traffic. Neither a separate prefix nor soft deletion counts as erasure.
+When archive compaction and automated post-restore scrubbing ship, record
+erased `(Space URI, generation, payload or record identity)` entries — without
+prose — in an append-only `erasures/` prefix using `motet-log` create-only
+segments protected by append-only bucket permissions (and optional object
+lock). During `rebuild` or restore, read `erasures/` directly from S3 and drop
+matching keys, objects and projections before swapping `projection_next` into
+`projection`. Disclose the fixed backup retention window; soft deletion alone
+is not erasure.
 
 #### Rebuild projections from committed evidence
 
-Use `projection::apply` for private events in both live ingestion and rebuild.
-Add private tables that distinguish audiences, bump `PROJECTION_VERSION`, and
-version the archive format with compatibility fixtures. Credentials, worker leases
-and refresh state need service migrations. Derived inventory and verified
-checkpoints must be reconstructible from committed archive evidence. Rebuild
-scheduling from those checkpoints, not checkpoints from scheduling state.
+Apply private events through `projection::apply` in both live ingestion and
+offline `rebuild`, bumping `PROJECTION_VERSION` and versioning the archive
+envelope format with fixtures. Reconstruct candidate inventories and verified
+sync checkpoints from committed archive evidence; store credentials, leases and
+worker schedules in `service` migrations.
 
-### Check each reader’s access and stop output after revocation
+### Check each reader’s access without credential-mint churn
 
-A credential used to sync a Space says nothing about the current reader. Identify
-the reader from the AppView session, never a query DID.
+A Space sync credential authorizes the AppView to ingest a Space; it says
+nothing about who may read cached projections. Identify every reader from the
+authenticated AppView session, never from a query parameter or sync sponsor.
 
-Keep a separate, short-lived access check, called a **lease**, for each
-`(reader DID, Space URI, generation)`. Store the authority identity, verification
-start time, local invalidation generation, credential JTI and credential expiry.
-The invalidation generation is a counter that changes when access may have been
-removed; it prevents an older check from restoring revoked access.
+Keep a per-reader access **lease** (`ReaderLease` in
+`appview::private_spaces::access`) for each `(reader DID, Space URI, generation)`,
+backed by three mechanisms:
 
-Initially, establish a lease with a fresh delegation for that member and a new
-credential from the authority. Issuance checks current access. Reusing an
-hour-long credential is not a fresh check.
+1. **Cached 1-hour sync credentials:** Space ingestion reuses its cached
+   1-hour `SpaceCredentialGrant` and re-mints only near expiry or after
+   revocation.
+2. **Immediate central invalidation:** Persist per-Space and per-reader
+   invalidation generations in shared service state across AppView instances.
+   Increment the generation and drop affected grants immediately on
+   authoritative denial, role or membership removal, Space deletion, or
+   credential revocation. If a policy change's scope is ambiguous, invalidate
+   every potentially affected lease in that Space.
+3. **Lightweight stateless authority check on 60-second lease expiry:** Verify
+   the member's Space OAuth consent when establishing access, and renew an
+   active reader's lease when `DEFAULT_BOUND_MILLIS` (60 seconds) expires by
+   sending a **stateless, non-logged** access-check query to the World's Space
+   authority. The tenor evaluates `spaces::access` against the shard's current
+   membership, roles, sanctions and Space grants on its read view without
+   minting a P-256 binding key, calling the reader's PDS on every 60-second
+   tick, or appending S3 log segments and SlateDB `IssuedCredential` rows.
 
-#### Renewal cost and freshness
+Capture the monotonic serving clock at verification **start**, before any
+network call (`ReaderLease::start_verification`), so network latency never
+extends permission age. Install a positive result only if the invalidation
+generation matches the one captured at start; an authoritative denial always
+invalidates immediately. Discard all in-memory leases on restart or clock
+discontinuity, and coalesce concurrent renewals per `(reader, Space)` with
+bounded waiters and timeouts.
 
-For every reader/Space pair being continuously served, renew at least once every
-60 seconds. Each renewal needs a new binding key, one OAuth-authenticated PDS
-delegation request and one tenor credential request. Session refresh, nonce
-challenges and notification registration add work.
-
-At 1,000 active pairs, this is approximately 16.7 credential issues and 33.3 base
-HTTP requests per second, before retries. These are arithmetic estimates, not
-measured capacity. Measure complete renewal latency and authority request rate.
-Consider a dedicated authenticated access-check query if renewal p95 exceeds
-500 ms, or credential issuance exceeds 10 requests/second per tenor for 15 minutes
-under representative load. Do not lengthen the freshness bound to hide cost.
-
-The lease adapter takes a verified result and its start time, not a fixed number
-of network hops. A different verification transport must preserve the same
-freshness and invalidation rules.
-
-Read the serving clock at verification **start**, not when the response arrives.
-Otherwise network delay would extend permission age. Before installing a result,
-compare the invalidation generation captured at start with the current one. A
-removal observed during verification must defeat an older successful response.
-Discard restored leases at startup and discard leases on clock discontinuity.
-
-#### Check again before sending private output
-
-At query time, require a live local session, a usable Space sponsor and the
-current generation. Check credential expiry. Pass this reader's lease to
-`spaces::serving::decide` as `Verified { at_millis, revoked }`, with the current
-serving clock and `DEFAULT_BOUND_MILLIS` (60 seconds). Only `Serve` permits output.
-A missing, future, expired or revoked verification denies output. Failed renewal
-must not extend the old timestamp. Share concurrent renewals for one reader/Space
-pair, with bounded waiters and timeouts.
-
-Immediately invalidate affected leases on authoritative denial, membership or
-access removal, Space deletion, or credential revocation. If a policy change's
-effect is uncertain, invalidate every potentially affected lease until checked
-again. Do not infer a reader's revocation solely from another sponsor's JTI.
-The standard credential-revocation notice targets repo hosts; the AppView cannot
-rely on it to learn every reader-access change. Verified authority changes and
-AppView-mediated changes allow early invalidation. Fresh reader checks enforce
-the bound when notices are lost. Bob's continued sync cannot preserve Alice's
-access.
-
-Persist invalidation generations centrally and check them across instances when
-sending output; a process-local cache is not enough. Serialize lease installation
-against invalidation. Recheck before each streamed chunk or queued delivery, and
-close live subscriptions on invalidation. Delivered bytes cannot be recalled;
-the guarantee applies to later output after observed revocation.
-
-Filter authorized audiences in SQL **before** counting, ranking or pagination.
-Use the same access checks for historical versions, media, exports, downloads,
-search, server-sent event (SSE) replay and queued notifications. Public endpoints
-remain public-only. Private responses use `Cache-Control: private, no-store`.
-Do not use a public CDN or bearer media URL that outlives access. Switch reader
-identity on every account change. Refusals must not let callers distinguish
-unknown private resources from denied ones. Report stale authorization as
-unavailable without disclosing content.
+At output time, require a live session, a usable Space sponsor, the current
+Space generation, and `Decision::Serve` from `spaces::serving::decide` within
+`DEFAULT_BOUND_MILLIS`. Recheck `PrivateResponse::release` before each streamed
+chunk or queued delivery, and close live SSE streams on invalidation. Filter
+authorized audiences in SQL **before** counting, ranking or pagination across
+pages, historical versions, media, exports, search and notifications. Set
+`Cache-Control: private, no-store`, switch reader state on account switch, and
+return uniform refusals that do not distinguish unknown private resources from
+denied ones.
 
 ### Find missed changes and limit background work
 
-Notifications are authenticated hints with no content. Persist a bounded task to
-resync the changed repo before acknowledging the notice. That acknowledgement
-does not promise that content has been projected. Advance verified checkpoints
-only after encrypted archive objects, log entries and projections commit. After
-a crash, resume from archived checkpoints and use event identities that make
-repeated application harmless.
+Persist a bounded dirty hint before acknowledging `notifyWrite`. Advance sync
+checkpoints only after encrypted objects, archive segments and projections
+commit. Reconcile at startup, after notification gaps or outages, on membership
+changes and on a periodic schedule by paging through the durable candidate
+inventory independently of `listRepos` (both at the tenor for admissions and at
+the AppView for projections).
 
-Reconcile at startup, after notification gaps or outages, on membership changes
-and periodically. Page through the durable candidate inventory independently of
-`listRepos`, including never-writers and former writers. The tenor needs the
-same discovery and verified reads to admit independent clients' posts. The AppView
-cannot invent admissions. Find a first post made during a 24-hour notification
-outage even if no notification ever registered its writer. Current permission
-still governs admission after the outage.
-
-A former writer's verified deletion removes the displayed post without waiting
-for a tenor closing record. Verified absence from a full snapshot can tombstone
-a known record. Timeout, access refusal, `RepoNotFound` and uncertainty about
-account migration are not verified deletions. Keep the last verified state as
-stale and retry.
-
-A snapshot cannot reveal a deletion followed by byte-identical recreation if
-both occurred inside a lost operation log. Mark that history gap unresolved. Do
-not claim that the old admission authenticates a recreation that was never observed.
-
-Bound concurrent fetches, bytes, staging disk, pages per job and retry rate.
-Persist continuation and schedule fairly across Worlds. On quota exhaustion,
-visibly pause affected sync. Do not drop inventory or acknowledge unpersisted
-work. An expired retry budget is not grounds to remove a former writer. Retire
-an inventory entry only when no surviving contribution or retained history needs
-it, and record the retention or erasure decision durably. Before sweeping abandoned
-staging objects, exclude anything referenced by committed log entries.
+A verified absence in a full STAR snapshot tombstones a known record, so a
+former writer's deletion removes their post without waiting for a tenor
+closing. Timeouts, `RepoNotFound` and transport errors keep the last verified
+state marked stale rather than deleting it. If an `OplogGap` hides both a
+deletion and a byte-identical recreation, mark the gap unresolved rather than
+treating the earlier admission as covering an unobserved recreation. Bound
+concurrent fetches, stream bytes, staging disk and retry rates; never drop
+former writers when retry budgets expire.
 
 ### Rebuild without restoring access; recover without changing authority
 
-Rebuild from a fixed archive cut, format/rules version and current erasure ledger,
-without network or side effects. Build fresh private and public projections
-alongside the old ones; swap only when complete. Rebuild restores content and
-historical access facts, **not** usable credentials or fresh reader leases.
-Removed readers remain denied. Private content can be rebuilt offline but cannot
-be served without live access checks.
+Offline `rebuild` replays a fixed archive cut and the S3 `erasures/` log
+without network access, side effects, usable credentials or live reader leases:
+rebuilt private projections cannot serve anyone until live authority checks
+succeed again.
 
-Owner recovery is different from an AppView rebuild. The owner's encrypted export
-must include the tenor's privileged Space and historical-writer inventory,
-audience generations, recovery epoch, authoritative decisions and retained copies
-allowed by policy. The AppView may supply archived evidence to an explicitly
-authorized recovery process. Its cache must never become a new World authority.
-
-Recovery on a fresh tenor rotates keys, reacquires credentials and reconciles
-surviving repos. Old leases are invalid. An older export declares a new recovery
-epoch. Unresolved admissions remain unresolved, and possibly used roll slots must
-not reopen. If both the old tenor and an author's PDS are gone, recovery can
-return only policy-permitted copies in a surviving export.
-
-Direct member delegation preserves member identity on the AppView path. It does
-**not** fix World-issued delegations sent to another authority. Before private
-release, the tenor must refuse those remote delegations. Keep local issuance only
-where the authority can enforce the link to the requesting member. A self-hosted
-tenor acting as both World authority and Space host remains supported. The
-restriction is on delegation across authorities, not self-hosting.
-
-Portable delegation between groups needs an upstream-compatible way to
-authenticate the originating member and revoke access. A member DID in the request
-body or an AppView allowlist cannot fix a remote host. Defer that arrangement and
-refuse it explicitly, rather than offering revocation that may not work.
+Owner recovery imports an encrypted World export (privileged Space and
+historical-writer inventory, generations, recovery epoch, authoritative
+decisions and policy-permitted retained copies) onto a fresh tenor, rotates
+keys, reacquires credentials and reconciles surviving PDSes. The AppView may
+contribute archived evidence to an authorized recovery, never act as World
+authority. Refuse World-issued `getDelegationToken` calls targeting remote
+authorities before enabling private Spaces; self-hosted tenors acting as both
+World authority and Space host remain supported.
 
 ## Rejected alternatives
 
-- **App-only, owner-wide or World-wide read credentials:** bypass member expiry,
-  expose more content if compromised, and can make Alice's access depend on Bob's
-  activity.
-- **Use cached membership to authorize live reads:** delayed sync and rebuilds
-  could restore permissions that the authority removed.
+- **App-only, owner-wide or World-wide read credentials:** bypass member
+  removal and tie Alice's access to Bob's session.
+- **Poll `getSpaceCredential` every 60 seconds per active `(reader, Space)`:**
+  generates a P-256 binding key, calls the reader's PDS, and appends a durable
+  tenor S3 log segment and SlateDB credential row on every 60-second tick. A
+  stateless, non-logged authority access check enforces the same 60-second
+  bound without write amplification.
+- **Maintain a local `atproto-pds` fork for `swapRecord`/`swapCommit` Space
+  writes:** creates a private protocol dialect and violates
+  [ADR 0017](0017-rust-pds-local-network.md)'s relay-only patch boundary, when
+  First World private posts only need create-only author-scoped TIDs with
+  read-back reconciliation.
+- **Use cached membership projections to authorize live reads:** sync lag or an
+  offline rebuild could serve a removed member.
 - **Treat notifications or `listRepos` as a complete inventory:** misses first
-  posts during outages and deletions by former writers.
-- **Put private snapshots in public `SpaceRecordEvent` entries:** consumers assume
-  those entries are safe to serve anonymously.
-- **Separate storage without encryption or erasure-ledger support:** backups could
-  silently restore content that should have disappeared.
-- **Treat STAR MACs as permanent public signatures:** contradicts Spaces'
-  deniable authentication model.
-- **Start with incremental sync:** adds verification and crash-recovery complexity
-  before the full private path works.
+  posts during 24-hour outages and deletions by former writers.
+- **Put private snapshots in public `SpaceRecordEvent` entries, or skip
+  object encryption and `erasures/` scrubbing:** leaks private records to
+  public consumers or resurrects erased prose after backup restores.
+- **An off-box witness service, hash chain and separate administrative bucket
+  for erasures:** defends against a hostile multi-account operator rollback
+  when Motet is the operator, while adding a live network dependency to
+  deletion and restore. Append-only S3 permissions on `erasures/` plus a fixed
+  backup TTL prevent accidental restore rollback without an extra service.
+- **Treat STAR MACs as permanent public author signatures, or start with
+  incremental sync before full-snapshot verification works.**
 
 ## Owner decisions before acceptance
 
-1. Approve direct member delegation and stopping service when the last usable
-   session disappears. Members must consent again with Space scopes; this is a
-   visible product change, not a transparent session upgrade.
-2. Approve refusing World delegations to remote authorities. Do not promise
-   secret casts or portable group-to-group delegation in First World.
-3. Confirm the maximum 60-second window for revocations not yet observed. Shorter
-   bounds increase authority traffic. A future dedicated access-check query needs
-   its own authenticated, versioned specification.
-4. Choose archive key custody, backup purge deadlines, quotas and retention
-   disclosure. Decide whether cached copies survive loss of the final session,
-   for how long, and who may request deletion. Default to tombstones rather than
-   retaining deleted prose.
-
-   The full erasure design needs a separate bucket/account, witness service, keys,
-   restore checks and purge operations. An alternative for closed alpha is to
-   keep deletion tombstones and defer the ledger machinery until before open beta.
-   That alternative cannot promise erasure from old backups or safe automatic
-   rollback restores. It requires explicit retention disclosure, no automatic
-   restoration to serving, and a reviewed manual purge/restore process for
-   required erasures. Legal erasure duties do not wait for beta. If the manual
-   process cannot meet them, real private data must wait for the full design.
-   This alternative does not complete slice 6's compaction/erasure acceptance row.
-
-5. Choose a measured reconciliation interval and outage recovery objective.
-   Five minutes is a suggested starting interval, not a demonstrated service level.
-6. Confirm the release prerequisites: tested encrypted owner export/restore and
-   breaking-alpha migration support, alongside risk disclosure. Ingestion alone
-   does not make real private play ready.
+1. Approve direct member delegation, Space OAuth re-consent, and stopping Space
+   service when the last usable sponsor session disappears.
+2. Approve refusing World delegations to remote authorities, and deferring
+   secret casts and cross-group delegation past First World.
+3. Confirm the 60-second reader lease bound (`DEFAULT_BOUND_MILLIS`), backed by
+   cached 1-hour sync credentials, immediate central invalidation on observed
+   events, and the tenor's stateless, non-logged reader access-check query.
+4. Choose archive key custody, fixed backup retention TTL (for example 14–30
+   days), quotas and retention disclosure; ship alpha/beta with live S3
+   object/key deletion and archive tombstones, adding the append-only
+   `erasures/` log before compaction or automated restore scrubbing.
+5. Choose the periodic Space reconciliation interval (starting from five
+   minutes) and outage recovery target after measurement.
+6. Confirm private-alpha release gates: tested encrypted owner export/restore,
+   alpha migration rehearsal and participant risk disclosure.
 
 ## Revisit when
 
-Revisit when Spaces reaches its reviewed production release, upstream supports
-portable delegation with authenticated member identity, repeated reader credential
-issuance has a measured cost, or private snapshot sizes justify verified
-incremental sync. Revisit storage when compaction, erasure rules or multi-node
-deployment change its assumptions.
-
-Implementation order and test obligations are in
+Revisit when Spaces reaches its reviewed upstream release, `atproto-crates`
+ships conditional personal-PDS Space writes (`swapRecord`/`swapCommit`) and
+portable member-authenticated delegation, or private snapshot sizes justify
+verified incremental sync. Implementation slices and test obligations live in
 [the private Spaces plan](../architecture/private-spaces-plan.md).

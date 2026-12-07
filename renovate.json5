@@ -19,8 +19,11 @@
 	nix: { enabled: true },
 	packageRules: [
 		{
+			// Every atproto-* crate comes from one pinned revision (docs/adr/0004-atproto-crates.md).
 			groupName: 'atproto crates',
+			groupSlug: 'atproto-crates',
 			matchManagers: ['cargo'],
+			matchSourceUrls: ['https://tangled.org/ngerakines.me/atproto-crates'],
 			matchPackageNames: ['atproto-*']
 		},
 		{

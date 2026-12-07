@@ -6,19 +6,19 @@
 let
   inherit (pkgs) lib;
   craneLib = (crane.mkLib pkgs).overrideToolchain (_: rustToolchain);
-  rev = "09a868cdde938c789326f1db16ffc30bbf38c15e";
+  rev = "4a8b9a4a94454b4a9816963de74c39266bc26b94";
 
   src = pkgs.fetchgit {
     url = "https://tangled.org/ngerakines.me/atproto-crates";
     inherit rev;
-    hash = "sha256-+eM4O4K9LD9CBUGhM44+VcRnPWJ9tV4wlArLETNQ0eg=";
+    hash = "sha256-bPrhlO7sOpcOVPaobB8mRiQ8DtDoVI8kQANC325hb/0=";
     # The only submodule contains DASL test vectors, not server sources.
     fetchSubmodules = false;
   };
 
   common = {
     pname = "pds-rs";
-    version = "0.15.0-rc.6";
+    version = "0.15.0";
     # Keep the lexicons, migrations, CSS and fonts embedded by the PDS build.
     inherit src;
     strictDeps = true;

@@ -10,7 +10,11 @@ import './motet.js';
 
   /* The editor wears Motet itself, in the viewer's light, dark or contrast theme. */
   var platform = M.mountWorld(document.documentElement, M.defaultRecord, {});
-  try { matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () { platform.update(); if (S.mode === 'world') updateFrame(); }); } catch (e) {}
+  try {
+    ['(prefers-color-scheme: dark)', '(prefers-contrast: more)'].forEach(function (q) {
+      matchMedia(q).addEventListener('change', function () { platform.update(); if (S.mode === 'world') updateFrame(); });
+    });
+  } catch (e) {}
 
   /* ---------------------------------------------------------------- capabilities (optional) */
   var caps = {};
@@ -146,7 +150,7 @@ import './motet.js';
     record: {}, name: '', basedOn: 'saltroad', sample: 'saltroad', art: null,
     docId: null, savedSnap: null, savedAt: null,
     view: 'scene', mode: 'world', device: 'desktop',
-    reader: { contrast: false, decoration: true, reduceTransparency: false, plain: false }
+    reader: { contrast: false, decoration: true, reduceTransparency: false, plain: false, plainDisplay: false, spacedParagraphs: false }
   };
   var presetName = function (key) { var w = D.byKey(key); return key === 'saltroad' ? 'The Salt Road' : w ? w.name : key; };
   var PRESET_NOTES = { saltroad: 'Motet’s own look', neon: 'Angular sci-fi', ashfall: 'Post-apocalyptic', vellum: 'Decorated fantasy', hollow: 'Gothic horror', ledger: 'Modern strategy', kepler: 'Diegetic terminal',
@@ -251,7 +255,17 @@ import './motet.js';
   }
   function mountOpts() {
     var r = S.reader;
-    return { mode: previewMode(), contrast: r.contrast ? 'high' : 'standard', reader: { decoration: r.decoration ? 'on' : 'off', reduceTransparency: r.reduceTransparency, plain: r.plain } };
+    return {
+      mode: previewMode(),
+      contrast: r.contrast ? 'high' : 'standard',
+      reader: {
+        decoration: r.decoration ? 'on' : 'off',
+        reduceTransparency: r.reduceTransparency,
+        plain: r.plain,
+        plainDisplay: r.plainDisplay,
+        paragraphs: r.spacedParagraphs ? 'spaced' : 'world'
+      }
+    };
   }
   function renderFrame(top) {
     if (!frameReady) return;
@@ -461,7 +475,7 @@ import './motet.js';
       help('Pin a role to a colour. The engine keeps it only while it meets that role’s contrast duty, and otherwise moves its lightness until it does.'),
       ovModeSeg, overridesBox) }));
 
-  function swatchChip(hx, name) { return h('span', { 'class': 'tc-chip', style: { background: hx }, 'data-tip': name + ' ' + hx, role: 'img', 'aria-label': name + ' ' + hx }); }
+  function swatchChip(hx, name) { return h('span', { 'class': 'tc-chip', style: { background: hx }, 'data-tip': name + ' ' + hx, role: 'img', 'aria-label': name + ' ' + hx, tabindex: '0' }); }
   function renderResolved() {
     resolvedBox.innerHTML = '';
     notesBox.innerHTML = '';
@@ -656,6 +670,9 @@ import './motet.js';
     focusBox.style.setProperty('--tc-art', url ? 'url("' + url.replace(/"/g, '%22') + '")' : 'none');
   }
   function setArt(a) {
+    if (S.art && S.art.kind === 'local' && S.art.url && (!a || a.url !== S.art.url)) {
+      try { URL.revokeObjectURL(S.art.url); } catch (e) {}
+    }
     S.art = a;
     if (!a) { if (S.record.imagery) { delete S.record.imagery.dominant; delete S.record.imagery.range; } }
     else if (!get(S.record, 'imagery.placement')) setPath('imagery.placement', 'continuous');
@@ -692,7 +709,7 @@ import './motet.js';
      colours after a 32px blur (so a translucent sheet is only as clear as this art allows). */
   var measureSeq = 0;
   function measureArt() {
-    var url = artUrl(), seq = ++measureSeq;
+    var url = artUrl(), seq = ++measureSeq, snapBefore = snapshot();
     if (!url) { scheduleDerived(); return; }
     var img = new Image();
     img.src = url;
@@ -711,9 +728,10 @@ import './motet.js';
         sum[0] += d[i] * d[i]; sum[1] += d[i + 1] * d[i + 1]; sum[2] += d[i + 2] * d[i + 2]; n++;
       }
       var hx = function (a) { return '#' + a.map(function (v) { return Math.round(v).toString(16).padStart(2, '0'); }).join(''); };
+      var unchanged = snapshot() === snapBefore;
       setPath('imagery.range', [hx(lo.slice(1)), hx(hi.slice(1))]);
       setPath('imagery.dominant', hx(sum.map(function (s) { return Math.sqrt(s / n); })));
-      lastSnap = snapshot();
+      if (unchanged) lastSnap = snapshot();
       saveDraft(); updateFrame(); scheduleDerived();
     }).catch(function () {
       if (seq !== measureSeq) return;
@@ -834,8 +852,11 @@ import './motet.js';
   var undoBtn = M.IconButton({ icon: 'undo', label: 'Undo' }), redoBtn = M.IconButton({ icon: 'redo', label: 'Redo' });
   undoBtn.addEventListener('click', undo); redoBtn.addEventListener('click', redo);
   var libBtn = M.Button({ variant: 'text', icon: 'folder_open', label: 'Library' });
+  libBtn.setAttribute('aria-label', 'Library');
   var exportBtn = M.Button({ variant: 'text', icon: 'ios_share', label: 'Export' });
+  exportBtn.setAttribute('aria-label', 'Export');
   var saveBtn = M.Button({ variant: 'filled', icon: 'cloud_upload', label: 'Save' });
+  saveBtn.setAttribute('aria-label', 'Save');
   saveBtn.hidden = true;
   bar.appendChild(undoBtn); bar.appendChild(redoBtn); bar.appendChild(h('span', { 'class': 'm-chrome__sep', 'aria-hidden': 'true' }));
   bar.appendChild(libBtn); bar.appendChild(exportBtn); bar.appendChild(saveBtn);
@@ -874,6 +895,8 @@ import './motet.js';
     content: h('div', { 'class': 'tc-pop' },
       readerRow('contrast', 'High contrast', 'Contrast themes raise every duty and make sheets solid.'),
       readerRow('decoration', 'World decoration', 'Readers can turn off ornaments, art and grain.', false),
+      readerRow('plainDisplay', 'Plain display text', 'Keeps the World’s colours while using Motet’s UI face and normal case for headings and names.'),
+      readerRow('spacedParagraphs', 'Spaced paragraphs', 'Overrides indented paragraphs with clear vertical breaks.'),
       readerRow('reduceTransparency', 'Reduce transparency', 'Chrome and sheets turn solid.'),
       readerRow('plain', 'Motet’s plain look', 'Shows the World without its theme.')) });
   var checksBody = h('div', { 'class': 'tc-pop' });
@@ -977,9 +1000,23 @@ import './motet.js';
     try { navigator.clipboard.writeText(exportText).then(done, fallback); } catch (e) { fallback(); }
   });
   dlBtn.addEventListener('click', function () {
+    var name = slug(S.name) + (exportKind === 'record' ? '.motet-theme.json' : exportKind === 'standard' ? '.standard-mode.json' : '.tokens.json');
     cap('downloads').then(function (dl) {
-      if (!dl) return;
-      var name = slug(S.name) + (exportKind === 'record' ? '.motet-theme.json' : exportKind === 'standard' ? '.standard-mode.json' : '.tokens.json');
+      if (!dl) {
+        try {
+          var blob = new Blob([exportText], { type: 'application/json' });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement('a');
+          a.href = url;
+          a.download = name;
+          a.click();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+          M.toast({ tone: 'positive', message: 'Downloaded ' + name });
+        } catch (e) {
+          M.toast({ tone: 'danger', message: 'Downloads aren’t available here. Copy the JSON instead.' });
+        }
+        return;
+      }
       dl.save({ filename: name, data: exportText }).then(function (r) {
         if (r && r.status === 'saved') M.toast({ tone: 'positive', message: 'Downloaded ' + name });
       }, function (err) {
@@ -1140,7 +1177,7 @@ import './motet.js';
     var k = e.key.toLowerCase();
     if (k === 'z' && !typing) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
     else if (k === 'y' && !typing) { e.preventDefault(); redo(); }
-    else if (k === 's') { e.preventDefault(); if (dbRef) saveTheme(); }
+    else if (k === 's') { e.preventDefault(); if (dbRef) saveTheme(); else { saveDraft(); M.toast({ tone: 'info', message: 'Draft saved in this browser. Use Export to download JSON.' }); } }
   });
 
   /* ---------------------------------------------------------------- start */

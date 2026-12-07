@@ -12,12 +12,15 @@
 	let {
 		current,
 		size,
-		role
+		role,
+		primaryHeading = false
 	}: {
 		current: Tab;
 		/** `full` on the Overview, `slim` above everything else. */
 		size: 'full' | 'slim';
 		role: 'visitor' | 'applicant' | 'player' | 'gm';
+		/** True when the World title itself is the page's primary h1 (Overview/Characters/Members). */
+		primaryHeading?: boolean;
 	} = $props();
 
 	const world = 'gilded-reach';
@@ -56,7 +59,11 @@
 				aria-hidden="true"><img src={marks.vellum} alt="" /></span
 			>
 			<div class="m-masthead__titles m-masthead__titles--size_{size}">
-				<h1 class="m-masthead__title m-masthead__title--size_{size}">The Gilded Reach</h1>
+				{#if primaryHeading || size === 'full'}
+					<h1 class="m-masthead__title m-masthead__title--size_{size}">The Gilded Reach</h1>
+				{:else}
+					<p class="m-masthead__title m-masthead__title--size_{size}">The Gilded Reach</p>
+				{/if}
 				<div class="m-masthead__byline m-masthead__byline--size_{size}">
 					<span class="m-meta"
 						><span class="m-icon m-icon--sm" aria-hidden="true">shield_person</span><span

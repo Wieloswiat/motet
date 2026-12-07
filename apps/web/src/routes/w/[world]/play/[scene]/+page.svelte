@@ -19,8 +19,9 @@
 </script>
 
 <script lang="ts">
+	import { Dialog } from '@ark-ui/svelte/dialog';
 	import { resolve } from '$app/paths';
-	import { untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import {
 		at_motet_pilot_createpost,
 		at_motet_pilot_setscenecast,
@@ -30,11 +31,19 @@
 		type at_motet_pilot_querydefs
 	} from '@motet/lexicons';
 	import { procedure, query, XrpcError } from '#lib/api.js';
+	import {
+		getPreferences,
+		subscribePreferences,
+		updatePreferences
+	} from '#lib/motet/preferences.js';
+	import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
+	import { world } from '#lib/motet/world.js';
 	import { decodePost, decodeScene } from '../records.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 	let worldParam = $derived(encodeURIComponent(data.world.did));
+	const pageRef = { world: 'motet' };
 
 	let scenePage = $state<at_motet_pilot_getscene.GetSceneOutput | null>(
 		untrack(() => data.scenePage)
@@ -52,6 +61,9 @@
 	let moreError = $state('');
 	let body = $state('');
 	let register = $state('in-character');
+	let laneFilter = $state<'both' | 'ic' | 'ooc'>('both');
+	let focusMode = $state(false);
+	let closeDialogOpen = $state(false);
 	let operation: { op: string; body: string; register: string } | undefined;
 	let submitting = $state(false);
 	let postStatus = $state('');
@@ -61,6 +73,8 @@
 	let controlController: AbortController | null = null;
 	let editingCast = $state(false);
 	let castInput = $state('');
+	let castTextarea = $state<HTMLTextAreaElement | null>(null);
+	let editCastButton = $state<HTMLButtonElement | null>(null);
 	let controlPending = $state(false);
 	let controlError = $state('');
 	let controlStatus = $state('');
@@ -76,17 +90,88 @@
 	const pollBudget = 20_000;
 	const pollInterval = 1_000;
 
+	function draftKey(actor: string, sceneKey: string): string {
+		return `motet.draft.v1:${actor}:${sceneKey}`;
+	}
+
+	function loadDraft(actor: string, sceneKey: string): { body: string; register: string } | null {
+		if (typeof window === 'undefined') return null;
+
+		try {
+			const raw = window.localStorage.getItem(draftKey(actor, sceneKey));
+
+			if (!raw) return null;
+
+			const parsed: { body?: string; register?: string } = JSON.parse(raw);
+
+			if (!parsed || !parsed.body) return null;
+
+			return {
+				body: parsed.body,
+				register: parsed.register === 'out-of-character' ? 'out-of-character' : 'in-character'
+			};
+		} catch {
+			return null;
+		}
+	}
+
+	function saveDraft(
+		actor: string,
+		sceneKey: string,
+		nextBody: string,
+		nextRegister: string
+	): void {
+		if (typeof window === 'undefined') return;
+
+		try {
+			if (!nextBody.trim()) {
+				window.localStorage.removeItem(draftKey(actor, sceneKey));
+			} else {
+				window.localStorage.setItem(
+					draftKey(actor, sceneKey),
+					JSON.stringify({ body: nextBody, register: nextRegister })
+				);
+			}
+		} catch {
+			// Ignore storage quota or private-mode errors.
+		}
+	}
+
+	function clearDraft(actor: string, sceneKey: string): void {
+		if (typeof window === 'undefined') return;
+
+		try {
+			window.localStorage.removeItem(draftKey(actor, sceneKey));
+		} catch {
+			// Ignore storage errors.
+		}
+	}
+
+	onMount(() => {
+		focusMode = getPreferences().focus;
+		recordRecentWorld(
+			data.world.handle ?? data.world.did,
+			data.world.displayName ?? data.world.handle ?? data.world.did
+		);
+
+		return subscribePreferences((prefs) => {
+			focusMode = prefs.focus;
+		});
+	});
+
 	$effect(() => {
 		const initialPage = data.scenePage;
 		const actor = data.world.did;
 		const sceneKey = data.sceneKey;
+		const saved = loadDraft(actor, sceneKey);
 		scenePage = initialPage;
 		posts = initialPage?.posts ?? [];
 		cursor = initialPage?.cursor;
 		sceneError = '';
 		moreError = '';
 		postStatus = '';
-		body = '';
+		body = saved?.body ?? '';
+		register = saved?.register ?? 'in-character';
 		operation = undefined;
 		submitting = false;
 		moreLoading = false;
@@ -97,6 +182,7 @@
 		controlStatus = '';
 		controlOperation = undefined;
 		closeAcknowledged = false;
+		closeDialogOpen = false;
 
 		if (!initialPage) startScenePoll(actor, sceneKey);
 
@@ -107,6 +193,17 @@
 			controlController?.abort();
 		};
 	});
+
+	$effect(() => {
+		saveDraft(data.world.did, data.sceneKey, body, register);
+	});
+
+	function warnBeforeUnload(event: BeforeUnloadEvent): void {
+		if (body.trim() && !submitting && !closed) {
+			event.preventDefault();
+			event.returnValue = '';
+		}
+	}
 
 	function pause(ms: number, signal: AbortSignal): Promise<void> {
 		return new Promise((resolve) => {
@@ -269,6 +366,8 @@
 
 					if (status.status === 'admitted') {
 						admitted = true;
+						body = '';
+						clearDraft(actor, sceneKey);
 						postStatus = 'Admitted. Waiting for the post to appear in the scene.';
 					}
 				}
@@ -294,6 +393,8 @@
 				cursor = pageCursor;
 
 				if (found) {
+					body = '';
+					clearDraft(actor, sceneKey);
 					postStatus = 'Admitted. Your post is now in the scene.';
 
 					return;
@@ -320,6 +421,12 @@
 		if (!scene) return;
 		castInput = scene.cast.join('\n');
 		editingCast = true;
+		void tick().then(() => castTextarea?.focus());
+	}
+
+	function cancelCastEdit(): void {
+		editingCast = false;
+		void tick().then(() => editCastButton?.focus());
 	}
 
 	function saveCast(event: SubmitEvent): void {
@@ -339,7 +446,9 @@
 		void runControl();
 	}
 
-	function closeScene(): void {
+	function confirmCloseScene(): void {
+		closeDialogOpen = false;
+
 		if (!scenePage || !data.sceneControls?.close || closed || controlOperation || controlPending)
 			return;
 		controlOperation = {
@@ -513,8 +622,13 @@
 				return;
 			}
 
-			body = '';
 			operation = undefined;
+
+			if (result.status === 'admitted') {
+				body = '';
+				clearDraft(data.world.did, data.sceneKey);
+			}
+
 			postStatus =
 				result.status === 'admitted'
 					? 'Admitted. Waiting for the post to appear in the scene.'
@@ -535,206 +649,623 @@
 			if (!controller.signal.aborted) submitting = false;
 		}
 	}
+
+	function composerKeydown(event: KeyboardEvent): void {
+		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+			const form =
+				event.currentTarget instanceof HTMLElement ? event.currentTarget.closest('form') : null;
+			form?.requestSubmit();
+		}
+	}
+
+	function toggleFocusMode(): void {
+		focusMode = updatePreferences({ focus: !focusMode }).focus;
+	}
 </script>
 
+<svelte:window onbeforeunload={warnBeforeUnload} />
 <svelte:head>
 	<title>{scene ? `${scene.title} · Motet` : 'Scene · Motet'}</title>
 </svelte:head>
 
-<main class="m-world__page scene-page">
-	<a href={resolve('/w/[world]/play', { world: worldParam })}>Back to scenes</a>
-
-	{#if !scenePage}
-		<h1>Scene is appearing</h1>
-		{#if sceneLoading}<p role="status">Waiting for this scene to appear in the AppView…</p>{/if}
-		{#if sceneError}
-			<p role="alert">{sceneError}</p>
-			<button type="button" onclick={() => startScenePoll(data.world.did, data.sceneKey)}
-				>Try again</button
+<div {@attach world(pageRef)} class="m-world__root">
+	<main class="m-world__page scene-page" id="main-content" tabindex="-1">
+		<nav class="scene-nav" aria-label="Scene navigation">
+			<a
+				class="m-button m-button--variant_text m-button--size_sm back-link"
+				href={resolve('/w/[world]/play', { world: worldParam })}>Back to scenes</a
 			>
-		{/if}
-	{:else if !scene}
-		<h1>Scene unavailable</h1>
-		<p role="alert">This scene cannot be displayed because its record is invalid.</p>
-	{:else}
-		<header>
-			<p>{data.world.displayName ?? data.world.handle ?? data.world.did}</p>
-			<h1>{scene.title}</h1>
-			<p>{scene.state}</p>
-		</header>
-		<section aria-labelledby="cast-heading">
-			<h2 id="cast-heading">Cast</h2>
-			<ul>
-				{#each scene.cast as member, index (`${member}:${index}`)}
-					<li><span>{member}</span>{member === scene.openedBy ? ' — opener' : ''}</li>
-				{/each}
-			</ul>
-		</section>
-
-		{#if data.sceneControls?.setCast || data.sceneControls?.close}
-			<section aria-labelledby="controls-heading" aria-busy={controlPending}>
-				<h2 id="controls-heading">Scene controls</h2>
-				{#if data.sceneControls.setCast && !closed}
-					{#if editingCast}
-						<form onsubmit={saveCast}>
-							<label for="scene-cast">Cast handles or DIDs</label>
-							<p id="cast-help">
-								Enter one handle or DID per line, or separate them with commas. Keep the opener in
-								the cast.
-							</p>
-							<textarea
-								id="scene-cast"
-								bind:value={castInput}
-								rows="5"
-								maxlength="32768"
-								aria-describedby="cast-help"
-								disabled={!!controlOperation || controlPending}></textarea>
-							<button type="submit" disabled={!!controlOperation || controlPending || submitting}
-								>Save cast</button
-							>
-							<button
-								type="button"
-								onclick={() => (editingCast = false)}
-								disabled={!!controlOperation || controlPending}>Cancel cast edit</button
-							>
-						</form>
-					{:else}
-						<button
-							type="button"
-							onclick={editCast}
-							disabled={!!controlOperation || controlPending || submitting}>Edit cast</button
-						>
+			{#if scene}
+				<div class="scene-tools">
+					{#if posts.length > 1}
+						<a class="m-button m-button--variant_text m-button--size_sm" href="#latest-post">
+							Jump to latest
+						</a>
 					{/if}
-				{/if}
-				{#if data.sceneControls.close && !closed}
-					<p>Closing this scene stops new posts.</p>
 					<button
 						type="button"
-						onclick={closeScene}
-						disabled={!!controlOperation || controlPending || submitting}>Close scene</button
+						class="m-button m-button--variant_text m-button--size_sm"
+						aria-pressed={focusMode}
+						onclick={toggleFocusMode}
+					>
+						{focusMode ? 'Exit focus' : 'Focus'}
+					</button>
+				</div>
+			{/if}
+		</nav>
+
+		{#if !scenePage}
+			<section class="state-card">
+				<h1>Scene is appearing</h1>
+				{#if sceneLoading}<p role="status">Waiting for this scene to appear in the AppView…</p>{/if}
+				{#if sceneError}
+					<div
+						class="m-alert__root m-alert__root--tone_danger m-alert__root--variant_inline"
+						role="alert"
+					>
+						<span class="m-icon m-alert__icon" aria-hidden="true">error</span>
+						<div class="m-alert__content">
+							<div class="m-alert__description">{sceneError}</div>
+						</div>
+					</div>
+					<button
+						type="button"
+						class="m-button m-button--variant_outline"
+						onclick={() => startScenePoll(data.world.did, data.sceneKey)}>Try again</button
 					>
 				{/if}
 			</section>
-		{/if}
-		{#if data.sceneControlsUnavailable}<p role="status">
-				Scene controls are unavailable. Reload to check your permissions again. If you signed in
-				before these controls were added, sign out and sign in again.
-			</p>{/if}
-		{#if controlStatus}<p role="status">{controlStatus}</p>{/if}
-		{#if controlError}
-			<p role="alert">{controlError}</p>
-			<p>
-				Reload to check the current scene before starting a different change. Reloading does not
-				cancel a request already sent.
-			</p>
-			<button type="button" onclick={() => window.location.reload()}>Reload current scene</button>
-			<button type="button" onclick={() => void runControl()} disabled={controlPending}
-				>Retry scene change</button
-			>
-		{/if}
+		{:else if !scene}
+			<section class="state-card">
+				<h1>Scene unavailable</h1>
+				<div
+					class="m-alert__root m-alert__root--tone_danger m-alert__root--variant_inline"
+					role="alert"
+				>
+					<span class="m-icon m-alert__icon" aria-hidden="true">error</span>
+					<div class="m-alert__content">
+						<div class="m-alert__description">
+							This scene cannot be displayed because its record is invalid.
+						</div>
+					</div>
+				</div>
+			</section>
+		{:else}
+			<header class="m-world__sceneHeader scene-header">
+				<p class="world-crumb">{data.world.displayName ?? data.world.handle ?? data.world.did}</p>
+				<h1 class="m-world__sceneTitle">{scene.title}</h1>
+				<div class="m-world__sceneFields">
+					<span class="m-chip m-chip--kind_fact">{scene.state}</span>
+					<div class="lane-pills" role="group" aria-label="Filter posts by lane">
+						<button
+							type="button"
+							class="m-chip m-chip--kind_filter"
+							aria-pressed={laneFilter === 'both'}
+							onclick={() => (laneFilter = 'both')}
+						>
+							All
+						</button>
+						<button
+							type="button"
+							class="m-chip m-chip--kind_filter"
+							aria-pressed={laneFilter === 'ic'}
+							onclick={() => (laneFilter = 'ic')}
+						>
+							In character
+						</button>
+						<button
+							type="button"
+							class="m-chip m-chip--kind_filter"
+							aria-pressed={laneFilter === 'ooc'}
+							onclick={() => (laneFilter = 'ooc')}
+						>
+							Out of character
+						</button>
+					</div>
+				</div>
+			</header>
 
-		<section aria-labelledby="posts-heading">
-			<h2 id="posts-heading">Admitted posts</h2>
-			{#if posts.length === 0}<p>No posts have been admitted yet.</p>{/if}
-			{#each posts as post, index (`${post.uri}:${post.cid}:${index}`)}
-				{@const content = decodePost(post)}
-				<article class="admitted-post" aria-label={`Post by ${post.author}`}>
-					<header>
-						<strong>{post.author}</strong>
-						<span>Place {post.place.seq + 1}</span>
-						<span>Epoch {post.place.epoch}</span>
-					</header>
-					{#if content}
-						<p>
-							{content.register === 'out-of-character'
-								? 'Out of character'
-								: content.register === 'in-character'
-									? 'In character'
-									: content.register}
-						</p>
-						<pre>{content.body}</pre>
-						<time datetime={content.createdAt}>{content.createdAt}</time>
-					{:else}
-						<p>This admitted post cannot be displayed because its record is invalid.</p>
+			<div class="m-world__layout scene-layout">
+				<div class="m-world__stream scene-stream" data-show={laneFilter}>
+					<section aria-labelledby="posts-heading" class="posts-section">
+						<h2 id="posts-heading" class="m-visually-hidden">Admitted posts</h2>
+						{#if posts.length === 0}
+							<p class="empty-note">No posts have been admitted yet.</p>
+						{/if}
+						{#each posts as post, index (`${post.uri}:${post.cid}:${index}`)}
+							{@const content = decodePost(post)}
+							{@const isOoc = content?.register === 'out-of-character'}
+							<article
+								id={index === posts.length - 1 ? 'latest-post' : undefined}
+								class={`m-post__root ${isOoc ? 'm-post__root--lane_ooc' : 'm-post__root--lane_ic'} admitted-post`}
+								aria-label={`Post by ${post.author}`}
+							>
+								<header class="post-head">
+									<div class="post-identity">
+										<strong class="post-author">{post.author}</strong>
+										{#if content}
+											<span class="post-register">
+												{content.register === 'out-of-character'
+													? 'Out of character'
+													: content.register === 'in-character'
+														? 'In character'
+														: content.register}
+											</span>
+										{/if}
+									</div>
+									<div class="post-meta">
+										<span>Place {post.place.seq + 1}</span>
+										<span>Epoch {post.place.epoch}</span>
+										{#if content}
+											<time datetime={content.createdAt}>{content.createdAt}</time>
+										{/if}
+									</div>
+								</header>
+								{#if content}
+									<pre
+										class={isOoc
+											? 'm-prose m-prose--ui post-body'
+											: 'm-prose post-body'}>{content.body}</pre>
+								{:else}
+									<p class="empty-note">
+										This admitted post cannot be displayed because its record is invalid.
+									</p>
+								{/if}
+							</article>
+						{/each}
+						{#if cursor}
+							<div class="more-wrap">
+								<button
+									type="button"
+									class="m-button m-button--variant_outline"
+									onclick={loadMore}
+									disabled={moreLoading || submitting}
+								>
+									{moreLoading ? 'Loading…' : 'Load more posts'}
+								</button>
+							</div>
+						{/if}
+						{#if moreError}
+							<div
+								class="m-alert__root m-alert__root--tone_danger m-alert__root--variant_inline"
+								role="alert"
+							>
+								<span class="m-icon m-alert__icon" aria-hidden="true">error</span>
+								<div class="m-alert__content">
+									<div class="m-alert__description">Could not load more posts: {moreError}</div>
+								</div>
+							</div>
+						{/if}
+					</section>
+
+					<section aria-labelledby="compose-heading" class="compose-section">
+						<h2 id="compose-heading" class="section-label">Write a post</h2>
+						{#if closed}
+							<p class="empty-note" role="status">
+								This scene is closed. New posts are not accepted.
+							</p>
+						{:else if controlOperation?.kind === 'close'}
+							<p class="empty-note" role="status">
+								A close request is unresolved. Retry the scene change before posting.
+							</p>
+						{:else if data.session}
+							<form
+								class={`m-composer__root live-composer ${register === 'out-of-character' ? 'live-composer--ooc' : ''}`}
+								onsubmit={createPost}
+							>
+								<div class="m-composer__head composer-head">
+									<label class="m-field__label" for="post-register">Posting as</label>
+									<select
+										id="post-register"
+										class="m-field__control register-select"
+										bind:value={register}
+										disabled={submitting}
+									>
+										<option value="in-character">In character</option>
+										<option value="out-of-character">Out of character</option>
+									</select>
+								</div>
+								<div class="composer-body">
+									<label class="m-visually-hidden" for="post-body">Write a post</label>
+									<textarea
+										id="post-body"
+										class="m-composer__editor"
+										bind:value={body}
+										maxlength="65536"
+										rows="8"
+										required
+										aria-describedby="post-format-help"
+										onkeydown={composerKeydown}
+										disabled={submitting}></textarea>
+								</div>
+								<div class="m-composer__foot composer-foot">
+									<p class="m-field__help" id="post-format-help">
+										Posts are shown as Typst source.
+									</p>
+									<div class="m-composer__submit">
+										<button
+											type="submit"
+											class="m-button m-button--variant_filled"
+											disabled={submitting || moreLoading || controlPending}
+										>
+											{submitting ? 'Posting…' : 'Post'}
+										</button>
+									</div>
+								</div>
+							</form>
+						{:else}
+							<div class="anon-box">
+								<p class="empty-note">Sign in to write a post.</p>
+								<a
+									class="m-button m-button--variant_outline m-button--size_sm"
+									href={resolve(`/sign-in?returnTo=${encodeURIComponent(data.returnTo)}`)}
+									>Sign in</a
+								>
+							</div>
+						{/if}
+						{#if postStatus}<p class="status-note" role="status">{postStatus}</p>{/if}
+					</section>
+				</div>
+
+				<aside class="scene-rail" aria-label="Scene details">
+					<section class="m-page__panel rail-card" aria-labelledby="cast-heading">
+						<h2 id="cast-heading" class="rail-title">Cast</h2>
+						<ul class="cast-list">
+							{#each scene.cast as member, index (`${member}:${index}`)}
+								<li class="cast-member">
+									<span>{member}</span>{member === scene.openedBy ? ' — opener' : ''}
+								</li>
+							{/each}
+						</ul>
+					</section>
+
+					{#if data.sceneControls?.setCast || data.sceneControls?.close}
+						<section
+							class="m-page__panel rail-card"
+							aria-labelledby="controls-heading"
+							aria-busy={controlPending}
+						>
+							<h2 id="controls-heading" class="rail-title">Scene controls</h2>
+							{#if data.sceneControls.setCast && !closed}
+								{#if editingCast}
+									<form class="control-form" onsubmit={saveCast}>
+										<label class="m-field__label" for="scene-cast">Cast handles or DIDs</label>
+										<p class="m-field__help" id="cast-help">
+											Enter one handle or DID per line, or separate them with commas. Keep the
+											opener in the cast.
+										</p>
+										<textarea
+											bind:this={castTextarea}
+											id="scene-cast"
+											class="m-field__control"
+											bind:value={castInput}
+											rows="5"
+											maxlength="32768"
+											aria-describedby="cast-help"
+											disabled={!!controlOperation || controlPending}></textarea>
+										<div class="control-actions">
+											<button
+												type="submit"
+												class="m-button m-button--variant_filled m-button--size_sm"
+												disabled={!!controlOperation || controlPending || submitting}
+												>Save cast</button
+											>
+											<button
+												type="button"
+												class="m-button m-button--variant_text m-button--size_sm"
+												onclick={cancelCastEdit}
+												disabled={!!controlOperation || controlPending}>Cancel cast edit</button
+											>
+										</div>
+									</form>
+								{:else}
+									<button
+										bind:this={editCastButton}
+										type="button"
+										class="m-button m-button--variant_outline m-button--size_sm"
+										onclick={editCast}
+										disabled={!!controlOperation || controlPending || submitting}>Edit cast</button
+									>
+								{/if}
+							{/if}
+							{#if data.sceneControls.close && !closed}
+								<div class="close-block">
+									<p class="m-field__help">Closing this scene stops new posts.</p>
+									<Dialog.Root
+										open={closeDialogOpen}
+										onOpenChange={(details) => (closeDialogOpen = details.open)}
+									>
+										<Dialog.Trigger
+											class="m-button m-button--variant_tonal m-button--tone_danger m-button--size_sm"
+											disabled={!!controlOperation || controlPending || submitting}
+										>
+											Close scene
+										</Dialog.Trigger>
+										<Dialog.Backdrop class="m-dialog__scrim" />
+										<Dialog.Positioner class="dialog-pos">
+											<Dialog.Content class="m-dialog__root">
+												<Dialog.Title class="m-dialog__title">Close this scene?</Dialog.Title>
+												<Dialog.Description class="m-dialog__body">
+													Closing this scene stops new posts for everyone in the cast. Existing
+													admitted posts remain readable.
+												</Dialog.Description>
+												<div class="m-dialog__actions">
+													<Dialog.CloseTrigger class="m-button m-button--variant_text">
+														Cancel
+													</Dialog.CloseTrigger>
+													<button
+														type="button"
+														class="m-button m-button--variant_filled m-button--tone_danger"
+														onclick={confirmCloseScene}
+													>
+														Confirm close
+													</button>
+												</div>
+											</Dialog.Content>
+										</Dialog.Positioner>
+									</Dialog.Root>
+								</div>
+							{/if}
+						</section>
 					{/if}
-				</article>
-			{/each}
-			{#if cursor}
-				<button type="button" onclick={loadMore} disabled={moreLoading || submitting}>
-					{moreLoading ? 'Loading…' : 'Load more posts'}
-				</button>
-			{/if}
-			{#if moreError}<p role="alert">Could not load more posts: {moreError}</p>{/if}
-		</section>
-
-		<section aria-labelledby="compose-heading">
-			<h2 id="compose-heading">Write a post</h2>
-			{#if closed}
-				<p role="status">This scene is closed. New posts are not accepted.</p>
-			{:else if controlOperation?.kind === 'close'}
-				<p role="status">A close request is unresolved. Retry the scene change before posting.</p>
-			{:else if data.session}
-				<form onsubmit={createPost}>
-					<label for="post-register">Posting as</label>
-					<select id="post-register" bind:value={register} disabled={submitting}>
-						<option value="in-character">In character</option>
-						<option value="out-of-character">Out of character</option>
-					</select>
-					<label for="post-body">Write a post</label>
-					<textarea
-						id="post-body"
-						bind:value={body}
-						maxlength="65536"
-						rows="8"
-						required
-						disabled={submitting}></textarea>
-					<p>Posts are shown as Typst source.</p>
-					<button
-						type="submit"
-						class="m-button m-button--variant_filled"
-						disabled={submitting || moreLoading || controlPending}
-					>
-						{submitting ? 'Posting…' : 'Post'}
-					</button>
-				</form>
-			{:else}
-				<p>Sign in to write a post.</p>
-				<a href={resolve(`/sign-in?returnTo=${encodeURIComponent(data.returnTo)}`)}>Sign in</a>
-			{/if}
-			{#if postStatus}<p role="status">{postStatus}</p>{/if}
-		</section>
-	{/if}
-</main>
+					{#if data.sceneControlsUnavailable}
+						<p class="m-field__help" role="status">
+							Scene controls are unavailable. Reload to check your permissions again. If you signed
+							in before these controls were added, sign out and sign in again.
+						</p>
+					{/if}
+					{#if controlStatus}<p class="status-note" role="status">{controlStatus}</p>{/if}
+					{#if controlError}
+						<div
+							class="m-alert__root m-alert__root--tone_danger m-alert__root--variant_inline"
+							role="alert"
+						>
+							<span class="m-icon m-alert__icon" aria-hidden="true">error</span>
+							<div class="m-alert__content">
+								<div class="m-alert__description">{controlError}</div>
+							</div>
+						</div>
+						<p class="m-field__help">
+							Reload to check the current scene before starting a different change. Reloading does
+							not cancel a request already sent.
+						</p>
+						<div class="control-actions">
+							<button
+								type="button"
+								class="m-button m-button--variant_outline m-button--size_sm"
+								onclick={() => window.location.reload()}>Reload current scene</button
+							>
+							<button
+								type="button"
+								class="m-button m-button--variant_filled m-button--size_sm"
+								onclick={() => void runControl()}
+								disabled={controlPending}>Retry scene change</button
+							>
+						</div>
+					{/if}
+				</aside>
+			</div>
+		{/if}
+	</main>
+</div>
 
 <style>
 	.scene-page {
-		max-width: 60rem;
-		margin-inline: auto;
+		padding-top: 20px;
 	}
-
-	.scene-page section {
-		margin-block: 2rem;
-	}
-
-	.admitted-post {
-		padding: 1rem 0;
-		border-top: 1px solid var(--line);
-	}
-
-	.admitted-post header {
+	.scene-nav {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 1rem;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
 	}
-
-	.admitted-post pre {
+	.back-link {
+		margin-inline-start: -12px;
+	}
+	.scene-tools {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+	}
+	.scene-header {
+		padding-block: 16px 20px;
+		border-bottom: 1px solid var(--line);
+		margin-bottom: 24px;
+	}
+	.world-crumb {
+		margin: 0 0 6px;
+		font-size: 13px;
+		color: var(--ink-muted);
+		overflow-wrap: anywhere;
+	}
+	.lane-pills {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin-inline-start: auto;
+	}
+	.scene-layout {
+		align-items: start;
+		row-gap: 32px;
+	}
+	.posts-section {
+		display: grid;
+		gap: var(--post-gap, 28px);
+	}
+	.admitted-post {
+		display: grid;
+		gap: 10px;
+		padding-block: 16px;
+		border-top: 1px solid var(--line);
+	}
+	.admitted-post:first-of-type {
+		border-top: 0;
+		padding-top: 0;
+	}
+	.m-post__root--lane_ooc.admitted-post {
+		padding: 16px 18px;
+		border-top: 0;
+		border-radius: var(--radius-md);
+		background-color: var(--surface-quiet);
+	}
+	.post-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 4px 16px;
+	}
+	.post-identity {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 4px 10px;
+		min-width: 0;
+	}
+	.post-author {
+		font-family: var(--font-ui);
+		font-size: 14px;
+		font-weight: 600;
+		color: var(--ink);
+		overflow-wrap: anywhere;
+	}
+	.post-register {
+		font-size: 12.5px;
+		color: var(--ink-muted);
+	}
+	.post-meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px 12px;
+		font-size: 12.5px;
+		color: var(--ink-muted);
+		font-variant-numeric: tabular-nums;
+	}
+	.post-body {
+		margin: 0;
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
-		font: inherit;
 	}
-
-	form {
+	.compose-section {
+		margin-top: 32px;
 		display: grid;
-		gap: 0.75rem;
+		gap: 12px;
+	}
+	.section-label {
+		margin: 0;
+		font: 600 15px/20px var(--font-ui);
+		color: var(--ink);
+	}
+	.live-composer--ooc {
+		background-color: var(--surface-quiet);
+	}
+	.composer-head {
+		justify-content: space-between;
+		flex-wrap: wrap;
+		padding-inline: 14px;
+		padding-block: 10px;
+	}
+	.register-select {
+		width: auto;
+		min-height: 34px;
+		padding-block: 4px;
+	}
+	.composer-body {
+		min-width: 0;
+	}
+	.composer-foot {
+		flex-wrap: wrap;
+		padding-inline: 14px;
+		padding-block: 10px;
+	}
+	.anon-box {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 12px;
+		padding: 16px;
+		background-color: var(--surface-quiet);
+		border-radius: var(--radius-md);
+	}
+	.scene-rail {
+		display: grid;
+		gap: 16px;
+		min-width: 0;
+	}
+	@media (min-width: 1060px) {
+		.scene-rail {
+			position: sticky;
+			top: calc(var(--chrome-offset, 72px) + 8px);
+		}
+	}
+	:global([data-focus='on']) .scene-rail {
+		display: none;
+	}
+	.rail-card {
+		gap: 12px;
+		padding: 16px;
+	}
+	.rail-title {
+		margin: 0;
+		font: 600 14px/20px var(--font-ui);
+		color: var(--ink);
+	}
+	.cast-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 6px;
+		font-size: 13px;
+		line-height: 18px;
+		color: var(--ink-muted);
+	}
+	.cast-member {
+		overflow-wrap: anywhere;
+	}
+	.control-form {
+		display: grid;
+		gap: 10px;
+	}
+	.control-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	.close-block {
+		display: grid;
+		gap: 8px;
+		padding-top: 12px;
+		border-top: 1px solid var(--line);
+	}
+	.empty-note,
+	.status-note {
+		margin: 0;
+		font-size: 13.5px;
+		line-height: 1.5;
+		color: var(--ink-muted);
+	}
+	.more-wrap {
+		display: flex;
+		justify-content: flex-start;
+	}
+	.state-card {
+		display: grid;
+		gap: 14px;
+		max-width: 560px;
+		padding: 24px 0;
+	}
+	.state-card h1 {
+		margin: 0;
+		font: 600 26px/32px var(--font-ui);
+	}
+	:global(.dialog-pos) {
+		position: fixed;
+		inset: 0;
+		z-index: 81;
+		display: grid;
+		place-items: center;
+		padding: 16px;
 	}
 </style>

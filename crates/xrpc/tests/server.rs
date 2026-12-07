@@ -494,7 +494,7 @@ async fn browser_preflights_validate_the_declaration_without_authentication_or_b
         (
             "test.readProtected",
             Some("GET"),
-            Some("authorization,signature,signature-input,atproto-space-audience,atproto-space-want-mac"),
+            Some("authorization,signature,signature-input,atproto-space-audience,accept-signature"),
             StatusCode::NO_CONTENT,
         ),
         (
@@ -579,7 +579,7 @@ fn appview_router(authentications: &Arc<AtomicUsize>, calls: &Arc<AtomicUsize>) 
             .get("authorization")
             .and_then(|value| value.to_str().ok());
         let result = match (cookie, authorization) {
-            (Some("motet_session=valid"), _) | (None, Some("Bearer appview")) => Ok(Caller::AppviewSession {
+            (Some("motet_session=valid"), None) | (None, Some("Bearer appview")) => Ok(Caller::AppviewSession {
                 did: "did:plc:alice".into(),
                 handle: "alice.test".into(),
             }),
@@ -588,21 +588,28 @@ fn appview_router(authentications: &Arc<AtomicUsize>, calls: &Arc<AtomicUsize>) 
                 did: "did:plc:alice".into(),
                 lxm: "test.appviewWrite".into(),
                 audience: "did:web:motet.test".into(),
-                jti: None,
+                jti: Some("token-1".into()),
                 expires_at: u64::MAX,
             }),
-            (None, Some("Bearer world-service")) => Ok(Caller::Service {
-                did: "did:plc:world".into(),
+            (None, Some("Bearer wrong-method")) => Ok(Caller::Service {
+                did: "did:plc:alice".into(),
+                lxm: "test.appviewRead".into(),
+                audience: "did:web:motet.test".into(),
+                jti: Some("token-2".into()),
+                expires_at: u64::MAX,
+            }),
+            (None, Some("Bearer fragment-service")) => Ok(Caller::Service {
+                did: "did:plc:alice#atproto_pds".into(),
                 lxm: "test.appviewWrite".into(),
                 audience: "did:web:motet.test".into(),
-                jti: None,
+                jti: Some("token-3".into()),
                 expires_at: u64::MAX,
             }),
             (None, Some("Account account")) => Ok(Caller::Account {
                 did: "did:plc:alice".into(),
             }),
             (None, Some("Space space")) => Ok(Caller::SpaceCredential {
-                space: "at://did:plc:world/space/group.opensocial.meta/self".into(),
+                space: "at:space/did:plc:world/group.opensocial.meta/self".into(),
                 audience: "did:plc:world".into(),
             }),
             (Some(_), _) | (None, Some(_)) => Err(XrpcError::AuthRequired),
@@ -627,26 +634,36 @@ fn appview_router(authentications: &Arc<AtomicUsize>, calls: &Arc<AtomicUsize>) 
             },
             |calls: Arc<AtomicUsize>, caller: Caller, _: Input| async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                let identity = if let Caller::AppviewSession { did, handle } = &caller {
-                    assert_eq!(caller.did(), Some(did.as_str()));
-                    format!("{did} {handle}")
-                } else {
-                    "other caller".into()
+                let identity = match &caller {
+                    Caller::AppviewSession { did, handle } => {
+                        assert_eq!(caller.did(), Some(did.as_str()));
+                        format!("{did} {handle}")
+                    }
+                    Caller::Service { did, lxm, .. } => format!("service {did} {lxm}"),
+                    _ => "other caller".into(),
                 };
                 let mut response = identity.into_response();
-                // A handler must not accidentally publish a session response.
-                for (name, value) in [
-                    ("access-control-allow-origin", "*"),
-                    ("access-control-allow-credentials", "true"),
-                    ("access-control-expose-headers", "x-private"),
-                    ("access-control-allow-methods", "POST"),
-                    ("access-control-allow-headers", "content-type"),
-                    ("access-control-max-age", "600"),
-                    ("access-control-allow-private-network", "true"),
-                ] {
-                    response
-                        .headers_mut()
-                        .insert(name, value.parse().expect("valid header"));
+                // A handler must not accidentally publish a cookie-session response,
+                // nor turn a token response into a credentialed CORS response.
+                if matches!(caller, Caller::AppviewSession { .. }) {
+                    for (name, value) in [
+                        ("access-control-allow-origin", "*"),
+                        ("access-control-allow-credentials", "true"),
+                        ("access-control-expose-headers", "x-private"),
+                        ("access-control-allow-methods", "POST"),
+                        ("access-control-allow-headers", "content-type"),
+                        ("access-control-max-age", "600"),
+                        ("access-control-allow-private-network", "true"),
+                    ] {
+                        response
+                            .headers_mut()
+                            .insert(name, value.parse().expect("valid header"));
+                    }
+                } else {
+                    response.headers_mut().insert(
+                        "access-control-allow-credentials",
+                        "true".parse().expect("valid header"),
+                    );
                 }
                 Ok(response)
             },
@@ -667,6 +684,7 @@ fn assert_no_cors(response: &axum::response::Response) {
     ] {
         assert!(!response.headers().contains_key(name), "unexpected {name}");
     }
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
     assert_varies_on_credentials(response);
 }
 
@@ -682,28 +700,44 @@ fn assert_varies_on_credentials(response: &axum::response::Response) {
     }
 }
 
-/// Only a verified AppView cookie session can invoke its method. Reusing the
-/// account rule would admit account or World service-auth tokens.
+fn unpolled_body(polls: &Arc<AtomicUsize>) -> Body {
+    let body_polls = Arc::clone(polls);
+    Body::from_stream(futures::stream::poll_fn(move |_| {
+        body_polls.fetch_add(1, Ordering::SeqCst);
+        std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(bytes_for_test())))
+    }))
+}
+
+/// AppView methods refuse unauthorized credentials, fragment issuers, and
+/// combined Cookie + Authorization headers before reading request bodies.
 #[tokio::test]
-async fn appview_session_methods_refuse_other_credentials_before_reading_bodies() {
+async fn appview_methods_refuse_unauthorized_or_ambiguous_credentials_before_reading_bodies() {
     let authentications = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let router = appview_router(&authentications, &calls);
-    for (cookie, authorization) in [
-        (None, None),
-        (Some("motet_session=invalid"), None),
-        (None, Some("Bearer service")),
-        (None, Some("Bearer world-service")),
-        (None, Some("Account account")),
-        (None, Some("Space space")),
-        (None, Some("Bearer invalid")),
+    for (cookie, authorization, expected_status, expect_private_cors) in [
+        (None, None, StatusCode::UNAUTHORIZED, false),
+        (Some("motet_session=invalid"), None, StatusCode::UNAUTHORIZED, true),
+        (None, Some("Bearer wrong-method"), StatusCode::UNAUTHORIZED, false),
+        (None, Some("Bearer fragment-service"), StatusCode::UNAUTHORIZED, false),
+        (None, Some("Account account"), StatusCode::UNAUTHORIZED, false),
+        (None, Some("Space space"), StatusCode::UNAUTHORIZED, false),
+        (None, Some("Bearer invalid"), StatusCode::UNAUTHORIZED, false),
+        (
+            Some("motet_session=valid"),
+            Some("Bearer service"),
+            StatusCode::BAD_REQUEST,
+            true,
+        ),
+        (
+            Some("unrelated=1"),
+            Some("Bearer service"),
+            StatusCode::BAD_REQUEST,
+            true,
+        ),
     ] {
+        let auth_before = authentications.load(Ordering::SeqCst);
         let polls = Arc::new(AtomicUsize::new(0));
-        let body_polls = Arc::clone(&polls);
-        let body = Body::from_stream(futures::stream::poll_fn(move |_| {
-            body_polls.fetch_add(1, Ordering::SeqCst);
-            std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(bytes_for_test())))
-        }));
         let mut request = Request::builder()
             .method("POST")
             .uri("/xrpc/test.appviewWrite")
@@ -714,16 +748,34 @@ async fn appview_session_methods_refuse_other_credentials_before_reading_bodies(
         if let Some(authorization) = authorization {
             request = request.header("authorization", authorization);
         }
-        let response = router.clone().oneshot(request.body(body).unwrap()).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "{cookie:?} {authorization:?}"
-        );
-        assert_no_cors(&response);
+        let response = router
+            .clone()
+            .oneshot(request.body(unpolled_body(&polls)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{cookie:?} {authorization:?}");
+        if cookie.is_some() && authorization.is_some() {
+            assert_eq!(authentications.load(Ordering::SeqCst), auth_before);
+        }
+        if expect_private_cors {
+            assert_no_cors(&response);
+        } else {
+            assert_public_cors(&response);
+            assert_varies_on_credentials(&response);
+        }
         assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+}
+
+/// AppView methods admit valid cookie sessions (with private no-store headers)
+/// and method-bound bare-account service tokens (with credential-free CORS),
+/// while never admitting cookie sessions to Account, Service, or Space methods.
+#[tokio::test]
+async fn appview_methods_admit_cookie_or_method_bound_service_token_with_matching_cors() {
+    let authentications = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = appview_router(&authentications, &calls);
 
     let response = router
         .clone()
@@ -744,6 +796,26 @@ async fn appview_session_methods_refuse_other_credentials_before_reading_bodies(
     assert_eq!(&body[..], b"did:plc:alice alice.test");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/test.appviewWrite")
+                .header("authorization", "Bearer service")
+                .header("origin", "https://independent.test")
+                .body(Body::from("write"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_public_cors(&response);
+    assert_varies_on_credentials(&response);
+    let body = axum::body::to_bytes(response.into_body(), 100).await.unwrap();
+    assert_eq!(&body[..], b"service did:plc:alice test.appviewWrite");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
     for method in ["test.account", "test.service", "test.space"] {
         let response = router
             .clone()
@@ -760,23 +832,37 @@ async fn appview_session_methods_refuse_other_credentials_before_reading_bodies(
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
         assert_no_cors(&response);
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-/// Credentialed responses and all session preflight outcomes omit CORS,
-/// including handler-supplied headers. Otherwise a public wildcard can leak
-/// onto cookie-bound data or grant an unintended cross-origin request.
+/// Token-only preflights on AppView methods allow Authorization without cookies,
+/// while any Cookie-bearing preflight strips all CORS headers.
 #[tokio::test]
-async fn session_responses_and_preflights_never_inherit_public_cors() {
+async fn appview_preflights_allow_token_headers_and_strip_cors_when_cookies_appear() {
     let authentications = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let router = appview_router(&authentications, &calls);
-    for (nsid, method, requested_headers) in [
-        ("test.appviewWrite", Some("POST"), Some("content-type")),
-        ("test.appviewRead", Some("GET"), None),
-        ("test.appviewWrite", Some("GET"), None),
-        ("test.appviewWrite", Some("POST"), Some("cookie")),
-        ("test.appviewWrite", None, None),
+    for (nsid, method, requested_headers, status) in [
+        (
+            "test.appviewWrite",
+            Some("POST"),
+            Some("authorization, content-type"),
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "test.appviewRead",
+            Some("GET"),
+            Some("authorization"),
+            StatusCode::NO_CONTENT,
+        ),
+        ("test.appviewWrite", Some("GET"), None, StatusCode::BAD_REQUEST),
+        (
+            "test.appviewWrite",
+            Some("POST"),
+            Some("cookie"),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("test.appviewWrite", None, None, StatusCode::BAD_REQUEST),
     ] {
         let mut request = Request::builder()
             .method("OPTIONS")
@@ -793,12 +879,35 @@ async fn session_responses_and_preflights_never_inherit_public_cors() {
             .oneshot(request.body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_no_cors(&response);
+        assert_eq!(response.status(), status);
+        assert_preflight_headers(&response, method, requested_headers);
     }
+
+    let credentialed_preflight = router
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/xrpc/test.appviewWrite")
+                .header("origin", "https://other.test")
+                .header("cookie", "motet_session=valid")
+                .header("access-control-request-method", "POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_no_cors(&credentialed_preflight);
     assert_eq!(authentications.load(Ordering::SeqCst), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
 
+/// Cookie-bearing requests and AppView sessions never inherit wildcard CORS,
+/// even on public endpoints or wrong HTTP verbs.
+#[tokio::test]
+async fn cookie_and_session_responses_never_inherit_public_cors() {
+    let authentications = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = appview_router(&authentications, &calls);
     for (method, status) in [("GET", StatusCode::BAD_REQUEST), ("DELETE", StatusCode::BAD_REQUEST)] {
         let response = router
             .clone()
@@ -806,6 +915,7 @@ async fn session_responses_and_preflights_never_inherit_public_cors() {
                 Request::builder()
                     .method(method)
                     .uri("/xrpc/test.appviewWrite")
+                    .header("cookie", "motet_session=valid")
                     .header("origin", "https://other.test")
                     .body(Body::empty())
                     .unwrap(),

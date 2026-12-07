@@ -112,9 +112,10 @@ async fn app_request(handle: &Handle, key: &KeyData, issuer: &str, jti: &str) ->
     PreparedMint {
         generation: info(handle.reader(), &space).await.expect("Space info").generation,
         space,
-        credential_kid: to_public(key).expect("holder public key").to_string(),
+        credential_key: to_public(key).expect("holder public key").to_string(),
         delegation: None,
         attestation: Some(attestation),
+        notification: None,
     }
 }
 
@@ -143,12 +144,16 @@ fn an_app_signature_cannot_select_another_key_or_algorithm() {
 #[tokio::test]
 async fn app_replay_is_atomic_and_scoped_to_its_verified_issuer() {
     let handle = public_world().await;
+    let fetcher = Fetcher::new(motet_net::Policy::default()).expect("fetcher");
     let first_key = generate_key(KeyType::P256Private).expect("first app key");
     let second_key = generate_key(KeyType::P256Private).expect("second app key");
     let first = app_request(&handle, &first_key, FIRST_APP, "same-nonce").await;
     let replay = app_request(&handle, &first_key, FIRST_APP, "same-nonce").await;
     let second = app_request(&handle, &second_key, SECOND_APP, "same-nonce").await;
-    let (first, replay) = tokio::join!(handle.run(first), handle.run(replay));
+    let (first, replay) = tokio::join!(
+        authorize_sync(&handle, &fetcher, first),
+        authorize_sync(&handle, &fetcher, replay)
+    );
     let results = [first.expect("first decided"), replay.expect("replay decided")];
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
     assert_eq!(
@@ -158,8 +163,7 @@ async fn app_replay_is_atomic_and_scoped_to_its_verified_issuer() {
             .count(),
         1
     );
-    handle
-        .run(second)
+    authorize_sync(&handle, &fetcher, second)
         .await
         .expect("second app decided")
         .expect("issuer-scoped nonce");
@@ -171,7 +175,89 @@ async fn app_replay_is_atomic_and_scoped_to_its_verified_issuer() {
     )
     .await;
     assert!(matches!(
-        handle.run(refused).await.expect("app access decided"),
+        authorize_sync(&handle, &fetcher, refused)
+            .await
+            .expect("app access decided"),
         Err(CredentialError::AppNotAuthorized)
     ));
+}
+
+/// Client-attestation replay markers persist across their lifetime plus clock skew,
+/// then sweep in bounded batches along with their expiry index. Catches unbounded
+/// attestation-replay growth or sweeping a nonce while the assertion is still fresh.
+#[tokio::test]
+async fn expired_app_attestation_replays_sweep_only_after_clock_skew_window() {
+    let handle = public_world().await;
+    let fetcher = Fetcher::new(motet_net::Policy::default()).expect("fetcher");
+    let first_key = generate_key(KeyType::P256Private).expect("first app key");
+    let second_key = generate_key(KeyType::P256Private).expect("second app key");
+    let first = app_request(&handle, &first_key, FIRST_APP, "sweep-nonce-1").await;
+    let second = app_request(&handle, &second_key, SECOND_APP, "sweep-nonce-2").await;
+    let first_exp = first.attestation.as_ref().expect("first attestation").exp;
+    let second_exp = second.attestation.as_ref().expect("second attestation").exp;
+    authorize_sync(&handle, &fetcher, first)
+        .await
+        .expect("submit first")
+        .expect("mint first");
+    authorize_sync(&handle, &fetcher, second)
+        .await
+        .expect("submit second")
+        .expect("mint second");
+
+    let reader = handle.reader();
+    assert!(
+        reader
+            .get(&keys::space_attestation_replay(FIRST_APP, "sweep-nonce-1"))
+            .await
+            .expect("read first replay")
+            .is_some()
+    );
+    let before_window = first_exp.min(second_exp) + CLOCK_SKEW_SECS - 1;
+    assert_eq!(
+        handle
+            .run(SweepCredentials {
+                now: UNIX_EPOCH + Duration::from_secs(before_window),
+                limit: 8,
+            })
+            .await
+            .expect("submit early sweep")
+            .expect("early sweep"),
+        0
+    );
+    let replay = app_request(&handle, &first_key, FIRST_APP, "sweep-nonce-1").await;
+    assert!(matches!(
+        authorize_sync(&handle, &fetcher, replay).await.expect("replay decided"),
+        Err(CredentialError::InvalidClientAttestation(_))
+    ));
+
+    let after_window = first_exp.max(second_exp) + CLOCK_SKEW_SECS;
+    for expected in [1, 1, 0] {
+        assert_eq!(
+            handle
+                .run(SweepCredentials {
+                    now: UNIX_EPOCH + Duration::from_secs(after_window),
+                    limit: 1,
+                })
+                .await
+                .expect("submit bounded sweep")
+                .expect("bounded sweep"),
+            expected
+        );
+    }
+    for (issuer, jti) in [(FIRST_APP, "sweep-nonce-1"), (SECOND_APP, "sweep-nonce-2")] {
+        assert!(
+            reader
+                .get(&keys::space_attestation_replay(issuer, jti))
+                .await
+                .expect("read swept replay")
+                .is_none()
+        );
+    }
+    assert_eq!(
+        reader
+            .scan(keys::SPACE_ATTESTATION_REPLAY_EXPIRY, None, 8)
+            .await
+            .expect("scan attestation expiry index"),
+        []
+    );
 }

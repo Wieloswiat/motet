@@ -100,11 +100,7 @@ fn internal(error: sqlx::Error) -> XrpcError {
 /// Posts reach their author's PDS in order, even while earlier admissions
 /// wait for the tenor. A published post returns its exact URI and CID.
 pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    let Caller::AppviewSession { did, .. } = caller else {
-        return Err(XrpcError::AuthRequired);
-    };
-    let cookie = auth::session_cookie(&input.headers)?;
-    let session = SessionRef::from_cookie(cookie).ok_or(XrpcError::AuthRequired)?;
+    let (did, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: CreatePost =
         serde_json::from_slice(&input.body).map_err(|_| XrpcError::InvalidRequest("invalid post request".into()))?;
     if Tid::decode(&request.op).is_err() {

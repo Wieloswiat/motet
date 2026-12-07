@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use atproto_identity::key::{KeyData, KeyType};
+use atproto_identity::resolve::{InputType, parse_input};
 use atproto_identity::traits::IdentityResolver;
 use atproto_oauth::workflow::{OAuthClient, generate_state};
 use axum::Json;
@@ -20,7 +21,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use motet_net::Fetcher;
 use motet_xrpc::server::Authenticate;
 use motet_xrpc::{Caller, XrpcError};
@@ -133,13 +134,16 @@ impl Server {
             let service_auth = Arc::clone(&service_auth);
             let origin = Arc::clone(&origin);
             Box::pin(async move {
+                if context.headers.contains_key(header::COOKIE) && context.headers.contains_key(header::AUTHORIZATION) {
+                    return Err(XrpcError::InvalidRequest(
+                        "requests must not combine Cookie and Authorization credentials".into(),
+                    ));
+                }
                 let cookie = unique_cookie(context.headers, SESSION_COOKIE).map_err(|()| XrpcError::AuthRequired)?;
                 let Some(cookie) = cookie else {
                     return service_auth(context).await;
                 };
-                if context.headers.contains_key(header::AUTHORIZATION)
-                    || (*context.method != axum::http::Method::GET && !trusted_origin(context.headers, &origin))
-                {
+                if *context.method != axum::http::Method::GET && !trusted_origin(context.headers, &origin) {
                     return Err(XrpcError::AuthRequired);
                 }
                 let session = store
@@ -153,6 +157,88 @@ impl Server {
                 })
             })
         })
+    }
+
+    /// Resolves a verified handle for `did`, falling back to `handle.invalid`
+    /// when no bi-directionally verified handle is available.
+    pub async fn account_handle(&self, did: &str) -> Result<String, XrpcError> {
+        if let Some((_, session)) = self
+            .store
+            .find_account_session::<Grant>(did, |grant| &grant.did)
+            .await
+            .map_err(|_| XrpcError::Internal)?
+        {
+            return Ok(session.grant.handle);
+        }
+        let has_accounts: (bool,) = sqlx::query_as("SELECT to_regclass('projection.accounts') IS NOT NULL")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| XrpcError::Internal)?;
+        if has_accounts.0 {
+            let projected: Option<(Option<String>,)> =
+                sqlx::query_as("SELECT handle FROM projection.accounts WHERE did = $1 AND active")
+                    .bind(did)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|_| XrpcError::Internal)?;
+            if let Some((Some(handle),)) = projected
+                && matches!(parse_input(&handle), Ok(InputType::Handle(parsed)) if parsed.eq_ignore_ascii_case(&handle))
+            {
+                return Ok(handle);
+            }
+        }
+        if let Some(handle) = self.client.verified_account_handle(did).await {
+            return Ok(handle);
+        }
+        Ok("handle.invalid".to_owned())
+    }
+
+    /// Authorizes an AppView PDS or tenor delegation for either a browser
+    /// session cookie or a single-use `Caller::Service` token backed by an
+    /// active unrevoked AppView OAuth grant.
+    pub async fn delegated_session(
+        &self,
+        caller: &Caller,
+        headers: &HeaderMap,
+    ) -> Result<(String, SessionRef), XrpcError> {
+        match caller {
+            Caller::AppviewSession { did, .. } => {
+                let cookie = session_cookie(headers)?;
+                let reference = SessionRef::from_cookie(cookie).ok_or(XrpcError::AuthRequired)?;
+                Ok((did.clone(), reference))
+            }
+            Caller::Service {
+                did, jti, expires_at, ..
+            } => {
+                let did = bare_account_did(did)?;
+                let jti = jti
+                    .as_deref()
+                    .filter(|id| (1..=256).contains(&id.len()))
+                    .ok_or(XrpcError::AuthRequired)?;
+                let expires_at = i64::try_from(*expires_at)
+                    .ok()
+                    .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
+                    .ok_or(XrpcError::AuthRequired)?;
+                let fresh = self
+                    .store
+                    .consume_service_jti(did, jti, expires_at)
+                    .await
+                    .map_err(|_| XrpcError::Internal)?;
+                if !fresh {
+                    return Err(XrpcError::AuthRequired);
+                }
+                let Some((reference, _)) = self
+                    .store
+                    .find_account_session::<Grant>(did, |grant| &grant.did)
+                    .await
+                    .map_err(|_| XrpcError::Internal)?
+                else {
+                    return Err(oauth_session_required());
+                };
+                Ok((did.to_owned(), reference))
+            }
+            Caller::Anonymous | Caller::Account { .. } | Caller::SpaceCredential { .. } => Err(XrpcError::AuthRequired),
+        }
     }
 
     /// Browser endpoints and public OAuth client documents.
@@ -395,6 +481,31 @@ fn set_cookie(response: &mut Response, name: &str, value: &str, max_age: i64) ->
     .map_err(|_| Error::Internal)?;
     response.headers_mut().append(header::SET_COOKIE, value);
     Ok(())
+}
+
+/// Extracts the authenticated bare account DID from a browser session or
+/// verified service-auth caller. Service-fragment issuers are rejected.
+pub fn account_did(caller: &Caller) -> Result<&str, XrpcError> {
+    match caller {
+        Caller::AppviewSession { did, .. } => Ok(did.as_str()),
+        Caller::Service { did, .. } => bare_account_did(did),
+        Caller::Anonymous | Caller::Account { .. } | Caller::SpaceCredential { .. } => Err(XrpcError::AuthRequired),
+    }
+}
+
+fn bare_account_did(did: &str) -> Result<&str, XrpcError> {
+    match parse_input(did) {
+        Ok(InputType::Plc(parsed) | InputType::Web(parsed)) if parsed == did => Ok(did),
+        _ => Err(XrpcError::AuthRequired),
+    }
+}
+
+fn oauth_session_required() -> XrpcError {
+    XrpcError::Protocol {
+        status: StatusCode::FORBIDDEN,
+        name: "OAuthSessionRequired",
+        message: "AppView PDS and tenor delegation requires an active AppView OAuth session; sign in to the AppView or call the tenor directly".into(),
+    }
 }
 
 /// Extracts the opaque session credential from an XRPC handler's headers.

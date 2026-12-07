@@ -21,8 +21,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chacha20poly1305::aead::{AeadInPlace as _, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -180,10 +180,11 @@ impl SessionStore {
         getrandom::fill(&mut secret).map_err(|_| StoreError::Random)?;
         let cookie = URL_SAFE_NO_PAD.encode(secret);
         let id = hash(&cookie);
-        let sealed = self.seal(SESSION_PURPOSE, &id, grant)?;
+        let (sealed, account) = self.seal_with_account_hint(SESSION_PURPOSE, &id, grant)?;
         let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO service.oauth_sessions (id, sealed, expires_at) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO service.oauth_sessions (id, account, sealed, expires_at) VALUES ($1, $2, $3, $4)")
             .bind(id.as_slice())
+            .bind(account.as_deref())
             .bind(sealed)
             .bind(expires_at)
             .execute(&mut *tx)
@@ -476,7 +477,69 @@ impl SessionStore {
         )
         .execute(&self.locks)
         .await?;
+        sqlx::query("DELETE FROM service.service_auth_jti WHERE expires_at <= clock_timestamp()")
+            .execute(&self.pool)
+            .await?;
         Ok(sessions + pending)
+    }
+
+    /// Finds the newest live, unrevoked session for `account`.
+    ///
+    /// The `account` column is an untrusted lookup hint; the unsealed grant's
+    /// DID must match `account` before the session is accepted.
+    pub async fn find_account_session<T: DeserializeOwned>(
+        &self,
+        account: &str,
+        did_of: impl Fn(&T) -> &str,
+    ) -> Result<Option<(SessionRef, Session<T>)>, StoreError> {
+        let candidates: Vec<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT id FROM service.oauth_sessions \
+             WHERE account = $1 AND NOT revoked AND expires_at > clock_timestamp() \
+             ORDER BY created_at DESC, id DESC LIMIT 8",
+        )
+        .bind(account)
+        .fetch_all(&self.pool)
+        .await?;
+        for (raw_id,) in candidates {
+            let Some(reference) = SessionRef::from_db(&raw_id) else {
+                continue;
+            };
+            if let Some(session) = self.get_session_by_ref::<T>(&reference).await?
+                && did_of(&session.grant) == account
+            {
+                return Ok(Some((reference, session)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Atomically spends `(did, jti)` until `expires_at`. Returns `false` if
+    /// the identifier is already live or `expires_at` is no longer in the future.
+    pub async fn consume_service_jti(
+        &self,
+        did: &str,
+        jti: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        sqlx::query(
+            "DELETE FROM service.service_auth_jti WHERE ctid IN ( \
+             SELECT ctid FROM service.service_auth_jti WHERE expires_at <= clock_timestamp() LIMIT 64)",
+        )
+        .execute(&self.pool)
+        .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO service.service_auth_jti (did, jti, expires_at) \
+             SELECT $1, $2, $3 WHERE $3 > clock_timestamp() \
+             ON CONFLICT (did, jti) DO UPDATE SET expires_at = EXCLUDED.expires_at \
+             WHERE service.service_auth_jti.expires_at <= clock_timestamp() \
+               AND EXCLUDED.expires_at > clock_timestamp()",
+        )
+        .bind(did)
+        .bind(jti)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
     }
 
     async fn read_session(&self, id: &RowId) -> Result<Option<StoredSession>, StoreError> {
@@ -549,6 +612,21 @@ impl SessionStore {
     }
 
     fn seal<T: Serialize>(&self, purpose: &[u8; 28], id: &RowId, value: &T) -> Result<Vec<u8>, StoreError> {
+        self.seal_with_account_hint(purpose, id, value)
+            .map(|(sealed, _)| sealed)
+    }
+
+    fn seal_with_account_hint<T: Serialize>(
+        &self,
+        purpose: &[u8; 28],
+        id: &RowId,
+        value: &T,
+    ) -> Result<(Vec<u8>, Option<String>), StoreError> {
+        #[derive(Deserialize)]
+        struct AccountHint {
+            did: Option<String>,
+        }
+
         let mut nonce = [0; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| StoreError::Random)?;
         let aad = associated_data(purpose, id);
@@ -557,12 +635,16 @@ impl SessionStore {
         sealed.extend_from_slice(&nonce);
         serde_json::to_writer(&mut sealed, value).map_err(|_| StoreError::Serialize)?;
         let plaintext = sealed.get_mut(1 + NONCE_LEN..).ok_or(StoreError::Unseal)?;
+        let account = serde_json::from_slice::<AccountHint>(plaintext)
+            .ok()
+            .and_then(|hint| hint.did)
+            .filter(|did| !did.is_empty());
         let tag = self
             .cipher
             .encrypt_in_place_detached(&XNonce::from(nonce), &aad, plaintext)
             .map_err(|_| StoreError::Unseal)?;
         sealed.extend_from_slice(&tag);
-        Ok(sealed)
+        Ok((sealed, account))
     }
 
     fn open<T: DeserializeOwned>(&self, purpose: &[u8; 28], id: &RowId, mut sealed: Vec<u8>) -> Result<T, StoreError> {

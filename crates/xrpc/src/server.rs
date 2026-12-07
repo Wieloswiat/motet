@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures::future::BoxFuture;
 
-use crate::{Access, Caller, Kind, Method, Registry, RegistryError, XrpcError};
+use crate::{Caller, Kind, Method, Registry, RegistryError, XrpcError};
 
 /// What a handler receives besides its state and caller.
 #[derive(Debug, Default)]
@@ -90,7 +90,7 @@ fn suppress_cors(response: &mut Response) {
     headers.remove("access-control-allow-private-network");
 }
 
-const CORS_REQUEST_HEADERS: &str = "authorization,dpop,content-type,accept,accept-language,content-language,atproto-proxy,atproto-space-audience,atproto-space-want-mac,signature,signature-input";
+const CORS_REQUEST_HEADERS: &str = "authorization,dpop,content-type,accept,accept-language,content-language,atproto-proxy,atproto-space-audience,accept-signature,signature,signature-input";
 
 /// A set of XRPC methods with their handlers, built into an axum router.
 pub struct Service<S> {
@@ -156,21 +156,19 @@ async fn dispatch<S: Clone + Send + Sync + 'static>(
     request: Request,
 ) -> Response {
     let preflight = request.method() == Verb::OPTIONS;
-    // Cookie responses must not inherit the wildcard for independent clients.
-    // Check the declaration without the verb so errors and preflights are
-    // covered too.
-    let mut private_cors = request.headers().contains_key(header::COOKIE)
-        || shared
-            .registry
-            .methods
-            .get(nsid.as_str())
-            .is_some_and(|method| method.access == Access::AppviewSession);
+    // Cookie-bearing requests and AppView cookie sessions must never inherit
+    // wildcard CORS or public caching. Token-only requests remain readable by
+    // independent browser clients without credentials.
+    let mut private_cors = request.headers().contains_key(header::COOKIE);
     let mut response = match serve(&shared, &nsid, request, &mut private_cors).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     };
     if private_cors {
         suppress_cors(&mut response);
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     } else {
         public_cors(&mut response);
     }
@@ -202,6 +200,11 @@ async fn serve<S: Clone + Send + Sync + 'static>(
         _ => return Err(XrpcError::InvalidRequest("XRPC uses GET and POST only".into())),
     };
     let method = shared.registry.resolve(nsid, kind)?;
+    if parts.headers.contains_key(header::COOKIE) && parts.headers.contains_key(header::AUTHORIZATION) {
+        return Err(XrpcError::InvalidRequest(
+            "requests must not combine Cookie and Authorization credentials".into(),
+        ));
+    }
     let caller = (shared.authenticate)(AuthenticationContext {
         headers: &parts.headers,
         method: &parts.method,
@@ -257,12 +260,7 @@ fn preflight(registry: &Registry, nsid: &str, headers: &HeaderMap) -> Result<Res
         (Some(b"POST"), None) => (Kind::Procedure, "POST"),
         _ => return Err(invalid()),
     };
-    let method = registry.resolve(nsid, kind)?;
-    if method.access == Access::AppviewSession {
-        return Err(XrpcError::InvalidRequest(
-            "cross-origin access is not allowed for this XRPC method".into(),
-        ));
-    }
+    let _method = registry.resolve(nsid, kind)?;
     for requested in headers.get_all(header::ACCESS_CONTROL_REQUEST_HEADERS) {
         for name in requested.to_str().map_err(|_| invalid())?.split(',') {
             if !CORS_REQUEST_HEADERS

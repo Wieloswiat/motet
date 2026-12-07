@@ -291,8 +291,14 @@ Tap runs in full-network mode on this isolated network. It enrolls every
 repository seen on the relay, including Worlds' group repos, and backfills it
 through `com.atproto.sync.getRepo`. A pilot-profile signal alone would miss
 Worlds because their repos need not contain that collection. The output
-collection filters remain `at.motet.pilot.*,group.opensocial.*`. Full-network
+collection filters are `at.motet.pilot.*,group.opensocial.*,org.atgrp.declaration`. Full-network
 mode is suitable for this small local network, not for a public relay.
+
+When upgrading an existing deployment, include `org.atgrp.declaration` in
+Tap's filters and backfill the public repos of participating Worlds whose
+beta declaration predates the change. Restarting at the saved cursor only
+picks up later changes. An AppView rebuild can replay only what Tap already
+delivered. Keep the existing archive; do not reset it to backfill a repo.
 
 `TAP_DISABLE_ACKS=false` keeps acknowledgments enabled. Tap health, `/channel`
 and `/info/:did` require Basic auth with user `admin` and the dev password in
@@ -387,7 +393,7 @@ remove PostgreSQL or S3 volumes unless their data should also be discarded.
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `plc`    | [did-method-plc `ed532fadf23c524c0dfddc2e7c2b7da85b432ef5`](https://github.com/did-method-plc/did-method-plc/commit/ed532fadf23c524c0dfddc2e7c2b7da85b432ef5), `packages/server`           |
 | `indigo` | [Indigo `4f47add43060c27e8a37d9d76482ecddf001fcd8`](https://github.com/bluesky-social/indigo/commit/4f47add43060c27e8a37d9d76482ecddf001fcd8), `cmd/relay` and `cmd/tap` (`tap-v0.1.10`)   |
-| `pds-rs` | [atproto-crates `09a868cdde938c789326f1db16ffc30bbf38c15e`](https://tangled.org/ngerakines.me/atproto-crates/commit/09a868cdde938c789326f1db16ffc30bbf38c15e), `atproto-pds`, binary `pds` |
+| `pds-rs` | [atproto-crates `4a8b9a4a94454b4a9816963de74c39266bc26b94`](https://tangled.org/ngerakines.me/atproto-crates/commit/4a8b9a4a94454b4a9816963de74c39266bc26b94), `atproto-pds`, binary `pds` |
 
 PLC uses the pinned nixpkgs `pnpm_11` and a fixed dependency closure.
 `pnpm_config_pm_on_fail=ignore` prevents the upstream package-manager pin from
@@ -422,18 +428,24 @@ builds them to start the local network. `stack` builds and loads `plc-image`,
 `relay-image`, `tap-image`, `pds-rs-image`, `caddy-image` and `dnsmasq-image`,
 as well as the AppView and tenor images.
 
+### Upgrading Spaces alpha data
+
+Back up the Rust PDS's databases, the tenor bucket, and AppView data before
+upgrading. Keep the keys that protect them. Upgrade Spaces peers together:
+November 24 hosts use `at:space/` on the wire and cannot use old credentials,
+notifications, or Space archives. Reauthorize and register again; re-export
+any Space archives still needed. The Rust PDS applies its database migrations
+at startup. The tenor migrates its own state when opening each shard, and the
+AppView rebuilds its projections from the archive. Signed records and their
+CIDs do not change. Do not roll back to the older host binaries against
+upgraded data.
+
 ## Deferred reference TypeScript PDS
 
-The reference Spaces-alpha PDS is not shipped or started yet
-([ADR 0017](adr/0017-rust-pds-local-network.md)). Its intended source is atproto
-merge `5bfe38fa0a3a5e214db42058b6906099c64a466a` from October 22, 2026.
-The npm release `@atproto/pds@0.0.0-spaces-alpha-20261022141228` is attested to
-release commit `ac0c9f15392f6f0298d71dc52aa88c05036150be`; package sources and the
-dependency lock match that merge, with release metadata and Dockerfile changes.
-
-The attempted source build fetched its pinned dependency closure and reached
-OAuth UI message extraction, but exhausted the build host's memory. Its final
-binary and runtime interoperability were not verified. Adding a reproducible,
-verified reference PDS and restoring two-implementation smoke coverage remain
-follow-up work. No unverified package, process, image output or runtime `npx`
-fallback is included.
+The reference beta PDS is not shipped or started by Motet
+([ADR 0017](adr/0017-rust-pds-local-network.md)). For cross-PDS testing, the
+December 1 target is [`@atproto/pds@0.6.1`](https://github.com/bluesky-social/atproto/tree/fe4a2fe44c68303678977f40a54aa5656421ab9a/packages/pds).
+The October alpha source build exhausted the build host's memory during OAuth
+UI message extraction. Running a released SDK against the tenor does not
+exercise account sign-in, personal writes and notification delivery across
+two PDS implementations. Those still need a reproducible reference PDS test.

@@ -91,7 +91,7 @@ export const framed = (fill: string) => ({
 export const popupSurface = {
   margin: '0', inset: 'auto', padding: '6px', overflow: 'auto',
   border: '1px solid var(--menu-line, var(--line))', borderRadius: 'lg', cornerShape: 'var(--corner-shape)',
-  backgroundColor: 'color-mix(in oklab, var(--menu-bg, var(--surface-overlay)) 92%, transparent)', color: 'var(--menu-ink, var(--ink))',
+  backgroundColor: 'color-mix(in oklab, var(--menu-bg, var(--surface-overlay)) 96%, transparent)', color: 'var(--menu-ink, var(--ink))',
   backdropFilter: 'blur(24px) saturate(1.4)', boxShadow: 'var(--elevation-4), var(--edge-light)',
   fontFamily: 'ui', fontSize: '14px', lineHeight: '20px',
   '[data-reduce-transparency] &': { backgroundColor: 'var(--menu-bg, var(--surface-overlay))', backdropFilter: 'none' },

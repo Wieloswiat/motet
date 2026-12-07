@@ -4,7 +4,7 @@ import { expect, test } from '@playwright/test';
 // The demo screens' paths, from the design page's list. They render demo data
 // only, so these tests check loading and theming, not any World workflow.
 const screens = [
-	'/',
+	'/design/shelves',
 	'/board',
 	'/inbox',
 	'/search',
@@ -56,6 +56,31 @@ test('a gallery World paints its own art once the engine mounts it', async ({ pa
 	await expect
 		.poll(() => root.evaluate((element) => getComputedStyle(element, '::before').backgroundImage))
 		.toMatch(/^url\("data:image\/svg\+xml/);
+});
+
+test('the root home page exposes real navigation without sample World shelves', async ({
+	page
+}) => {
+	const errors: string[] = [];
+
+	page.on('console', (message) => {
+		if (message.type() === 'error') errors.push(message.text());
+	});
+	page.on('pageerror', (error) => errors.push(error.message));
+
+	const response = await page.goto('/', { waitUntil: 'networkidle' });
+	expect(response?.status()).toBe(200);
+	await expect(page.getByRole('heading', { name: 'Motet', level: 1 })).toBeVisible();
+	await expect(page.getByRole('link', { name: 'Start a World', exact: true })).toHaveAttribute(
+		'href',
+		'/new-world'
+	);
+	await expect(page.getByRole('button', { name: 'Open World', exact: true })).toBeVisible();
+	await expect(
+		page.getByRole('link', { name: 'Design system & sample screens', exact: true })
+	).toHaveAttribute('href', '/design');
+	await expect(page.getByText('The Gilded Reach')).toHaveCount(0);
+	expect(errors).toEqual([]);
 });
 
 test('an unknown World is a 404, not an empty screen', async ({ page }) => {

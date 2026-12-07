@@ -49,7 +49,8 @@ pub struct RecordEvent {
 ///
 /// Ingestion must verify that the Space is public before archiving its
 /// records. Space revisions are independent of public repository revisions.
-/// A missing record is represented by a deletion at the snapshot revision.
+/// A missing record or one no longer public is represented by a deletion
+/// of the public snapshot at that revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpaceRecordEvent {

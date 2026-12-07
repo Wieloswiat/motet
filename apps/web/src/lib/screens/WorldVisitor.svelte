@@ -15,7 +15,7 @@
 <div {@attach world(data.worldRef)} class="m-world__root">
 	<Chrome world="vellum" account="nadia" inbox={data.inboxCount} />
 	<WorldHeader current="Overview" size="full" role="visitor" />
-	<main class="m-world__page" style="padding-top: 28px">
+	<main id="main-content" tabindex="-1" class="m-world__page" style="padding-top: 28px">
 		<div class="m-world__layout">
 			<div style="display: flex; flex-direction: column; gap: 40px; min-width: 0">
 				<section aria-labelledby="h-about" style="display: flex; flex-direction: column; gap: 16px">

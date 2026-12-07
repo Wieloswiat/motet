@@ -18,13 +18,13 @@ pub struct SpaceId {
 }
 
 impl SpaceId {
-    /// The protocol Space reference: `at://<authority>/space/<type>/<skey>`.
+    /// The protocol Space reference: `at:space/<authority>/<type>/<skey>`.
     ///
     /// The caller supplies a valid authority DID, Space-type NSID and record key.
     /// Validation stays at the protocol boundary, outside this seam.
     #[must_use]
     pub fn space_ref(&self) -> String {
-        format!("at://{}/space/{}/{}", self.authority, self.kind, self.key)
+        format!("at:space/{}/{}/{}", self.authority, self.kind, self.key)
     }
 }
 
@@ -111,12 +111,12 @@ mod tests {
     }
 
     /// The protocol marker and adopted type must reach callers unchanged.
-    /// Omitting `space` or using the old `.space.meta` NSID misaddresses the Space.
+    /// The old URI prefix or `.space.meta` NSID would misaddress the Space.
     #[test]
     fn space_reference_addresses_the_adopted_meta_space() {
         assert_eq!(
             Audience::Meta.space("did:plc:world").space_ref(),
-            "at://did:plc:world/space/group.opensocial.meta/self"
+            "at:space/did:plc:world/group.opensocial.meta/self"
         );
     }
 }

@@ -1,64 +1,96 @@
-//! Rolling for real: the operating system's secure random source.
+//! Seeded dice issuance helpers for the tenor.
 //!
-//! Issuing a roll is a World command like any other: one result per request
-//! (and per roll opportunity slot), committed to the shard before it is
-//! returned. A timeout means pending, never a new roll; a request over the
-//! limits ends in a recorded failure. That flow arrives with the roll
-//! opportunity records; this module is only where faces come from.
+//! `OS` entropy is drawn and sealed under [`MasterKey`] *before* a request is
+//! accepted into [`motet_rules::dice::Dice`]. If `OS` randomness fails, the
+//! request is not reserved and no restricted slot is consumed. Once accepted,
+//! evaluation runs deterministically from the unsealed 32-byte seed through
+//! [`SeededSource`].
 
-use motet_dice::Source;
+use motet_dice::{Expr, Limits, Roll, RollError, SEED_LEN, SeededSource};
+use motet_rules::Did;
+use motet_rules::dice::{Failure, RequestKey};
 
-/// Faces from the OS's secure random source, uniform over `1..=sides`.
-#[derive(Debug, Default)]
-pub struct OsSource;
+use crate::keys::{KeyError, MasterKey};
 
-impl Source for OsSource {
-    fn roll(&mut self, sides: u32) -> u32 {
-        uniform(sides, || getrandom::u32().expect("the OS random source is available"))
-    }
+/// Draws a 32-byte seed from the `OS` random source without panicking.
+pub fn draw_seed() -> Result<[u8; SEED_LEN], KeyError> {
+    draw_seed_with(|buf| getrandom::fill(buf).map_err(|_| ()))
 }
 
-/// A uniform face in `1..=sides` from uniform 32-bit words, by rejection: a
-/// plain `word % sides` would favour low faces whenever `sides` doesn't
-/// divide 2³².
-///
-/// # Panics
-///
-/// Panics if `sides` is zero, because no face can be drawn from an empty die.
-pub fn uniform(sides: u32, mut word: impl FnMut() -> u32) -> u32 {
-    assert!(sides > 0, "a die has at least one side");
-    // Words in `zone..` would make the faces uneven; draw again.
-    let zone = u32::MAX - (u32::MAX - sides + 1) % sides;
-    loop {
-        let w = word();
-        if w <= zone {
-            return w % sides + 1;
-        }
+fn draw_seed_with(fill: impl FnOnce(&mut [u8; SEED_LEN]) -> Result<(), ()>) -> Result<[u8; SEED_LEN], KeyError> {
+    let mut seed = [0_u8; SEED_LEN];
+    fill(&mut seed).map_err(|()| KeyError::Random)?;
+    Ok(seed)
+}
+
+/// Draws a fresh 32-byte seed and seals it for `(world, request)`.
+pub fn seal_fresh_seed(master: &MasterKey, world: &Did, request: &RequestKey) -> Result<Vec<u8>, KeyError> {
+    let seed = draw_seed()?;
+    master.seal_dice_seed(world, request, &seed)
+}
+
+/// Evaluates `expr` deterministically from a 32-byte seed.
+pub fn evaluate_seeded(seed: [u8; SEED_LEN], expr: &Expr, limits: Limits) -> Result<Roll, RollError> {
+    expr.roll(&mut SeededSource::new(seed), limits)
+}
+
+/// Unseals `sealed_seed` for `(world, request)` and evaluates `expr` deterministically.
+pub fn evaluate_sealed(
+    master: &MasterKey,
+    world: &Did,
+    request: &RequestKey,
+    sealed_seed: &[u8],
+    expr: &Expr,
+    limits: Limits,
+) -> Result<Result<Roll, RollError>, KeyError> {
+    let seed = master.unseal_dice_seed(world, request, sealed_seed)?;
+    Ok(evaluate_seeded(seed, expr, limits))
+}
+
+/// Maps deterministic evaluation errors to terminal [`Failure`] codes.
+/// Returns `None` for [`RollError::SourceFailed`], which is an infrastructure fault.
+#[must_use]
+pub fn failure_code(error: &RollError) -> Option<Failure> {
+    match error {
+        RollError::Empty | RollError::Explode(_) => Some(Failure::InvalidNotation),
+        RollError::TooManyValues(_) | RollError::TooManySides(_) => Some(Failure::LimitsExceeded),
+        RollError::Overflow => Some(Failure::ArithmeticOverflow),
+        RollError::EntropyBudgetExhausted(_) => Some(Failure::EntropyBudgetExhausted),
+        RollError::SourceFailed => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
+    use motet_dice::{Limits, RollError, parse};
+    use motet_rules::dice::Failure;
 
-    use super::*;
+    use super::{KeyError, draw_seed, draw_seed_with, evaluate_seeded, failure_code};
 
-    proptest! {
-        #[test]
-        fn faces_are_always_on_the_die(sides in 1..=u32::MAX, words in proptest::collection::vec(any::<u32>(), 1..8)) {
-            // Zero is never rejected, so the script always ends.
-            let mut words = words.into_iter().chain(std::iter::repeat(0));
-            let face = uniform(sides, || words.next().unwrap_or(0));
-            prop_assert!((1..=sides).contains(&face));
-        }
+    /// `OS` entropy failure surfaces as `KeyError::Random` before reservation.
+    /// Catches panicking on `getrandom` failure or returning an all-zero seed.
+    #[test]
+    fn entropy_failure_returns_error_without_panicking() {
+        let err = draw_seed_with(|_| Err(())).expect_err("failed entropy source must error");
+        assert!(matches!(err, KeyError::Random));
+        assert!(draw_seed().is_ok());
     }
 
+    /// Deterministic evaluation maps roll errors to their exact terminal failure codes.
+    /// Catches misclassifying budget exhaustion or treating source failure as a player failure.
     #[test]
-    fn words_past_the_even_zone_are_drawn_again() {
-        // For a d3, 2³² ≡ 1 (mod 3): exactly one word, u32::MAX, is rejected.
-        let mut words = [u32::MAX, 4].into_iter();
-        assert_eq!(uniform(3, || words.next().expect("two words")), 4 % 3 + 1);
-        let mut words = std::iter::once(u32::MAX - 1);
-        assert_eq!(uniform(3, || words.next().expect("one word")), (u32::MAX - 1) % 3 + 1);
+    fn roll_errors_map_to_expected_terminal_failures() {
+        let explode = parse("1d1!").expect("valid syntax");
+        let err = evaluate_seeded([1; 32], &explode, Limits::default()).expect_err("1d1! cannot stop");
+        assert_eq!(failure_code(&err), Some(Failure::InvalidNotation));
+
+        let budget_zero = Limits {
+            entropy_words: 0,
+            ..Limits::default()
+        };
+        let d6 = parse("1d6").expect("valid syntax");
+        let err = evaluate_seeded([1; 32], &d6, budget_zero).expect_err("zero word budget must fail");
+        assert_eq!(failure_code(&err), Some(Failure::EntropyBudgetExhausted));
+        assert_eq!(failure_code(&RollError::SourceFailed), None);
     }
 }

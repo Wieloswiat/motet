@@ -44,6 +44,7 @@ export const progress = defineSlotRecipe({
       height: '100%', width: 'var(--value, 0%)', borderRadius: '3px', backgroundColor: 'var(--accent)', transition: motion.spatial('width', 'slow'),
       '[data-state=indeterminate] &': { width: '35%', animation: 'm-indeterminate 1.6s var(--ease-effects-default) infinite' },
       '[data-tone=danger] &': { backgroundColor: 'var(--danger)' },
+      '[data-reduce-motion] [data-state=indeterminate] &': { animation: 'none', width: '100%', opacity: '0.45' },
       '@media (prefers-reduced-motion: reduce)': { '[data-state=indeterminate] &': { animation: 'none', width: '100%', opacity: '0.45' } },
     },
   } as any,
@@ -58,11 +59,12 @@ export const ring = defineSlotRecipe({
     svg: {
       width: '100%', height: '100%', rotate: '-90deg',
       '[data-state=indeterminate] &': { animation: 'm-spin 0.9s linear infinite' },
+      '[data-reduce-motion] [data-state=indeterminate] &': { animation: 'none' },
       '@media (prefers-reduced-motion: reduce)': { '[data-state=indeterminate] &': { animation: 'none' } },
     },
     track: { fill: 'none', stroke: 'var(--surface-quiet)', strokeWidth: 'var(--ring-stroke, 4)' },
     arc: { fill: 'none', stroke: 'currentColor', strokeWidth: 'var(--ring-stroke, 4)', strokeLinecap: 'round', strokeDasharray: 'var(--value, 25) 100', transition: 'stroke-dasharray var(--dur-spatial-slow) var(--ease-spatial-slow)' },
-    value: { position: 'absolute', fontFamily: 'ui', fontSize: 'calc(var(--ring-size, 40px) * 0.28)', fontWeight: '600', color: 'var(--ink)', fontVariantNumeric: 'tabular-nums' },
+    value: { position: 'absolute', fontFamily: 'ui', fontSize: 'max(12px, calc(var(--ring-size, 40px) * 0.28))', fontWeight: '600', color: 'var(--ink)', fontVariantNumeric: 'tabular-nums' },
   } as any,
 })
 

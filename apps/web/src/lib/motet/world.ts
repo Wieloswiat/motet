@@ -1,5 +1,6 @@
 import type { Attachment } from 'svelte/attachments';
 import { loadEngine } from './engine.js';
+import { getPreferences, subscribePreferences, toCompileOptions } from './preferences.js';
 
 /** The World whose theme a subtree takes: a demo World's key, or `motet` for Motet's own look. */
 export interface WorldRef {
@@ -7,11 +8,8 @@ export interface WorldRef {
 }
 
 /**
- * Applies a World's theme to the element it is attached to.
- *
- * The engine compiles the record in the browser and writes custom properties
- * on the element, so the server-rendered page shows Motet's look until it
- * hydrates. ADR 0012 records why this is acceptable for the demo screens.
+ * Applies a World's theme to the element it is attached to, keeping it in step
+ * with the reader's saved preferences and disconnecting observers on unmount.
  */
 export function world(ref: WorldRef | null): Attachment<HTMLElement> {
 	return (element) => {
@@ -20,18 +18,25 @@ export function world(ref: WorldRef | null): Attachment<HTMLElement> {
 		}
 
 		let detached = false;
+		let handle: ReturnType<Window['Motet']['mountWorld']> | null = null;
+		let unsubscribe: (() => void) | null = null;
 
 		void loadEngine().then((motet) => {
 			const record =
 				ref.world === 'motet' ? motet.defaultRecord : window.MotetDemo.byKey(ref.world)?.record;
 
 			if (!detached && record !== undefined) {
-				motet.mountWorld(element, record, {});
+				handle = motet.mountWorld(element, record, toCompileOptions(getPreferences()));
+				unsubscribe = subscribePreferences((prefs) => {
+					handle?.update(undefined, toCompileOptions(prefs));
+				});
 			}
 		});
 
 		return () => {
 			detached = true;
+			unsubscribe?.();
+			handle?.destroy?.();
 		};
 	};
 }

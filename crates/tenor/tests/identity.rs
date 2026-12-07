@@ -11,7 +11,8 @@ use atproto_identity::plc::Operation;
 use atproto_space::http_signature::sign_credential_use;
 use atproto_space::kem::encapsulate;
 use atproto_space::mac::{
-    MAC_HEADER, MacType, WANT_MAC_HEADER, format_want_mac_header, parse_mac_header, verify_record_mac,
+    ACCEPT_SIGNATURE_HEADER, MacProfile, MacResponse, RECORD_HEADER, SIGNATURE_HEADER, SIGNATURE_INPUT_HEADER,
+    format_mac_request, verify_record_mac,
 };
 use atproto_testkit::highport::{FakePlcDirectory, Fault};
 use axum::body::{Body, to_bytes};
@@ -263,12 +264,12 @@ async fn query(router: axum::Router, path: &str) -> (StatusCode, Value) {
 }
 
 async fn mint_anonymous(f: &Fixture, space: &str, holder: &KeyData) -> (StatusCode, Value) {
-    let request = Request::post("/xrpc/com.atproto.space.getSpaceCredential")
+    let request = Request::post("/xrpc/com.atproto.space.authorizeSpaceSync")
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::to_vec(&json!({
                 "space": space,
-                "credentialKid": to_public(holder).expect("reader public key").to_string()
+                "credentialKey": to_public(holder).expect("reader public key").to_string()
             }))
             .expect("mint request"),
         ))
@@ -316,27 +317,36 @@ async fn read_public_profile(
         );
     }
     request.headers_mut().insert(
-        WANT_MAC_HEADER,
-        HeaderValue::from_str(&format_want_mac_header(MacType::Record, &kem.key_share).expect("MAC request"))
+        ACCEPT_SIGNATURE_HEADER,
+        HeaderValue::from_str(&format_mac_request(MacProfile::Record, &kem.key_share).expect("MAC request"))
             .expect("MAC header"),
     );
     let response = f.router().oneshot(request).await.expect("profile response");
     assert_eq!(response.status(), StatusCode::OK);
-    let mac = parse_mac_header(
-        response.headers().get(MAC_HEADER).and_then(|value| value.to_str().ok()),
-        MacType::Record,
-    )
-    .expect("profile MAC");
+    let mac = {
+        let headers = response.headers();
+        let signed = |name| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        MacResponse {
+            covered: signed(RECORD_HEADER),
+            signature_input: signed(SIGNATURE_INPUT_HEADER),
+            signature: signed(SIGNATURE_HEADER),
+        }
+    };
     let (_, profile) = response_json(response).await;
+    let record =
+        motet_tenor::repo::record_from_json(profile.get("value").expect("profile record")).expect("record bytes");
+    let uri = format!("{meta}/{did}/group.opensocial.profile/self");
+    assert_eq!(profile.get("uri").and_then(Value::as_str), Some(uri.as_str()));
     verify_record_mac(
+        &uri,
+        &atproto_dasl::cid::compute_cid(&record),
+        &kem.key_share,
         &kem.shared_secret,
-        profile.get("uri").and_then(Value::as_str).expect("profile URI"),
-        &profile
-            .get("cid")
-            .and_then(Value::as_str)
-            .expect("profile CID")
-            .parse()
-            .expect("CID"),
         &mac,
     )
     .expect("profile MAC verifies against the reserved KEM key");

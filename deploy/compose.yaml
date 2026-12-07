@@ -226,7 +226,7 @@ services:
       TAP_RELAY_URL: https://relay.motet.test
       TAP_PLC_URL: https://plc.motet.test
       TAP_FULL_NETWORK: 'true'
-      TAP_COLLECTION_FILTERS: at.motet.pilot.*,group.opensocial.*
+      TAP_COLLECTION_FILTERS: at.motet.pilot.*,group.opensocial.*,org.atgrp.declaration
       TAP_DISABLE_ACKS: 'false'
       TAP_ADMIN_PASSWORD: motet-network-dev
     configs: *local-resolver
@@ -407,7 +407,6 @@ services:
       MOTET_ALLOW_PRIVATE_NETWORK: 'true'
       MOTET_PLC_DIRECTORY: https://plc.motet.test
       MOTET_RELAY_URL: https://relay.motet.test
-      MOTET_TAP_URL: https://tap.motet.test
       MOTET_PDS_RS_URL: https://pds.motet.test
       RUST_LOG: info,motet=debug
     configs: *local-resolver

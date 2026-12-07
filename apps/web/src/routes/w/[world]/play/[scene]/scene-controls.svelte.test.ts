@@ -1,7 +1,13 @@
+import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
-import { expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import ScenePage from './+page.svelte';
 import type { PageProps } from './$types';
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+	window.localStorage.clear();
+});
 
 const localUpdate = { timeout: 1000 };
 const world = { did: 'did:plc:world', displayName: 'A public World' };
@@ -116,4 +122,78 @@ it('closed scenes explain posting refusal and hide all scene writes even for the
 			.element(screen.getByRole('button', { name, exact: true }), localUpdate)
 			.not.toBeInTheDocument();
 	}
+});
+
+// Closing a scene stops posts irreversibly. Requiring explicit confirmation prevents
+// accidental closure from a misclick beside Edit cast while still letting Confirm close proceed.
+it('requires confirmation before closing a scene and sends no request when cancelled', async () => {
+	const calls: string[] = [];
+	vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+		calls.push(String(input));
+
+		return Promise.resolve(new Response('{}', { status: 500 }));
+	});
+
+	const screen = await render(ScenePage, props({ setCast: true, close: true }));
+	await screen.getByRole('button', { name: 'Close scene', exact: true }).click();
+	await expect
+		.element(screen.getByRole('dialog', { name: 'Close this scene?' }), localUpdate)
+		.toBeVisible();
+	await screen.getByRole('button', { name: 'Cancel', exact: true }).click();
+	await expect
+		.element(screen.getByRole('dialog', { name: 'Close this scene?' }), localUpdate)
+		.not.toBeInTheDocument();
+	expect(calls).toEqual([]);
+});
+
+// Clearing the composer while admission is still pending would destroy the writer's prose
+// if the outbox later refuses the post; drafts must also survive a page reload.
+it('persists drafts across reloads and keeps composer text when a pending post is refused', async () => {
+	const draftText = 'Lady Maren folded the letter twice before answering.';
+	const first = await render(ScenePage, props({ setCast: false, close: false }));
+	const box = first.getByRole('textbox', { name: 'Write a post' });
+	await userEvent.fill(box, draftText);
+	first.unmount();
+
+	vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+		const url = String(input);
+
+		if (url.includes('at.motet.pilot.createPost')) {
+			return Promise.resolve(
+				new Response(
+					JSON.stringify({
+						uri: 'at://did:plc:opener/at.motet.pilot.post/1',
+						cid: 'bafy-post',
+						status: 'pending'
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				)
+			);
+		}
+
+		if (url.includes('at.motet.pilot.getPostStatus')) {
+			return Promise.resolve(
+				new Response(
+					JSON.stringify({
+						uri: 'at://did:plc:opener/at.motet.pilot.post/1',
+						cid: 'bafy-post',
+						status: 'refused',
+						reason: 'Forbidden'
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				)
+			);
+		}
+
+		return Promise.resolve(new Response('{}', { status: 404 }));
+	});
+
+	const second = await render(ScenePage, props({ setCast: false, close: false }));
+	const restored = second.getByRole('textbox', { name: 'Write a post' });
+	await expect.element(restored, localUpdate).toHaveValue(draftText);
+	await second.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect
+		.element(second.getByRole('status').filter({ hasText: 'Refused: Forbidden' }), localUpdate)
+		.toBeVisible();
+	await expect.element(restored, localUpdate).toHaveValue(draftText);
 });

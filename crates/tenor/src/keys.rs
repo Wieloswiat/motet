@@ -1,14 +1,16 @@
-//! Custody of World keys: each is sealed under the tenor's master key before
-//! it is written anywhere, so the bucket alone never yields a World's keys.
+//! Custody of World keys and dice seeds: each secret is sealed under the
+//! tenor's master key before storage, so the bucket alone never yields keys or
+//! unrevealed roll seeds.
 //!
 //! The master key lives outside the bucket (a file the operator provides).
-//! Losing it loses every World's signing keys, and backing it up is part of
-//! backing up the tenor (the plan's "What a tenor keeps"). A sealed key is
-//! bound to its World and purpose as associated data, so a sealed blob
-//! copied to another World's slot doesn't open there.
+//! Losing it loses every World's signing keys and pending roll seeds, and
+//! backing it up is part of backing up the tenor (the plan's "What a tenor
+//! keeps"). Each sealed blob binds its World and purpose (or `RequestKey`) as
+//! associated data, so copying a blob into another World or request fails to
+//! open.
 //!
 //! [`KeyData`] prints its private key through `Display`. Nothing here formats
-//! one, and no error carries one.
+//! one, and no error carries secret material.
 
 use std::fmt;
 use std::path::Path;
@@ -16,7 +18,9 @@ use std::path::Path;
 use atproto_identity::key::{KeyData, KeyType, generate_key};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use motet_dice::SEED_LEN;
 use motet_rules::Did;
+use motet_rules::dice::{Audience, RequestKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -24,6 +28,10 @@ const NONCE_LEN: usize = 24;
 /// The sealed format this code writes. Opening a format it doesn't know is
 /// an error, never a guess.
 const SEALED_FORMAT: u8 = 1;
+const DICE_SEED_DOMAIN: &[u8] = b"motet-dice-seed/1";
+/// Trailing sentinel outside ASCII `Purpose` names so seed AAD never collides
+/// with any World or reservation key AAD.
+const DICE_SEED_SENTINEL: u8 = 0xff;
 
 /// What a World key is for. Each World has at most one key per purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,9 +71,9 @@ pub enum KeyError {
     Read(#[source] std::io::Error),
     #[error("the master key must be 32 bytes, base64 or raw")]
     BadMasterKey,
-    #[error("a sealed key didn't open: wrong master key, World or purpose, or corrupt")]
+    #[error("a sealed secret didn't open: wrong master key, World, purpose or request, or corrupt")]
     Unseal,
-    #[error("a sealed key has format {0}, which this tenor doesn't know")]
+    #[error("a sealed secret has format {0}, which this tenor doesn't know")]
     UnknownFormat(u8),
     #[error("generating a key failed")]
     Generate,
@@ -122,6 +130,16 @@ impl MasterKey {
         self.seal_for(world.as_str(), purpose, key)
     }
 
+    /// Seals a 32-byte dice seed bound to `world` and `request`.
+    pub fn seal_dice_seed(
+        &self,
+        world: &Did,
+        request: &RequestKey,
+        seed: &[u8; SEED_LEN],
+    ) -> Result<Vec<u8>, KeyError> {
+        self.seal_secret(&dice_seed_associated_data(world, request), seed)
+    }
+
     pub(crate) fn seal_reserved(
         &self,
         reservation: &str,
@@ -158,6 +176,17 @@ impl MasterKey {
     /// Opens a key [`MasterKey::seal`] sealed for the same World and purpose.
     pub fn unseal(&self, world: &Did, purpose: Purpose, sealed: &[u8]) -> Result<KeyData, KeyError> {
         self.unseal_for(world.as_str(), purpose, sealed)
+    }
+
+    /// Opens a 32-byte dice seed sealed for the exact same `world` and `request`.
+    pub fn unseal_dice_seed(
+        &self,
+        world: &Did,
+        request: &RequestKey,
+        sealed: &[u8],
+    ) -> Result<[u8; SEED_LEN], KeyError> {
+        let bytes = self.unseal_secret(&dice_seed_associated_data(world, request), sealed)?;
+        <[u8; SEED_LEN]>::try_from(bytes.as_slice()).map_err(|_| KeyError::Unseal)
     }
 
     pub(crate) fn unseal_reserved(
@@ -205,5 +234,29 @@ fn associated_data(subject: &str, purpose: Purpose) -> Vec<u8> {
     aad.extend_from_slice(subject.as_bytes());
     aad.push(0);
     aad.extend_from_slice(purpose.as_str().as_bytes());
+    aad
+}
+
+fn push_len_prefixed(aad: &mut Vec<u8>, value: &str) {
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    aad.extend_from_slice(&len.to_le_bytes());
+    aad.extend_from_slice(value.as_bytes());
+}
+
+fn dice_seed_associated_data(world: &Did, request: &RequestKey) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(128);
+    aad.extend_from_slice(DICE_SEED_DOMAIN);
+    push_len_prefixed(&mut aad, world.as_str());
+    match &request.audience {
+        Audience::Public => aad.push(0),
+        Audience::Space { space } => {
+            aad.push(1);
+            push_len_prefixed(&mut aad, space.as_str());
+        }
+    }
+    push_len_prefixed(&mut aad, request.author.as_str());
+    push_len_prefixed(&mut aad, &request.collection);
+    push_len_prefixed(&mut aad, &request.rkey);
+    aad.push(DICE_SEED_SENTINEL);
     aad
 }

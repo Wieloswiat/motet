@@ -1,6 +1,7 @@
 # 0008. Render Typst posts in a separate, restricted process
 
-Status: Accepted
+Status: Accepted. Output roadmap superseded by [0027](0027-typst-rendering.md);
+the separate restricted worker process and cache-key rules stand.
 
 ## Context
 

@@ -36,7 +36,7 @@
   --info-soft: #d6ebff;
   --selection: #d2ebf9;
   --scrim: #0f141a73;
-  --chrome-bg: #fdfeffd6;
+  --chrome-bg: #fdfeffe3;
   --chrome-bg-solid: #fdfeff;
   --chrome-ink: #202b30;
   --chrome-ink-muted: #53656e;
@@ -90,10 +90,10 @@
   --info-soft: #1a2d3f;
   --selection: #1f333e;
   --scrim: #000000a3;
-  --chrome-bg: #191f23d6;
+  --chrome-bg: #191f23eb;
   --chrome-bg-solid: #191f23;
   --chrome-ink: #d1dfe6;
-  --chrome-ink-muted: #8395a0;
+  --chrome-ink-muted: #899ba6;
   --chrome-line: #2b363ce6;
   --chrome-accent: #7bbadc;
   --chrome-on-accent: #02111a;
@@ -146,10 +146,10 @@
     --info-soft: #1a2d3f;
     --selection: #1f333e;
     --scrim: #000000a3;
-    --chrome-bg: #191f23d6;
+    --chrome-bg: #191f23eb;
     --chrome-bg-solid: #191f23;
     --chrome-ink: #d1dfe6;
-    --chrome-ink-muted: #8395a0;
+    --chrome-ink-muted: #899ba6;
     --chrome-line: #2b363ce6;
     --chrome-accent: #7bbadc;
     --chrome-on-accent: #02111a;
@@ -166,6 +166,7 @@
 }
 
 [data-theme="contrast-light"] {
+  color-scheme: light;
   --canvas: #e1ebf2;
   --surface: #f5fafd;
   --surface-quiet: #eaf3f7;
@@ -201,12 +202,12 @@
   --info-soft: #d6ebff;
   --selection: #d2ebf9;
   --scrim: #0f141a73;
-  --chrome-bg: #fdfeffd6;
+  --chrome-bg: #fdfeffe6;
   --chrome-bg-solid: #fdfeff;
   --chrome-ink: #0d161c;
   --chrome-ink-muted: #384952;
   --chrome-line: #839098bf;
-  --chrome-accent: #1a5c7b;
+  --chrome-accent: #05506d;
   --chrome-on-accent: #f5fbff;
   --chrome-hover: #0f172a0f;
   --chrome-accent-soft: #d2ebf9;
@@ -219,6 +220,7 @@
   --chrome-shadow: inset 0 1px 0 0 rgb(255 255 255 / 0.65), 0 2px 6px rgb(15 23 42 / 0.12), 0 0 2px rgb(15 23 42 / 0.1);
 }
 [data-theme="contrast-dark"] {
+  color-scheme: dark;
   --canvas: #060c10;
   --surface: #10171a;
   --surface-quiet: #0b1216;
@@ -238,28 +240,28 @@
   --focus: #8ecef0;
   --danger: #fd7468;
   --on-danger: #02111a;
-  --danger-ink: #ff8b7f;
+  --danger-ink: #ff9e93;
   --danger-soft: #41211e;
   --caution: #d49824;
   --on-caution: #02111a;
-  --caution-ink: #d8a244;
+  --caution-ink: #e7b054;
   --caution-soft: #39280b;
   --positive: #3dbbae;
   --on-positive: #02111a;
-  --positive-ink: #53bcb0;
+  --positive-ink: #64ccc0;
   --positive-soft: #11322e;
   --info: #63aaec;
   --on-info: #02111a;
-  --info-ink: #72b1ec;
+  --info-ink: #80bffb;
   --info-soft: #1a2d3f;
   --selection: #1f333e;
   --scrim: #000000a3;
-  --chrome-bg: #191f23d6;
+  --chrome-bg: #191f23eb;
   --chrome-bg-solid: #191f23;
   --chrome-ink: #e8f6fe;
-  --chrome-ink-muted: #a0b3be;
+  --chrome-ink-muted: #afc3ce;
   --chrome-line: #616e75e6;
-  --chrome-accent: #7bbadc;
+  --chrome-accent: #88c7ea;
   --chrome-on-accent: #02111a;
   --chrome-hover: #ffffff14;
   --chrome-accent-soft: #1f333e;
@@ -319,4 +321,53 @@
   --font-archivo: Archivo, "IBM Plex Sans", sans-serif;
   --font-icons: "Material Symbols Outlined";
   --font-dice: Dicefont;
+}
+/* Follow OS high-contrast preference when the reader has not pinned a specific theme. */
+@media (prefers-contrast: more) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --ink: #0d161c;
+    --ink-muted: #384952;
+    --line: #839098;
+    --line-strong: #5f6e78;
+    --accent: #1a5c7b;
+    --accent-ink: #05506d;
+    --ornament: #547789;
+    --danger: #a51f1e;
+    --danger-ink: #911c1b;
+    --caution: #734f00;
+    --caution-ink: #654500;
+    --positive: #006058;
+    --positive-ink: #00544d;
+    --info: #025894;
+    --info-ink: #044d81;
+    --chrome-bg: #fdfeffe6;
+    --chrome-ink: #0d161c;
+    --chrome-ink-muted: #384952;
+    --chrome-line: #839098bf;
+    --chrome-accent: #05506d;
+  }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --ink: #e8f6fe;
+    --ink-muted: #a0b3be;
+    --line: #616e75;
+    --line-strong: #7a8a94;
+    --danger-ink: #ff9e93;
+    --caution-ink: #e7b054;
+    --positive-ink: #64ccc0;
+    --info-ink: #80bffb;
+    --chrome-bg: #191f23eb;
+    --chrome-ink: #e8f6fe;
+    --chrome-ink-muted: #afc3ce;
+    --chrome-line: #616e75e6;
+    --chrome-accent: #88c7ea;
+  }
+}
+@media (pointer: coarse) {
+  :root {
+    --control-h: 44px;
+  }
 }

@@ -875,7 +875,7 @@ async fn world_audience_binds_repo_space_and_group_targets_with_attributed_audit
     assert_eq!(status, StatusCode::OK, "{body}");
     for (key, method) in [
         ("one", "group.opensocial.deleteSpace"),
-        ("two", "com.atproto.simplespace.deleteSpace"),
+        ("two", "com.atproto.space.deleteSpace"),
     ] {
         let (status, created) = request(&owner, create_method, create(key)).await;
         assert_eq!(status, StatusCode::OK, "{created}");
@@ -883,7 +883,7 @@ async fn world_audience_binds_repo_space_and_group_targets_with_attributed_audit
             created["space"]
                 .as_str()
                 .unwrap()
-                .starts_with(&format!("at://{WORLD}/"))
+                .starts_with(&format!("at:space/{WORLD}/"))
         );
         let input = json!({"space":created["space"]});
         let before_delete = fixture.visible().await;
@@ -1019,7 +1019,7 @@ async fn role_removal_rejects_every_world_mutation_before_state_changes() {
             .0
             .is_success()
     );
-    for nsid in ["group.opensocial.deleteSpace", "com.atproto.simplespace.deleteSpace"] {
+    for nsid in ["group.opensocial.deleteSpace", "com.atproto.space.deleteSpace"] {
         assert!(
             !request(&router, nsid, json!({"space":created["space"]}))
                 .await
@@ -1096,7 +1096,7 @@ async fn audit_failure_rolls_back_public_and_private_records_and_events() {
             .is_success()
     );
     assert_eq!(fixture.visible().await, before);
-    for method in ["group.opensocial.deleteSpace", "com.atproto.simplespace.deleteSpace"] {
+    for method in ["group.opensocial.deleteSpace", "com.atproto.space.deleteSpace"] {
         assert!(
             !request(&router, method, json!({"space":existing["space"]}))
                 .await
@@ -1579,6 +1579,37 @@ async fn role_reactivation_and_deletion_require_assignment_authority() {
             .unwrap(),
         vec!["reader"]
     );
+}
+
+/// A legacy World cannot advertise itself as a beta group or mirror a policy
+/// its host does not enforce, even when the owner has wildcard write access.
+#[tokio::test]
+async fn generic_writes_cannot_publish_beta_authority_on_a_legacy_host() {
+    let fixture = Fixture::new().await;
+    let router = fixture.router(OWNER);
+    let before = fixture.visible().await;
+    let marker = "org.atgrp.declaration";
+    let (status, _) = request(
+        &router,
+        "com.atproto.repo.putRecord",
+        json!({
+            "repo": WORLD, "collection": marker, "rkey": "self", "record": {"$type": marker}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let policy = "com.atproto.space.policy";
+    let (status, _) = request(
+        &router,
+        "com.atproto.space.putRecord",
+        json!({
+            "repo": WORLD, "space": space(spaces::META).to_string(), "collection": policy, "rkey": "self",
+            "record": {"$type": policy, "policy": {"$type": "org.atgrp.policy", "publicRead": true, "grants": []}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(fixture.visible().await, before);
 }
 
 /// Rules-backed and tenor-authored records are not generic writer inputs.

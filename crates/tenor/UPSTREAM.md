@@ -2,8 +2,16 @@
 
 Source: [atproto-crates](https://tangled.org/ngerakines.me/atproto-crates), revision
 `09a868cdde938c789326f1db16ffc30bbf38c15e` (0.15.0-rc.6), MIT.
-The tenor uses the protocol crates from that same revision. It does not depend
-on the unpublished SQLite-backed `atproto-pds` server.
+The tenor uses the protocol crates at `4a8b9a4a94454b4a9816963de74c39266bc26b94`
+(0.15.0), which follows the November 24 Spaces alpha. No later tagged Rust release was
+available on December 1. The reference
+[PDS 0.6.1](https://github.com/bluesky-social/atproto/tree/fe4a2fe44c68303678977f40a54aa5656421ab9a)
+implements the [December beta transport](https://github.com/bluesky-social/proposals/tree/9624615ac48b9c77ee1a37967e3dc8c13865dfc9/0016-permissioned-data).
+The [released JavaScript SDK fixture](tests/fixtures/spaces-beta/README.md)
+checks the credential, signed read and STAR archive against a real tenor
+router. It does not test a PDS deployment or make the tenor a beta Groups
+host; see [ADR 0028](../../docs/adr/0028-atmosphere-groups-beta.md).
+The tenor does not depend on the SQLite-backed `atproto-pds` server.
 
 | Local module | Upstream source | Local changes |
 | --- | --- | --- |
@@ -36,10 +44,10 @@ The public declaration follows meta's public flag, including later changes.
 Space records reject blob references until a blob upload/storage boundary
 exists; authenticated blob reads consequently report no stored blobs.
 
-The role-backed host serves opensocial create/delete, and simplespace
-get/delete/listMembers. Simplespace create/update/putMember/removeMember are
-not declared: their independent ACL/policy model would conflict with the
-opensocial records. `getDelegationToken` requires service authentication by a
+The role-backed host serves opensocial create/delete, standard Space
+get/delete, and memberspace listMembers. It does not expose standard policy
+or member-list writes: an independent ACL would conflict with the opensocial
+records. `getDelegationToken` requires service authentication by a
 member with a current whole-Space read grant. Repo and Space writes recheck
 the member's current roles and grants inside the write operation, append an
 `at.motet.pilot.audit` record in the GM Space atomically, and enforce
@@ -51,10 +59,8 @@ ordering with those source files, and run consumer-verification and event-replay
 covering-proof tests exercise the producer contract; they are not a claim of
 formal proof or an implementation of a general Sync 1.1 verifier.
 
-Space type declarations in `lexicons/` carry both `title`, the November 12
-Spaces alpha name, and `name`, which this revision's `atproto-lexicon` and the
-local PDS still require. Remove `name` once the pinned parser accepts a
-declaration without it.
+Space type declarations use the optional alpha `title`. The vendored
+opensocial Lexicons also retain their original `name` field.
 
 ## Upstream licence
 

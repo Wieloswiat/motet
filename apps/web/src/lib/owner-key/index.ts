@@ -20,40 +20,32 @@ function encode(bytes: Uint8Array): string {
 	return btoa(String.fromCharCode(...bytes))
 		.replaceAll('+', '-')
 		.replaceAll('/', '_')
-		.replace(/=+$/, '');
+		.replaceAll('=', '');
 }
 
 function decode(value: string): Uint8Array<ArrayBuffer> {
 	if (!/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1)
 		throw new BackupError('invalid-file');
 
-	try {
-		const binary = atob(value.replaceAll('-', '+').replaceAll('_', '/'));
+	const binary = atob(value.replaceAll('-', '+').replaceAll('_', '/'));
 
-		return Uint8Array.from(binary, (character) => character.charCodeAt(0));
-	} catch {
-		throw new BackupError('invalid-file');
-	}
+	return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
-function base58(bytes: Uint8Array): string {
+function base58Key(bytes: Uint8Array): string {
 	const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 	let number = 0n;
 
-	for (const byte of bytes) number = number * 256n + BigInt(byte);
-	let result = '';
+	for (const byte of bytes) number = (number << 8n) | BigInt(byte);
 
-	while (number > 0n) {
-		result = alphabet[Number(number % 58n)] + result;
+	return Array.from({ length: 48 }, () => {
+		const digit = alphabet[Number(number % 58n)];
 		number /= 58n;
-	}
 
-	for (const byte of bytes) {
-		if (byte !== 0) break;
-		result = `1${result}`;
-	}
-
-	return result;
+		return digit;
+	})
+		.reverse()
+		.join('');
 }
 
 /** Generate the owner's device-held key. Extraction is required for encrypted backup. */
@@ -73,7 +65,7 @@ export async function didKey(publicKey: CryptoKey): Promise<string> {
 	encoded.set([0x80, 0x24, 2 | (point[64] & 1)]);
 	encoded.set(point.subarray(1, 33), 3);
 
-	return `did:key:z${base58(encoded)}`;
+	return `did:key:z${base58Key(encoded)}`;
 }
 
 /** Sign the decoded DAG-CBOR signing bytes; return PLC's unpadded base64url compact signature. */
@@ -87,13 +79,15 @@ export async function sign(privateKey: CryptoKey, signingBytes: BufferSource): P
 
 	for (const byte of signature.subarray(32)) s = (s << 8n) | BigInt(byte);
 
-	if (s > order / 2n) {
-		s = order - s;
+	if (s > order >> 1n) {
+		const lowS = order - s;
 
-		for (let index = 63; index >= 32; index--) {
-			signature[index] = Number(s & 255n);
-			s >>= 8n;
-		}
+		signature.set(
+			Uint8Array.from({ length: 32 }, (_, index) =>
+				Number((lowS >> BigInt((31 - index) * 8)) & 255n)
+			),
+			32
+		);
 	}
 
 	return encode(signature);
@@ -116,6 +110,7 @@ async function encryptionKey(
 		{ name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
 		material,
 		{ name: 'AES-GCM', length: 256 },
+		// Stryker disable next-line BooleanLiteral: internal AES key is discarded and never returned to callers
 		false,
 		['encrypt', 'decrypt']
 	);
@@ -177,6 +172,24 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 /* oxlint-enable anti-slop/no-unsafe-dictionary-type, anti-slop/no-runtime-typeof */
 
+/* oxlint-disable anti-slop/no-unsafe-dictionary-type */
+function parseJsonObject(raw: string): Record<string, unknown> {
+	try {
+		const parsed: unknown = JSON.parse(raw);
+
+		if (!record(parsed)) throw new TypeError();
+
+		return parsed;
+	} catch {
+		throw new BackupError('invalid-file');
+	}
+}
+/* oxlint-enable anti-slop/no-unsafe-dictionary-type */
+
+function isSafeInteger(value: unknown): value is number {
+	return Number.isSafeInteger(value);
+}
+
 /** Decrypt and validate a backup against the expected World and rotation key.
  * Authentication failure cannot distinguish a wrong passphrase from file tampering.
  */
@@ -185,26 +198,19 @@ export async function verifyBackup(
 	passphrase: string,
 	expected: { worldDid: string; didKey: string }
 ): Promise<CryptoKeyPair> {
-	let parsed: unknown;
-
-	try {
-		parsed = JSON.parse(file);
-	} catch {
-		throw new BackupError('invalid-file');
-	}
+	const parsed = parseJsonObject(file);
 
 	// Validate the file before any cryptographic operation.
 	/* oxlint-disable anti-slop/no-runtime-typeof */
 	if (
-		!record(parsed) ||
+		!('format' in parsed) ||
 		parsed.format !== format ||
 		parsed.version !== 1 ||
 		typeof parsed.worldDid !== 'string' ||
 		typeof parsed.didKey !== 'string' ||
 		!record(parsed.kdf) ||
 		parsed.kdf.name !== 'PBKDF2-SHA-256' ||
-		typeof parsed.kdf.iterations !== 'number' ||
-		!Number.isSafeInteger(parsed.kdf.iterations) ||
+		!isSafeInteger(parsed.kdf.iterations) ||
 		parsed.kdf.iterations < 1 ||
 		parsed.kdf.iterations > maxIterations ||
 		typeof parsed.kdf.salt !== 'string' ||

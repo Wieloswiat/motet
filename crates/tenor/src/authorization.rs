@@ -576,14 +576,18 @@ fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, SpaceError>
 
 /// Generic writes cannot forge rules-backed, tenor-authored or audit records.
 fn protected(collection: &str) -> bool {
-    matches!(
-        collection,
-        AUDIT
-            | "at.motet.pilot.scene"
-            | "at.motet.pilot.admission"
-            | "at.motet.pilot.closing"
-            | "at.motet.pilot.roll.result"
-    )
+    // The beta catalog is available for readers. Legacy hosts must not
+    // advertise group records or policy mirrors they do not enforce.
+    collection.starts_with("org.atgrp.")
+        || matches!(
+            collection,
+            AUDIT
+                | "com.atproto.space.policy"
+                | "at.motet.pilot.scene"
+                | "at.motet.pilot.admission"
+                | "at.motet.pilot.closing"
+                | "at.motet.pilot.roll.result"
+        )
 }
 
 fn expand_all(scopes: &[String]) -> Result<Vec<Scope>, SpaceError> {

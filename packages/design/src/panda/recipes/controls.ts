@@ -69,7 +69,7 @@ export const iconButton = defineRecipe({
     '& .m-icon-button__count': {
       position: 'absolute', top: '1px', insetInlineEnd: '1px', minWidth: '18px', height: '18px', paddingInline: '5px',
       borderRadius: '9px', backgroundColor: 'var(--accent)', color: 'var(--on-accent)', boxShadow: '0 0 0 2px var(--count-ring, var(--surface))',
-      font: '600 11px/18px var(--font-ui)', fontVariantNumeric: 'tabular-nums', textAlign: 'center', pointerEvents: 'none',
+      font: '600 12px/18px var(--font-ui)', fontVariantNumeric: 'tabular-nums', textAlign: 'center', pointerEvents: 'none',
     },
     ...stateLayer,
     '@media (hover: hover)': { ...stateLayer['@media (hover: hover)'], '&:hover': { color: 'var(--ink)' } },
@@ -126,6 +126,9 @@ export const avatar = defineRecipe({
     width: 'var(--avatar-size)', height: 'var(--avatar-size)',
     backgroundColor: 'oklch(0.86 0.06 var(--avatar-hue, 220))', color: 'oklch(0.3 0.06 var(--avatar-hue, 220))',
     fontFamily: 'ui', fontWeight: '600', fontSize: 'calc(var(--avatar-size) * 0.4)', lineHeight: '1',
+    '@media (prefers-color-scheme: dark)': {
+      ':root:not([data-theme=light]):not([data-theme=contrast-light]) &': { backgroundColor: 'oklch(0.42 0.07 var(--avatar-hue, 220))', color: 'oklch(0.95 0.02 var(--avatar-hue, 220))' },
+    },
     '[data-theme=dark] &, [data-theme=contrast-dark] &, [data-mode=dark] &': { backgroundColor: 'oklch(0.42 0.07 var(--avatar-hue, 220))', color: 'oklch(0.95 0.02 var(--avatar-hue, 220))' },
     '[data-mode=light] &': { backgroundColor: 'oklch(0.86 0.06 var(--avatar-hue, 220))', color: 'oklch(0.3 0.06 var(--avatar-hue, 220))' },
     '& img': { width: '100%', height: '100%', objectFit: 'cover', display: 'block' },
@@ -162,7 +165,7 @@ export const segmented = defineSlotRecipe({
       '& .m-icon': { fontSize: '18px' },
       '@media (hover: hover)': { '&:hover': { color: 'var(--ink)' } },
       '&[aria-checked=true]': { backgroundColor: 'var(--surface-raised)', color: 'var(--ink)', boxShadow: 'var(--elevation-1), var(--edge-light)' },
-      '@media (pointer: coarse)': { minHeight: '38px' },
+      '@media (pointer: coarse)': { minHeight: '44px' },
     },
   } as any,
 })
@@ -176,7 +179,7 @@ export const switchRecipe = defineSlotRecipe({
       border: '2px solid var(--line-strong)', borderRadius: '9999px', backgroundColor: 'var(--surface-quiet)', cursor: 'pointer',
       transition: motion.effects('background-color, border-color'),
       '&[aria-checked=true]': { backgroundColor: 'var(--accent)', borderColor: 'var(--accent)' },
-      ...coarseHitArea,
+      '@media (pointer: coarse)': { '&::before': { content: '""', position: 'absolute', inset: '-8px -2px', borderRadius: 'inherit' } },
     },
     thumb: {
       width: '16px', height: '16px', borderRadius: '9999px', backgroundColor: 'var(--ink-muted)',
@@ -236,11 +239,14 @@ export const tabs = defineSlotRecipe({
 export const tooltip = defineRecipe({
   className: 'm-tooltip',
   base: {
-    position: 'absolute', zIndex: 'tooltip', translate: '-50% 4px', opacity: '0', pointerEvents: 'none', width: 'max-content', maxWidth: '240px',
+    position: 'absolute', zIndex: 'tooltip', margin: '0', border: '0', inset: 'auto',
+    translate: '-50% 4px', opacity: '0', pointerEvents: 'none', width: 'max-content', maxWidth: '240px',
     paddingInline: '8px', paddingBlock: '4px', borderRadius: '8px', backgroundColor: 'var(--ink)', color: 'var(--surface)',
     fontFamily: 'ui', fontSize: '12.5px', lineHeight: '17px', fontWeight: '500', boxShadow: 'var(--elevation-2)',
     transition: `${motion.effects('opacity')}, translate var(--dur-spatial-fast) var(--ease-spatial-fast)`,
-    '&[data-open]': { opacity: '1', translate: '-50% 0' },
+    '&[popover]': { position: 'fixed', overflow: 'visible' },
+    '&[popover]:not(:popover-open)': { display: 'none' },
+    '&[data-open]': { opacity: '1', translate: '-50% 0', pointerEvents: 'auto' },
   } as any,
 })
 
@@ -252,7 +258,7 @@ export const menu = defineSlotRecipe({
     root: {
       minWidth: '240px', maxWidth: 'min(360px, calc(100vw - 24px))', padding: '6px', margin: '0',
       border: '1px solid var(--menu-line, var(--line))', borderRadius: 'lg', cornerShape: 'var(--corner-shape)',
-      backgroundColor: 'color-mix(in oklab, var(--menu-bg, var(--surface-overlay)) 92%, transparent)', color: 'var(--menu-ink, var(--ink))',
+      backgroundColor: 'color-mix(in oklab, var(--menu-bg, var(--surface-overlay)) 96%, transparent)', color: 'var(--menu-ink, var(--ink))',
       backdropFilter: 'blur(24px) saturate(1.4)', boxShadow: 'var(--elevation-4), var(--edge-light)',
       fontFamily: 'ui', fontSize: '14px', lineHeight: '20px',
       '[data-reduce-transparency] &': { backgroundColor: 'var(--menu-bg, var(--surface-overlay))', backdropFilter: 'none' },

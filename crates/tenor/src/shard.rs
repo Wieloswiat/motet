@@ -51,7 +51,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::event::{Event, Sequenced};
 use crate::keys::{self, KeyError, MasterKey, Purpose};
-use crate::store::{self, Reader};
+use crate::store::{self, Reader, space_uris};
 
 /// The segment format this code writes. It reads this one and format 1
 /// (rules entries only). Replaying a format it doesn't know is an error,
@@ -562,6 +562,7 @@ pub struct Shard {
     /// Worlds whose rules changed since their last snapshot.
     dirty: BTreeSet<Did>,
     next_event: u64,
+    space_uris_migrated: bool,
     events: broadcast::Sender<Arc<Sequenced>>,
 }
 
@@ -588,6 +589,13 @@ fn u64_value(key: &[u8], value: Option<&Bytes>) -> Result<Option<u64>, ShardErro
                 })
         })
         .transpose()
+}
+
+fn space_uri_marker() -> Mutation {
+    Mutation {
+        key: Bytes::from_static(space_uris::MIGRATED),
+        value: Some(Bytes::from_static(b"1")),
+    }
 }
 
 fn be(n: u64) -> Bytes {
@@ -634,6 +642,7 @@ impl Shard {
             rules_at,
             dirty: BTreeSet::new(),
             next_event,
+            space_uris_migrated: false,
             events,
         };
 
@@ -672,7 +681,50 @@ impl Shard {
                 shard.write_segment(seq, staged).await?;
             }
         }
+        shard.migrate_space_uris().await?;
         Ok(shard)
+    }
+
+    async fn migrate_space_uris(&mut self) -> Result<(), ShardError> {
+        self.space_uris_migrated = self.db.get(space_uris::MIGRATED).await?.is_some();
+        if self.space_uris_migrated || self.applied.is_none() {
+            return Ok(());
+        }
+        // Scan only affected prefixes, after all historical writes were replayed.
+        // Commit bounded pages through the fenced log, like live changes.
+        let mut changed = false;
+        for &(prefix, change) in space_uris::CHANGES {
+            let mut rows = self.db.scan_prefix(prefix, ..).await?;
+            let mut mutations = Vec::new();
+            while let Some(row) = rows.next().await? {
+                change.rewrite(prefix, row.key, row.value, &mut mutations)?;
+                if mutations.len() >= 128 {
+                    self.write_space_uri_migration(std::mem::take(&mut mutations)).await?;
+                    changed = true;
+                }
+            }
+            if !mutations.is_empty() {
+                self.write_space_uri_migration(mutations).await?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_space_uri_migration(vec![space_uri_marker()]).await?;
+            self.space_uris_migrated = true;
+        }
+        Ok(())
+    }
+
+    async fn write_space_uri_migration(&mut self, mutations: Vec<Mutation>) -> Result<(), ShardError> {
+        let staged = Staged {
+            entries: vec![Entry::Write(Write {
+                mutations,
+                events: Vec::new(),
+            })],
+            ..Staged::default()
+        };
+        self.append_and_write(staged).await?;
+        Ok(())
     }
 
     fn txn<'a>(&'a self, batch: &'a Staged) -> Txn<'a> {
@@ -745,8 +797,15 @@ impl Shard {
             return Ok(());
         }
 
+        if !self.space_uris_migrated {
+            staged.entries.push(Entry::Write(Write {
+                mutations: vec![space_uri_marker()],
+                events: Vec::new(),
+            }));
+        }
         match self.append_and_write(staged).await {
             Ok(events) => {
+                self.space_uris_migrated = true;
                 for reply in replies {
                     reply(Ok(()));
                 }

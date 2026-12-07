@@ -7,7 +7,15 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::job::{Failure, Job, Outcome};
+use crate::job::{Failure, Job, Limits, Outcome};
+
+/// Wire projection of [`Job`] with clamped limits, avoiding a source copy.
+#[derive(serde::Serialize)]
+struct WireJob<'a> {
+    source: &'a str,
+    date: (i32, u8, u8),
+    limits: Limits,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
@@ -39,8 +47,10 @@ impl Supervisor {
     /// configured pipes. Jobs contain only JSON-serializable strings and
     /// integers, and both pipes are requested before spawning.
     pub async fn render(&self, job: &Job) -> Result<Outcome, SupervisorError> {
-        if job.source.len() > job.limits.max_source_bytes {
-            return Ok(Err(Failure::TooLong(job.limits.max_source_bytes)));
+        let Job { source, date, limits } = job;
+        let limits = limits.clamp_to_ceiling();
+        if source.len() > limits.max_source_bytes {
+            return Ok(Err(Failure::TooLong(limits.max_source_bytes)));
         }
         let mut command = Command::new(&self.worker);
         command
@@ -54,12 +64,17 @@ impl Supervisor {
             command.arg(packages);
         }
         let mut child = command.spawn()?;
-        let input = serde_json::to_vec(job).expect("jobs always serialize");
+        let wire = WireJob {
+            source,
+            date: *date,
+            limits,
+        };
+        let input = serde_json::to_vec(&wire).expect("jobs always serialize");
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let mut stdout = child.stdout.take().expect("stdout was piped");
 
         // JSON escaping can at most double the SVG, plus framing.
-        let cap = u64::try_from(job.limits.max_output_bytes)
+        let cap = u64::try_from(limits.max_output_bytes)
             .unwrap_or(u64::MAX)
             .saturating_mul(2)
             + 4096;
@@ -71,7 +86,7 @@ impl Supervisor {
             let status = child.wait().await?;
             Ok::<_, std::io::Error>((status, output))
         };
-        let wall = Duration::from_millis(job.limits.max_wall_millis);
+        let wall = Duration::from_millis(limits.max_wall_millis);
         let Ok(result) = tokio::time::timeout(wall, exchange).await else {
             // Dropping the child kills it (kill_on_drop).
             return Ok(Err(Failure::Timeout));
@@ -80,7 +95,7 @@ impl Supervisor {
             return Ok(Err(Failure::Crashed));
         };
         if output.len() as u64 > cap {
-            return Ok(Err(Failure::TooLarge(job.limits.max_output_bytes)));
+            return Ok(Err(Failure::TooLarge(limits.max_output_bytes)));
         }
         if !status.success() {
             return Ok(Err(cpu_or_crash(status)));

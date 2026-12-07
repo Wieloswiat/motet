@@ -16,7 +16,7 @@
 <div {@attach world(data.worldRef)} class="m-world__root">
 	<Chrome world="vellum" account="iga" inbox={data.inboxCount} />
 	<WorldHeader current="Settings" size="slim" role="player" />
-	<main class="m-world__page" style="padding-top: 28px">
+	<main id="main-content" tabindex="-1" class="m-world__page" style="padding-top: 28px">
 		<div style="max-width: 760px; display: flex; flex-direction: column; gap: 36px">
 			<h1 class="h-set" style="font-size: calc(32px * var(--display-adjust, 1))">
 				Your settings in The Gilded Reach

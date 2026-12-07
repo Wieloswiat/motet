@@ -9,6 +9,7 @@
 //! a crash, never lead it.
 
 pub mod keys;
+pub(crate) mod space_uris;
 
 use std::sync::Arc;
 use std::time::Duration;

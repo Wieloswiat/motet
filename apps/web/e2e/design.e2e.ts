@@ -48,6 +48,10 @@ test('the design page hydrates and changes theme under the production content se
 	// evaluated code, even if the server-rendered heading would still show.
 	expect(policy).not.toMatch(/(default|script)-src[^;]*'unsafe-(inline|eval)'/);
 	await expect(page.getByRole('heading', { name: 'Motet', level: 1 })).toBeVisible();
+	await expect(page.getByRole('link', { name: 'Home: shelves', exact: true })).toHaveAttribute(
+		'href',
+		'/design/shelves'
+	);
 	await page.getByRole('radiogroup', { name: 'Theme' }).getByText('dark', { exact: true }).click();
 	// The painted result waits for real hydration; an SSR-only page or a
 	// frozen root alias used to leave this surface light.

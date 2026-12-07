@@ -1,0 +1,21 @@
+Repository: https://tangled.org/atmospheregroups.org/spec
+Commit: 6bb0f3a81381722e627432a0d3473cc12e31f0a1
+Commit date: 2026-12-01
+
+All 32 JSON files in this directory match lexicons/org/atgrp/ at that
+revision byte for byte. The lexicons are MIT-licensed; see LICENSE-MIT.txt.
+
+The five missing dependencies in ../../com/atproto/ are also unmodified:
+
+  label/record.json
+  space/policy.json
+  personalspace/policy.json
+  memberspace/policy.json
+  managedspace/policy.json
+
+They come from lexicons/com/atproto/ in https://github.com/bluesky-social/atproto
+at 675396f349891c9a153a0046d35c86ec7032bc82 (2026-12-01), under that
+repository's MIT option; see ../../com/atproto/LICENSE.txt and
+../../com/atproto/LICENSE-MIT.txt. The catalog reuses its existing
+com.atproto.label.defs and com.atproto.repo.strongRef schemas, which match
+that revision's definitions.

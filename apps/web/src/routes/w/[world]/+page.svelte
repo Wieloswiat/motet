@@ -1,17 +1,28 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
+	import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
+	import { world } from '#lib/motet/world.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 	let worldPath = $derived(encodeURIComponent(data.world.did));
+	const pageRef = { world: 'motet' };
+
+	onMount(() => {
+		recordRecentWorld(
+			data.world.handle ?? data.world.did,
+			data.world.displayName ?? data.world.handle ?? data.world.did
+		);
+	});
 </script>
 
 <svelte:head>
 	<title>{data.world.displayName ?? data.world.handle ?? data.world.did} · Motet</title>
 </svelte:head>
 
-<div class="m-world__root">
-	<main class="m-world__page overview">
+<div {@attach world(pageRef)} class="m-world__root">
+	<main class="m-world__page overview" id="main-content" tabindex="-1">
 		<header class="world-heading">
 			<a class="m-button m-button--variant_text m-button--size_sm home" href={resolve('/')}>Home</a>
 			<h1>{data.world.displayName ?? data.world.handle ?? data.world.did}</h1>
@@ -36,11 +47,31 @@
 				</div>
 			</div>
 			{#if data.scenesUnavailable}
-				<p role="alert">Scenes could not be loaded from the AppView. Please try again.</p>
+				<div
+					class="m-alert__root m-alert__root--tone_danger m-alert__root--variant_inline"
+					role="alert"
+				>
+					<span class="m-icon m-alert__icon" aria-hidden="true">error</span>
+					<div class="m-alert__content">
+						<div class="m-alert__description">
+							Scenes could not be loaded from the AppView. Please try again.
+						</div>
+					</div>
+				</div>
 			{:else}
-				{#if data.invalidScenes}<p role="alert">
-						Some scene records could not be displayed because they were invalid.
-					</p>{/if}
+				{#if data.invalidScenes}
+					<div
+						class="m-alert__root m-alert__root--tone_caution m-alert__root--variant_inline"
+						role="alert"
+					>
+						<span class="m-icon m-alert__icon" aria-hidden="true">warning</span>
+						<div class="m-alert__content">
+							<div class="m-alert__description">
+								Some scene records could not be displayed because they were invalid.
+							</div>
+						</div>
+					</div>
+				{/if}
 				{#if data.scenes.length > 0}
 					<div class="scene-list">
 						{#each data.scenes as scene (scene.key)}
@@ -51,6 +82,7 @@
 									scene: encodeURIComponent(scene.key)
 								})}
 							>
+								<span class="m-scene-row__marker" aria-hidden="true"></span>
 								<span class="m-scene-row__main m-scene-row__main--unread_false">
 									<span class="m-scene-row__title m-scene-row__title--unread_false"
 										>{scene.title}</span
@@ -140,7 +172,7 @@
 		flex-direction: column;
 	}
 	.scene-row {
-		grid-template-columns: minmax(0, 1fr) auto;
+		grid-template-columns: 3px minmax(0, 1fr) auto;
 	}
 	.scene-state {
 		color: var(--ink-muted);

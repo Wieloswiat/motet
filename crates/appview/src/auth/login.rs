@@ -330,6 +330,11 @@ impl Client {
         })
     }
 
+    pub(super) async fn verified_account_handle(&self, did: &str) -> Option<String> {
+        let document = self.document(did).await.ok()?;
+        self.verified_handle(&document).await.ok()
+    }
+
     async fn document(&self, did: &str) -> Result<Document, Error> {
         match parse_input(did) {
             Ok(InputType::Plc(parsed) | InputType::Web(parsed)) if parsed == did => {}

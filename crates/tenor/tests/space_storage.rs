@@ -30,7 +30,7 @@ fn owner() -> Did {
 
 fn space() -> SpaceUri {
     // The authority deliberately differs from the repository owner.
-    SpaceUri::parse("at://did:plc:authority/space/at.motet.pilot.space.scene/storage").expect("Space URI")
+    SpaceUri::parse("at:space/did:plc:authority/at.motet.pilot.space.scene/storage").expect("Space URI")
 }
 
 fn runtime() -> tokio::runtime::Runtime {

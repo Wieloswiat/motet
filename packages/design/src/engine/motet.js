@@ -95,21 +95,24 @@
     var c = Math.sqrt(M[1] * M[1] + M[2] * M[2]);
     return { l: keepL ? a.l : M[0], c: c, h: (Math.atan2(M[2], M[1]) * 180 / Math.PI + 360) % 360 };
   }
+  function hexContrast(a, b) {
+    return contrast(typeof a === 'string' ? a : toHex(a), typeof b === 'string' ? b : toHex(b));
+  }
   /* Walk lightness from `start` toward `dir` (-1 darker, +1 lighter) until the colour
-     reaches `target` contrast against every colour in `grounds`. */
+     reaches `target` contrast against every colour in `grounds` after 8-bit sRGB rounding. */
   function solveL(h, c, grounds, target, dir, start) {
     var l = start;
     for (var i = 0; i < 220; i++) {
-      var col = { l: l, c: c, h: h };
-      var ok = grounds.every(function (g) { return contrast(col, g) >= target; });
-      if (ok) return gamut(col);
+      var col = gamut({ l: l, c: c, h: h });
+      var ok = grounds.every(function (g) { return hexContrast(col, g) >= target; });
+      if (ok) return col;
       l += dir * 0.005;
       if (l < 0 || l > 1) break;
     }
     return gamut({ l: dir < 0 ? 0 : 1, c: 0, h: h });
   }
   function minContrast(col, grounds) {
-    return Math.min.apply(null, grounds.map(function (g) { return contrast(col, g); }));
+    return Math.min.apply(null, grounds.map(function (g) { return hexContrast(col, g); }));
   }
 
   /* ================================================================
@@ -175,9 +178,25 @@
       return gamut(base);
     };
     var lc = dark ? 1 : 0.55;
-    var canvas = surf(S.canvas, dark ? 1.1 : 1.2), surface = surf(S.surface, lc), quiet = surf(S.quiet, dark ? 1.15 : 0.9),
-      raised = surf(S.raised, dark ? 1 : 0.3), overlay = surf(S.overlay, dark ? 1 : 0.3);
-    var grounds = [surface, quiet, raised, canvas];
+    var ov = (p.overrides && p.overrides[mode]) || {};
+    var groundAnchor = dark ? '#ffffff' : '#000000';
+    var groundHeadroom = high ? 16 : (dark ? 12.5 : 13.5);
+    var groundDir = dark ? -1 : 1;
+    var applyGroundOverride = function (role, baseCol) {
+      if (!ov[role]) return baseCol;
+      var want = fromHex(ov[role]);
+      if (contrast(want, groundAnchor) >= groundHeadroom) return want;
+      var clamped = solveL(want.h, want.c, [fromHex(groundAnchor)], groundHeadroom, groundDir, want.l);
+      adjust(role, 'override', want, clamped, null,
+        'Your ' + (GROUND_WORDS[role] || role) + ' colour was ' + way(want, clamped) + ' so text on it stays readable.');
+      return clamped;
+    };
+    var canvas = applyGroundOverride('canvas', surf(S.canvas, dark ? 1.1 : 1.2)),
+      surface = applyGroundOverride('surface', surf(S.surface, lc)),
+      quiet = applyGroundOverride('surface-quiet', surf(S.quiet, dark ? 1.15 : 0.9)),
+      raised = applyGroundOverride('surface-raised', surf(S.raised, dark ? 1 : 0.3)),
+      overlay = applyGroundOverride('surface-overlay', surf(S.overlay, dark ? 1 : 0.3));
+    var grounds = [surface, quiet, raised, overlay, canvas];
     var dir = dark ? 1 : -1;
     var grainBump = [0, 0.04, 0.12, 0.24, 0.36][clamp(Math.round(mat.grain || 0), 0, 4)];
 
@@ -186,7 +205,7 @@
     var line = solveL(nh, nc * 1.6, [surface, raised], high ? 3.1 : 1.32, dir, dark ? 0.26 : 0.9);
     var lineStrong = solveL(nh, nc * 2, [surface, raised, quiet], high ? 4.6 : 3.05, dir, dark ? 0.4 : 0.72);
 
-    /* accent fill: boundary >= 3:1 against surfaces, its label >= 4.5:1 */
+    /* accent fill: boundary >= 3:1 against surfaces, its label >= 4.5:1 (7:1 in high contrast) */
     var aL = scheme === 'fidelity' ? prim.l : (dark ? 0.76 : 0.5);
     if (scheme !== 'monochrome' && scheme !== 'fidelity' && prim.c - ac > 0.035)
       adjust('accent', 'chroma', prim, { l: prim.l, c: ac, h: prim.h }, null,
@@ -195,14 +214,20 @@
     var accent = gamut(wantAccent);
     if (ac - accent.c > 0.015) { adjust('accent', 'gamut', wantAccent, accent, null, 'Accent saturation reduced to fit screen colours (sRGB) at this lightness.'); adjustments[adjustments.length - 1].from = null; }
     var onLight = gamut({ l: 0.985, c: 0.008, h: prim.h }), onDark = gamut({ l: 0.17, c: Math.min(ac, 0.03), h: prim.h });
-    var labelTarget = high ? 7 : 4.6;
-    var pickOn = function (fill) { return contrast(fill, onLight) >= contrast(fill, onDark) ? onLight : onDark; };
-    var onAccent = pickOn(accent);
+    var labelTarget = high ? 7.05 : 4.6;
+    var pickOn = function (fill) { return hexContrast(fill, onLight) >= hexContrast(fill, onDark) ? onLight : onDark; };
+    var solveAccentPair = function (col, h, c) {
+      var on = pickOn(col);
+      for (var k = 0; k < 220 && hexContrast(col, on) < labelTarget; k++) {
+        col = gamut({ l: clamp(col.l + (on === onLight ? -0.005 : 0.005), 0, 1), c: c, h: h });
+        on = pickOn(col);
+      }
+      return { fill: col, on: on };
+    };
+    var solved0 = solveAccentPair(accent, prim.h, ac);
     var accent0 = accent;
-    for (var k = 0; k < 120 && contrast(accent, onAccent) < labelTarget; k++) {
-      accent = gamut({ l: accent.l + (onAccent === onLight ? -0.005 : 0.005), c: ac, h: prim.h });
-      onAccent = pickOn(accent);
-    }
+    accent = solved0.fill;
+    var onAccent = solved0.on;
     if (Math.abs(accent.l - accent0.l) > 0.025)
       adjust('accent', 'contrast', accent0, accent, labelTarget, 'Accent ' + way(accent0, accent) + ' so button text on it stays readable (' + labelTarget + ':1).');
     var bTarget = high ? 4.5 : 3;
@@ -212,8 +237,24 @@
       onAccent = pickOn(accent);
       adjust('accent', 'contrast', accent1, accent, bTarget, 'Accent ' + way(accent1, accent) + ' to stand out from the page (' + bTarget + ':1).');
     }
+    if (hexContrast(accent, onAccent) < labelTarget) {
+      for (var k2 = 0; k2 < 220 && hexContrast(accent, onAccent) < labelTarget; k2++) {
+        accent = gamut({ l: clamp(accent.l + dir * 0.005, 0, 1), c: ac, h: prim.h });
+        onAccent = pickOn(accent);
+      }
+    }
     var accentInk = solveL(prim.h, Math.min(ac, 0.16), grounds, high ? 7.2 : 4.75, dir, accent.l);
     var accentSoft = gamut({ l: clamp((dark ? 0.31 : 0.925) + dL * 0.5, 0, 1), c: Math.min(Math.max(ac * 0.4, 0.02), 0.06), h: prim.h });
+    if (ov['accent-soft']) {
+      var wantSoft = fromHex(ov['accent-soft']);
+      var softHeadroom = high ? 8.5 : 6;
+      if (contrast(wantSoft, groundAnchor) >= softHeadroom) accentSoft = wantSoft;
+      else {
+        accentSoft = solveL(wantSoft.h, wantSoft.c, [fromHex(groundAnchor)], softHeadroom, groundDir, wantSoft.l);
+        adjust('accent-soft', 'override', wantSoft, accentSoft, null,
+          'Your soft accent colour was ' + way(wantSoft, accentSoft) + ' so text on it stays readable.');
+      }
+    }
     var onAccentSoft = solveL(prim.h, Math.min(ac, 0.14), [accentSoft], high ? 7.2 : 4.75, dir, dark ? 0.85 : 0.4);
 
     /* ornament (secondary seed): decorative graphics at >= 3:1 */
@@ -223,7 +264,7 @@
     var ornament = solveL(sec.h, oc, [surface, raised], oTarget, dir, oStart.l);
     if (Math.abs(ornament.l - oStart.l) > 0.025)
       adjust('ornament', 'contrast', oStart, ornament, oTarget, 'Ornament ' + way(oStart, ornament) + ' to stay visible on the page (' + oTarget + ':1).');
-    var ornamentSoft = gamut({ l: dark ? 0.32 + dL : 0.88 + dL * 0.5, c: Math.min(oc * 0.5, 0.05), h: sec.h });
+    var ornamentSoft = ov['ornament-soft'] ? fromHex(ov['ornament-soft']) : gamut({ l: dark ? 0.32 + dL : 0.88 + dL * 0.5, c: Math.min(oc * 0.5, 0.05), h: sec.h });
 
     /* platform-reserved hues; danger steps away from a red-ish accent */
     var dh = RESERVED.danger;
@@ -237,11 +278,12 @@
       var name = s[0], h = s[1], c = s[2];
       var fill = gamut({ l: dark ? 0.72 : 0.52, c: c, h: h });
       var on = pickOn(fill);
-      for (var j = 0; j < 120 && contrast(fill, on) < labelTarget; j++) { fill = gamut({ l: fill.l + (on === onLight ? -0.005 : 0.005), c: c, h: h }); on = pickOn(fill); }
+      for (var j = 0; j < 220 && contrast(fill, on) < labelTarget; j++) { fill = gamut({ l: clamp(fill.l + (on === onLight ? -0.005 : 0.005), 0, 1), c: c, h: h }); on = pickOn(fill); }
+      var soft = gamut({ l: dark ? 0.29 + dL : 0.93 + dL * 0.5, c: Math.min(c * 0.35, 0.05), h: h });
       status[name] = fill;
       status['on-' + name] = on;
-      status[name + '-ink'] = solveL(h, c * 0.9, grounds, high ? 7.2 : 4.75, dir, fill.l);
-      status[name + '-soft'] = gamut({ l: dark ? 0.29 + dL : 0.93 + dL * 0.5, c: Math.min(c * 0.35, 0.05), h: h });
+      status[name + '-soft'] = soft;
+      status[name + '-ink'] = solveL(h, c * 0.9, grounds.concat([soft]), high ? 7.2 : 4.75, dir, fill.l);
     });
 
     /* focus: two-tone ring; outer ring must reach 3:1 on every ground and on the soft accent */
@@ -255,53 +297,79 @@
     };
     Object.keys(status).forEach(function (k2) { roles[k2] = status[k2]; });
 
-    /* authored overrides: accepted only when they keep their contrast target */
-    var ov = (p.overrides && p.overrides[mode]) || {};
+    /* authored foreground overrides: accepted only when they keep their contrast target */
+    var GROUND_OVERRIDES = { canvas: 1, surface: 1, 'surface-quiet': 1, 'surface-raised': 1, 'surface-overlay': 1, 'accent-soft': 1, 'ornament-soft': 1 };
     Object.keys(ov).forEach(function (role) {
-      if (!roles[role]) return;
+      if (!roles[role] || GROUND_OVERRIDES[role]) return;
       var want = fromHex(ov[role]);
       var check = ROLE_CHECKS[role];
       if (!check) { roles[role] = want; return; }
       var gr = check.on.map(function (n) { return roles[n]; });
       var t = high ? check.high : check.min;
+      if (role === 'accent') {
+        var next = minContrast(want, gr) >= t ? want : solveL(want.h, want.c, gr, t, dir, want.l);
+        var nextOn = pickOn(next);
+        if (hexContrast(next, nextOn) < labelTarget) {
+          for (var m = 0; m < 220 && hexContrast(next, nextOn) < labelTarget; m++) {
+            next = gamut({ l: clamp(next.l + dir * 0.005, 0, 1), c: want.c, h: want.h });
+            nextOn = pickOn(next);
+          }
+        }
+        roles.accent = next;
+        if (!ov['on-accent']) roles['on-accent'] = nextOn;
+        if (toHex(next) !== toHex(want)) {
+          adjust(role, 'override', want, next, t, 'Your ' + (ROLE_WORDS[role] || role) + ' colour was ' + way(want, next) + ' to keep readable contrast (' + t + ':1 on the page, ' + labelTarget + ':1 for button text).');
+        }
+        return;
+      }
       if (minContrast(want, gr) >= t) roles[role] = want;
       else {
         roles[role] = solveL(want.h, want.c, gr, t, dir, want.l);
         adjust(role, 'override', want, roles[role], t, 'Your ' + (ROLE_WORDS[role] || role) + ' colour was ' + way(want, roles[role]) + ' to keep ' + t + ':1 on ' + (GROUND_WORDS[check.on[0]] || check.on[0]) + '.');
       }
     });
+    if (ov.accent && ov['on-accent']) {
+      var wantOn = fromHex(ov['on-accent']);
+      if (contrast(wantOn, roles.accent) < labelTarget) {
+        var onDir = lum(roles.accent) > 0.25 ? -1 : 1;
+        roles['on-accent'] = solveL(wantOn.h, wantOn.c, [roles.accent], labelTarget, onDir, wantOn.l);
+        adjust('on-accent', 'override', wantOn, roles['on-accent'], labelTarget, 'Your text-on-accent colour was ' + way(wantOn, roles['on-accent']) + ' to keep ' + labelTarget + ':1 on the accent.');
+      }
+    }
 
     var hex = {};
     Object.keys(roles).forEach(function (k3) { hex[k3] = toHex(roles[k3]); });
     hex.scrim = dark ? '#000000a3' : '#0f141a73';
     hex.selection = toHex(accentSoft);
-    return { mode: mode, roles: roles, hex: hex, adjustments: adjustments, notes: adjustments.map(function (a) { return a.text; }), accentHue: prim.h, neutral: { h: nh, c: nc } };
+    return { mode: mode, contrast: high ? 'high' : 'standard', roles: roles, hex: hex, adjustments: adjustments, notes: adjustments.map(function (a) { return a.text; }), accentHue: prim.h, neutral: { h: nh, c: nc } };
   }
 
   var ROLE_WORDS = { ink: 'text', 'ink-muted': 'secondary text', 'line-strong': 'strong line', accent: 'accent', 'on-accent': 'text-on-accent', 'accent-ink': 'accent text',
     'on-accent-soft': 'text-on-soft-accent', ornament: 'ornament', focus: 'focus ring', 'danger-ink': 'danger text', 'on-danger': 'text-on-danger' };
-  var GROUND_WORDS = { surface: 'the page', accent: 'the accent', 'accent-soft': 'soft accent fills', danger: 'danger fills' };
+  var GROUND_WORDS = { canvas: 'canvas', surface: 'the page', 'surface-quiet': 'quiet surface', 'surface-raised': 'raised surface', 'surface-overlay': 'overlay surface', accent: 'the accent', 'accent-soft': 'soft accent fills', danger: 'danger fills', 'danger-soft': 'soft danger fills' };
   /* Contrast duties of each role: what it sits on, and the minimum ratio. */
   var ROLE_CHECKS = {
-    ink: { on: ['surface', 'surface-quiet', 'surface-raised', 'canvas'], min: 7, high: 15 },
-    'ink-muted': { on: ['surface', 'surface-quiet', 'surface-raised', 'canvas'], min: 4.5, high: 7 },
+    ink: { on: ['surface', 'surface-quiet', 'surface-raised', 'surface-overlay', 'canvas'], min: 7, high: 15 },
+    'ink-muted': { on: ['surface', 'surface-quiet', 'surface-raised', 'surface-overlay', 'canvas'], min: 4.5, high: 7 },
     'line-strong': { on: ['surface', 'surface-raised'], min: 3, high: 4.5 },
     accent: { on: ['surface', 'surface-raised'], min: 3, high: 4.5 },
     'on-accent': { on: ['accent'], min: 4.5, high: 7 },
-    'accent-ink': { on: ['surface', 'surface-quiet', 'surface-raised', 'canvas'], min: 4.5, high: 7 },
+    'accent-ink': { on: ['surface', 'surface-quiet', 'surface-raised', 'surface-overlay', 'canvas'], min: 4.5, high: 7 },
     'on-accent-soft': { on: ['accent-soft'], min: 4.5, high: 7 },
     ornament: { on: ['surface', 'surface-raised'], min: 3, high: 4.5 },
-    focus: { on: ['surface', 'surface-raised', 'canvas', 'accent-soft'], min: 3, high: 4.5 },
-    'danger-ink': { on: ['surface', 'surface-raised'], min: 4.5, high: 7 },
+    focus: { on: ['surface', 'surface-raised', 'surface-overlay', 'canvas', 'accent-soft'], min: 3, high: 4.5 },
+    'danger-ink': { on: ['surface', 'surface-raised', 'danger-soft'], min: 4.5, high: 7 },
     'on-danger': { on: ['danger'], min: 4.5, high: 7 }
   };
 
   /* Audit: every contrast duty in a compiled palette, for previews and the theme editor. */
   function audit(pal) {
+    var high = pal && pal.contrast === 'high';
     return Object.keys(ROLE_CHECKS).map(function (role) {
       var chk = ROLE_CHECKS[role];
-      var worst = Math.min.apply(null, chk.on.map(function (g) { return contrast(pal.roles[role], pal.roles[g]); }));
-      return { role: role, on: chk.on, ratio: round(worst, 2), min: chk.min, pass: worst >= chk.min - 0.005 };
+      var target = high ? chk.high : chk.min;
+      var worst = Math.min.apply(null, chk.on.map(function (g) { return hexContrast(pal.roles[role], pal.roles[g]); }));
+      return { role: role, on: chk.on, ratio: round(worst, 2), min: target, pass: worst >= target - 0.005 };
     });
   }
 
@@ -531,19 +599,20 @@
     system: 'system-ui, -apple-system, "Segoe UI", sans-serif'
   };
   function typeVars(t, reader) {
-    var face = FACES[t.display] || FACES.motet;
+    var plainDisplay = !!(reader && reader.plainDisplay);
+    var face = plainDisplay ? FACES.motet : (FACES[t.display] || FACES.motet);
     var v = {};
-    v['font-display'] = face.stack;
-    v['display-axes'] = face.axes;
-    v['display-adjust'] = String(face.adjust);
-    v['display-case'] = t['case'] === 'upper' ? 'uppercase' : 'none';
-    v['display-tracking'] = round(clamp(t.tracking || 0, -40, 160) / 1000, 3) + 'em';
-    v['display-weight'] = String(clamp(t.weight || 600, 100, 900));
-    v['font-name'] = t.names === 'display' ? face.stack : 'var(--font-ui)';
-    v['name-case'] = t.names === 'display' && t['case'] === 'upper' ? 'uppercase' : 'none';
-    v['name-adjust'] = t.names === 'display' ? String(face.adjust) : '1';
-    v['name-axes'] = t.names === 'display' ? face.axes : 'normal';
-    v['name-tracking'] = t.names === 'display' ? round(clamp(t.tracking || 0, -40, 80) / 1000, 3) + 'em' : '0em';
+    v['font-display'] = plainDisplay ? 'var(--font-ui)' : face.stack;
+    v['display-axes'] = plainDisplay ? 'normal' : face.axes;
+    v['display-adjust'] = plainDisplay ? '1' : String(face.adjust);
+    v['display-case'] = !plainDisplay && t['case'] === 'upper' ? 'uppercase' : 'none';
+    v['display-tracking'] = plainDisplay ? '0em' : (round(clamp(t.tracking || 0, -40, 160) / 1000, 3) + 'em');
+    v['display-weight'] = plainDisplay ? '600' : String(clamp(t.weight || 600, 100, 900));
+    v['font-name'] = !plainDisplay && t.names === 'display' ? face.stack : 'var(--font-ui)';
+    v['name-case'] = !plainDisplay && t.names === 'display' && t['case'] === 'upper' ? 'uppercase' : 'none';
+    v['name-adjust'] = !plainDisplay && t.names === 'display' ? String(face.adjust) : '1';
+    v['name-axes'] = !plainDisplay && t.names === 'display' ? face.axes : 'normal';
+    v['name-tracking'] = !plainDisplay && t.names === 'display' ? round(clamp(t.tracking || 0, -40, 80) / 1000, 3) + 'em' : '0em';
     var reading = (reader && reader.readingFont && reader.readingFont !== 'world') ? reader.readingFont : (t.reading || 'serif');
     v['font-reading'] = READING[reading] || READING.serif;
     v['numerals'] = t.numerals === 'tabular' ? 'tabular-nums' : t.numerals === 'oldstyle' ? 'oldstyle-nums' : 'normal';
@@ -643,21 +712,39 @@
   }
   function chromePalette(rec, mode, opts, worldPal) {
     var base = buildPalette(DEFAULT_RECORD, mode, opts);
+    var high = opts && opts.contrast === 'high';
+    var dark = mode === 'dark';
     var tint = clamp(((rec.chrome && rec.chrome.tint) != null ? rec.chrome.tint : 4) / 100, 0, 0.08);
     var bg = base.roles['surface-raised'];
     if (worldPal && tint) bg = gamut(mix(bg, { l: bg.l, c: 0.08, h: worldPal.accentHue }, tint * 3, true));
+    var hoverUnder = over(dark ? '#ffffff' : '#0f172a', dark ? 0.08 : 0.06, bg);
+    var hoverHex = '#' + hoverUnder.map(hex2).join('');
+    var hoverCol = fromHex(hoverHex);
+    var target = high ? 7.1 : 4.6;
+    var dir = dark ? 1 : -1;
+    var muted = base.roles['ink-muted'];
+    if (minContrast(muted, [bg, hoverCol]) < target) {
+      muted = solveL(muted.h, muted.c, [bg, hoverCol], target, dir, muted.l);
+    }
+    var accentInk = base.roles['accent-ink'];
+    if (minContrast(accentInk, [bg, hoverCol]) < target) {
+      accentInk = solveL(accentInk.h, accentInk.c, [bg, hoverCol], target, dir, accentInk.l);
+    }
     var ink = base.roles.ink;
-    /* The lowest opacity at which chrome text keeps 4.5:1 over pure black and pure white art. */
+    /* Lowest opacity at which chrome ink, muted labels, and accent links all keep contrast over any art. */
     var minAlpha = 1;
     for (var a = 0.55; a <= 1.0001; a += 0.01) {
       var okA = ['#000000', '#ffffff'].every(function (u) {
         var comp = over(bg, a, u);
-        var lc = lumRgb(comp), li = lum(ink);
-        return (Math.max(lc, li) + 0.05) / (Math.min(lc, li) + 0.05) >= 4.6;
+        var lc = lumRgb(comp);
+        return [ink, muted, accentInk].every(function (fg) {
+          var li = lum(fg);
+          return (Math.max(lc, li) + 0.05) / (Math.min(lc, li) + 0.05) >= (high ? 7 : 4.55);
+        });
       });
       if (okA) { minAlpha = a; break; }
     }
-    return { base: base, bg: bg, minAlpha: round(minAlpha, 2) };
+    return { base: base, bg: bg, muted: muted, accentInk: accentInk, minAlpha: round(minAlpha, 2) };
   }
 
   /* imagery.treatments: each 0–100, 0 is off. Records from before treatments combined name one
@@ -696,17 +783,19 @@
 
     /* chrome */
     var cp = chromePalette(source, mode, { contrast: high ? 'high' : 'standard' }, plain ? null : pal);
+    var osReduceTrans = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-transparency: reduce)').matches;
+    var reduceTrans = !!(reader.reduceTransparency || osReduceTrans);
     var cm = reader.chromeMaterial || 'veil';
-    if (reader.reduceTransparency || !supports.backdrop) cm = 'solid';
+    if (reduceTrans || !supports.backdrop) cm = 'solid';
     var alpha = cm === 'solid' ? 1 : cm === 'veil' ? Math.max(cp.minAlpha, 0.84) : Math.max(cp.minAlpha, 0.72);
     v['chrome-bg'] = toHex(cp.bg, alpha);
     v['chrome-blur'] = cm === 'solid' ? '0px' : cm === 'veil' ? '10px' : '28px';
     v['chrome-saturate'] = cm === 'solid' ? '1' : '1.35';
     v['chrome-grain'] = cm === 'frosted' ? grain(1, mode) : 'none';
     v['chrome-ink'] = cp.base.hex.ink;
-    v['chrome-ink-muted'] = cp.base.hex['ink-muted'];
+    v['chrome-ink-muted'] = toHex(cp.muted);
     v['chrome-line'] = toHex(cp.base.roles.line, mode === 'dark' ? 0.9 : 0.75);
-    v['chrome-accent'] = cp.base.hex.accent;
+    v['chrome-accent'] = toHex(cp.accentInk);
     v['chrome-on-accent'] = cp.base.hex['on-accent'];
     v['chrome-hover'] = mode === 'dark' ? '#ffffff14' : '#0f172a0f';
     v['chrome-bg-solid'] = toHex(cp.bg);
@@ -739,7 +828,7 @@
        under reduced transparency. */
     var sheet = mat.sheet === 'veil' || mat.sheet === 'frosted' ? mat.sheet : 'solid';
     if (placement !== 'continuous' && placement !== 'backdrop') sheet = 'solid';
-    if (high || reader.reduceTransparency || !supports.backdrop) sheet = 'solid';
+    if (high || reduceTrans || !supports.backdrop) sheet = 'solid';
     var glass = sheet !== 'solid';
     /* imagery.title: 'page' (default); 'art' sets the World's mark, title and byline on the art
        above the edge, and the sheet starts at the World's navigation; 'hidden' is for art that
@@ -810,7 +899,11 @@
        Parallax stops for readers who reduce motion. */
     var tr = treatmentsOf(!plain && !decorOff && rec && rec.imagery);
     TREATMENTS.forEach(function (k) { v['art-' + k] = String(round(tr[k] / 100, 2)); });
-    if (reader.reduceMotion) v['art-parallax'] = '0';
+    var osReduceMotion = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reader.reduceMotion || osReduceMotion) v['art-parallax'] = '0';
+    /* Gently soften bright daytime art when viewed above a dark-mode sheet. */
+    var brightDayArt = mode === 'dark' && hasArt && rec.imagery.dominant && fromHex(rec.imagery.dominant).l > 0.55 && tr.veil < 20;
+    v['art-dark-dim'] = brightDayArt ? '0.78' : '1';
 
     /* type, motion, icons, density */
     var tv = typeVars(source.type || {}, reader);
@@ -840,14 +933,17 @@
       'data-orn': (decorOff ? 'rule' : ((source.ornament && source.ornament.set) || 'rule')),
       'data-orn-level': ov['orn-level'],
       'data-orn-line': ov['orn-line'],
-      'data-paragraphs': (source.type && source.type.paragraphs) || 'spaced',
+      'data-paragraphs': (reader.paragraphs === 'spaced' || reader.paragraphs === 'indented') ? reader.paragraphs : ((source.type && source.type.paragraphs) || 'spaced'),
       'data-dropcap': (!decorOff && source.ornament && source.ornament.dropCap) ? 'on' : 'off',
       'data-motion': (source.motion && source.motion.character) || 'standard',
       'data-parallax': +v['art-parallax'] > 0 ? 'on' : 'off',
       'data-art': placement,
       'data-title': titleMode,
       'data-sheet': sheet,
-      'data-frame': (source.shape && source.shape.frame) || 'none'
+      'data-frame': (source.shape && source.shape.frame) || 'none',
+      'data-plain-display': reader.plainDisplay ? 'on' : 'off',
+      'data-hide-counts': reader.hideCounts ? 'on' : 'off',
+      'data-focus': reader.focus ? 'on' : 'off'
     };
     Object.keys(attrs0).forEach(function (k) { attrs[k] = attrs0[k]; });
     var adj = pal.adjustments.concat(extra);
@@ -919,7 +1015,9 @@
   }
   function currentContrast() {
     var t = document.documentElement.getAttribute('data-theme') || '';
-    return t.indexOf('contrast') === 0 ? 'high' : 'standard';
+    if (t.indexOf('contrast') === 0) return 'high';
+    if (t === 'light' || t === 'dark') return 'standard';
+    return window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches ? 'high' : 'standard';
   }
   function mountWorld(el, rec, opts) {
     opts = opts || {};
@@ -932,10 +1030,30 @@
       return applyWorld(el, rec, o);
     };
     var res = run();
+    var observer = null;
+    var queries = [];
     if ((!opts.mode || opts.mode === 'world') && typeof MutationObserver !== 'undefined') {
-      new MutationObserver(run).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+      observer = new MutationObserver(run);
+      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     }
-    return { update: function (r, o) { rec = r || rec; if (o) opts = o; return run(); }, result: res };
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      ['(prefers-color-scheme: dark)', '(prefers-contrast: more)', '(prefers-reduced-transparency: reduce)', '(prefers-reduced-motion: reduce)'].forEach(function (q) {
+        var mq = window.matchMedia(q);
+        if (mq && mq.addEventListener) {
+          mq.addEventListener('change', run);
+          queries.push(mq);
+        }
+      });
+    }
+    return {
+      update: function (r, o) { rec = r || rec; if (o) opts = o; return run(); },
+      destroy: function () {
+        if (observer) { observer.disconnect(); observer = null; }
+        queries.forEach(function (mq) { mq.removeEventListener('change', run); });
+        queries = [];
+      },
+      result: res
+    };
   }
 
   /* ================================================================
@@ -1539,26 +1657,69 @@
         s.dispatchEvent(new CustomEvent('change', { bubbles: true, detail: { checked: on } }));
       });
     });
-    var tip = null;
+    if (root.hasAttribute && root.hasAttribute('data-m-tip-ready')) return;
+    if (root.setAttribute) root.setAttribute('data-m-tip-ready', '');
+    var getTip = function () {
+      var existing = document.getElementById('m-tip');
+      if (existing) return existing;
+      var el = h('div', { 'class': 'm-tooltip', role: 'tooltip', id: 'm-tip' });
+      if ('popover' in el) el.setAttribute('popover', 'manual');
+      document.body.appendChild(el);
+      el.addEventListener('pointerenter', function () {
+        if (window.__mTipTimer) { window.clearTimeout(window.__mTipTimer); window.__mTipTimer = 0; }
+      });
+      el.addEventListener('pointerleave', function () { scheduleHide(); });
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeTip(); });
+      return el;
+    };
+    var closeTip = function () {
+      if (window.__mTipTimer) { window.clearTimeout(window.__mTipTimer); window.__mTipTimer = 0; }
+      var el = document.getElementById('m-tip');
+      if (el) {
+        el.removeAttribute('data-open');
+        if (el.hidePopover) { try { el.hidePopover(); } catch (_) {} }
+      }
+      if (window.__mTipOwner) {
+        window.__mTipOwner.removeAttribute('aria-describedby');
+        window.__mTipOwner = null;
+      }
+    };
+    var scheduleHide = function () {
+      if (window.__mTipTimer) window.clearTimeout(window.__mTipTimer);
+      window.__mTipTimer = window.setTimeout(closeTip, 120);
+    };
     var show = function (e) {
-      var t = e.target.closest && e.target.closest('[data-tip]');
+      var t = e.target && e.target.closest && e.target.closest('[data-tip]');
       if (!t || !root.contains(t)) return;
-      if (!tip) { tip = h('div', { 'class': 'm-tooltip', role: 'tooltip', id: 'm-tip' }); document.body.appendChild(tip); }
+      if (window.__mTipTimer) { window.clearTimeout(window.__mTipTimer); window.__mTipTimer = 0; }
+      if (window.__mTipOwner && window.__mTipOwner !== t) window.__mTipOwner.removeAttribute('aria-describedby');
+      var tip = getTip();
       tip.textContent = t.getAttribute('data-tip');
-      var r = t.getBoundingClientRect();
-      tip.style.left = (r.left + r.width / 2 + window.scrollX) + 'px';
-      tip.style.top = (r.bottom + 8 + window.scrollY) + 'px';
+      if (tip.showPopover) { try { tip.showPopover(); } catch (_) {} }
       tip.setAttribute('data-open', '');
+      var r = t.getBoundingClientRect();
+      var tr = tip.getBoundingClientRect();
+      var margin = 8;
+      var half = tr.width / 2;
+      var cx = clamp(r.left + r.width / 2, margin + half, Math.max(margin + half, window.innerWidth - margin - half));
+      var top = r.bottom + 8;
+      if (top + tr.height + margin > window.innerHeight && r.top - tr.height - 8 >= margin) {
+        top = r.top - tr.height - 8;
+      }
+      var useFixed = 'popover' in tip;
+      tip.style.left = (cx + (useFixed ? 0 : window.scrollX)) + 'px';
+      tip.style.top = (top + (useFixed ? 0 : window.scrollY)) + 'px';
       t.setAttribute('aria-describedby', 'm-tip');
+      window.__mTipOwner = t;
     };
     var hide = function (e) {
-      var t = e.target.closest && e.target.closest('[data-tip]');
-      if (tip) tip.removeAttribute('data-open');
-      if (t) t.removeAttribute('aria-describedby');
+      var t = e.target && e.target.closest && e.target.closest('[data-tip]');
+      if (!t) return;
+      if (e.type === 'focusout') { closeTip(); return; }
+      scheduleHide();
     };
     root.addEventListener('pointerover', show); root.addEventListener('pointerout', hide);
     root.addEventListener('focusin', function (e) { if (e.target.matches && e.target.matches(':focus-visible')) show(e); }); root.addEventListener('focusout', hide);
-    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && tip) tip.removeAttribute('data-open'); });
   }
 
   var api = {

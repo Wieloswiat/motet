@@ -97,17 +97,27 @@ pub fn router(state: Arc<State>, authenticate: Authenticate) -> Result<axum::Rou
         .into_router(state)
 }
 
-async fn get_session(_state: Arc<State>, caller: Caller, _input: Input) -> Result<Response, XrpcError> {
-    let Caller::AppviewSession { did, handle } = caller else {
-        return Err(XrpcError::AuthRequired);
+async fn get_session(state: Arc<State>, caller: Caller, _input: Input) -> Result<Response, XrpcError> {
+    let (did, handle) = match caller {
+        Caller::AppviewSession { did, handle } => (did, handle),
+        caller @ Caller::Service { .. } => {
+            let did = auth::account_did(&caller)?.to_owned();
+            let handle = state.auth.account_handle(&did).await?;
+            (did, handle)
+        }
+        Caller::Anonymous | Caller::Account { .. } | Caller::SpaceCredential { .. } => {
+            return Err(XrpcError::AuthRequired);
+        }
     };
-    Ok(Json(serde_json::json!({ "did": did, "handle": handle })).into_response())
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({ "did": did, "handle": handle })),
+    )
+        .into_response())
 }
 
 async fn get_post_status(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    let Caller::AppviewSession { did, .. } = caller else {
-        return Err(XrpcError::AuthRequired);
-    };
+    let did = auth::account_did(&caller)?;
     validate_params(&input, &["uri"])?;
     let uri = param(&input, "uri")?;
     let row: Option<(String, serde_json::Value, Option<serde_json::Value>)> = sqlx::query_as(
@@ -124,15 +134,20 @@ async fn get_post_status(state: Arc<State>, caller: Caller, input: Input) -> Res
         XrpcError::Internal
     })?;
     let (status, payload, outcome) = row.ok_or(XrpcError::NotFound)?;
+    let private_no_store = [(axum::http::header::CACHE_CONTROL, "private, no-store")];
     if status == "queued" {
         let cid = payload
             .get("cid")
             .and_then(serde_json::Value::as_str)
             .ok_or(XrpcError::Internal)?;
-        return Ok(Json(serde_json::json!({ "uri": uri, "cid": cid, "status": "pending" })).into_response());
+        return Ok((
+            private_no_store,
+            Json(serde_json::json!({ "uri": uri, "cid": cid, "status": "pending" })),
+        )
+            .into_response());
     }
     if status == "done" {
-        return Ok(Json(outcome.ok_or(XrpcError::Internal)?).into_response());
+        return Ok((private_no_store, Json(outcome.ok_or(XrpcError::Internal)?)).into_response());
     }
     let cid = payload
         .get("cid")
@@ -146,7 +161,7 @@ async fn get_post_status(state: Arc<State>, caller: Caller, input: Input) -> Res
             || serde_json::json!({ "uri": uri, "cid": cid, "status": "failed" }),
             |reason| serde_json::json!({ "uri": uri, "cid": cid, "status": "failed", "reason": reason }),
         );
-    Ok(Json(failed).into_response())
+    Ok((private_no_store, Json(failed)).into_response())
 }
 
 #[derive(Serialize)]

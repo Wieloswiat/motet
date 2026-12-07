@@ -15,7 +15,7 @@
 <div {@attach world(data.worldRef)} class="m-world__root">
 	<Chrome world="vellum" account="iga" inbox={data.inboxCount} />
 	<WorldHeader current="Characters" size="slim" role="player" />
-	<main class="m-world__page" style="padding-top: 24px">
+	<main id="main-content" tabindex="-1" class="m-world__page" style="padding-top: 24px">
 		<a
 			class="m-button m-button--variant_text m-button--size_sm"
 			href={resolve('/w/[world]/characters', { world: 'gilded-reach' })}

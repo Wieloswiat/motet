@@ -3,11 +3,20 @@ use thiserror::Error;
 
 use crate::expr::{BinOp, Dice, Die, Expr, Keep};
 
-/// Where faces come from. The tenor implements it over the operating system's
-/// secure random source; tests script it.
+/// Why a [`Source`] could not supply a face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
+pub enum SourceError {
+    #[error("the random source failed")]
+    Failed,
+    #[error("rejection sampling exceeded the word budget")]
+    EntropyBudgetExhausted,
+}
+
+/// Where faces come from. Production evaluates [`crate::SeededSource`]; tests
+/// also script faces and word streams.
 pub trait Source {
-    /// A uniformly random integer in `1..=sides`. `sides` is at least 1.
-    fn roll(&mut self, sides: u32) -> u32;
+    /// Draws a uniform integer in `1..=sides`, consuming from `word_budget`.
+    fn roll(&mut self, sides: u32, word_budget: &mut u32) -> Result<u32, SourceError>;
 }
 
 /// What one request may cost.
@@ -17,6 +26,8 @@ pub struct Limits {
     pub max_values: u32,
     /// The maximum number of possible faces on any die, regardless of notation.
     pub max_sides: u32,
+    /// Maximum 32-bit words consumed across rejection sampling for the roll.
+    pub entropy_words: u32,
 }
 
 impl Default for Limits {
@@ -24,6 +35,7 @@ impl Default for Limits {
         Self {
             max_values: 1000,
             max_sides: 1_000_000,
+            entropy_words: 8_192,
         }
     }
 }
@@ -40,6 +52,10 @@ pub enum RollError {
     Explode(String),
     #[error("the total doesn't fit in a 64-bit integer")]
     Overflow,
+    #[error("rejection sampling exceeded the budget of {0} words")]
+    EntropyBudgetExhausted(u32),
+    #[error("the random source failed")]
+    SourceFailed,
 }
 
 /// One rolled value.
@@ -78,6 +94,7 @@ impl Expr {
             source,
             limits,
             generated: 0,
+            remaining_words: limits.entropy_words,
             groups: Vec::new(),
         };
         let total = ctx.eval(self)?;
@@ -94,6 +111,7 @@ struct Ctx<'a> {
     source: &'a mut dyn Source,
     limits: Limits,
     generated: u32,
+    remaining_words: u32,
     groups: Vec<Group>,
 }
 
@@ -120,7 +138,18 @@ impl Ctx<'_> {
             return Err(RollError::TooManyValues(self.limits.max_values));
         }
         self.generated += 1;
-        let face = i64::from(self.source.roll(die.side_count()));
+        let sides = die.side_count();
+        let raw = self
+            .source
+            .roll(sides, &mut self.remaining_words)
+            .map_err(|err| match err {
+                SourceError::Failed => RollError::SourceFailed,
+                SourceError::EntropyBudgetExhausted => RollError::EntropyBudgetExhausted(self.limits.entropy_words),
+            })?;
+        if !(1..=sides).contains(&raw) {
+            return Err(RollError::SourceFailed);
+        }
+        let face = i64::from(raw);
         Ok(match die {
             Die::Sides(_) | Die::Percent => face,
             Die::Fudge => face - 2,
@@ -198,15 +227,16 @@ impl Ctx<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ctx, Die, Limits, RollError, Source};
+    use super::{Ctx, Die, Limits, RollError, Source, SourceError};
 
     #[derive(Default)]
     struct Draws(u32);
 
     impl Source for Draws {
-        fn roll(&mut self, _sides: u32) -> u32 {
+        fn roll(&mut self, _sides: u32, word_budget: &mut u32) -> Result<u32, SourceError> {
+            *word_budget = word_budget.checked_sub(1).ok_or(SourceError::EntropyBudgetExhausted)?;
             self.0 += 1;
-            1
+            Ok(1)
         }
     }
 
@@ -221,9 +251,11 @@ mod tests {
             limits: Limits {
                 max_values,
                 max_sides: 1,
+                entropy_words: u32::MAX,
             },
             // Reach the boundary without allocating a trace of billions of faces.
             generated: max_values - 1,
+            remaining_words: u32::MAX,
             groups: Vec::new(),
         };
         let die = Die::Sides(1);

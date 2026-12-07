@@ -84,11 +84,15 @@ impl Log {
         self.prefix.clone().join(format!("{seq:0SEGMENT_DIGITS$}"))
     }
 
-    /// Positions present in the bucket, in order.
-    async fn positions(&self) -> Result<Vec<Seq>, ReadError> {
-        let mut seqs: Vec<Seq> = self
-            .store
-            .list(Some(&self.prefix))
+    /// Positions at or after `from` present in the bucket, in order.
+    async fn positions_from(&self, from: Seq) -> Result<Vec<Seq>, ReadError> {
+        // Equal-width decimal names keep lexicographic order equal to numeric order.
+        // Because `list_with_offset` is exclusive, start at `from - 1` to include `from`.
+        let listing = from.checked_sub(1).map_or_else(
+            || self.store.list(Some(&self.prefix)),
+            |before| self.store.list_with_offset(Some(&self.prefix), &self.key(before)),
+        );
+        let mut seqs: Vec<Seq> = listing
             .map_ok(|meta| {
                 // Object-store listings include subdirectories, which can hold other logs.
                 let mut parts = meta.location.prefix_match(&self.prefix)?;
@@ -112,7 +116,7 @@ impl Log {
     /// Taking over never fences anyone by itself; an older writer is fenced the
     /// moment both try the same position.
     pub async fn writer(&self) -> Result<Writer, ReadError> {
-        let next = self.positions().await?.last().map_or(0, |s| s + 1);
+        let next = self.positions_from(0).await?.last().map_or(0, |s| s + 1);
         Ok(Writer {
             log: self.clone(),
             next,
@@ -121,11 +125,12 @@ impl Log {
     }
 
     /// Every segment from `from` on, in order. A missing segment in the middle
-    /// is an error, never silently skipped.
+    /// is an error, never silently skipped. The listing starts at `from`, so
+    /// a catch-up read costs the suffix, not the whole history.
     pub async fn read_from(&self, from: Seq) -> Result<Vec<(Seq, Bytes)>, ReadError> {
         let mut out = Vec::new();
         let mut expected = from;
-        for seq in self.positions().await?.into_iter().filter(|s| *s >= from) {
+        for seq in self.positions_from(from).await? {
             if seq != expected {
                 return Err(ReadError::Gap(expected));
             }

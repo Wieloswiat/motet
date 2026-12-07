@@ -14,13 +14,15 @@
 
 <div {@attach world(data.worldRef)} class="m-world__root">
 	<Chrome world="vellum" account="iga" inbox={data.inboxCount} />
-	<WorldHeader current="Characters" size="slim" role="player" />
+	<WorldHeader current="Characters" size="slim" role="player" primaryHeading />
 	<main
+		id="main-content"
+		tabindex="-1"
 		class="m-world__page"
 		style="padding-top: 24px; display: flex; flex-direction: column; gap: 28px"
 	>
 		<div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center">
-			<div class="m-field__root" style="flex: 1 1 240px; max-width: 320px">
+			<div class="m-field__root" style="flex: 1 1 200px; max-width: 250px">
 				<label class="m-field__label m-visually-hidden" for="find">Find a character</label>
 				<div class="m-input__root">
 					<span class="m-input__addon" data-side="start" aria-hidden="true"
@@ -34,12 +36,7 @@
 					/>
 				</div>
 			</div>
-			<div
-				class="m-scroll-row"
-				role="group"
-				aria-label="Show"
-				style="flex: 1 1 300px; min-width: 0"
-			>
+			<div class="filters" role="group" aria-label="Show">
 				{#each data.filters as f (f.label)}
 					<button class="m-chip m-chip--kind_filter" type="button" aria-pressed={f.pressed}
 						><span class="m-icon" aria-hidden="true">{f.icon}</span><span>{f.label}</span></button
@@ -176,6 +173,14 @@
 </div>
 
 <style>
+	.filters {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		align-items: center;
+		flex: 1 1 auto;
+		min-width: 0;
+	}
 	.h-group {
 		margin: 0;
 		font-family: var(--font-display);

@@ -1,14 +1,22 @@
-<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Motet Theme Creator</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="/src/styles.css">
 <style>
+  :root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+  html{scroll-padding-top:env(safe-area-inset-top,0px)}
+  img{max-width:100%}
+  [hidden]:not([hidden=until-found i]){display:none!important}
   /* The editor is Motet platform UI: every colour comes from Motet's own tokens (motet/tokens.css
      defines light on :root, dark under prefers-color-scheme and [data-theme]); the engine then
      mounts Motet's record on <html> so the editor follows contrast themes too. */
   :root { --chrome-blur: 10px; --chrome-saturate: 1.35; --chrome-grain: none; --tc-panel-w: 372px; }
   html, body { background: var(--canvas); }
-  body { color: var(--ink); font: 400 14px/20px var(--font-ui); -webkit-font-smoothing: antialiased; }
+  body { margin: 0; padding: 0; color: var(--ink); font: 400 14px/20px var(--font-ui); -webkit-font-smoothing: antialiased; }
 
   .tc {
     box-sizing: border-box; display: grid; gap: 12px;
@@ -22,7 +30,7 @@
   .tc-bar .m-chrome__island { min-width: 0; }
   .tc-brand { cursor: default; }
   .tc-doc { display: grid; min-width: 0; padding-inline: 6px 14px; line-height: 18px; }
-  .tc-doc__name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tc-doc__name { margin: 0; font-size: 14px; line-height: 18px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tc-doc__state { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--chrome-ink-muted); white-space: nowrap; }
   .tc-doc__state .m-icon { font-size: 15px; }
   .tc-actions { gap: 4px; }
@@ -162,25 +170,27 @@
     .tc-actions .m-button { padding-inline: 10px; }
   }
 </style>
-
+</head>
+<body>
+<a class="m-skip-link" href="#panel">Skip to theme settings</a>
 <div class="tc" id="tc">
   <header class="tc-bar">
     <div class="m-chrome__island">
       <span class="m-chrome__home tc-brand">motet</span>
       <span class="m-chrome__sep" aria-hidden="true"></span>
-      <div class="tc-doc"><span class="tc-doc__name" id="docName">Theme</span><span class="tc-doc__state" id="docState"></span></div>
+      <div class="tc-doc"><h1 class="tc-doc__name" id="docName">Theme</h1><span class="tc-doc__state" id="docState"></span></div>
     </div>
     <div class="m-chrome__island tc-actions" id="barActions" role="toolbar" aria-label="Theme"></div>
   </header>
   <aside class="tc-panel" id="panel" aria-label="Theme settings"></aside>
-  <section class="tc-stage" aria-label="Preview">
+  <main class="tc-stage" id="stage" aria-label="Preview">
     <div class="tc-toolbar" id="toolbar"></div>
     <div class="tc-desk" id="desk">
       <div class="tc-device" id="device" data-device="desktop">
         <iframe id="frame" title="Theme preview" src="frame.html"></iframe>
       </div>
     </div>
-  </section>
+  </main>
 </div>
 
 <script type="module" src="/src/main.js"></script>

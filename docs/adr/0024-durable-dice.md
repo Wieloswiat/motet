@@ -1,59 +1,60 @@
-# 0024. Save dice results so retries cannot roll again
+# 0024. Seal a random seed at acceptance and publish signed dice results
 
 Status: Proposed
 
-## Context and implementation when proposed
+## Context and current code
 
-The tenor should issue a signed dice result that survives retries, crashes and
-World moves. A retry must return the same result, not offer another chance at a
-better roll. For a restricted action, changing the request ID must not provide
-another chance either.
+The tenor must issue signed dice results that survive client retries, server
+crashes and World migrations. Retrying a request must return the same result
+rather than offering a second chance, and changing the request ID must not
+reopen a restricted action's roll slot.
 
-This proposal would store the result before returning it and give each restricted
-action a single-use roll slot. The tenor still sees results first and remains
-trusted. As the plan's [Dice contract](../plan.md) explains, authenticating the
-issuer does not establish fair randomness.
+The tenor still sees outcomes first and remains trusted: as
+[the backend plan](../plan.md) notes, signing a result authenticates its issuer,
+not fair randomness.
 
-When this proposal was drafted, the code supplied the following parts, not an
-issuance flow:
+Today the repository implements the deterministic evaluation core, pure
+reservation/recovery state machine and tenor seed-sealing helpers, while live
+XRPC issuance, attestation signing, publication and World export remain to be
+wired:
 
-- `crates/dice` parses integer expressions and evaluates them through `Source`.
-  `GRAMMAR_VERSION` is `motet-dice/1`. `Limits` bounds generated values and die
-  sides. Extra dice from explosions count toward the value limit; arithmetic
-  overflow is an error.
-- `tenor::dice::OsSource` uses operating-system randomness and rejection sampling,
-  which avoids the bias of taking a random word's remainder. Entropy failure
-  currently panics, and `Source` cannot return errors. Issuance needs an explicit
-  failure policy instead.
-- `rules::world` has admission retry handling and places scoped to an epoch, but
-  **no roll commands, opportunities or slot state**. Generic operation retry tests
-  in `world_properties.rs` do not test restricted-roll retries. The acceptance
-  table then marked roll slots as unmodelled.
-- Draft `roll.request` can reference an opportunity, but there is no opportunity
-  lexicon. Draft `roll.result` stores faces, kept flags, a total or a failure. It
-  lacks audience, slot, recovery and signature fields. Generic World writes to
-  roll results are already forbidden by `tenor::authorization::protected`.
-- `tenor::shard` logs effects before writing SlateDB or returning outcomes.
-  `publication.rs` captures the audience, refuses stale Space generations and
-  atomically commits publication receipts. Its intents cover only admissions and
-  closings; dice needs new support.
-- atproto-crates revision `09a868cdde938c789326f1db16ffc30bbf38c15e` supplies
-  `atproto-attestation`. Its CID-first inline signature signs the record content,
-  metadata and repository DID. Here a CID is a content identifier; CID-first means
-  computing the content's CID before adding the signature. `verify_record` alone
-  does not check that the claimed issuer owns the signing key. That needs a
-  separate check.
+- `crates/dice` (`motet_dice`, `#![forbid(unsafe_code)]`) parses integer dice
+  expressions (`GRAMMAR_VERSION = "motet-dice/1"`) and evaluates `Expr::roll`
+  against a fallible `Source` (`SourceError::{Failed, EntropyBudgetExhausted}`).
+  `Limits` caps `max_values` (`1000`), `max_sides` (`1_000_000`) and
+  `entropy_words` (`8_192`), returning typed `RollError` variants without
+  panicking or falling back to biased modulo sampling. `SeededSource` turns a
+  32-byte seed (`SEED_LEN = 32`, `SEED_ALGORITHM_VERSION = "motet-dice-chacha20/1"`)
+  into a deterministic RFC 8439 §2.3 `ChaCha20` stream (`chacha20_block` with
+  `nonce = [0; 12]`, `counter = 0, 1, ...`, little-endian `u32` words, pinned to
+  the RFC 8439 §2.3.2 test vector) and samples faces through `uniform`.
+- `crates/tenor/src/{dice.rs,keys.rs}` draws 32 bytes from `getrandom` via
+  fallible `tenor::dice::draw_seed() -> Result<[u8; SEED_LEN], KeyError>` before
+  reservation, seals and unseals seeds under `MasterKey::seal_dice_seed` and
+  `MasterKey::unseal_dice_seed` (with injective length-prefixed AAD bound to
+  `(world, request)` under `"motet-dice-seed/1"`, disjoint from `keys::Purpose`),
+  and evaluates deterministically through `seal_fresh_seed`, `evaluate_seeded`,
+  `evaluate_sealed` and `failure_code`.
+- `crates/rules/src/dice.rs` (`motet_rules::dice`) models opportunities,
+  restricted slots (`SlotKey`, `SlotState::{Open, Reserved, RecoveryUnresolved}`),
+  seeded requests (`Request.sealed_seed`), three-phase transitions
+  (`Phase::{Accepted, Recorded, Published}`) and older-checkpoint freezing
+  (`Dice::recover`), covered by `crates/rules/tests/dice_properties.rs`.
+- Draft `at.motet.pilot.roll.request` and `at.motet.pilot.roll.result` lexicons
+  still need opportunity, audience, slot, seed-algorithm, explosion-trace and
+  inline-attestation fields; generic World writes to roll results are already
+  blocked by `tenor::authorization::protected`.
+- `tenor::publication` currently publishes post admissions and closings; dice
+  intents, live XRPC endpoints and owner exports are still to come.
+- Pinned `atproto-attestation` computes CID-first inline signatures over record
+  content, metadata and repository DID; verifying that the claimed World DID
+  authorized the signing key requires a separate identity/PLC check.
 
-Since drafting, `rules::dice` and its property tests have added the pure request
-and slot transitions. Live issuance, signing, publication and export are still
-unimplemented. That partial implementation does not accept this proposal or
-settle its owner decisions.
-
-This builds on ADRs [0014](0014-tenor-state-in-slatedb.md),
-[0018](0018-world-service-auth.md), [0021](0021-single-use-member-tokens.md)
-and proposed [0022](0022-private-space-ingestion.md). The proposal itself changes no runtime
-behavior and claims no executed tests. The requirements below remain proposed,
-including the open [owner decisions](#owner-decisions-before-acceptance).
+This proposal builds on ADRs [0014](0014-tenor-state-in-slatedb.md),
+[0018](0018-world-service-auth.md), [0021](0021-single-use-member-tokens.md) and
+proposed [0022](0022-private-space-ingestion.md). The
+[owner decisions](#owner-decisions-before-acceptance) remain open before live
+issuance ships.
 
 ## Proposed approach
 
@@ -61,448 +62,225 @@ including the open [owner decisions](#owner-decisions-before-acceptance).
 
 #### A request identifies one attempt
 
-A signed-in member asks through the AppView. Independent clients use the same
-tenor procedures. The AppView gets a fresh member service token addressed to the World for the
-exact method. The tenor takes the actor from the verified issuer
-and consumes the token's JTI (unique token identifier) in the shard transaction,
-as ADR 0021 requires. A retry gets a new token but keeps the request identity and
-operation ID.
+A signed-in member calls through the AppView, or an independent client calls the
+tenor directly, using a fresh single-use member service token for the exact XRPC
+method ([ADR 0018](0018-world-service-auth.md),
+[ADR 0021](0021-single-use-member-tokens.md)). Retries mint a fresh service
+token while keeping the same request record and `OperationId`.
 
-A request is an immutable record in the author's public repo or the scene's
-Space repo. Extend the draft lexicon with its creation epoch and explicit
-audience identity: public or a particular Space. Put both in the record the tenor
-reads back, not just in RPC arguments. The AppView writes the request create-only. If the PDS response is
-uncertain, reconcile it before asking the tenor to issue the roll.
-
-The tenor reads the exact CID back and checks author, World, scene and audience.
-A stream or notification may also discover a request, but must use this same
-verified read-back and issuance path, not a second roller. Private writes depend
-on ADR 0022's conditional personal-PDS writes and verified private ingestion.
+Each request is an immutable create-only record in the author's public repo or
+the scene's Space repo, carrying its creation `Epoch` and explicit `Audience`
+(`Public` or canonical `Space { space }`). The tenor reads back the exact
+pinned `Cid` before reserving the roll. Private requests use ADR 0022's
+create-only author-scoped TIDs with read-back reconciliation.
 
 #### An opportunity permits one restricted roll
 
-Add an immutable, World-authored **opportunity** record. For example, a GM could
-open one roll slot for Alice's attempt to unlock a door. A second request for
-that slot cannot produce a second roll. In First World, only a permitted GM
-procedure opens opportunities. Versioned game rules may later open them through
-the same transaction.
+A World-authored, immutable `Opportunity` record opens one restricted roll slot
+(for example, a GM opening one attempt for Alice to pick a lock). Its unique
+`SlotKey` is `(world, action, actor, slot)`: `Epoch` records provenance, not
+slot identity, so recovery into a new epoch never reopens an old action. Each
+opportunity freezes `Inputs`: `scene`, `audience`, `audience_generation`,
+`action` (`StrongRef`), canonical `expression`, `grammar`, `rules_version`,
+optional character `sheet` (`StrongRef`), `algorithm_version` and
+`limits_policy_version`.
 
-Each opportunity fixes:
-
-- World, scene and audience;
-- recovery epoch and a strong reference to the action, naming its exact version;
-- actor, slot name, canonical expression and grammar;
-- rules version and an exact character-sheet reference, or explicit absence.
-
-One opportunity represents one slot. Its unique restricted-slot key is
-`(World, action identity, actor, slot name)`. The epoch records where it came
-from; it is not part of that key and cannot reopen the action after recovery.
-A legitimate new attempt needs an explicit new action or adjudication record
-linked to the old one.
-
-Changing an opportunity's expression or context needs an explicit cancellation
-or supersession decision. Editing or deleting it cannot reset the slot. A request
-cannot open an opportunity and must match every field fixed by the opportunity
-it references.
-
-Free-form rolls have no opportunity. Label them free-form; they cannot later
-satisfy a restricted action. In First World, any current, unsuspended cast member
-may request a free-form roll in an open scene. Only the opportunity's actor may
-consume a restricted slot. Check those facts in the same shard transaction that
-reserves the request, not merely before PDS I/O.
+Only an authorized GM procedure (or, later, a versioned game rule in the same
+shard transaction) calls `Dice::open`; a roll request never opens an
+opportunity and must match every field of `Inputs` (`Refusal::OpportunityMismatch`).
+Free-form rolls omit `opportunity` and can never satisfy a restricted slot.
+Check cast membership, sanctions and opportunity actor eligibility atomically
+when calling `Dice::reserve`.
 
 #### Preserve request and slot identities
 
-The stable request key is `(audience identity, author DID, collection, rkey)`.
-The `rkey` is the request record's key within its collection. Freeze the first
-accepted CID. Rewriting that record key or changing an operation's payload is a
-conflict, not a new roll. Deleting and recreating a request does not reset its
-receipt.
+`RequestKey` is `(audience, author, collection, rkey)`. `Dice::reserve` freezes
+the first accepted `Cid`, `Inputs`, `result_uri` and nonempty `sealed_seed`
+(`Refusal::EmptySeed` rejects an empty seed before any state change). Changing
+the record payload or reusing an `OperationId` for another `RequestKey` returns
+`Refusal::Conflict`. Subsequent requests for an already reserved `SlotKey`
+return `Refusal::SlotConsumed`, disclosing the winning request reference only
+to callers permitted to read that audience. Keep receipts through compaction as
+long as replay or action references can reach them; enforce admission rate and
+queue bounds before `reserve`.
 
-Keep request and slot receipts through compaction for as long as replay or action
-references can reach them. Bound admission rate and queue size. Reject overload
-before acceptance instead of evicting the state that prevents duplicate rolls.
+### Seal a 32-byte seed at acceptance and evaluate deterministically
 
-The first eligible request reserves a restricted slot. Refuse competing requests
-durably, pointing to the winning request only when the caller may read it. Every
-accepted request has one terminal result. Every restricted slot has at most one
-accepted roll outcome, whether rolled or failed. Unauthorized, malformed-envelope
-and competing requests receive refusals, not invented dice results. Refusals must
-not expose private slot details to unauthorized callers.
+Keep `motet_rules::dice::Dice` pure and deterministic; never draw OS randomness
+inside a replayed shard command.
 
-### Record progress before drawing or publishing
+1. **Draw and seal before acceptance:** Outside the replayed transition, call
+   `tenor::dice::seal_fresh_seed(&master, &world, &request_key)` to draw
+   `SEED_LEN` (32) bytes from `getrandom` (`draw_seed`) and AEAD-seal them under
+   `MasterKey::seal_dice_seed`, bound to `(world, request_key)`. If `getrandom`
+   fails (`KeyError::Random`), fail the HTTP call before `Dice::reserve`: no
+   receipt is written and no restricted slot is consumed.
+2. **`Phase::Accepted` (`Dice::reserve`):** Atomically commit the `Receipt`
+   containing `sealed_seed`, the `SlotState::Reserved(request_key)` claim, the
+   allocated `result_uri`, captured `Audience` + `audience_generation`, and the
+   consumed member-token `jti` in the shard log.
+3. **`Phase::Recorded(Outcome)` (`Dice::record`):** Unseal `sealed_seed` with
+   `MasterKey::unseal_dice_seed`, evaluate `Expr::roll` deterministically
+   through `SeededSource::new(seed)` (`evaluate_sealed`), and persist the
+   complete `Outcome` (`Outcome::Rolled` or `Outcome::Failed { code, details }`).
+   If the tenor crashes in `Phase::Accepted`, startup or retry unseals the same
+   `sealed_seed` and computes the identical `Outcome` — no `Drawing` fence,
+   worker takeover or `Interrupted` slot-burn is needed. `Dice::record` accepts
+   idempotent retries with identical `Outcome` bytes and rejects differing bytes
+   with `Refusal::Conflict`.
+4. **`Phase::Published { outcome, publication }` (`Dice::publish`):** Sign the
+   fixed result record with the World's `Purpose::Signing` key and publish it to
+   the captured public repo or Space generation at `result_uri`. Persist
+   `Publication { reference, signed_record }` and the publication receipt
+   atomically. Return a terminal result from XRPC only once the receipt reaches
+   `Phase::Published`; client timeouts return **pending** without cancelling
+   evaluation or publication.
 
-Keep deterministic transitions in a small `rules::dice` module. The tenor owns
-randomness, signing and persistence. Persist dice state, indexes and publication
-intents together as shard `Write` effects. Never put an operating-system random
-draw inside a replayed `Entry::Apply` command: replay must not roll again.
-
-Use these states:
-
-1. **Accepted.** Atomically reserve the request, restricted slot, fixed result
-   rkey, audience/generation and input versions. Store the operation receipt.
-   Nothing has been drawn, so a restart can resume here.
-2. **Drawing.** The single fenced worker durably claims the request before asking
-   for entropy. No other worker or retry may draw it. Evaluate once within the
-   limits and append the complete exact outcome or failure as effects.
-3. **Outcome recorded.** Keep all result fields, timestamps and generated faces.
-   Signing and publication may retry these stored bytes. Evaluation may not.
-4. **Published.** Attest the fixed result with the World signing key and commit
-   it to the captured public repo or private Space. Atomically store signed bytes,
-   repo/Space effects and the publication receipt in the shard. Only after that
-   log commit may an endpoint return a terminal result and its exact reference.
-
-If a process dies in `Drawing`, the new worker cannot know whether it had already
-sampled a result. First use fenced takeover to establish that the old worker
-cannot commit. Then record an `interrupted` terminal failure without sampling
-again. The slot remains consumed. This may lose an occasional roll, but a retry
-cannot turn a crash into another chance.
-
-A client timeout does not cancel work or create an `interrupted` failure. Return
-**pending** and query the same request until the server resolves it. An expired
-HTTP request is not evidence that the worker is lost.
-
-Reconcile uncertain log appends with `motet-log` before takeover or further work.
-If durability remains unknown, stop the shard. Never assume that a draw was not
-recorded.
-
-If signing, storage or publication fails after evaluation, keep the exact outcome
-pending publication. Do not replace a successful but unpublished outcome with a
-new failure. Audience deletion or incompatible recovery can block publication.
-Show authorized callers only a status without content; never fall back to public
-publication. Membership removal after acceptance does not erase the reserved
-outcome, but reading it still requires current audience authorization.
+If signing, storage or Space publication fails after `Recorded`, retry publishing
+the stored `Outcome` without re-evaluating. Audience deletion or incompatible
+recovery blocks publication rather than falling back to the public repo.
 
 ### Sign and verify the whole result
 
-#### Sign the result, including private results
+Use one CID-first inline `atproto-attestation` signature from the World's
+`keys::Purpose::Signing` key (never the owner's PLC rotation key) for both
+public and private results. Private Space commits use deniable MACs, so an
+inline World signature gives recipients portable proof of the World's roll
+result — a deliberate trade-off for dice results only, while private prose keeps
+Spaces' deniable authentication. Never publish private roll attestations to the
+public repo.
 
-Use one inline World attestation for both public and private results. Public repo
-commits already authenticate published records. The extra signature lets someone
-verify an exported result without a Merkle Search Tree (MST) inclusion proof from
-the repo. Private Space commits use deniable MACs and cannot provide that portable
-issuer proof.
+Extend `at.motet.pilot.roll.result` so signed content fixes World, scene,
+audience/Space identity, request `StrongRef`, author, optional opportunity and
+`SlotKey`, `authority_revision`, recovery `Epoch`, `result_uri` key,
+`GRAMMAR_VERSION`, canonical expression, `SEED_ALGORITHM_VERSION`, limits policy
+version, and the exclusive rolled trace (`faces`, `kept` and `exploded` arrays of
+equal length per group) or typed `Failure`. Never expose `sealed_seed` or raw
+seed bytes in public or Space records: seeds exist only sealed under `MasterKey`
+so pending crashes and migrations reproduce the single committed draw without
+letting outsiders predict unrecorded rolls.
 
-This is a deliberate privacy trade-off: someone holding a private dice result
-can show the World's signed statement to outsiders. It does not add author
-signatures to private posts. Never put a private attestation or its contents in
-the public repo.
+Extend `tenor::publication` with a dice intent ordered by a durable World event
+sequence within `Epoch` rather than post admission `place` numbers.
 
-Extend the result lexicon so the signed content fixes:
-
-- World, scene and exact audience/Space identity;
-- request strong reference and author, and opportunity/slot for restricted rolls;
-- authority revision, recovery epoch and result rkey;
-- grammar, canonical expression, algorithm version and limits policy version;
-- complete outcome, with inline signatures in the resulting record.
-
-Use the pinned CID-first format. Its metadata names the World issuer and explicit
-public signing key; its repository DID is the World's DID. Sign with the
-tenor-held World account key, `keys::Purpose::Signing`, sealed under the tenor
-master key. This is **not** the owner's PLC rotation key. The owner keeps that
-key and uses it to authorize account control and key rotation, not to sign each
-roll. The AppView holds neither World key.
-
-Do not sign only a total or an unversioned JSON serialization. Define a new Motet
-attestation type with an allowed schema. Regenerate lexicons instead of putting
-fields in extras.
-
-The signed record's repo CID differs from the attestation's content CID. Preserve
-both; the signature must not depend on its own final CID. Record which faces
-caused explosions, alongside faces and kept flags, so a verifier can recompute
-the trace and total. The draft result already has `kept` but lacks this `exploded`
-information. Success and failure shapes must be exclusive, with bounded groups
-and values.
-
-#### Publish only the stored outcome to its original audience
-
-Extend `publication.rs` with a dice intent. Reuse its captured destination,
-receipt and fenced transaction; do not represent a roll as an admission. Use the
-rkey allocated at acceptance and the stored outcome. A retry must not generate a
-new timestamp or expression. An unknown or stale audience publishes nowhere.
-Keep the request and outcome history even if the author later deletes the request.
-
-Order dice with a durable World event sequence within the recovery epoch, not
-client time. Define a scene event sequence/cursor when adding dice between posts
-in the UI. Do not silently use admission place numbers that were defined only
-for posts.
-
-#### Verify content and the World's authority to sign it
-
-Before archiving, AppView ingestion checks the exact record CID, inline signature,
-World issuer/key binding and audience. A nonempty signature array is insufficient,
-as is a valid signature by an arbitrary key. Independently recompute the grammar,
-trace, kept decisions and total. Treat unknown algorithm or grammar versions as
-unsupported; never interpret them using defaults. A failure has a typed code and
-no invented total.
-
-Also check repository provenance and opportunity matching. Copying a valid signed
-record does not grant access, create a second slot result or move it to a
-different scene.
-
-At live ingestion, resolve the World and check its authorized signing key. Archive
-the resolved identity/key evidence with the exact signed record. Looking up only
-the current key would fail after migration rotates it. As in ADR 0007, offline
-rebuild trusts previously verified archive evidence. It must not treat a result's
-timestamp as proof of historical key ownership.
-
-The tenor installs the World signing key as PLC's `#atproto` verification method
-in `plc_genesis.rs`. Starting from a stated trusted checkpoint, accepted PLC audit
-history establishes when the key was authorized. A historical verifier checks
-the signed creation time against that interval and verifies the World/key
-binding. This trusts directory time and accepted operation history. A timestamp
-chosen by the signer does not independently establish signing time; it cannot
-settle a compromised old key's backdated claims.
-
-Independent clients may fetch records through public sync or authorized Space
-reads and check the current issuer/key binding locally. Rotation or migration
-changes neither old attestation bytes nor the mathematical validity of their
-signatures. Preserve old public keys and the verified evidence observed at
-ingestion. New results use the newly appointed tenor's World signing key. Never
-replace old signatures silently.
-
-“Signature valid, historical issuer binding unavailable” is a fallback when
-directory/history evidence is missing, not the normal migration outcome. An
-embedded `did:key` alone does not establish that the key belonged to the World.
-
-First World must preserve and restore exact committed results and trusted archive
-evidence. A self-contained export verification bundle, packaged PLC history and
-checkpoints, external profile fixtures and an independent historical verifier
-are post-First-World work in slice 5. A milestone backup is not already such a
-third-party verification bundle.
-
-A signature authenticates the World's statement. It does not establish that the
-operator behaved fairly or never discarded unseen draws. Keep `os-csprng` and a
-versioned evaluation/sampling policy explicit. Do not advertise verifiable
-randomness. Do not export a random seed or use one to regenerate results.
+At AppView ingestion, verify the record CID, inline signature, World signing-key
+authorization (archiving resolved key evidence alongside the record so offline
+`rebuild` needs no network and later key rotation does not invalidate old rolls),
+repository provenance, opportunity match, and deterministic trace/total
+arithmetic. Reject unknown `GRAMMAR_VERSION` or `SEED_ALGORITHM_VERSION` values
+explicitly. Portable third-party PLC audit-history bundles remain post-First-World
+work (stage 5).
 
 ### Limits and failures
 
-Check HTTP/body and record-size bounds before acceptance. Once an authorized,
-well-formed request is accepted, invalid notation, unsupported dice, exceeded
-face/side/group/output limits and arithmetic overflow must produce one signed
-terminal failure. Validate restricted expressions when creating opportunities too.
-Explosion limits can still be exhausted at runtime; that failure consumes the
-slot. A corrected attempt needs an explicit GM decision and a new action, not a
-retry.
+Validate HTTP body and record sizes before `Dice::reserve`, and validate
+opportunity expressions before `Dice::open`. Once a request is `Accepted`,
+deterministic evaluation errors map via `tenor::dice::failure_code` to one
+signed terminal `Failure` that keeps the restricted slot consumed:
 
-Persist the effective limits policy at acceptance. Bound total generated values,
-result groups and bytes, parser depth and length, and integers on the wire.
-Per-array lexicon limits alone are insufficient:
+- `Failure::InvalidNotation` (`RollError::Empty`, `RollError::Explode`, or
+  invalid syntax);
+- `Failure::Unsupported` (unknown grammar or seed algorithm version);
+- `Failure::LimitsExceeded` (`RollError::TooManyValues`, `RollError::TooManySides`,
+  or >64 groups / >1,000 total generated values across all groups);
+- `Failure::ArithmeticOverflow` (`RollError::Overflow`);
+- `Failure::EntropyBudgetExhausted` (`RollError::EntropyBudgetExhausted` when
+  rejection sampling consumes all `Limits::entropy_words`, default `8_192`,
+  without biased remainder fallback).
 
-- The total generated value cap must not exceed either the enforced
-  `Limits::max_values` or the result lexicon's faces/kept `maxLength`. First World
-  caps all three at 1,000.
-- Allow at most 64 groups. Within each group, faces, kept and exploded arrays
-  must have equal lengths.
-- The 1,000-value limit is a total, not an allowance for each of 64 groups.
-  Test these limits through a consumer of the encoded result.
+`RollError::SourceFailed` (such as exhausting all $2^{32}$ `ChaCha20` blocks)
+maps to `None` as an infrastructure fault rather than a player `Failure`. A
+consumed failed slot requires an explicit new GM opportunity/adjudication rather
+than a silent retry.
 
-Bound the number of entropy words used in rejection sampling. Never substitute
-biased remainder sampling when that budget runs out. Add a fallible source and
-evaluator path that reports OS entropy failure and budget exhaustion without
-panic or a partially successful result. This deliberately changes the current
-infallible `Source` interface. Keep the unbiased-sampling tests.
+### Retries, export and older-checkpoint recovery
 
-Infrastructure failure before durable acceptance remains retryable. Once drawing
-starts, failure must never allow another entropy attempt for that request. This
-includes an entropy error before the first accepted face: it permanently consumes
-a restricted slot. That particular error does not allow result fishing, but using
-one terminal rule avoids relying on volatile evidence about whether a face was
-drawn before a crash. A bounded retry with zero faces would need its own durable
-attempt counter and precise crash rules. First World proposes the simpler,
-conservative rule and must disclose that cost.
+Add AppView outbox support and session/service-authenticated status queries so
+page reloads and retries resume the original `(rkey, cid, op_id)` rather than
+generating a new request.
 
-### Show the same result after retries and recovery
+Planned World migration exports all opportunities, `SlotState`s, `Receipt`s
+(re-wrapping any still-`Accepted` request's 32-byte seed for the destination
+export key), `Publication`s and the current `Epoch` before the old tenor stops
+taking writes, so every committed or accepted request finishes identically on
+the new tenor.
 
-#### A retry resumes the original request
+When restoring from an **older** export, `Dice::recover(new_epoch)` requires
+`new_epoch > self.epoch` and inspects every slot:
 
-Add procedures to create requests and query status, an AppView outbox kind and
-session-scoped result queries. The outbox keeps request rkey, CID, operation ID
-and pending status across lost responses. A retry button resumes that request;
-“new free-form roll” is a separate deliberate action. Save pending state in the
-browser so navigation and reload cannot issue another request.
-
-Show pending, rolled, failed, publication-blocked and recovery-unresolved states
-distinctly. Display expression, faces/kept trace, total, grammar and World
-verification status. Do not animate a new local outcome or mark an unverified
-HTTP response as final.
-
-Index only exact World-authored results, matching requests and opportunities by
-identities that include their Space. Public results use public ingestion. Private
-results need ADR 0022's verified archive and per-reader access checks, including
-historical versions and later downloaded proof bundles. Bump `PROJECTION_VERSION`
-for projection changes and add migrations for outbox/service changes. Rebuild must
-not obtain entropy, issue rolls, sign records or send notifications.
-
-#### Recovery must not reopen an uncertain slot
-
-Export all opportunities, slot reservations, immutable request identities,
-`Drawing` markers, exact outcomes/signatures, publication intents/receipts,
-identity evidence and the recovery epoch. A complete planned move transfers this
-state before the new writer starts and returns identical committed results. An
-old client's query keeps its original identity after migration.
-
-An older export cannot establish that a slot shown as open was never used.
-Declare a new recovery epoch. Freeze every pre-checkpoint opportunity whose fate
-after the checkpoint lacks evidence, including opportunities shown as open in
-the export.
-
-Reconcile the old log, published World records, permitted AppView archive copies
-and submitted signed receipts. A recovered authenticated result consumes the
-original slot. Never sample it again or re-sign it as a new roll. If the new
-epoch needs a record, publish a recovery decision referencing the old result.
-Conflicting signed outcomes remain disputed; do not choose the more favorable one.
-
-Without surviving evidence, keep the old slot `recovery-unresolved`. A GM may
-record an attributed adjudication of the game consequence, but cannot silently
-clear the slot or convert uncertainty into a new random result. New actions after
-recovery must be explicit and linked to that adjudication.
-
-Old-epoch requests absent from the export stay unresolved; they do not become
-fresh free-form rolls. The API must bind requests to their creation epoch.
-Changing the recovery epoch does not reset duplicate-request protection. No
-system can reconstruct an unexported result once every copy is gone.
+- Slots that were `SlotState::Open` in the older export (or lack a consistent
+  nonempty `sealed_seed` receipt) freeze to `SlotState::RecoveryUnresolved`,
+  because a roll may have been reserved and shown after the export checkpoint.
+- Requests already `Phase::Accepted` in the export keep their `sealed_seed` and
+  `SlotState::Reserved(key)` binding, so they still evaluate to the exact same
+  deterministic `Outcome`.
+- Surviving signed `roll.result` records reconciled from the World repo, Space
+  repos or authorized AppView archive evidence fulfill their original slots
+  without re-sampling; unrecoverable slots remain `RecoveryUnresolved` until a
+  GM records an explicit adjudication.
 
 ## Implementation order
 
-The following stages record the proposed work and test obligations. The pure
-core in stage 1 has since been implemented; the remaining integration work is
-still required. This list is not evidence that any test ran. Each test must name its property and plausible bug, following
-[testing.md](../testing.md).
-
-### 1. Pure request/slot transitions (one to two agent-days)
-
-Add `crates/rules/src/dice.rs` and focused property tests. Model reservation,
-starting a draw, recording an outcome, publication receipts and freezing recovery
-state without randomness, HTTP or storage. Do not expand the general admission
-command enum just to inject randomness.
-
-Test that many distinct requests for one slot yield at most one accepted outcome,
-retries preserve receipts, changed payloads conflict, and interrupted or recovered
-slots cannot reopen. These catch duplicate protection based only on operation ID,
-or a failure that clears the slot. No running stack is needed. This supplies the
-core of “Many requests for one restricted roll slot”, not its end-to-end coverage.
-
-### 2. Durable issuance and signed publication
-
-Add tenor dice operations, store keys, shard effects, authorization, publication,
-new opportunity/procedure/attestation lexicons and updated request/result lexicons.
-Run `lexgen`. Add a fallible, bounded source interface in `crates/dice`.
-
-Exercise real signed member tokens and recorded shard effects: concurrent
-requests, removal before acceptance, forced entropy error, process loss in
-`Drawing`, uncertain log append and publication retry. Assert no second source
-invocation after a durable `Drawing` claim and identical bytes after replay.
-These catch replay that rerolls or retries that regenerate result metadata.
-Test signature tampering, false issuer keys and wrong audiences for public and
-private results.
-
-Fault cases use real S3; pure cryptographic and transition tests need no stack.
-This covers the tenor portion of the restricted-slot acceptance row. Private
-serving still depends on ADR 0022.
-
-### 3. AppView and visible roll journey
-
-Add AppView auth scopes, writes/outbox, API, ingestion/archive and projections;
-web composer/status/result UI; and a production Playwright journey. Test a lost
-HTTP response and page reload while a roll completes. The reader must see the
-same signed result, not a second request. This catches a client that generates
-a new rkey on retry. Race two clients for one opportunity and check that there
-is one winner.
-
-Private results must become inaccessible after reader revocation. Tampered
-outcomes must never appear verified. Proof-bundle export checks belong to slice 5.
-Use PostgreSQL/S3 and the full TLS/PDS/tenor/web stack. The restricted-slot row is
-complete only once both public and private paths run.
-
-### 4. Export, migration and older-checkpoint recovery
-
-Extend the owner export/recovery format, not the browser key-backup file. Add
-isolated acceptance tests for “Return a roll, lose the client, migrate” and
-“Restore an export older than a completed roll”. Stop the old tenor after showing
-a result, then restore current and old exports separately.
-
-The current export must return the identical result. The older export must
-recover the old signed result if evidence survives, or leave its original slot
-unresolved. Rebuild with network and entropy disabled. These catch resetting a
-slot on a new epoch, leaving pending publication out of an export, or replacing
-an old signature after migration.
-
-Use the running stack with isolated fresh storage, never destructive tests
-against real Worlds. Owner export work is a dependency, not part of the
-one-to-two-day stage. These milestone rows do not require an independent
-third-party key-history bundle.
-
-### 5. Portable historical verification bundles (after First World)
-
-Package PLC operation history, trusted checkpoints, signing-key intervals, exact
-records and profile fixtures in an optional export verification bundle. Add
-independent historical verification instructions/tooling and an authorized
-AppView download path.
-
-With a separate consumer, test old signatures across key rotation, claimed
-creation times outside the key's PLC interval, incomplete history and mismatched
-checkpoints. These catch accepting any valid `did:key` as the World or requiring
-the current key for an old result. Test private bundle denial after revocation
-through the real API. Do not present signature validity as independent evidence
-of signing time or fairness.
-
-Cryptographic and fixture tests need no stack; download and migration tests do.
-This extends portability beyond the milestone's promise to preserve identical
-committed results.
+1. **Deterministic seeded roller and pure state machine (implemented):**
+   `crates/dice` (`SeededSource`, fallible `Source`, RFC 8439 §2.3.2 vector,
+   rejection-budget `Limits`), `crates/rules/src/dice.rs` (`Dice`,
+   `Request.sealed_seed`, `Phase::{Accepted, Recorded, Published}`,
+   `Dice::recover`), and `crates/tenor/src/{dice.rs,keys.rs}` (`draw_seed`,
+   `MasterKey::{seal_dice_seed, unseal_dice_seed}`, `evaluate_sealed`).
+2. **Durable shard issuance and signed publication:** add tenor XRPC methods,
+   store keys, shard operations, `atproto-attestation` signing, dice publication
+   intents, updated opportunity/request/result lexicons and `lexgen` output.
+   Test concurrent slot races, pre-acceptance `draw_seed` error (no slot
+   consumed), restart in `Phase::Accepted` producing identical bytes from
+   `sealed_seed`, and tampered signatures/audiences.
+3. **AppView ingestion, outbox and web journey:** archive and project verified
+   signed rolls, add composer/pending/result UI, and run Playwright journeys
+   covering lost responses, reloads, competing opportunity claims and private
+   revocation (after [ADR 0022](0022-private-space-ingestion.md)).
+4. **Owner export, migration and older-checkpoint recovery:** include dice state
+   and re-wrapped pending seeds in encrypted World exports; test lossless move
+   and older-export `SlotState::RecoveryUnresolved` freezing on isolated storage.
+5. **Portable historical verification bundles (post-First-World):** package PLC
+   key-interval history and checkpoints for offline third-party verification
+   across key rotations.
 
 ## Rejected alternatives
 
-- **Client rolls or optimistic totals:** do not provide durable World-issued
-  outcomes and let retries select a favorable result.
-- **One result per operation ID only:** changing the ID could bypass a restricted
-  slot or reroll an edited request. Preserve request identity and slot uniqueness.
-- **Random draws inside replayed rules commands:** recovery would change outcomes.
-- **Commit a sealed seed at acceptance, then evaluate deterministically:** a viable
-  alternative, not a reroll. It avoids `Drawing` and interrupted failures and can
-  replay without fresh entropy. But it needs a pinned seeded pseudorandom-number
-  generator (PRNG), fixed byte-consumption rules, a versioned evaluator and limits,
-  and compatibility fixtures. A pending request's seed must survive key rotation
-  and export without exposing future outcomes. The current direct-OS `Source`
-  defines none of that. First World instead proposes storing exact outcomes and
-  accepting rare interrupted failures, so recovery does not need an old evaluator
-  to reproduce results. Revisit if interruptions become operationally significant.
-  Committing a seed alone does not establish fair seed selection.
-- **Return a result after drawing or shard reservation:** reservation is not
-  publication. Return pending until signed repository publication commits.
-- **Reroll after timeout or interrupted execution:** uncertainty becomes another
-  chance. Interrupted execution must consume the slot with a failure instead.
-- **Public commit proof only:** portable exports need retained inclusion proofs,
-  and private Space results still lack a signature.
-- **A separate public proof record for private rolls:** leaks private context.
-  Keep the inline attestation with the same audience as the result.
-- **Commit/reveal, an external randomness beacon or a verifiable random function
-  (VRF) now:** require more trust and availability design than First World needs.
-  A signature supplies none of these mechanisms.
+- **Four-phase `Accepted -> Drawing(Fence) -> Recorded -> Published` with
+  crash-burned `Failure::Interrupted` slots and `Dice::takeover()`:** an earlier
+  draft drew directly from `OsSource` after acceptance, requiring a fenced
+  `Drawing` claim and permanently burning the player's restricted action slot
+  whenever the server crashed during `Drawing` or OS randomness failed after
+  `Accepted`. Sealing a 32-byte seed before `Accepted` and evaluating
+  deterministically via RFC 8439 `ChaCha20` (`SeededSource`) eliminates
+  `Drawing`, `Fence`, `takeover()` and crash-burned slots while keeping a
+  zero-dependency safe-Rust stream pinned to an RFC test vector.
+- **Client rolls or optimistic totals:** let retries pick favorable outcomes and
+  lack World authority.
+- **Deduplicate by `OperationId` alone, or sample randomness inside replayed
+  shard commands:** allows a new `OperationId` or log replay to reroll.
+- **Return outcomes before repository/Space publication commits, or publish
+  private roll proofs to the public repo.**
+- **Commit-reveal, external randomness beacons or VRFs in First World:** add
+  liveness and protocol complexity beyond First World's trust model;
+  `SEED_ALGORITHM_VERSION` leaves room for verifiable randomness later.
 
 ## Owner decisions before acceptance
 
 1. Approve GM-opened opportunities first, separate free-form cast rolls, and
-   explicit versioned game-rule automation later. Choose the concrete action and
-   character-sheet references the initial game UI should expose.
-2. Approve failed or interrupted rolls permanently consuming their restricted
-   slots, including OS entropy failure before any face is drawn. This trades
-   zero-face retries or committed seeds for simpler crash recovery. A GM may
-   adjudicate, but “try again” cannot erase a failure or unknown prior outcome.
-3. Approve portable World signatures for private dice. A recipient can show the
-   signed result to outsiders. Ordinary private posts keep Spaces' deniable
-   authentication model.
-4. Choose effective limits, per-member queue/rate quotas and a UI wait budget.
-   Ten seconds before switching to pending polling is a suggestion, not a
-   cancellation deadline. Measure before claiming a latency objective.
-5. Confirm that older-export recovery stays unresolved without evidence, even
-   when it delays play. Choose the GM adjudication workflow and export frequency.
+   initial action/character-sheet reference shapes.
+2. Approve runtime evaluation failures (`InvalidNotation`, `LimitsExceeded`,
+   `ArithmeticOverflow`, `EntropyBudgetExhausted`) consuming their restricted
+   slot while pre-acceptance `getrandom` errors fail retryably without consuming
+   it.
+3. Approve portable inline World signatures on private dice results while
+   keeping Spaces' deniable MACs for private prose.
+4. Confirm per-member roll rate/queue quotas and UI pending-poll timing.
+5. Confirm older-export `RecoveryUnresolved` freezing and the GM adjudication
+   workflow.
 
 ## Revisit when
 
-Revisit when a game needs automatic opportunity creation, measured shard latency
-requires an external evaluation worker, or users need independently verifiable
-randomness. Any worker must preserve the durable `Drawing` claim and single
-outcome. Before changing the atproto-attestation pin, review the signature format
-with fixed fixtures and historical issuer-key verification tests.
+Games need rule-driven opportunity opening, users require independently
+verifiable randomness (such as drand or a VRF), or `atproto-attestation` changes
+its signing format.

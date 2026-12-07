@@ -1,7 +1,5 @@
 <!--
-	Picks one language, or several as tags. This port shows the chosen value
-	only; the filtering listbox (matching that ignores case and diacritics)
-	comes with Ark's Combobox when the screens gain behaviour.
+	Picks one language, or several as tags, with diacritic-insensitive matching.
 -->
 <script lang="ts" module>
 	export const languages = [
@@ -20,12 +18,20 @@
 		{ code: 'sv', name: 'Svenska', english: 'Swedish' },
 		{ code: 'ja', name: '日本語', english: 'Japanese' }
 	];
+
+	function fold(text: string): string {
+		return text
+			.toLowerCase()
+			.replace(/ł/g, 'l')
+			.normalize('NFD')
+			.replace(/[\u0300-\u036f]/g, '');
+	}
 </script>
 
 <script lang="ts">
 	let {
 		label,
-		value,
+		value = $bindable([]),
 		pid,
 		multiple = true,
 		hideLabel = false,
@@ -49,10 +55,57 @@
 	const nameOf = (code: string): string =>
 		languages.find((language) => language.code === code)?.name ?? code;
 
+	let open = $state(false);
+	let queryText = $state('');
+	let rootEl = $state<HTMLElement | null>(null);
+
+	const filtered = $derived.by(() => {
+		const q = fold(queryText.trim());
+
+		return languages.filter((lang) => {
+			if (multiple && value.includes(lang.code)) return false;
+			if (!q) return true;
+
+			return (
+				fold(lang.name).includes(q) || fold(lang.english).includes(q) || fold(lang.code).includes(q)
+			);
+		});
+	});
+
 	const helpId = $derived(help ? `${pid}-help` : undefined);
+
+	function pick(code: string): void {
+		if (multiple) {
+			if (!value.includes(code)) value = [...value, code];
+			queryText = '';
+		} else {
+			value = [code];
+			queryText = '';
+			open = false;
+		}
+	}
+
+	function remove(code: string): void {
+		value = value.filter((item) => item !== code);
+	}
+
+	function handlePointerDown(event: PointerEvent): void {
+		if (open && rootEl && event.target instanceof Node && !rootEl.contains(event.target)) {
+			open = false;
+		}
+	}
+
+	function handleKeydown(event: KeyboardEvent): void {
+		if (event.key === 'Escape' && open) {
+			event.preventDefault();
+			open = false;
+		}
+	}
 </script>
 
-<div class="m-field__root" style="position: relative; min-width: 0">
+<svelte:window onpointerdown={handlePointerDown} />
+
+<div class="m-field__root" bind:this={rootEl} style="position: relative; min-width: 0">
 	<label class={['m-field__label', hideLabel && 'm-visually-hidden']} for="{pid}-input"
 		>{label}</label
 	>
@@ -63,8 +116,8 @@
 					><span>{nameOf(code)}</span><button
 						class="m-tags__remove"
 						type="button"
-						tabindex="-1"
 						aria-label="Remove {nameOf(code)}"
+						onclick={() => remove(code)}
 						><span class="m-icon" aria-hidden="true">close</span></button
 					></span
 				>
@@ -75,12 +128,16 @@
 				type="text"
 				role="combobox"
 				aria-autocomplete="list"
-				aria-expanded="false"
-				aria-controls="{pid}-list"
+				aria-expanded={open}
+				aria-controls={open ? `${pid}-list` : undefined}
 				aria-describedby={helpId}
 				placeholder={value.length ? '' : (placeholder ?? 'Add a language')}
 				autocomplete="off"
 				spellcheck="false"
+				bind:value={queryText}
+				onfocus={() => (open = true)}
+				oninput={() => (open = true)}
+				onkeydown={handleKeydown}
 				style={value.length ? 'min-width: 6ch; flex-basis: 6ch' : ''}
 			/>
 		</div>
@@ -95,23 +152,62 @@
 				type="text"
 				role="combobox"
 				aria-autocomplete="list"
-				aria-expanded="false"
-				aria-controls="{pid}-list"
+				aria-expanded={open}
+				aria-controls={open ? `${pid}-list` : undefined}
 				aria-describedby={helpId}
-				value={value[0] === undefined ? '' : nameOf(value[0])}
+				value={open ? queryText : value[0] === undefined ? '' : nameOf(value[0])}
 				placeholder={placeholder ?? 'Pick a language'}
 				autocomplete="off"
 				spellcheck="false"
+				onfocus={() => {
+					queryText = '';
+					open = true;
+				}}
+				oninput={(event) => {
+					queryText = event.currentTarget.value;
+					open = true;
+				}}
+				onkeydown={handleKeydown}
 			/>
 			<span class="m-input__action"
 				><button
 					class="m-icon-button m-icon-button--variant_standard"
 					type="button"
-					tabindex="-1"
 					aria-label="Show languages"
-					aria-expanded="false"><span class="m-icon" aria-hidden="true">expand_more</span></button
+					aria-expanded={open}
+					onclick={() => (open = !open)}
+					><span class="m-icon" aria-hidden="true">expand_more</span></button
 				></span
 			>
+		</div>
+	{/if}
+	{#if open}
+		<div
+			id="{pid}-list"
+			class="m-listbox__root"
+			data-inline=""
+			role="listbox"
+			aria-label={label}
+			style="max-height: 220px"
+		>
+			{#if filtered.length === 0}
+				<div class="m-listbox__option" aria-disabled="true">No matching language</div>
+			{:else}
+				{#each filtered as lang (lang.code)}
+					<button
+						type="button"
+						class="m-listbox__option"
+						role="option"
+						aria-selected={value.includes(lang.code)}
+						onclick={() => pick(lang.code)}
+					>
+						<span>{lang.name}</span>
+						{#if lang.english}
+							<span style="color: var(--ink-muted); font-size: 12.5px">{lang.english}</span>
+						{/if}
+					</button>
+				{/each}
+			{/if}
 		</div>
 	{/if}
 	{#if help}

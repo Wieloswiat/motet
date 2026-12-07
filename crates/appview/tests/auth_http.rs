@@ -2,23 +2,34 @@
 
 mod support;
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use atproto_identity::key::{KeyData, KeyType, generate_key, to_public};
+use atproto_identity::model::{Document, VerificationMethod};
+use atproto_identity::traits::IdentityResolver;
+use atproto_oauth::jwt::{Claims, Header, JoseClaims, mint};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use chrono::{Duration, Utc};
 use motet_appview::MIGRATOR;
 use motet_appview::api;
 use motet_appview::auth::pds::Grant;
-use motet_appview::auth::store::SessionStore;
+use motet_appview::auth::store::{SessionRef, SessionStore};
 use motet_net::identity::DidResolver;
 use motet_net::{Fetcher, Policy};
 use motet_xrpc::service_auth;
 use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt as _;
 use url::Url;
 
 const ORIGIN: &str = support::ORIGIN;
+const APPVIEW_DID: &str = "did:web:motet.example";
+const ALICE: &str = "did:plc:aliceaccount000000000000";
+const BOB: &str = "did:plc:bobaccount00000000000000";
 const SESSION_COOKIE: &str = "__Host-motet_session";
 
 async fn setup() -> (SessionStore, axum::Router) {
@@ -388,4 +399,513 @@ async fn cookie_authenticated_procedures_require_the_exact_appview_origin() {
         let response = router.clone().oneshot(request).await.expect("response");
         assert_eq!(response.status(), expected);
     }
+}
+
+struct CountingDirectory {
+    documents: BTreeMap<String, Document>,
+    resolutions: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl IdentityResolver for CountingDirectory {
+    async fn resolve(&self, subject: &str) -> anyhow::Result<Document> {
+        self.resolutions.fetch_add(1, Ordering::SeqCst);
+        self.documents
+            .get(subject)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown DID {subject}"))
+    }
+}
+
+struct ServiceAuthFixture {
+    alice: KeyData,
+    bob: KeyData,
+    directory: Arc<CountingDirectory>,
+}
+
+impl ServiceAuthFixture {
+    fn new() -> Self {
+        let alice = generate_key(KeyType::K256Private).expect("Alice signing key");
+        let bob = generate_key(KeyType::K256Private).expect("Bob signing key");
+        let documents = BTreeMap::from([
+            (ALICE.to_owned(), did_document(ALICE, &alice)),
+            (BOB.to_owned(), did_document(BOB, &bob)),
+        ]);
+        Self {
+            alice,
+            bob,
+            directory: Arc::new(CountingDirectory {
+                documents,
+                resolutions: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn router(&self, pool: PgPool) -> axum::Router {
+        let files = tempfile::tempdir().expect("temporary key directory");
+        let signing = files.path().join("signing");
+        let sealing = files.path().join("sealing");
+        std::fs::write(&signing, [1; 32]).expect("signing key");
+        std::fs::write(&sealing, [2; 32]).expect("sealing key");
+        let fetcher = Fetcher::new(Policy::default()).expect("fetcher");
+        let resolver: Arc<dyn IdentityResolver> = Arc::<CountingDirectory>::clone(&self.directory);
+        let oauth = motet_appview::auth::Server::new(
+            pool.clone(),
+            ORIGIN.into(),
+            "https://pds.example".into(),
+            &signing,
+            &sealing,
+            fetcher,
+            Arc::clone(&resolver),
+        )
+        .expect("OAuth server");
+        let service_auth = service_auth::authenticate(resolver, Arc::new(|aud| aud == APPVIEW_DID));
+        api::router(
+            Arc::new(api::State {
+                pool,
+                auth: Arc::clone(&oauth),
+                client: support::client(),
+            }),
+            oauth.authenticate(service_auth),
+        )
+        .expect("AppView router")
+    }
+}
+
+fn mint_token(key: &KeyData, issuer: &str, audience: &str, lxm: &str, jti: Option<&str>) -> String {
+    let now = u64::try_from(Utc::now().timestamp()).expect("current time after epoch");
+    let mut claims = Claims::new(JoseClaims {
+        issuer: Some(issuer.to_owned()),
+        audience: Some(audience.to_owned()),
+        issued_at: Some(now),
+        expiration: Some(now + 55),
+        json_web_token_id: jti.map(str::to_owned),
+        ..JoseClaims::default()
+    });
+    claims.private.insert("lxm".into(), lxm.into());
+    let header = Header::try_from(key.clone()).expect("JWT header");
+    mint(key, &header, &claims).expect("signed service-auth JWT")
+}
+
+fn did_document(did: &str, key: &KeyData) -> Document {
+    let public = to_public(key).expect("public key");
+    let multibase = public.to_string();
+    let multibase = multibase.strip_prefix("did:key:").unwrap_or(&multibase).to_owned();
+    Document {
+        context: Vec::new(),
+        id: did.to_owned(),
+        also_known_as: vec!["at://unverified-claim.example".into()],
+        service: Vec::new(),
+        verification_method: vec![VerificationMethod::Multikey {
+            id: format!("{did}#atproto"),
+            controller: did.to_owned(),
+            public_key_multibase: multibase,
+            extra: HashMap::default(),
+        }],
+        extra: HashMap::default(),
+    }
+}
+
+fn lazy_pool() -> PgPool {
+    PgPoolOptions::new()
+        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        .expect("lazy pool")
+}
+
+/// Combining a Cookie header with an Authorization header must fail closed
+/// before DID resolution, session storage or body reads, so a caller can never
+/// smuggle a bearer token alongside a browser cookie or confuse CORS caching.
+#[tokio::test]
+async fn combined_cookie_and_authorization_headers_fail_closed_before_verification() {
+    let fixture = ServiceAuthFixture::new();
+    let router = fixture.router(lazy_pool());
+    let valid_session_token = mint_token(
+        &fixture.alice,
+        ALICE,
+        APPVIEW_DID,
+        "at.motet.pilot.auth.getSession",
+        Some("jti-1"),
+    );
+    let valid_write_token = mint_token(
+        &fixture.alice,
+        ALICE,
+        APPVIEW_DID,
+        "at.motet.pilot.createPost",
+        Some("jti-2"),
+    );
+
+    for (method, uri, cookie, token) in [
+        (
+            "GET",
+            "/xrpc/at.motet.pilot.auth.getSession",
+            "__Host-motet_session=anything",
+            valid_session_token.as_str(),
+        ),
+        (
+            "GET",
+            "/xrpc/at.motet.pilot.auth.getSession",
+            "other_cookie=1",
+            valid_session_token.as_str(),
+        ),
+        (
+            "POST",
+            "/xrpc/at.motet.pilot.createPost",
+            "__Host-motet_session=anything",
+            valid_write_token.as_str(),
+        ),
+        (
+            "GET",
+            "/xrpc/at.motet.pilot.getWorld?actor=alice.example",
+            "other_cookie=1",
+            valid_session_token.as_str(),
+        ),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let body_polls = Arc::clone(&polls);
+        let body = Body::from_stream(futures::stream::poll_fn(move |_| {
+            body_polls.fetch_add(1, Ordering::SeqCst);
+            std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{}"))))
+        }));
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, cookie)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(body)
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert!(!response.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        let payload: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.expect("body")).expect("error JSON");
+        assert_eq!(payload["error"], "InvalidRequest");
+    }
+    assert_eq!(fixture.directory.resolutions.load(Ordering::SeqCst), 0);
+}
+
+/// Service-auth callers on AppView methods must match the configured AppView
+/// DID, the exact NSID, a bare account issuer, and a non-empty bounded `jti`
+/// on every write or control method before touching storage.
+#[tokio::test]
+async fn appview_router_enforces_audience_method_bare_issuer_jti_and_cookie_csrf_before_storage() {
+    let fixture = ServiceAuthFixture::new();
+    let router = fixture.router(lazy_pool());
+
+    for (issuer, audience, lxm) in [
+        (ALICE, "did:web:other.example", "at.motet.pilot.auth.getSession"),
+        (ALICE, APPVIEW_DID, "at.motet.pilot.getPostStatus"),
+        (
+            &format!("{ALICE}#atproto_pds"),
+            APPVIEW_DID,
+            "at.motet.pilot.auth.getSession",
+        ),
+    ] {
+        let token = mint_token(&fixture.alice, issuer, audience, lxm, Some("jti-session"));
+        let request = Request::get("/xrpc/at.motet.pilot.auth.getSession")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{issuer} {audience} {lxm}");
+    }
+
+    let oversize_jti = "x".repeat(257);
+    for (verb, uri, nsid) in [
+        ("POST", "/xrpc/at.motet.pilot.beginWorld", "at.motet.pilot.beginWorld"),
+        ("POST", "/xrpc/at.motet.pilot.finishWorld", "at.motet.pilot.finishWorld"),
+        ("POST", "/xrpc/at.motet.pilot.openScene", "at.motet.pilot.openScene"),
+        (
+            "POST",
+            "/xrpc/at.motet.pilot.setSceneCast",
+            "at.motet.pilot.setSceneCast",
+        ),
+        ("POST", "/xrpc/at.motet.pilot.closeScene", "at.motet.pilot.closeScene"),
+        (
+            "GET",
+            "/xrpc/at.motet.pilot.getSceneControls?world=did:plc:world0000000000000000000",
+            "at.motet.pilot.getSceneControls",
+        ),
+        ("POST", "/xrpc/at.motet.pilot.createPost", "at.motet.pilot.createPost"),
+    ] {
+        for bad_jti in [None, Some(""), Some(oversize_jti.as_str())] {
+            let token = mint_token(&fixture.alice, ALICE, APPVIEW_DID, nsid, bad_jti);
+            let body = if verb == "GET" { Body::empty() } else { Body::from("{}") };
+            let request = Request::builder()
+                .method(verb)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(body)
+                .expect("request");
+            let response = router.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{nsid} {bad_jti:?}");
+            assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            );
+        }
+    }
+
+    // Cookie-authenticated procedures still require Origin == public_origin before reading sessions.
+    for origin in [None, Some("https://attacker.example")] {
+        let mut builder = Request::post("/xrpc/at.motet.pilot.createPost")
+            .header(header::COOKIE, "__Host-motet_session=syntactically-valid-or-not");
+        if let Some(origin) = origin {
+            builder = builder.header(header::ORIGIN, origin);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::from("{}")).expect("request"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert!(!response.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+}
+
+/// Verified third-party service-auth callers can read `getSession` without
+/// allowing unverified DID `alsoKnownAs` claims to spoof handles.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn service_auth_supports_session_reads_without_spoofing_unverified_handles() {
+    let pool = motet_testkit::services::database().await;
+    MIGRATOR.run(&pool).await.expect("migrations");
+    let store = SessionStore::new(pool.clone(), [2; 32]);
+    let fixture = ServiceAuthFixture::new();
+    let router = fixture.router(pool);
+
+    let mut alice_grant = grant();
+    alice_grant.did = ALICE.into();
+    store
+        .create_session(&alice_grant, Utc::now() + Duration::hours(1))
+        .await
+        .expect("Alice OAuth session");
+
+    let bob_session_token = mint_token(
+        &fixture.bob,
+        BOB,
+        APPVIEW_DID,
+        "at.motet.pilot.auth.getSession",
+        Some("bob-session-1"),
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/xrpc/at.motet.pilot.auth.getSession")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_session_token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.expect("body")).expect("JSON");
+    assert_eq!(body, json!({"did": BOB, "handle": "handle.invalid"}));
+
+    let alice_session_token = mint_token(
+        &fixture.alice,
+        ALICE,
+        APPVIEW_DID,
+        "at.motet.pilot.auth.getSession",
+        Some("alice-session-1"),
+    );
+    let response = router
+        .oneshot(
+            Request::get("/xrpc/at.motet.pilot.auth.getSession")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_session_token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.expect("body")).expect("JSON");
+    assert_eq!(body, json!({"did": ALICE, "handle": "alice.example"}));
+}
+
+/// Service-auth `getPostStatus` returns the author's own post admission state
+/// while concealing that post from any other authenticated caller.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn service_auth_supports_author_isolated_post_status_reads() {
+    let pool = motet_testkit::services::database().await;
+    MIGRATOR.run(&pool).await.expect("migrations");
+    let store = SessionStore::new(pool.clone(), [2; 32]);
+    let fixture = ServiceAuthFixture::new();
+    let router = fixture.router(pool.clone());
+
+    let mut alice_grant = grant();
+    alice_grant.did = ALICE.into();
+    let alice_cookie = store
+        .create_session(&alice_grant, Utc::now() + Duration::hours(1))
+        .await
+        .expect("Alice OAuth session");
+    let alice_ref = SessionRef::from_cookie(&alice_cookie).expect("Alice session ref");
+
+    let post_uri = format!("at://{ALICE}/at.motet.pilot.post/3k2post000001");
+    let post_cid = "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454";
+    sqlx::query(
+        "INSERT INTO service.outbox (id, account, op_id, kind, payload, state, session_id) \
+         VALUES ($1, $2, '3k2post000001', 'create-post', $3, 'queued', $4)",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(ALICE)
+    .bind(json!({"stage": "admission", "world": "did:plc:world0000000000000000000", "uri": post_uri, "cid": post_cid}))
+    .bind(alice_ref.as_bytes())
+    .execute(&pool)
+    .await
+    .expect("seed outbox post");
+
+    let status_uri = query("/xrpc/at.motet.pilot.getPostStatus", &[("uri", &post_uri)]);
+    let alice_status_token = mint_token(
+        &fixture.alice,
+        ALICE,
+        APPVIEW_DID,
+        "at.motet.pilot.getPostStatus",
+        Some("alice-status-1"),
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(&status_uri)
+                .header(header::AUTHORIZATION, format!("Bearer {alice_status_token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.expect("body")).expect("JSON");
+    assert_eq!(body, json!({"uri": post_uri, "cid": post_cid, "status": "pending"}));
+
+    let bob_status_token = mint_token(
+        &fixture.bob,
+        BOB,
+        APPVIEW_DID,
+        "at.motet.pilot.getPostStatus",
+        Some("bob-status-1"),
+    );
+    let response = router
+        .oneshot(
+            Request::get(&status_uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bob_status_token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+async fn bearer_call(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<&'static str>,
+) -> (StatusCode, Value) {
+    let payload = body.map_or_else(Body::empty, Body::from);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(payload)
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4096).await.expect("body");
+    (status, serde_json::from_slice(&bytes).expect("JSON"))
+}
+
+/// Service-auth PDS/tenor delegation enforces single-use `jti` replay
+/// protection in PostgreSQL and requires an active unrevoked AppView OAuth grant.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn service_auth_writes_enforce_single_use_jti_and_active_oauth_session() {
+    let pool = motet_testkit::services::database().await;
+    MIGRATOR.run(&pool).await.expect("migrations");
+    let store = SessionStore::new(pool.clone(), [2; 32]);
+    let fixture = ServiceAuthFixture::new();
+    let router = fixture.router(pool);
+
+    let mut alice_grant = grant();
+    alice_grant.did = ALICE.into();
+    let alice_cookie = store
+        .create_session(&alice_grant, Utc::now() + Duration::hours(1))
+        .await
+        .expect("Alice OAuth session");
+
+    let begin_uri = "/xrpc/at.motet.pilot.beginWorld";
+    let bob_write_token = mint_token(
+        &fixture.bob,
+        BOB,
+        APPVIEW_DID,
+        "at.motet.pilot.beginWorld",
+        Some("bob-write-once"),
+    );
+    let (status, body) = bearer_call(&router, "POST", begin_uri, &bob_write_token, Some("{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "OAuthSessionRequired");
+    let (replay_status, _) = bearer_call(&router, "POST", begin_uri, &bob_write_token, Some("{}")).await;
+    assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+
+    let alice_write_token = mint_token(
+        &fixture.alice,
+        ALICE,
+        APPVIEW_DID,
+        "at.motet.pilot.beginWorld",
+        Some("alice-write-1"),
+    );
+    let (status, _) = bearer_call(&router, "POST", begin_uri, &alice_write_token, Some("{}")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (replay_status, _) = bearer_call(&router, "POST", begin_uri, &alice_write_token, Some("{}")).await;
+    assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+
+    let bob_controls_token = mint_token(
+        &fixture.bob,
+        BOB,
+        APPVIEW_DID,
+        "at.motet.pilot.getSceneControls",
+        Some("bob-controls-once"),
+    );
+    let controls_uri = "/xrpc/at.motet.pilot.getSceneControls?world=did:plc:world0000000000000000000";
+    let (status, body) = bearer_call(&router, "GET", controls_uri, &bob_controls_token, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "OAuthSessionRequired");
+    let (replay_status, _) = bearer_call(&router, "GET", controls_uri, &bob_controls_token, None).await;
+    assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+
+    store.revoke(&alice_cookie).await.expect("revoke Alice session");
+    let after_revoke = mint_token(
+        &fixture.alice,
+        ALICE,
+        APPVIEW_DID,
+        "at.motet.pilot.beginWorld",
+        Some("alice-write-2"),
+    );
+    let (status, body) = bearer_call(&router, "POST", begin_uri, &after_revoke, Some("{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "OAuthSessionRequired");
 }

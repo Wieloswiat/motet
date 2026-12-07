@@ -22,7 +22,7 @@ fn authentication() -> Authenticate {
             None => Ok(Caller::Anonymous),
             Some("invalid") => Err(XrpcError::AuthRequired),
             Some("space") => Ok(Caller::SpaceCredential {
-                space: "at://did:plc:world/space/group.opensocial.meta/self".into(),
+                space: "at:space/did:plc:world/group.opensocial.meta/self".into(),
                 audience: "did:plc:world".into(),
             }),
             Some("account") => Ok(Caller::Account {
@@ -31,6 +31,13 @@ fn authentication() -> Authenticate {
             Some("appview") => Ok(Caller::AppviewSession {
                 did: "did:plc:alice".into(),
                 handle: "alice.test".into(),
+            }),
+            Some(fragment) if fragment.starts_with("fragment:") => Ok(Caller::Service {
+                did: "did:plc:world#atproto_pds".into(),
+                lxm: fragment.trim_start_matches("fragment:").into(),
+                audience: "did:plc:world#atproto_pds".into(),
+                jti: None,
+                expires_at: u64::MAX,
             }),
             Some(method) => Ok(Caller::Service {
                 did: "did:plc:world".into(),
@@ -88,6 +95,12 @@ async fn credential_kinds_cannot_substitute_for_each_other() {
         ("test.writeSpace", Some("account"), StatusCode::UNAUTHORIZED),
         ("test.writeSpace", Some("space"), StatusCode::UNAUTHORIZED),
         ("test.writeSpace", Some("test.notify"), StatusCode::UNAUTHORIZED),
+        (
+            "test.writeAccount",
+            Some("fragment:test.writeAccount"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("test.notify", Some("fragment:test.notify"), StatusCode::OK),
         ("test.writeAccount", Some("account"), StatusCode::OK),
         ("test.notify", Some("test.notify"), StatusCode::OK),
         ("test.writeSpace", Some("test.writeSpace"), StatusCode::OK),
@@ -104,7 +117,7 @@ async fn credential_kinds_cannot_substitute_for_each_other() {
             .unwrap();
         assert_eq!(response.status(), expected);
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
 }
 
 /// A failed proof must fail before body polling; authenticating in a handler

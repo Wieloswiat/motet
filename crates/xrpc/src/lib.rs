@@ -41,7 +41,8 @@ pub enum Access {
     /// A separately authenticated account, or service auth from its PDS.
     /// The AppView browser cookie uses `AppviewSession` instead.
     Account,
-    /// A verified AppView browser session, never a service credential.
+    /// A verified AppView browser session, or account service auth with `lxm`
+    /// bound to this method.
     AppviewSession,
     /// Service auth only: another service acting for an account, with `lxm`
     /// bound to this method.
@@ -93,10 +94,11 @@ impl Registry {
     fn authorize_method<'a>(method: &'a Method, caller: &Caller) -> Result<&'a Method, XrpcError> {
         let allowed = match (&method.access, caller) {
             (Access::Public, _)
-            | (Access::Account, Caller::Account { .. } | Caller::Service { .. })
+            | (Access::Account, Caller::Account { .. })
             | (Access::SpaceCredential, Caller::SpaceCredential { .. })
             | (Access::AppviewSession, Caller::AppviewSession { .. })
             | (Access::Service, Caller::Service { .. }) => true,
+            (Access::Account | Access::AppviewSession, Caller::Service { did, .. }) => !did.contains('#'),
             (Access::Account | Access::Service | Access::AppviewSession | Access::SpaceCredential, _) => false,
         };
         if !allowed {
@@ -290,6 +292,7 @@ mod tests {
             Just("test.session".to_owned()),
             "[a-z.]{1,30}",
         ];
+        let issuer = prop_oneof![Just("did:plc:a".to_owned()), Just("did:plc:a#atproto_pds".to_owned()),];
         prop_oneof![
             Just(Caller::Anonymous),
             Just(Caller::Account {
@@ -300,11 +303,11 @@ mod tests {
                 handle: "alice.example".into(),
             }),
             Just(Caller::SpaceCredential {
-                space: "at://did:plc:world/space/group.opensocial.meta/self".into(),
+                space: "at:space/did:plc:world/group.opensocial.meta/self".into(),
                 audience: "did:plc:world".into(),
             }),
-            nsid.prop_map(|lxm| Caller::Service {
-                did: "did:plc:a".into(),
+            (issuer, nsid).prop_map(|(did, lxm)| Caller::Service {
+                did,
                 lxm,
                 audience: "did:web:motet.test".into(),
                 jti: None,
@@ -323,25 +326,30 @@ mod tests {
             prop_assert_eq!(r.authorize(&nsid, Kind::Procedure, &caller).err(), Some(XrpcError::MethodNotImplemented));
         }
 
-        /// A service token opens exactly the one method it names.
+        /// A service token opens only the exact method it names, and fragment issuers cannot act as accounts.
         #[test]
         fn service_tokens_open_only_their_own_method(caller in caller()) {
             let r = registry();
-            if let Caller::Service { lxm, .. } = &caller {
-                for m in r.methods().filter(|m| matches!(m.access, Access::Account | Access::Service)) {
+            if let Caller::Service { did, lxm, .. } = &caller {
+                for m in r.methods().filter(|m| matches!(m.access, Access::Account | Access::AppviewSession | Access::Service)) {
                     let ok = r.authorize(m.nsid, m.kind, &caller).is_ok();
-                    prop_assert_eq!(ok, lxm == m.nsid, "{} with token for {}", m.nsid, lxm);
+                    let expected = lxm == m.nsid && (m.access == Access::Service || !did.contains('#'));
+                    prop_assert_eq!(ok, expected, "{} with token for {} from {}", m.nsid, lxm, did);
                 }
             }
         }
 
-        /// Only AppView browser sessions reach session methods. The Account
-        /// rule would admit a service token bearing the same method.
+        /// AppView methods admit browser sessions and method-bound account service tokens, never bare Account or Space credentials.
         #[test]
-        fn session_methods_exclude_every_other_credential(caller in caller()) {
+        fn appview_methods_admit_only_sessions_or_method_bound_account_service_tokens(caller in caller()) {
             let registry = registry();
             let result = registry.authorize("test.session", Kind::Procedure, &caller);
-            if matches!(caller, Caller::AppviewSession { .. }) {
+            let expected = match &caller {
+                Caller::AppviewSession { .. } => true,
+                Caller::Service { did, lxm, .. } => !did.contains('#') && lxm == "test.session",
+                Caller::Anonymous | Caller::Account { .. } | Caller::SpaceCredential { .. } => false,
+            };
+            if expected {
                 prop_assert!(result.is_ok());
             } else {
                 prop_assert_eq!(result.err(), Some(XrpcError::AuthRequired));

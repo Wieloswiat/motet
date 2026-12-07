@@ -57,6 +57,12 @@ pub const SERVICE_TOKEN_CLOCK: &[u8] = b"t/clock";
 pub const SPACE_DELEGATION_EXPIRY: &[u8] = b"s/delegation-origin-expiry/";
 /// Cross-World credential reverse entries, ordered by credential expiration.
 pub const SPACE_DELEGATED_CREDENTIAL_EXPIRY: &[u8] = b"s/delegated-credential-expiry/";
+/// Issued Space credentials, ordered by retention expiration.
+pub const SPACE_CREDENTIAL_EXPIRY: &[u8] = b"s/credential-expiry/";
+/// Spent Space delegation tokens, ordered by replay expiration.
+pub const SPACE_DELEGATION_REPLAY_EXPIRY: &[u8] = b"s/delegation-replay-expiry/";
+/// Spent client attestations, ordered by replay expiration.
+pub const SPACE_ATTESTATION_REPLAY_EXPIRY: &[u8] = b"s/attestation-replay-expiry/";
 
 /// The issuer and token ID identify a token regardless of its request body.
 #[must_use]
@@ -317,6 +323,11 @@ pub fn space_credential(space: &str, world: &Did, jti: &str) -> Vec<u8> {
     ])
 }
 
+#[must_use]
+pub fn space_credential_expiry(expires: u64, credential: &[u8]) -> Vec<u8> {
+    join(&[SPACE_CREDENTIAL_EXPIRY, &expires.to_be_bytes(), credential])
+}
+
 /// Replay identities are issuer-scoped; a length prefix prevents ambiguous joins.
 #[must_use]
 pub fn space_delegation_replay(issuer: &str, jti: &str) -> Vec<u8> {
@@ -329,9 +340,31 @@ pub fn space_delegation_replay(issuer: &str, jti: &str) -> Vec<u8> {
 }
 
 #[must_use]
+pub fn space_delegation_replay_expiry(expires: u64, issuer: &str, jti: &str) -> Vec<u8> {
+    join(&[
+        SPACE_DELEGATION_REPLAY_EXPIRY,
+        &expires.to_be_bytes(),
+        &(issuer.len() as u64).to_be_bytes(),
+        issuer.as_bytes(),
+        jti.as_bytes(),
+    ])
+}
+
+#[must_use]
 pub fn space_attestation_replay(issuer: &str, jti: &str) -> Vec<u8> {
     join(&[
         b"s/attestation-replay/",
+        &(issuer.len() as u64).to_be_bytes(),
+        issuer.as_bytes(),
+        jti.as_bytes(),
+    ])
+}
+
+#[must_use]
+pub fn space_attestation_replay_expiry(expires: u64, issuer: &str, jti: &str) -> Vec<u8> {
+    join(&[
+        SPACE_ATTESTATION_REPLAY_EXPIRY,
+        &expires.to_be_bytes(),
         &(issuer.len() as u64).to_be_bytes(),
         issuer.as_bytes(),
         jti.as_bytes(),

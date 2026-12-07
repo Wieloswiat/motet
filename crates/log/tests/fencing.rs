@@ -3,14 +3,82 @@
 //! the requested suffix. (Acceptance test: "start a second writer against the
 //! same bucket".)
 
+use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use motet_log::{AppendError, Log, ReadError};
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+};
 use proptest::prelude::*;
+
+/// Counts every object metadata entry yielded by `list` or `list_with_offset`.
+#[derive(Debug, Default)]
+struct CountingStore {
+    inner: InMemory,
+    listed: Arc<AtomicUsize>,
+}
+
+impl CountingStore {
+    fn take_listed(&self) -> usize {
+        self.listed.swap(0, Ordering::SeqCst)
+    }
+
+    fn count_stream(&self, stream: BoxStream<'static, Result<ObjectMeta>>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let listed = Arc::clone(&self.listed);
+        Box::pin(stream.inspect_ok(move |_| {
+            listed.fetch_add(1, Ordering::SeqCst);
+        }))
+    }
+}
+
+impl fmt::Display for CountingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("counting memory store")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CountingStore {
+    async fn put_opts(&self, path: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.inner.put_opts(path, payload, opts).await
+    }
+
+    async fn put_multipart_opts(&self, path: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(path, opts).await
+    }
+
+    fn delete_stream(&self, paths: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.count_stream(self.inner.list(prefix))
+    }
+
+    fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.count_stream(self.inner.list_with_offset(prefix, offset))
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
 
 /// Two writers take over the same log, then append in the given interleaving.
 async fn race(store: Arc<dyn ObjectStore>, schedule: &[bool]) {
@@ -104,25 +172,140 @@ proptest! {
         });
     }
 
-    /// A resumed replay returns exactly its acknowledged byte suffix, including empty segments.
-    /// Ignoring the cursor or listing another log's prefix leaks records into the replay.
+    /// A resumed replay returns only its acknowledged byte suffix, including empty
+    /// segments, and lists only keys at or after the cursor. Falling back to an
+    /// unbounded listing from zero, ignoring the cursor, or listing another log's
+    /// prefix breaks this property.
     #[test]
     fn resumed_reads_return_only_the_acknowledged_suffix(
         batches in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..65), 0..32),
         from in prop_oneof![Just(0_u64), 0_u64..33, any::<u64>(), Just(u64::MAX)],
     ) {
         tokio::runtime::Builder::new_current_thread().build().expect("runtime").block_on(async {
-            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let log = Log::new(Arc::clone(&store), "read-target");
+            let store = Arc::new(CountingStore::default());
+            let log = Log::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "read-target");
             // A prefix-colliding neighbor fails a listing that matches by string prefix.
-            let neighbor = Log::new(store, "read-target-extra");
+            let neighbor = Log::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "read-target-extra");
             neighbor.writer().await.expect("neighbor writer")
                 .append(Bytes::from_static(b"unrelated log")).await.expect("append neighbor");
             let acknowledged = append_history(&log, batches).await;
             let expected: Vec<_> = acknowledged.into_iter().filter(|(seq, _)| *seq >= from).collect();
+            let _ = store.take_listed();
             assert_eq!(log.read_from(from).await.expect("read suffix"), expected);
+            assert_eq!(store.take_listed(), expected.len());
         });
     }
+}
+
+/// Catch-up reads list only segments at or after `from` across every cursor
+/// boundary (`0`, `1`, last segment, and past the end). Scanning from zero or
+/// passing an inclusive offset that skips `from` breaks this property.
+#[tokio::test]
+async fn read_from_bounds_listing_across_cursor_boundaries() {
+    let store = Arc::new(CountingStore::default());
+    let log = Log::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "shard");
+    let sibling = Log::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "shard-sibling");
+    sibling
+        .writer()
+        .await
+        .expect("sibling writer")
+        .append(Bytes::from_static(b"sibling"))
+        .await
+        .expect("append sibling");
+
+    let batches: Vec<Vec<u8>> = (0..8_u8).map(|i| vec![i; usize::from(i) + 1]).collect();
+    let acknowledged = append_history(&log, batches).await;
+
+    for (from, expected_slice) in [
+        (0_u64, &acknowledged[0..]),
+        (1, &acknowledged[1..]),
+        (7, &acknowledged[7..]),
+        (8, &acknowledged[8..]),
+        (100, &acknowledged[8..]),
+        (u64::MAX, &acknowledged[8..]),
+    ] {
+        let _ = store.take_listed();
+        let actual = log.read_from(from).await.expect("contiguous boundary read");
+        assert_eq!(actual, expected_slice, "unexpected segments for from={from}");
+        assert_eq!(
+            store.take_listed(),
+            expected_slice.len(),
+            "read_from({from}) listed segments before the cursor"
+        );
+    }
+}
+
+/// Bounded reads detect both a missing `from` segment (when higher segments
+/// exist) and a later gap without scanning before `from`. Dropping the initial
+/// cursor check or falling back to an unbounded scan breaks this property.
+#[tokio::test]
+async fn read_from_detects_missing_start_and_later_gaps_without_scanning_earlier() {
+    let store = Arc::new(CountingStore::default());
+    let log = Log::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "gapped");
+    let batches: Vec<Vec<u8>> = (0..8_u8).map(|i| vec![i]).collect();
+    let acknowledged = append_history(&log, batches).await;
+
+    for hole in [3_u64, 5] {
+        store
+            .delete(&Path::from(format!("gapped/{hole:020}")))
+            .await
+            .expect("delete hole");
+    }
+
+    // Missing `from` itself when later segments (`4`, `6`, `7`) remain.
+    let _ = store.take_listed();
+    assert!(matches!(log.read_from(3).await, Err(ReadError::Gap(3))));
+    assert_eq!(store.take_listed(), 3);
+
+    // Present `from` (`4`), followed by a gap at `5`.
+    let _ = store.take_listed();
+    assert!(matches!(log.read_from(4).await, Err(ReadError::Gap(5))));
+    assert_eq!(store.take_listed(), 3);
+
+    // Contiguous tail after the last hole (`6`, `7`).
+    let _ = store.take_listed();
+    assert_eq!(log.read_from(6).await.expect("contiguous tail"), acknowledged[6..]);
+    assert_eq!(store.take_listed(), 2);
+
+    // Full read from `0` still reports the earliest gap (`3`).
+    let _ = store.take_listed();
+    assert!(matches!(log.read_from(0).await, Err(ReadError::Gap(3))));
+    assert_eq!(store.take_listed(), 6);
+}
+
+/// Bounded reads ignore nested child logs (even under the exclusive offset key)
+/// and sibling prefixes. Treating a recursive child object or string-prefix
+/// neighbor as a segment leaks records or manufactures gaps.
+#[tokio::test]
+async fn bounded_reads_ignore_nested_and_sibling_prefixes() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let parent = Log::new(Arc::clone(&store), "worlds");
+    let sibling = Log::new(Arc::clone(&store), "worlds-sibling");
+    // Child keys under `000...0001/` sort strictly after offset `worlds/000...0001`.
+    let child_at_offset = Log::new(Arc::clone(&store), "worlds/00000000000000000001");
+    let child_past_end = Log::new(Arc::clone(&store), "worlds/00000000000000000009");
+
+    let parent_history = append_history(
+        &parent,
+        vec![b"p0".to_vec(), b"p1".to_vec(), b"p2".to_vec(), b"p3".to_vec()],
+    )
+    .await;
+    let _ = append_history(&sibling, vec![b"s0".to_vec(), b"s1".to_vec()]).await;
+    let child_history = append_history(&child_at_offset, vec![b"c0".to_vec(), b"c1".to_vec()]).await;
+    let _ = append_history(&child_past_end, vec![b"far".to_vec()]).await;
+
+    for from in 0..=5_u64 {
+        let start = usize::try_from(from).expect("small cursor").min(parent_history.len());
+        assert_eq!(
+            parent.read_from(from).await.expect("parent suffix"),
+            parent_history[start..],
+            "nested or sibling prefix leaked at from={from}"
+        );
+    }
+    assert_eq!(
+        child_at_offset.read_from(1).await.expect("child suffix"),
+        child_history[1..],
+    );
 }
 
 /// A nested log cannot supply positions to its parent. Parsing the last path
@@ -145,18 +328,32 @@ async fn assert_nested_log_isolation(store: Arc<dyn ObjectStore>) {
         .await
         .expect("append to child");
 
-    let parent_batch = Bytes::from_static(b"parent history");
+    let parent_first = Bytes::from_static(b"parent history 0");
+    let parent_second = Bytes::from_static(b"parent history 1");
+    let mut parent_writer = parent.writer().await.expect("parent writer");
     assert_eq!(
-        parent
-            .writer()
+        parent_writer
+            .append(parent_first.clone())
             .await
-            .expect("parent writer")
-            .append(parent_batch.clone())
-            .await
-            .expect("append to parent"),
+            .expect("append parent 0"),
         0,
     );
-    assert_eq!(parent.read_from(0).await.expect("parent replay"), [(0, parent_batch)]);
+    assert_eq!(
+        parent_writer
+            .append(parent_second.clone())
+            .await
+            .expect("append parent 1"),
+        1,
+    );
+    assert_eq!(
+        parent.read_from(0).await.expect("parent replay from 0"),
+        [(0, parent_first), (1, parent_second.clone())]
+    );
+    assert_eq!(
+        parent.read_from(1).await.expect("parent replay from 1"),
+        [(1, parent_second)]
+    );
+    assert_eq!(parent.read_from(2).await.expect("parent replay past end"), []);
     assert_eq!(child.read_from(0).await.expect("child replay"), [(0, child_batch)]);
 }
 

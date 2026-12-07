@@ -14,7 +14,8 @@
 
 <div {@attach world(data.pageRef)} class="m-page__root">
 	<Chrome account="iga" inbox={data.inboxCount} />
-	<main class="m-page__main">
+	<main id="main-content" tabindex="-1" class="m-page__main">
+		<h1 class="m-visually-hidden">Search</h1>
 		<div style="display: flex; flex-direction: column; gap: 20px">
 			<form role="search" style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap">
 				<div class="m-field__root" style="flex: 1 1 420px; min-width: 0">
@@ -320,8 +321,9 @@
 							</h2>
 							<a
 								{@attach world(data.worldRef)}
+								class="world-hit"
 								href={resolve('/w/[world]/visitor', { world: 'gilded-reach' })}
-								style="display: grid; grid-template-columns: 120px minmax(0, 1fr); min-width: 0; text-decoration: none; color: var(--ink); background-color: var(--surface); background-image: var(--grain); border: 1px solid var(--line); border-radius: var(--radius-lg); corner-shape: var(--corner-shape); overflow: hidden"
+								style="min-width: 0; text-decoration: none; color: var(--ink); background-color: var(--surface); background-image: var(--grain); border: 1px solid var(--line); border-radius: var(--radius-lg); corner-shape: var(--corner-shape); overflow: hidden"
 							>
 								<span
 									aria-hidden="true"
@@ -599,6 +601,15 @@
 		color: var(--on-accent-soft);
 		border-radius: 3px;
 		padding-inline: 2px;
+	}
+	.world-hit {
+		display: grid;
+		grid-template-columns: 120px minmax(0, 1fr);
+	}
+	@media (max-width: 520px) {
+		.world-hit {
+			grid-template-columns: minmax(0, 1fr);
+		}
 	}
 	.hit {
 		border-radius: var(--radius-md);

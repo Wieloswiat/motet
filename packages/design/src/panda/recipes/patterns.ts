@@ -20,7 +20,7 @@ const SHEET = 1080 /* content column, including its own padding */
    scrolls (fixed art rises at up to half the page's speed; header art scrolls away at down to half). */
 const artLayer = {
   opacity: 'calc(1 - var(--art-veil, 0) * 0.7)',
-  filter: 'grayscale(var(--art-duotone, 0)) contrast(calc(1 + var(--art-duotone, 0) * 0.1)) blur(calc(var(--art-blur, 0) * 24px))',
+  filter: 'grayscale(var(--art-duotone, 0)) contrast(calc(1 + var(--art-duotone, 0) * 0.1)) brightness(var(--art-dark-dim, 1)) blur(calc(var(--art-blur, 0) * 24px))',
   scale: 'calc(1 + var(--art-blur, 0) * 0.08)',
 }
 const duotoneLayer = {
@@ -44,6 +44,7 @@ const parallax = (dir: 1 | -1, keyframe: string, timeline: string, range: string
       animationRange: `normal, ${range}`,
     },
   },
+  '[data-reduce-motion] [data-parallax=on] &::before': { animation: 'none', translate: 'none' },
   '@media (prefers-reduced-motion: reduce)': { '[data-parallax=on] &::before': { animation: 'none', translate: 'none' } },
 })
 
@@ -79,6 +80,8 @@ export const world = defineSlotRecipe({
           maskSize: '100% var(--lip, 0px), 100% calc(100% - var(--lip, 0px) + 1px)',
           maskPosition: '0 0, 0 calc(var(--lip, 0px) - 1px)',
           maskRepeat: 'no-repeat',
+          '@media (prefers-reduced-transparency: reduce)': { backgroundColor: 'var(--surface)', backdropFilter: 'none' },
+          '[data-reduce-transparency] &': { backgroundColor: 'var(--surface)', backdropFilter: 'none' },
           [`@media (max-width: ${SHEET}px)`]: { boxShadow: 'inset 0 1px 0 var(--sheet-line, transparent)' },
         },
       },
@@ -117,7 +120,9 @@ export const world = defineSlotRecipe({
        (scene rows, character cards) adapt to the column they sit in, not to the window */
     page: {
       position: 'relative', maxWidth: `${SHEET}px`, marginInline: 'auto', paddingInline: '32px', containerType: 'inline-size',
-      '@media (max-width: 640px)': { paddingInline: '16px' },
+      '@media (max-width: 640px)': {
+        paddingInline: 'max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px))',
+      },
     },
     layout: {
       display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0 40px',
@@ -143,7 +148,7 @@ export const world = defineSlotRecipe({
     sceneTitle: {
       margin: '0', fontFamily: 'display', fontWeight: 'var(--display-weight)', textTransform: 'var(--display-case)',
       letterSpacing: 'var(--display-tracking)', fontVariationSettings: 'var(--display-axes)',
-      fontSize: 'calc(30px * var(--display-adjust))', lineHeight: '1.1', textWrap: 'balance', color: 'var(--ink)',
+      fontSize: 'calc(clamp(24px, 4.5vw, 30px) * var(--display-adjust))', lineHeight: '1.1', textWrap: 'balance', color: 'var(--ink)',
       /* left-aligned headings take only the leading flank, inline, so it stays with the first line when the title wraps */
       '&.m-flanked': { display: 'block' },
       '&.m-flanked::before': { verticalAlign: '0.3em', marginInlineEnd: '14px' },
@@ -464,7 +469,7 @@ export const composer = defineSlotRecipe({
       boxShadow: 'var(--elevation-3), var(--edge-light)',
       containerType: 'inline-size', containerName: 'composer',
       transition: motion.effects('box-shadow'),
-      '&:focus-within': { boxShadow: '0 0 0 2px var(--focus), var(--elevation-3)' },
+      '&:focus-within': { boxShadow: '0 0 0 2px var(--focus), var(--elevation-3)', outline: '2px solid var(--focus)', outlineOffset: '1px' },
       '&[data-expanded]': { position: 'fixed', inset: 'calc(var(--chrome-offset, 72px)) 16px 16px', zIndex: 'overlay', maxWidth: '920px', marginInline: 'auto' },
     },
     head: {
@@ -681,7 +686,7 @@ export const lanes = defineSlotRecipe({
       '@media (hover: hover)': { '&:hover': { '--state': 'color-mix(in oklab, currentColor 8%, transparent)' } },
       '&[aria-pressed=true]': { backgroundColor: 'var(--accent-soft)', color: 'var(--on-accent-soft)', '& .m-icon': { fontVariationSettings: '"FILL" 1, "wght" var(--icon-wght), "GRAD" var(--icon-grad), "opsz" 20' } },
       '&:focus-visible': { outline: '2px solid var(--focus)', outlineOffset: '2px', zIndex: '1' },
-      '@media (pointer: coarse)': { '&::before': { content: '""', position: 'absolute', inset: '-6px -2px' } },
+      '@media (pointer: coarse)': { width: '44px', height: '40px', '&::before': { content: '""', position: 'absolute', inset: '-2px 0' } },
       '@media (forced-colors: active)': { '&[aria-pressed=true]': { backgroundColor: 'Highlight', color: 'HighlightText' } },
     },
   } as any,

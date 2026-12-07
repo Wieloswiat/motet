@@ -13,6 +13,29 @@ fn write_doc(dir: &Path, id: &str, defs: &Value) {
     std::fs::write(path, serde_json::to_vec(&doc).expect("JSON values serialize")).expect("write lexicon");
 }
 
+/// Clients need the record schema at each collection's NSID. Ignoring the
+/// collection list or treating any definition as a record admits unusable schemas.
+#[test]
+fn space_collections_must_name_record_lexicons() {
+    let dir = tempfile::tempdir().expect("lexicon fixture directory");
+    write_doc(
+        dir.path(),
+        "x.y.space",
+        &json!({"main": {"type": "space", "key": "any", "collections": ["x.y.entry"]}}),
+    );
+    let record = json!({"type": "record", "key": "tid", "record": {"type": "object"}});
+    write_doc(dir.path(), "x.y.entry", &json!({"main": record}));
+    assert!(motet_lexgen::load(dir.path()).is_ok());
+
+    for defs in [json!({"entry": record}), json!({"main": {"type": "object"}})] {
+        write_doc(dir.path(), "x.y.entry", &defs);
+        assert!(
+            motet_lexgen::load(dir.path()).is_err(),
+            "accepted collection definitions {defs}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

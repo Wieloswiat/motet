@@ -231,7 +231,7 @@ in
       TAP_PLC_URL = "https://plc.motet.test";
       # The isolated network contains both pilot and World repos.
       TAP_FULL_NETWORK = "true";
-      TAP_COLLECTION_FILTERS = "at.motet.pilot.*,group.opensocial.*";
+      TAP_COLLECTION_FILTERS = "at.motet.pilot.*,group.opensocial.*,org.atgrp.declaration";
       TAP_DISABLE_ACKS = "false";
       TAP_ADMIN_PASSWORD = networkPassword;
     };
@@ -483,6 +483,15 @@ in
         pnpm test
       '';
     };
+    spaces-interop = {
+      description = "Read a private tenor archive with the released JavaScript Spaces SDK";
+      exec = ''
+        set -euo pipefail
+        pnpm --dir crates/tenor/tests/fixtures/spaces-beta install --ignore-workspace --frozen-lockfile --ignore-scripts
+        cargo nextest run --locked -p motet-tenor --features spaces-beta-interop --test space_http \
+          -E 'test(=spaces_beta::released_sdk_reads_private_archive)'
+      '';
+    };
     tests-integration = {
       description = "Integration tests and Playwright against the complete local stack (needs devenv up)";
       exec = ''
@@ -572,6 +581,7 @@ in
         lint
         lexgen-check
         tests --profile ci
+        spaces-interop
         tests-integration
         network-smoke
       '';
