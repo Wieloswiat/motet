@@ -39,7 +39,14 @@ let
     buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];
   };
 
-  cargoArtifacts = craneLib.buildDepsOnly common;
+  # Release packages use only compiled dependencies. CI checks build their own artifacts.
+  cargoArtifacts = craneLib.buildDepsOnly (
+    common
+    // {
+      buildPhaseCargoCommand = "cargoWithProfile build --locked";
+      doCheck = false;
+    }
+  );
 
   # Clippy and the tests build with the `checks` profile (Cargo.toml), so
   # they get dependency artifacts of their own; shipped binaries keep
