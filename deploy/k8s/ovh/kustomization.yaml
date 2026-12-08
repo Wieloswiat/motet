@@ -14,4 +14,4 @@ images:
     digest: sha256:f2433f5d17825bfd7dd2ec43961552c94c96aae9ad89eed34b4e4be106da879f
   - name: ghcr.io/wieloswiat/motet-web
     newName: localhost:5000/motet-web
-    digest: sha256:d2b702bd66deba248ac3c8d9dd0cbb766d5e1bc5ba46129de74f15ecf71e8f59
+    digest: sha256:755129c344f7c4413f7c7e9272aca305d1412da5d68af4ce39c24897a92f413d
