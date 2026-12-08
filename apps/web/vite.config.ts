@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 import { playwright } from '@vitest/browser-playwright';
 import adapter from '@sveltejs/adapter-node';
@@ -12,7 +13,10 @@ export default defineConfig(({ command }) => ({
 	optimizeDeps: {
 		include: ['@ark-ui/svelte/dialog', '@ark-ui/svelte/popover', '@ark-ui/svelte/segment-group']
 	},
-	server: { allowedHosts: ['motet.test'] },
+	server: {
+		allowedHosts: ['motet.test'],
+		fs: { allow: [fileURLToPath(new URL('../../packages/design/src/fonts', import.meta.url))] }
+	},
 	preview: { allowedHosts: ['motet.test'] },
 	// Ship adapter-node output without a separate node_modules tree.
 	ssr: command === 'build' ? { noExternal: [/.*/] } : undefined,
