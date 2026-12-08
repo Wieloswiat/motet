@@ -50,8 +50,8 @@ real player data.
 
    Use each pushed **digest** with `localhost:5000/motet-<service>` on the
    node. The uploader's `127.0.0.1:15555` is not a node image reference.
-   Set the four Kustomize image overrides on the release overlay, not on live
-   Pods. Use the [Tap egress overlay](tap-egress/README.md), never the bare
+   Update the four image digests in `ovh/kustomization.yaml` and run
+   `kubectl apply -k ovh`. This includes the [Tap egress overlay](tap-egress/README.md); never use the bare
    app base with automatic discovery enabled. Keep the fixed internal DNS,
    database and edge IPs aligned with its packet filter.
 
