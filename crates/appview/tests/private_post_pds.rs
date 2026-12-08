@@ -86,7 +86,9 @@ async fn create(State(state): State<PdsState>, headers: axum::http::HeaderMap, J
     let value = body.get("record").expect("fixture post").clone();
     let pin = cid(&value);
     state.entries.insert(uri.clone(), value);
-    if std::mem::take(&mut state.lose_next_response) {
+    let lose_response = std::mem::take(&mut state.lose_next_response);
+    drop(state);
+    if lose_response {
         // The record is durable, but the client never receives a successful body.
         let closed =
             futures::stream::once(async { Err::<Bytes, _>(std::io::Error::other("connection lost after write")) });
@@ -115,10 +117,10 @@ async fn read(
     if let Some((status, body)) = state.read_override.as_ref() {
         return (*status, Json(body.clone())).into_response();
     }
-    match state.entries.get(&uri) {
-        Some(value) => Json(json!({"uri": uri, "cid": cid(value), "value": value})).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"error":"RecordNotFound"}))).into_response(),
-    }
+    state.entries.get(&uri).map_or_else(
+        || (StatusCode::NOT_FOUND, Json(json!({"error":"RecordNotFound"}))).into_response(),
+        |value| Json(json!({"uri": uri, "cid": cid(value), "value": value})).into_response(),
+    )
 }
 
 struct Fixture {
