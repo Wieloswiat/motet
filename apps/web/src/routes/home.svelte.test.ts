@@ -11,10 +11,8 @@ afterEach(() => {
 });
 
 describe('Motet home page', () => {
-	// Rendering sample Worlds at `/` misled readers into thinking fake hardcoded
-	// Worlds belonged to their account. The root route must show honest sign-in
-	// state, World creation, World lookup, and a clear link to `/design`.
-	it('shows signed-out status, real World actions, and the design-system link without fake Worlds', async () => {
+	// Players should find real World actions, not sample Worlds or gallery navigation.
+	it('offers signed-out readers real World actions without linking sample screens', async () => {
 		const screen = await render(HomePage, {
 			data: { session: null },
 			params: {}
@@ -30,12 +28,7 @@ describe('Motet home page', () => {
 		await expect
 			.element(screen.getByRole('link', { name: 'Start a World', exact: true }), localUpdate)
 			.toHaveAttribute('href', '/new-world');
-		await expect
-			.element(
-				screen.getByRole('link', { name: 'Design system & sample screens', exact: true }),
-				localUpdate
-			)
-			.toHaveAttribute('href', '/design');
+		expect(document.querySelector('a[href^="/design"]')).toBeNull();
 		expect(document.body.textContent).not.toContain('The Gilded Reach');
 	});
 
