@@ -1029,6 +1029,29 @@ async fn fault_lost_pds_response_recovers_committed_record_by_key() {
     );
 }
 
+const ADMISSION_OBSERVATION_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn advance_head_retry(pool: &PgPool, op: &str, failures: i32, advanced: &mut Option<i32>) {
+    if *advanced == Some(failures) {
+        return;
+    }
+    // Advance a backoff once per observed failure. Do not lock rows that
+    // are already due: the worker skips locked rows before its idle poll.
+    sqlx::query(
+        "UPDATE service.outbox SET next_attempt_at = clock_timestamp() \
+         WHERE account = $1 AND op_id = $2 AND admission_failures = $3 \
+           AND state = 'queued' AND NOT paused AND lease_owner IS NULL \
+           AND next_attempt_at > clock_timestamp()",
+    )
+    .bind(AUTHOR)
+    .bind(op)
+    .bind(failures)
+    .execute(pool)
+    .await
+    .expect("make a future head retry due");
+    *advanced = Some(failures);
+}
+
 /// The tenor can temporarily reject a valid token or be unavailable.
 /// Treating its 401 as a revoked PDS session would pause the post forever.
 #[tokio::test]
@@ -1038,21 +1061,29 @@ async fn fault_tenor_503_then_401_retries_with_fresh_tokens_without_pausing() {
     fixture.network.visible.store(true, Ordering::SeqCst);
     *fixture.network.tenor_faults.lock().expect("faults") =
         VecDeque::from([StatusCode::SERVICE_UNAVAILABLE, StatusCode::UNAUTHORIZED]);
-    let (_, initial) = fixture.post().await;
+    let op = atproto_record::tid::Tid::new().to_string();
+    let (_, initial) = fixture.post_with(&op, "Hello").await;
     assert_eq!(initial["status"], "pending");
     let (stop, worker) = fixture.worker();
     tokio::time::timeout(Duration::from_secs(15), async {
+        let mut advanced = None;
         loop {
-            let (state, paused): (String, bool) = sqlx::query_as("SELECT state, paused FROM service.outbox")
-                .fetch_one(&fixture.pool).await.expect("outbox");
+            let (state, paused, failures): (String, bool, i32) =
+                sqlx::query_as("SELECT state, paused, admission_failures FROM service.outbox")
+                    .fetch_one(&fixture.pool)
+                    .await
+                    .expect("outbox");
             assert!(!paused, "tenor errors must not pause a usable PDS session");
-            if state == "done" { break; }
+            if state == "done" {
+                break;
+            }
             assert_eq!(state, "queued");
-            sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp() WHERE state = 'queued' AND lease_owner IS NULL")
-                .execute(&fixture.pool).await.expect("make retry due");
-            tokio::task::yield_now().await;
+            advance_head_retry(&fixture.pool, &op, failures, &mut advanced).await;
+            tokio::time::sleep(ADMISSION_OBSERVATION_INTERVAL).await;
         }
-    }).await.expect("transient failures recover");
+    })
+    .await
+    .expect("transient failures recover");
     stop.send(true).expect("stop worker");
     worker.await.expect("worker exits");
     let (status, outcome) = fixture.status(initial["uri"].as_str().expect("post URI")).await;
@@ -1089,16 +1120,31 @@ async fn fault_exhausted_admission_exposes_reason_and_unblocks_next_post() {
     assert_eq!(second["status"], "pending");
     let (stop, worker) = fixture.worker();
     tokio::time::timeout(Duration::from_secs(20), async {
+        let mut advanced = None;
         loop {
-            let rows: Vec<(String, bool)> = sqlx::query_as("SELECT state, paused FROM service.outbox ORDER BY sequence")
-                .fetch_all(&fixture.pool).await.expect("outbox");
-            assert!(rows.iter().all(|row| !row.1), "tenor failures must not pause the session");
-            if rows.len() == 2 && rows[0].0 == "failed" && rows[1].0 == "done" { break; }
-            sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp() WHERE state = 'queued' AND lease_owner IS NULL")
-                .execute(&fixture.pool).await.expect("make retries due");
-            tokio::task::yield_now().await;
+            let rows: Vec<(String, bool, i32)> =
+                sqlx::query_as("SELECT state, paused, admission_failures FROM service.outbox ORDER BY sequence")
+                    .fetch_all(&fixture.pool)
+                    .await
+                    .expect("outbox");
+            let [(head, head_paused, failures), (next, next_paused, _)] = rows.as_slice() else {
+                panic!("expected one queued head and its successor");
+            };
+            assert!(
+                !head_paused && !next_paused,
+                "tenor failures must not pause the session"
+            );
+            if head == "failed" && next == "done" {
+                break;
+            }
+            if head == "queued" {
+                advance_head_retry(&fixture.pool, &op, *failures, &mut advanced).await;
+            }
+            tokio::time::sleep(ADMISSION_OBSERVATION_INTERVAL).await;
         }
-    }).await.expect("failed post releases the queue");
+    })
+    .await
+    .expect("failed post releases the queue");
     stop.send(true).expect("stop worker");
     worker.await.expect("worker exits");
     let (status, failed) = fixture.status(first["uri"].as_str().expect("first URI")).await;
