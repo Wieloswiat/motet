@@ -36,6 +36,8 @@ pub enum ProjectionError {
     Db(#[from] sqlx::Error),
     #[error(transparent)]
     Archive(#[from] ArchiveError),
+    #[error("archive sequence {incoming} does not follow projection watermark {previous:?}")]
+    ArchiveOrder { previous: Option<i64>, incoming: Seq },
     #[error("archive segment {seq} has a {action:?} without {missing}")]
     Malformed {
         seq: Seq,
@@ -109,11 +111,8 @@ async fn replay(pool: &PgPool, archive: &Archive, schema: &'static str, from: Se
 
 /// Applies one archive segment to the projections in `schema`, atomically
 /// with recording that it was applied.
-///
-/// # Panics
-///
-/// Panics if `seq` exceeds `i64::MAX`: PostgreSQL stores archive positions
-/// as signed `bigint`, so callers must keep positions within that range.
+/// Refuse both an already-applied position and a gap. The canonical archive,
+/// not a retry of the SQL operation, tells catch-up what bytes to apply.
 pub async fn apply(
     conn: &mut PgConnection,
     schema: &'static str,
@@ -124,6 +123,17 @@ pub async fn apply(
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET LOCAL search_path TO {schema}")))
         .execute(&mut *tx)
         .await?;
+    let previous: Option<i64> = sqlx::query_scalar("SELECT archive_seq FROM meta FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+    let bad_order = || ProjectionError::ArchiveOrder {
+        previous,
+        incoming: seq,
+    };
+    let position = i64::try_from(seq).map_err(|_| bad_order())?;
+    if previous.map_or(Some(0), |value| value.checked_add(1)) != Some(position) {
+        return Err(bad_order());
+    }
     for event in events {
         match event {
             Event::Record(record) => apply_record(&mut tx, seq, record).await?,
@@ -155,7 +165,7 @@ pub async fn apply(
         }
     }
     sqlx::query("UPDATE meta SET archive_seq = $1")
-        .bind(i64::try_from(seq).expect("archive positions fit in i64"))
+        .bind(position)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

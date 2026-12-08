@@ -37,8 +37,8 @@ pub struct Indexer {
 }
 
 impl Indexer {
-    /// Takes over the archive, then brings projections up to date with it.
-    /// Taking over first means nothing can be appended while catching up.
+    /// Opens at the next archive position and catches projections up. The
+    /// create-only append fences a rival; opening by itself does not.
     pub async fn start(pool: PgPool, archive: &Archive) -> Result<Self, IndexError> {
         let writer = archive.writer().await?;
         projection::ensure(&pool, archive).await?;

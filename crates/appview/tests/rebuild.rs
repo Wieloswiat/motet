@@ -235,3 +235,58 @@ async fn fault_incomplete_batch_cannot_be_skipped_and_restart_replays_it() {
         ]
     );
 }
+
+/// An older SQL apply can't overwrite newer projected state or its archive
+/// watermark, even if its archive writer previously owned that position.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL (devenv up)"]
+async fn delayed_apply_cannot_regress_or_skip_the_public_archive_position() {
+    let pool = motet_testkit::services::database().await;
+    let archive = Archive::new(Arc::new(InMemory::new()), "ordered");
+    let mut indexer = Indexer::start(pool.clone(), &archive).await.expect("indexer");
+    let mut rival = Indexer::start(pool.clone(), &archive).await.expect("competing indexer");
+    let identity = |handle: &str| Event::Identity {
+        did: "did:plc:watermark".into(),
+        handle: Some(handle.into()),
+    };
+    indexer
+        .ingest(&[identity("first.example")])
+        .await
+        .expect("position zero");
+    indexer
+        .ingest(&[identity("second.example")])
+        .await
+        .expect("position one");
+    assert!(matches!(
+        rival.ingest(&[identity("rival.example")]).await,
+        Err(IndexError::Archive(motet_appview::archive::ArchiveError::Fenced(0)))
+    ));
+    let mut db = pool.acquire().await.expect("projection connection");
+    for incoming in [0, 1, 3] {
+        let error = projection::apply(&mut db, projection::LIVE, incoming, &[identity("wrong.example")])
+            .await
+            .expect_err("stale, duplicate or skipped position");
+        assert!(
+            matches!(error, projection::ProjectionError::ArchiveOrder { previous: Some(1), incoming: got } if got == incoming)
+        );
+    }
+    let state: (i64, String) =
+        sqlx::query_as("SELECT archive_seq, handle FROM projection.meta CROSS JOIN projection.accounts")
+            .fetch_one(&mut *db)
+            .await
+            .expect("live state");
+    assert_eq!(state, (1, "second.example".into()));
+    indexer
+        .ingest(&[identity("third.example")])
+        .await
+        .expect("next real segment still applies");
+    projection::rebuild(&pool, &archive)
+        .await
+        .expect("legacy V1 replay in order");
+    let rebuilt: (i64, String) =
+        sqlx::query_as("SELECT archive_seq, handle FROM projection.meta CROSS JOIN projection.accounts")
+            .fetch_one(&mut *db)
+            .await
+            .expect("rebuilt state");
+    assert_eq!(rebuilt, (2, "third.example".into()));
+}
