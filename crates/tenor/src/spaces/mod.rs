@@ -19,7 +19,7 @@ use atproto_space::storage::{RecordRow, SpaceRepoStorage};
 use atproto_space::{LtHash, SpaceUri};
 use bytes::Bytes;
 use motet_lexicons::Record;
-use motet_lexicons::at_motet_pilot_space_membersscene::NSID as MEMBERS_SCENE;
+pub(crate) use motet_lexicons::at_motet_pilot_space_membersscene::NSID as MEMBERS_SCENE;
 pub use motet_lexicons::group_opensocial_access::Access as AccessRecord;
 pub use motet_lexicons::group_opensocial_defs::RoleId;
 use motet_lexicons::group_opensocial_defs::{GroupGrant, SpaceGrant};

@@ -22,6 +22,9 @@ use crate::authorization::Actor;
 use crate::shard::{Applied, Handle, Op, Rejected, SubmitError, Txn};
 use crate::spaces::SpaceError;
 
+mod private;
+pub(crate) use private::admit_private;
+
 /// A post version as its author's PDS returned it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetched {
@@ -76,6 +79,8 @@ pub enum Decision {
 pub enum AdmitError {
     #[error("the authenticated actor does not match the requested World or post author")]
     ActorMismatch,
+    #[error("invalid private post reference")]
+    InvalidPrivatePost,
     #[error(transparent)]
     Shard(#[from] SubmitError),
     #[error(transparent)]
@@ -114,6 +119,9 @@ async fn admit_inner(
     request: Request,
     actor: Option<Actor>,
 ) -> Result<Decision, AdmitError> {
+    if request.post.uri.as_str().starts_with("at:space/") {
+        return Err(AdmitError::InvalidPrivatePost);
+    }
     if actor.as_ref().is_some_and(|actor| actor.world != request.world) {
         return Err(AdmitError::ActorMismatch);
     }

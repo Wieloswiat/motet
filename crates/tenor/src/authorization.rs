@@ -29,7 +29,7 @@ pub(crate) const AUDIT: &str = Audit::NSID;
 const MAX_SERVICE_TOKEN_ID_BYTES: usize = 256;
 const TOKEN_CLEANUP_LIMIT: usize = 64;
 
-async fn current(txn: &Txn<'_>, world: &Did, actor: &Did) -> Result<Policy, SpaceError> {
+async fn require_active_world(txn: &Txn<'_>, world: &Did) -> Result<(), SpaceError> {
     let raw = txn
         .get(&keys::world_info(world))
         .await?
@@ -38,6 +38,11 @@ async fn current(txn: &Txn<'_>, world: &Did, actor: &Did) -> Result<Policy, Spac
     if info.did != *world || info.status != crate::world::Status::Active {
         return Err(SpaceError::NotAuthorized);
     }
+    Ok(())
+}
+
+async fn current(txn: &Txn<'_>, world: &Did, actor: &Did) -> Result<Policy, SpaceError> {
+    require_active_world(txn, world).await?;
     let roles = spaces::access::roles_txn(txn, world, actor.as_str()).await?;
     let mut policy = Policy::member(world, &roles)?;
     let members = spaces::world_space(world, spaces::MEMBERS)?;
@@ -152,6 +157,20 @@ impl Actor {
     /// Load policy inside the mutation's operation, after earlier role removals.
     pub(crate) async fn policy(&self, txn: &Txn<'_>) -> Result<Policy, SpaceError> {
         current(txn, &self.world, &self.member).await
+    }
+
+    /// A private record read needs a live World and an explicit current grant
+    /// for the one Space in question, not the policy of every scene.
+    pub(crate) async fn check_space_read(&self, txn: &Txn<'_>, space: &SpaceUri) -> Result<(), SpaceError> {
+        require_active_world(txn, &self.world).await?;
+        if self.world.as_str() != space.space_did
+            || !spaces::access::granted_access_txn(txn, space, self.member.as_str())
+                .await?
+                .read
+        {
+            return Err(SpaceError::NotAuthorized);
+        }
+        Ok(())
     }
 
     /// Recheck expiry at the shard without requiring or spending a token ID.

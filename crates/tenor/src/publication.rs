@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use atproto_record::{datetime::Datetime, tid::Tid};
-use atproto_space::SpaceUri;
+use atproto_space::{RecordUri, SpaceUri};
 use bytes::Bytes;
 use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_admission::{Admission as AdmissionRecord, Place};
@@ -135,6 +135,8 @@ pub(crate) async fn enqueue(
             previous.ok_or(QueueError::State("closing has no admission decision"))?,
         )
         .await?
+    } else if admission.post.uri.as_str().starts_with("at:space/") {
+        private_destination(txn, world, admission).await?
     } else {
         destination(txn, world, admission.scene.as_str()).await?
     };
@@ -173,6 +175,31 @@ async fn prior_destination(txn: &Txn<'_>, previous: u64) -> Result<Destination, 
         .await?
         .ok_or(QueueError::State("preceding admission has neither intent nor receipt"))?;
     Ok(serde_json::from_slice::<Intent>(&value)?.destination)
+}
+
+async fn private_destination(txn: &Txn<'_>, world: &Did, admission: &Admission) -> Result<Destination, QueueError> {
+    let bad = || QueueError::State("private admission has no matching scene Space");
+    let uri = RecordUri::parse(admission.post.uri.as_str()).map_err(|_| bad())?;
+    if uri.space.space_did != world.as_str()
+        || uri.space.space_type.as_str() != spaces::MEMBERS_SCENE
+        || uri.space.space_key.as_str() != admission.scene.as_str()
+        || uri.author_did != admission.author.as_str()
+        || uri.collection != motet_lexicons::at_motet_pilot_post::Post::NSID
+    {
+        return Err(bad());
+    }
+    let info = spaces::info_txn(txn, &uri.space).await?;
+    if info.deleted
+        || spaces::record_txn(txn, &uri.space, Scene::NSID, admission.scene.as_str())
+            .await?
+            .is_none()
+    {
+        return Err(bad());
+    }
+    Ok(Destination::Space {
+        uri: info.space,
+        generation: info.generation,
+    })
 }
 
 async fn destination(txn: &Txn<'_>, world: &Did, scene: &str) -> Result<Destination, QueueError> {

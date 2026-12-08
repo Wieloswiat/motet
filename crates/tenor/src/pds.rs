@@ -5,17 +5,22 @@
 //! exactly the SSRF surface that fetcher exists for.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
+use atproto_identity::key::KeyData;
 use atproto_identity::traits::IdentityResolver;
-use motet_lexicons::at_motet_pilot_post::Post;
+use atproto_identity::validation::validate_service_endpoint;
+use atproto_space::RecordUri;
+use atproto_space_client::{KemKeySource, SpaceAccess, SpaceCredentialGrant, kem_keys::kem_key_from_document};
+use motet_lexicons::{Record, at_motet_pilot_post::Post};
 use motet_net::Fetcher;
 use motet_rules::{Cid, Did, SceneId, StrongRef};
 use serde::Deserialize;
 
 use crate::admission::{FetchError, Fetched, Records};
 
-/// Public posts, read with `com.atproto.repo.getRecord` from the PDS the
-/// author's DID document names.
+/// Read each post from the PDS the author's DID document names.
 #[derive(Clone)]
 pub struct Pds {
     fetcher: Fetcher,
@@ -33,6 +38,92 @@ impl std::fmt::Debug for Pds {
 impl Pds {
     pub fn new(fetcher: Fetcher, resolver: Arc<dyn IdentityResolver>) -> Self {
         Self { fetcher, resolver }
+    }
+}
+
+// The endpoint and KEM key must come from the same DID document. A failed
+// MAC cannot trigger a second request to an endpoint for a different key.
+pub(crate) struct PrivateTarget {
+    pub(crate) endpoint: String,
+    author: String,
+    kem: KeyData,
+}
+
+#[async_trait]
+impl KemKeySource for PrivateTarget {
+    async fn kem_key(&self, did: &str, refresh: bool) -> anyhow::Result<KeyData> {
+        anyhow::ensure!(!refresh && did == self.author, "not the pinned repo key");
+        Ok(self.kem.clone())
+    }
+}
+
+impl Pds {
+    pub(crate) async fn private_target(&self, author: &str) -> Option<PrivateTarget> {
+        let document = self.resolver.resolve(author).await.ok()?;
+        if document.id != author {
+            return None;
+        }
+        let mut services = document
+            .service
+            .iter()
+            .filter(|service| service.id == "#atproto_pds" || service.id.strip_prefix(author) == Some("#atproto_pds"));
+        let service = services.next()?;
+        if services.next().is_some() || service.r#type.as_str() != Some("AtprotoPersonalDataServer") {
+            return None;
+        }
+        let endpoint = service.service_endpoint.as_uri()?;
+        let url = url::Url::parse(endpoint).ok()?;
+        if !self.fetcher.allows_private_network() {
+            validate_service_endpoint(endpoint).ok()?;
+        }
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        self.fetcher.check_destination(&url).ok()?;
+        Some(PrivateTarget {
+            endpoint: endpoint.trim_end_matches('/').to_owned(),
+            author: author.to_owned(),
+            kem: kem_key_from_document(&document).ok()?,
+        })
+    }
+
+    /// False means this call did not verify the exact version, not that it is absent.
+    pub(crate) async fn verify_private(
+        &self,
+        target: &PrivateTarget,
+        uri: &RecordUri,
+        cid: &atproto_dasl::Cid,
+        grant: &SpaceCredentialGrant,
+    ) -> bool {
+        if target.author != uri.author_did || grant.claims.sub != uri.space.to_string() {
+            return false;
+        }
+        let mut access = SpaceAccess::credential(self.fetcher.client(), &target.endpoint, grant).with_kem_keys(target);
+        access.limits.timeout = Duration::from_secs(5);
+        access.limits.max_response_bytes = self.fetcher.max_response_bytes().min(1024 * 1024);
+        let Ok(record) =
+            atproto_space_client::get_record(access, &uri.space, &uri.author_did, Post::NSID, &uri.rkey).await
+        else {
+            return false;
+        };
+        // The SDK verifies the exact URI, record MAC and content CID. This
+        // extra comparison pins the version the caller actually asked for.
+        if record.cid.parse::<atproto_dasl::Cid>().as_ref().ok() != Some(cid)
+            || record.value.get("$type").and_then(serde_json::Value::as_str) != Some(Post::NSID)
+            || record.value.get("world").and_then(serde_json::Value::as_str) != Some(uri.space.space_did.as_str())
+            || record.value.get("scene").and_then(serde_json::Value::as_str) != Some(uri.space.space_key.as_str())
+        {
+            return false;
+        }
+        crate::repo::record_from_json(&record.value)
+            .is_ok_and(|bytes| crate::repo::validate_record(Post::NSID, &uri.rkey, &bytes).is_ok())
     }
 }
 

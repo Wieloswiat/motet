@@ -217,7 +217,8 @@ struct Intent {
     generation: String,
     /// A registration ID for syncers, or the writer DID for credential revocations.
     audience: String,
-    /// `None` resolves a writer's current `#atproto_pds` at delivery time.
+    /// For an admission read, retain the repo host that received the credential.
+    /// `None` resolves the recipient's current `#atproto_pds` at delivery time.
     endpoint: Option<String>,
     notification: Notification,
     deadline_ms: u64,
@@ -752,6 +753,47 @@ pub async fn queue_revocation(txn: &mut Txn<'_>, space: &SpaceUri, jti: &str, ex
     Ok(())
 }
 
+// Queue before the credential leaves the writer, so a dropped request or a
+// restarted process still retires it. Moving it forward is idempotent.
+pub(super) fn schedule_admission_revocation(
+    txn: &mut Txn<'_>,
+    issued: &super::credentials::IssuedCredential,
+    retire_now: bool,
+) -> Result<(), SpaceError> {
+    let read = issued.admission.as_ref().ok_or(SpaceError::NotAuthorized)?;
+    let now = now_ms()?;
+    let jti = &issued.claims.jti;
+    let scheduled = read.retire_at.saturating_mul(1000);
+    let deadline = issued
+        .claims
+        .exp
+        .saturating_add(atproto_space::credential::CLOCK_SKEW_SECS)
+        .saturating_mul(1000);
+    if retire_now && now < scheduled {
+        txn.delete(keys::space_notify_outbox(scheduled, jti));
+    }
+    if (retire_now && now >= scheduled) || now >= deadline {
+        // The original notification is due or already delivered.
+        return Ok(());
+    }
+    enqueue(
+        txn,
+        &Intent {
+            id: jti.clone(),
+            space: issued.space.clone(),
+            generation: issued.generation.clone(),
+            audience: issued.member.clone().ok_or(SpaceError::NotAuthorized)?,
+            endpoint: Some(read.endpoint.clone()),
+            notification: Notification::Revoked {
+                credentials: vec![jti.clone()],
+            },
+            deadline_ms: deadline,
+            due_ms: if retire_now { now } else { scheduled },
+            attempts: 0,
+        },
+    )
+}
+
 async fn store_revocation(txn: &mut Txn<'_>, space: &SpaceUri, jti: &str, now: u64) -> Result<(), SpaceError> {
     let key = keys::space_notify_revoked(space, jti);
     let previous = txn
@@ -891,6 +933,11 @@ impl Op for Prepare {
         if intent.due_ms > self.now_ms {
             return Ok(None);
         }
+        if let (Some(_), Notification::Revoked { credentials }) = (&intent.endpoint, &intent.notification) {
+            for jti in credentials {
+                super::credentials::mark_admission_revoked(txn, &intent.space, jti).await?;
+            }
+        }
         let reason = if intent.deadline_ms <= self.now_ms {
             retire_expiry_notice(txn, &intent).await?;
             Some("notification deadline expired")
@@ -973,19 +1020,21 @@ async fn deliver(
     resolver: &dyn IdentityResolver,
     intent: &Intent,
 ) -> Result<Delivery, SpaceError> {
-    let request = if let Some(endpoint) = &intent.endpoint {
-        let Ok(url) = callback_url(fetcher, endpoint, intent.notification.method()) else {
-            return Ok(Delivery::Terminal("notification endpoint refused".into()));
-        };
-        fetcher.client().post(url)
+    let repo_host;
+    let endpoint = if let Some(endpoint) = &intent.endpoint {
+        endpoint
     } else {
-        let endpoint = match resolve_repo_host(resolver, &intent.audience).await {
+        repo_host = match resolve_repo_host(resolver, &intent.audience).await {
             Ok(endpoint) => endpoint,
             Err(error) => return Ok(Delivery::Retry(format!("repo host resolution: {error}"))),
         };
-        let Ok(url) = callback_url(fetcher, &endpoint, intent.notification.method()) else {
-            return Ok(Delivery::Terminal("repo host endpoint refused".into()));
-        };
+        &repo_host
+    };
+    let Ok(url) = callback_url(fetcher, endpoint, intent.notification.method()) else {
+        return Ok(Delivery::Terminal("notification endpoint refused".into()));
+    };
+    let request = fetcher.client().post(url);
+    let request = if matches!(intent.notification, Notification::Revoked { .. }) {
         let authority = Did::new(&intent.space.space_did);
         let Some(key) = reader.key(&authority, Purpose::Signing).await? else {
             return Ok(Delivery::Terminal("authority signing key no longer exists".into()));
@@ -998,7 +1047,9 @@ async fn deliver(
             Duration::from_secs(60),
         )
         .map_err(|error| SpaceError::Invalid(format!("cannot sign notification: {error}")))?;
-        fetcher.client().post(url).bearer_auth(token)
+        request.bearer_auth(token)
+    } else {
+        request
     };
     if intent.deadline_ms <= now_ms()? {
         return Ok(Delivery::Terminal(

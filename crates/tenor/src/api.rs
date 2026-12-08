@@ -101,9 +101,15 @@ pub fn router<R: Records + 'static>(
         )),
         fetcher: state.hosting.fetcher().clone(),
     });
+    let private_pds = Arc::new(crate::pds::Pds::new(
+        spaces.fetcher.clone(),
+        Arc::clone(&spaces.resolver),
+    ));
     let authenticate = crate::spaces::http::authenticate(authenticate, Arc::clone(&spaces));
     let service = Service::new(authenticate)
-        .method(SUBMIT_ADMISSION, submit_admission::<R>)
+        .method(SUBMIT_ADMISSION, move |state, caller, input| {
+            submit_admission::<R>(state, caller, input, Arc::clone(&private_pds))
+        })
         .method(RESERVE_WORLD, reserve_world::<R>)
         .method(CREATE_WORLD, create_world::<R>)
         .method(RESOLVE_HANDLE, resolve_handle::<R>)
@@ -161,15 +167,17 @@ async fn submit_admission<R: Records>(
     state: Arc<State<R>>,
     caller: Caller,
     input: Input,
+    private_pds: Arc<crate::pds::Pds>,
 ) -> Result<Response, XrpcError> {
     let Caller::Service { did, .. } = &caller else {
         return Err(XrpcError::AuthRequired);
     };
     let body: SubmitAdmission =
         serde_json::from_slice(&input.body).map_err(|e| XrpcError::InvalidRequest(e.to_string()))?;
-    // Only a post's author asks for its admission. A DID in the body is never
-    // the caller: the post URI's authority must be the token's issuer.
-    if !body.post.uri.as_str().starts_with(&format!("at://{did}/")) {
+    // The private ref's authority is the World, not the submitting author.
+    // Its separate parser binds both DIDs before any private network read.
+    let private = body.post.uri.as_str().starts_with("at:space/");
+    if !private && !body.post.uri.as_str().starts_with(&format!("at://{did}/")) {
         return Err(XrpcError::AuthRequired);
     }
     let request = admission::Request {
@@ -182,24 +190,28 @@ async fn submit_admission<R: Records>(
     // does not wait for the publisher, and a process exit cannot lose its work.
     let actor =
         crate::authorization::Actor::from_caller(caller, request.world.clone()).map_err(|_| XrpcError::AuthRequired)?;
-    let decision = admission::admit_as(&state.shard, &state.records, request, actor)
-        .await
-        .map_err(|error| match error {
-            admission::AdmitError::ActorMismatch => XrpcError::AuthRequired,
-            admission::AdmitError::Rejected(Rejected::UnknownWorld(_)) => XrpcError::NotFound,
-            admission::AdmitError::Rejected(Rejected::OperationReused(_)) => {
-                XrpcError::InvalidRequest("operation ID reused for a different request".into())
-            }
-            admission::AdmitError::Space(crate::spaces::SpaceError::NotAuthorized) => XrpcError::Protocol {
-                status: StatusCode::FORBIDDEN,
-                name: "Forbidden",
-                message: "current World membership is required".into(),
-            },
-            error => {
-                tracing::error!(%error, "admission failed");
-                XrpcError::Internal
-            }
-        })?;
+    let decision = if private {
+        admission::admit_private(&state.shard, &private_pds, request, actor).await
+    } else {
+        admission::admit_as(&state.shard, &state.records, request, actor).await
+    }
+    .map_err(|error| match error {
+        admission::AdmitError::ActorMismatch => XrpcError::AuthRequired,
+        admission::AdmitError::InvalidPrivatePost => XrpcError::InvalidRequest("invalid private post reference".into()),
+        admission::AdmitError::Rejected(Rejected::UnknownWorld(_)) => XrpcError::NotFound,
+        admission::AdmitError::Rejected(Rejected::OperationReused(_)) => {
+            XrpcError::InvalidRequest("operation ID reused for a different request".into())
+        }
+        admission::AdmitError::Space(crate::spaces::SpaceError::NotAuthorized) => XrpcError::Protocol {
+            status: StatusCode::FORBIDDEN,
+            name: "Forbidden",
+            message: "current World membership is required".into(),
+        },
+        error => {
+            tracing::error!(%error, "admission failed");
+            XrpcError::Internal
+        }
+    })?;
     let submitted = match decision {
         Decision::Decided(Ok(Outcome::Admitted(a))) => Submitted::Admitted {
             epoch: a.place.epoch,

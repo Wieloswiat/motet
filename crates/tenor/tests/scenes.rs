@@ -37,6 +37,9 @@ mod audit_space;
 
 use audit_space::MarkAuditSpaceDeleted;
 
+#[path = "fixtures/private_admission.rs"]
+mod private_admission;
+
 const WORLD: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
 const OWNER: &str = "did:plc:owner";
 const GM: &str = "did:plc:gm";

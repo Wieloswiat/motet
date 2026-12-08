@@ -1,0 +1,260 @@
+//! Verify one explicitly requested player post without accepting a credential
+//! from the caller or granting AppView authority access.
+
+use atproto_record::tid::Tid;
+use atproto_space::{RecordUri, SpaceUri};
+use motet_lexicons::{Record, at_motet_pilot_post::Post, at_motet_pilot_scene::Scene};
+use motet_rules::{Cid, SceneId};
+use sha2::{Digest as _, Sha256};
+
+use super::{Actor, AdmitError, Command, Decision, Handle, Op, Outcome, ReadBack, Request, SubmitError, Txn, receipt};
+use crate::pds::Pds;
+use crate::spaces::{self, MEMBERS_SCENE, SpaceError, SpaceInfo, credentials};
+
+#[derive(Clone)]
+struct PrivateRequest {
+    actor: Actor,
+    request: Request,
+    uri: RecordUri,
+    cid: atproto_dasl::Cid,
+    intent: [u8; 32],
+}
+
+impl PrivateRequest {
+    fn new(actor: Actor, mut request: Request) -> Result<Self, AdmitError> {
+        let uri = RecordUri::parse(request.post.uri.as_str()).map_err(|_| AdmitError::InvalidPrivatePost)?;
+        if actor.world != request.world
+            || actor.world.as_str() != uri.space.space_did
+            || actor.member.as_str() != uri.author_did
+        {
+            return Err(AdmitError::ActorMismatch);
+        }
+        if request.replaces.is_some()
+            || uri.author_did == uri.space.space_did
+            || uri.collection != Post::NSID
+            || uri.space.space_type.as_str() != MEMBERS_SCENE
+            || Tid::decode(&uri.rkey).is_err()
+            || Tid::decode(uri.space.space_key.as_str()).is_err()
+            || uri.to_string() != request.post.uri.as_str()
+        {
+            return Err(AdmitError::InvalidPrivatePost);
+        }
+        let cid: atproto_dasl::Cid = request
+            .post
+            .cid
+            .as_str()
+            .parse()
+            .map_err(|_| AdmitError::InvalidPrivatePost)?;
+        request.post.cid = Cid::new(cid.to_string());
+        let intent =
+            Sha256::digest(serde_json::to_vec(&(&request.op, &request.post)).map_err(SpaceError::from)?).into();
+        Ok(Self {
+            actor,
+            request,
+            uri,
+            cid,
+            intent,
+        })
+    }
+
+    fn read_back(&self) -> ReadBack {
+        ReadBack {
+            post: self.request.post.clone(),
+            author: self.actor.member.clone(),
+            scene: SceneId::new(self.uri.space.space_key.as_str()),
+        }
+    }
+
+    async fn authorized(&self, txn: &Txn<'_>) -> Result<SpaceInfo, AdmitError> {
+        if !crate::world::members_only_scenes(txn, &self.actor.world).await? {
+            return Err(SpaceError::NotAuthorized.into());
+        }
+        let state = spaces::info_txn(txn, &self.uri.space)
+            .await
+            .map_err(|error| match error {
+                SpaceError::NotFound | SpaceError::Deleted => SpaceError::NotAuthorized,
+                other => other,
+            })?;
+        if state.deleted
+            || spaces::record_txn(txn, &self.uri.space, Scene::NSID, self.uri.space.space_key.as_str())
+                .await?
+                .is_none()
+        {
+            return Err(SpaceError::NotAuthorized.into());
+        }
+        self.actor.check_space_read(txn, &self.uri.space).await?;
+        Ok(state)
+    }
+
+    async fn prior(&self, txn: &mut Txn<'_>) -> Result<Option<Outcome>, AdmitError> {
+        self.actor.check_unused(txn).await?;
+        let known = receipt(txn, &self.actor, &self.request.op, &self.request.post, None)?;
+        if known.is_some() {
+            self.actor.consume(txn).await?;
+        }
+        Ok(known)
+    }
+}
+
+enum Prepared<T> {
+    Read(T),
+    Done(Decision),
+}
+
+pub(crate) async fn admit_private(
+    shard: &Handle,
+    pds: &Pds,
+    request: Request,
+    actor: Actor,
+) -> Result<Decision, AdmitError> {
+    let private = PrivateRequest::new(actor, request)?;
+    let first = shard.run(Preflight(private.clone())).await??;
+    let generation = match first {
+        Prepared::Read(generation) => generation,
+        Prepared::Done(decision) => return Ok(decision),
+    };
+    let Some(target) = pds.private_target(&private.uri.author_did).await else {
+        return pending(shard, private).await;
+    };
+    let minted = shard
+        .run(Mint {
+            private: private.clone(),
+            generation,
+            endpoint: target.endpoint.clone(),
+        })
+        .await??;
+    let credentials::AdmissionGrant { grant, proof } = match minted {
+        Prepared::Read(grant) => grant,
+        Prepared::Done(decision) => return Ok(decision),
+    };
+    let verified = pds.verify_private(&target, &private.uri, &private.cid, &grant).await;
+    drop(grant);
+    let retire = Retire {
+        space: private.uri.space.clone(),
+        jti: proof.claims.jti.clone(),
+    };
+    // The mint also queued timed retirement if the process stops here.
+    if !verified {
+        shard.run(retire).await??;
+        return pending(shard, private).await;
+    }
+    let error = match shard.run(Decide { private, proof }).await {
+        Ok(Ok(decision)) => return Ok(decision),
+        Ok(Err(error)) => error,
+        Err(error) => error.into(),
+    };
+    shard.run(retire).await??;
+    Err(error)
+}
+
+async fn pending(shard: &Handle, private: PrivateRequest) -> Result<Decision, AdmitError> {
+    match shard.run(Preflight(private)).await?? {
+        Prepared::Read(_) => Ok(Decision::Unreachable),
+        Prepared::Done(decision) => Ok(decision),
+    }
+}
+
+struct Preflight(PrivateRequest);
+
+impl Op for Preflight {
+    type Output = Prepared<String>;
+    type Error = AdmitError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, AdmitError> {
+        let state = self.0.authorized(txn).await?;
+        if let Some(outcome) = self.0.prior(txn).await? {
+            return Ok(Prepared::Done(Decision::Decided(Ok(outcome))));
+        }
+        Ok(Prepared::Read(state.generation))
+    }
+}
+
+struct Mint {
+    private: PrivateRequest,
+    generation: String,
+    endpoint: String,
+}
+
+impl Op for Mint {
+    type Output = Prepared<credentials::AdmissionGrant>;
+    type Error = AdmitError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, AdmitError> {
+        let private = self.private;
+        let state = private.authorized(txn).await?;
+        if state.generation != self.generation {
+            return Err(SpaceError::NotAuthorized.into());
+        }
+        if let Some(outcome) = private.prior(txn).await? {
+            return Ok(Prepared::Done(Decision::Decided(Ok(outcome))));
+        }
+        let world = txn.world(&private.actor.world).ok_or(SpaceError::NotAuthorized)?;
+        // Unlike the public path, a failed eligibility check must not mint a
+        // private read credential to produce a more detailed refusal.
+        if world.check(&private.read_back(), None).is_err() {
+            return Err(SpaceError::NotAuthorized.into());
+        }
+        Ok(Prepared::Read(
+            credentials::mint_admission(txn, state, &private.actor.member, self.endpoint, private.intent).await?,
+        ))
+    }
+}
+
+struct Decide {
+    private: PrivateRequest,
+    proof: credentials::AdmissionProof,
+}
+
+impl Op for Decide {
+    type Output = Decision;
+    type Error = AdmitError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Decision, AdmitError> {
+        let private = self.private;
+        let state = private.authorized(txn).await?;
+        if let Some(outcome) = private.prior(txn).await? {
+            credentials::retire_admission(txn, &private.uri.space, &self.proof.claims.jti).await?;
+            return Ok(Decision::Decided(Ok(outcome)));
+        }
+        credentials::recheck_admission(txn, &state, &private.actor.member, &self.proof, private.intent).await?;
+        // The rules command checks current cast, open state and sanctions.
+        // Token consumption, decision, audit and exact Space publication are one operation.
+        private.actor.consume(txn).await?;
+        let post = private.read_back();
+        let outcome = txn
+            .command(
+                private.actor.world.clone(),
+                private.request.op,
+                Command::Admit { post, replaces: None },
+            )
+            .await
+            .map_err(SubmitError::from)?
+            .map_err(AdmitError::Rejected)?;
+        if let Some(action) = match &outcome {
+            Outcome::Admitted(_) => Some("admit"),
+            Outcome::Refused(_) => Some("refuseAdmission"),
+            _ => None,
+        } {
+            private
+                .actor
+                .audit(txn, action, private.request.post.uri.as_str())
+                .await?;
+        }
+        credentials::retire_admission(txn, &private.uri.space, &self.proof.claims.jti).await?;
+        Ok(Decision::Decided(Ok(outcome)))
+    }
+}
+
+struct Retire {
+    space: SpaceUri,
+    jti: String,
+}
+
+impl Op for Retire {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        credentials::retire_admission(txn, &self.space, &self.jti).await
+    }
+}

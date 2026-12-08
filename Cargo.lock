@@ -3311,6 +3311,7 @@ dependencies = [
  "atproto-record",
  "atproto-repo",
  "atproto-space",
+ "atproto-space-client",
  "atproto-testkit",
  "atproto-xrpcs",
  "axum",

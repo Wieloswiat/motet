@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use atproto_identity::key::{KeyData, KeyType, SignaturePolicy, identify_key, to_public, validate_with_policy};
+use atproto_identity::key::{
+    KeyData, KeyType, SignaturePolicy, generate_key, identify_key, to_public, validate_with_policy,
+};
 use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_oauth::jwk::{WrappedJsonWebKey, WrappedJsonWebKeySet};
@@ -21,6 +23,7 @@ use atproto_space::http_signature::{self, SignedRequest};
 use atproto_space::kem::{SharedSecret, decapsulate};
 use atproto_space::mac::{ACCEPT_SIGNATURE_HEADER, MacProfile, MacRequest, parse_mac_request};
 use atproto_space::types::SpaceUri;
+use atproto_space_client::SpaceCredentialGrant;
 use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -358,7 +361,7 @@ impl Op for SweepCredentials {
             }
             if let Some(value) = txn.get(&ledger_key).await? {
                 let issued: IssuedCredential = decode(&value)?;
-                if issued.claims.exp.saturating_add(REVOCATION_RETENTION_SECS) != expiry {
+                if issued_expiry(&issued) != expiry {
                     return Err(SpaceError::Invalid(
                         "credential expiry index disagrees with ledger".into(),
                     ));
@@ -423,7 +426,178 @@ pub struct IssuedCredential {
     pub claims: SpaceCredential,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) admission: Option<AdmissionRead>,
     pub revoked: bool,
+}
+
+/// The private key and compact credential are deliberately not persisted.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct AdmissionRead {
+    pub(super) endpoint: String,
+    pub(super) retire_at: u64,
+    intent: [u8; 32],
+}
+
+pub(crate) struct AdmissionGrant {
+    pub(crate) grant: SpaceCredentialGrant,
+    pub(crate) proof: AdmissionProof,
+}
+
+pub(crate) struct AdmissionProof {
+    pub(crate) claims: SpaceCredential,
+    generation: String,
+    signing_key: String,
+}
+
+// The point read has a five-second timeout; retire the credential even if its
+// request was dropped and the ordinary completion operation never runs.
+const ADMISSION_RETIRE_SECS: u64 = 10;
+const ADMISSION_TTL_SECS: u64 = 20;
+
+pub(crate) async fn mint_admission(
+    txn: &mut Txn<'_>,
+    state: SpaceInfo,
+    member: &Did,
+    endpoint: String,
+    intent: [u8; 32],
+) -> Result<AdmissionGrant, SpaceError> {
+    if state.deleted || !app_allowed(&state, None) || !access_txn(txn, &state.space, Some(member.as_str())).await?.read
+    {
+        return Err(SpaceError::NotAuthorized);
+    }
+    let signing = txn
+        .key(&Did::new(&state.space.space_did), Purpose::Signing)
+        .await?
+        .ok_or(SpaceError::NotAuthorized)?;
+    let signing_key = to_public(&signing).map_err(invalid_key)?.to_string();
+    let binding = generate_key(KeyType::P256Private).map_err(invalid_key)?;
+    let kid = to_public(&binding).map_err(invalid_key)?.to_string();
+    let minted = create_space_credential(
+        &state.space.space_did,
+        &state.space,
+        &kid,
+        None,
+        &signing,
+        ADMISSION_TTL_SECS,
+    )?;
+    let grant = SpaceCredentialGrant::from_parts(minted.token, binding).map_err(invalid_key)?;
+    let issued = IssuedCredential {
+        space: state.space,
+        generation: state.generation.clone(),
+        member: Some(member.to_string()),
+        origin: None,
+        claims: minted.claims,
+        registration: None,
+        admission: Some(AdmissionRead {
+            endpoint,
+            retire_at: grant.claims.iat.saturating_add(ADMISSION_RETIRE_SECS),
+            intent,
+        }),
+        revoked: false,
+    };
+    let key = keys::space_credential(
+        &issued.space.to_string(),
+        &Did::new(&issued.space.space_did),
+        &issued.claims.jti,
+    );
+    if txn.get(&key).await?.is_some() {
+        return Err(SpaceError::Conflict);
+    }
+    store_issued(txn, key, &issued)?;
+    notify::schedule_admission_revocation(txn, &issued, false)?;
+    Ok(AdmissionGrant {
+        grant,
+        proof: AdmissionProof {
+            claims: issued.claims,
+            generation: state.generation,
+            signing_key,
+        },
+    })
+}
+
+fn invalid_key(_: impl std::fmt::Display) -> SpaceError {
+    SpaceError::Invalid("could not prepare an admission credential key".into())
+}
+
+async fn admission_row(
+    txn: &Txn<'_>,
+    space: &SpaceUri,
+    jti: &str,
+) -> Result<Option<(Vec<u8>, IssuedCredential)>, SpaceError> {
+    let key = keys::space_credential(&space.to_string(), &Did::new(&space.space_did), jti);
+    txn.get(&key).await?.map(|raw| Ok((key, decode(&raw)?))).transpose()
+}
+
+pub(crate) async fn recheck_admission(
+    txn: &Txn<'_>,
+    state: &SpaceInfo,
+    member: &Did,
+    proof: &AdmissionProof,
+    intent: [u8; 32],
+) -> Result<(), SpaceError> {
+    let (_, issued) = admission_row(txn, &state.space, &proof.claims.jti)
+        .await?
+        .ok_or(SpaceError::NotAuthorized)?;
+    let admission = issued.admission.as_ref().ok_or(SpaceError::NotAuthorized)?;
+    check_issued(&issued, state, &proof.claims).map_err(CredentialError::into_space_error)?;
+    if now_secs() >= admission.retire_at
+        || admission.intent != intent
+        || proof.generation != state.generation
+        || issued.member.as_deref() != Some(member.as_str())
+        || notify::is_revoked_txn(txn, &state.space, &issued.claims.jti).await?
+    {
+        return Err(SpaceError::NotAuthorized);
+    }
+    let signing = txn
+        .key(&Did::new(&state.space.space_did), Purpose::Signing)
+        .await?
+        .ok_or(SpaceError::NotAuthorized)?;
+    if to_public(&signing).map_err(invalid_key)?.to_string() != proof.signing_key {
+        return Err(SpaceError::NotAuthorized);
+    }
+    Ok(())
+}
+
+pub(crate) async fn retire_admission(txn: &mut Txn<'_>, space: &SpaceUri, jti: &str) -> Result<(), SpaceError> {
+    let Some((key, mut issued)) = admission_row(txn, space, jti).await? else {
+        return Ok(());
+    };
+    if issued.admission.is_some() && !issued.revoked {
+        notify::schedule_admission_revocation(txn, &issued, true)?;
+        issued.revoked = true;
+        txn.put(key, encode(&issued)?);
+    }
+    Ok(())
+}
+
+// The scheduled notice is already due; do not enqueue it a second time.
+pub(super) async fn mark_admission_revoked(txn: &mut Txn<'_>, space: &SpaceUri, jti: &str) -> Result<(), SpaceError> {
+    let Some((key, mut issued)) = admission_row(txn, space, jti).await? else {
+        return Ok(());
+    };
+    if issued.admission.is_some() && !issued.revoked {
+        issued.revoked = true;
+        txn.put(key, encode(&issued)?);
+    }
+    Ok(())
+}
+
+fn issued_expiry(issued: &IssuedCredential) -> u64 {
+    issued.claims.exp.saturating_add(if issued.admission.is_some() {
+        CLOCK_SKEW_SECS
+    } else {
+        REVOCATION_RETENTION_SECS
+    })
+}
+
+fn store_issued(txn: &mut Txn<'_>, key: Vec<u8>, issued: &IssuedCredential) -> Result<(), SpaceError> {
+    txn.put(
+        keys::space_credential_expiry(issued_expiry(issued), &key),
+        Bytes::copy_from_slice(&key),
+    );
+    txn.put(key, encode(issued)?);
+    Ok(())
 }
 
 /// A signature-checked credential bound to one Space and one served account.
@@ -730,13 +904,10 @@ async fn mint(txn: &mut Txn<'_>, prepared: PreparedMint, confirmed: bool) -> Res
         origin,
         claims: minted.claims,
         registration,
+        admission: None,
         revoked: false,
     };
-    txn.put(
-        keys::space_credential_expiry(issued.claims.exp.saturating_add(REVOCATION_RETENTION_SECS), &ledger_key),
-        Bytes::copy_from_slice(&ledger_key),
-    );
-    txn.put(ledger_key, encode(&issued)?);
+    store_issued(txn, ledger_key, &issued)?;
     Ok(MintOutcome::Decided(Ok(AuthorizedSync {
         credential: minted.token,
         space_rev,
@@ -898,7 +1069,11 @@ pub async fn reconcile(txn: &mut Txn<'_>, world: &Did) -> Result<(), SpaceError>
         if issued.claims.exp.saturating_add(CLOCK_SKEW_SECS) > now {
             let expires = i64::try_from(issued.claims.exp)
                 .map_err(|_| SpaceError::Invalid("credential expiry is outside Unix seconds range".into()))?;
-            notify::queue_revocation(txn, &issued.space, &issued.claims.jti, expires).await?;
+            if issued.admission.is_some() {
+                notify::schedule_admission_revocation(txn, &issued, true)?;
+            } else {
+                notify::queue_revocation(txn, &issued.space, &issued.claims.jti, expires).await?;
+            }
         }
     }
     Ok(())
@@ -943,7 +1118,8 @@ pub async fn recheck(txn: &Txn<'_>, verified: &VerifiedCredential) -> Result<(),
         .ok_or_else(|| CredentialError::InvalidToken("credential was not issued here".into()))?;
     let issued: IssuedCredential = decode(&row)?;
     check_issued(&issued, &state, &verified.claims)?;
-    if notify::is_revoked_txn(txn, &verified.space, &verified.claims.jti).await?
+    if issued.admission.is_some()
+        || notify::is_revoked_txn(txn, &verified.space, &verified.claims.jti).await?
         || !provenance_current(txn, &issued).await?
         || !access_txn(txn, &verified.space, issued.member.as_deref()).await?.read
     {
@@ -1052,7 +1228,8 @@ pub async fn verify_http(
         .await?
         .ok_or_else(|| CredentialError::InvalidToken("credential was not issued here".into()))?;
     check_issued(&issued, &state, &claims)?;
-    if notify::is_revoked(reader, space, &claims.jti).await?
+    if issued.admission.is_some()
+        || notify::is_revoked(reader, space, &claims.jti).await?
         || legacy_hosted_issuer(reader, &issued).await?
         || !access(reader, space, issued.member.as_deref()).await?.read
     {

@@ -25,6 +25,7 @@ atproto-oauth.workspace = true
 atproto-record.workspace = true
 atproto-repo.workspace = true
 atproto-space.workspace = true
+atproto-space-client.workspace = true
 atproto-xrpcs.workspace = true
 axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
