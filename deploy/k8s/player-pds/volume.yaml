@@ -1,0 +1,37 @@
+# Both the PDS and other workloads use the same Talos disk; capacity is not a quota.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: motet-player-pds
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ''
+  claimRef:
+    namespace: motet
+    name: motet-player-pds
+  hostPath:
+    path: /var/motet/data/player-pds
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [kourai-ovh]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: motet-player-pds
+  namespace: motet
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ''
+  volumeName: motet-player-pds
+  resources:
+    requests:
+      storage: 10Gi

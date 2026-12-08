@@ -66,6 +66,11 @@ real player data.
    NetBird certificate challenges, passes through unchanged to
    `netbird-reverse-proxy.netbird-proxy.svc.cluster.local:443`.
 
+## Player accounts
+
+The [player account host](player-pds/README.md) is staged separately. Do not
+expose it or switch signup as part of an ordinary web deployment.
+
 ## Verify and roll back
 
 Check the four application deployments, both state deployments and their

@@ -1,0 +1,119 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-player-pds
+  labels:
+    app.kubernetes.io/name: motet-player-pds
+    app.kubernetes.io/part-of: motet
+spec:
+  # Keep the host stopped until the real SMTP secret is configured and checked.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: motet-player-pds
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: motet-player-pds
+        app.kubernetes.io/part-of: motet
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pds
+          image: motet-pds-rs
+          imagePullPolicy: IfNotPresent
+          env:
+            # This stage has no Service and does not listen on its Pod IP.
+            - name: PDS_BIND
+              value: '127.0.0.1'
+            - name: PDS_PORT
+              value: '4800'
+            - name: PDS_HOSTNAME
+              value: 'pds.motet.at'
+            - name: PDS_SERVICE_DID
+              value: 'did:web:pds.motet.at'
+            - name: PDS_SERVICE_HANDLE_DOMAINS
+              value: '.player.motet.at'
+            - name: PDS_DATA_DIRECTORY
+              value: '/state'
+            - name: PDS_DURABILITY_PROFILE
+              value: 'sql'
+            - name: PDS_PRODUCTION
+              value: 'true'
+            - name: PDS_INVITE_REQUIRED
+              value: 'true'
+            - name: PDS_SIGNUP_EMAIL_VERIFICATION
+              value: 'true'
+            - name: PDS_ACCEPTING_MIGRATIONS
+              value: 'false'
+            - name: PDS_TRUSTED_PROXY_HOPS
+              value: '0'
+            - name: PDS_DID_PLC_URL
+              value: 'https://plc.directory'
+            - name: RUST_LOG
+              value: 'info'
+            - name: PDS_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: motet-player-pds-keys
+                  key: PDS_JWT_SECRET
+            - name: PDS_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: motet-player-pds-keys
+                  key: PDS_ADMIN_PASSWORD
+            - name: PDS_PLC_ROTATION_KEY_PRIVATE
+              valueFrom:
+                secretKeyRef:
+                  name: motet-player-pds-keys
+                  key: PDS_PLC_ROTATION_KEY_PRIVATE
+            - name: PDS_EMAIL_SMTP_URL
+              valueFrom:
+                secretKeyRef:
+                  name: motet-player-pds-mail
+                  key: PDS_EMAIL_SMTP_URL
+            - name: PDS_EMAIL_FROM_ADDRESS
+              valueFrom:
+                secretKeyRef:
+                  name: motet-player-pds-mail
+                  key: PDS_EMAIL_FROM_ADDRESS
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 2
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command:
+                - /bin/curl
+                - --fail
+                - --silent
+                - --show-error
+                - --max-time
+                - '2'
+                - http://127.0.0.1:4800/_ready
+            timeoutSeconds: 3
+            periodSeconds: 5
+          volumeMounts:
+            - name: state
+              mountPath: /state
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: motet-player-pds
