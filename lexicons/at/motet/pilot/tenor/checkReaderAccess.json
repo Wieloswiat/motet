@@ -1,0 +1,41 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.tenor.checkReaderAccess",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Check the signed-in member's current explicit read grant to a Space without issuing a credential. Requires exact-method service auth for the Space's World. Does not check app-restricted Spaces or grant access to data.",
+			"parameters": {
+				"type": "params",
+				"required": ["space"],
+				"properties": {
+					"space": {
+						"type": "string",
+						"maxLength": 1024,
+						"description": "Canonical URI of the requested Space."
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["generation"],
+					"properties": {
+						"generation": {
+							"type": "string",
+							"format": "tid",
+							"description": "Current generation of the Space to which the member has an explicit read grant."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound",
+					"description": "The Space is unknown, deleted, app-restricted, or the member has no current read grant."
+				}
+			]
+		}
+	}
+}

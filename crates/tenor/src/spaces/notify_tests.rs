@@ -7,7 +7,7 @@ use object_store::memory::InMemory;
 use super::*;
 use crate::keys::MasterKey;
 use crate::shard::{self, Options, Shard, TxnError};
-use crate::spaces::{self, AccessRecord, GMS, ProfileInput};
+use crate::spaces::{self, ProfileInput};
 
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const OWNER: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -15,7 +15,9 @@ const OUTSIDER: &str = "did:plc:cccccccccccccccccccccccc";
 const SYNCER: &str = "test-syncer-registration";
 
 fn space() -> SpaceUri {
-    spaces::world_space(&Did::new(WORLD), GMS).unwrap()
+    format!("at:space/{WORLD}/at.motet.pilot.space.scene/notifications")
+        .parse()
+        .unwrap()
 }
 
 async fn open(store: &Arc<dyn ObjectStore>) -> Shard {
@@ -57,6 +59,7 @@ impl Op for Setup {
         txn.generate_key(&world, Purpose::Kem).map_err(TxnError::from)?;
         crate::repo::genesis(txn, &world).await?;
         spaces::bootstrap(txn, &world, &Did::new(OWNER), ProfileInput::default()).await?;
+        spaces::create(txn, &space(), spaces::owner_access(false), false).await?;
         if self.subscribe {
             subscribe(txn).await?;
         }
@@ -290,15 +293,16 @@ impl Op for Delete {
     }
 }
 
-struct Recreate;
+struct RestoreLegacyReplacement;
 
-impl Op for Recreate {
+impl Op for RestoreLegacyReplacement {
     type Output = ();
     type Error = SpaceError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
-        let access: AccessRecord = serde_json::from_value(serde_json::json!({ "public": false, "grants": [] }))?;
-        spaces::create(txn, &space(), access, false).await?;
+        // Model a replacement from before tombstones permanently reserved the URI.
+        txn.delete(keys::space_info(&space()));
+        spaces::create(txn, &space(), spaces::owner_access(false), false).await?;
         subscribe(txn).await
     }
 }
@@ -320,7 +324,7 @@ async fn recreation_cancels_old_deletion_and_late_completion_keeps_new_deletion(
             ..
         }
     ));
-    handle.run(Recreate).await.unwrap().unwrap();
+    handle.run(RestoreLegacyReplacement).await.unwrap().unwrap();
     let current = spaces::info(handle.reader(), &space()).await.unwrap();
     assert!(!current.deleted);
     assert_ne!(current.generation, old.generation);

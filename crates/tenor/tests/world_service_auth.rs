@@ -32,6 +32,11 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+#[path = "fixtures/audit_space.rs"]
+mod audit_space;
+
+use audit_space::MarkAuditSpaceDeleted;
+
 const WORLD: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
 const OTHER_WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const OWNER: &str = "did:web:gm.example";
@@ -130,16 +135,6 @@ impl Op for SeedCorruptExpiry {
         key.extend_from_slice(&[u8::MAX; 7]);
         txn.put(key, Bytes::from_static(b"corrupt"));
         std::future::ready(Ok(()))
-    }
-}
-
-struct RemoveAuditSpace;
-
-impl Op for RemoveAuditSpace {
-    type Output = ();
-    type Error = SpaceError;
-    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
-        spaces::delete(txn, &space(spaces::GMS)).await
     }
 }
 
@@ -1074,7 +1069,12 @@ async fn audit_failure_rolls_back_public_and_private_records_and_events() {
     let create = |key| json!({"type":"at.motet.pilot.space.scene","skey":key,"access":{"public":false,"grants":[]}});
     let (status, existing) = request(&router, "group.opensocial.createSpace", create("existing")).await;
     assert_eq!(status, StatusCode::OK, "{existing}");
-    fixture.handle.run(RemoveAuditSpace).await.unwrap().unwrap();
+    fixture
+        .handle
+        .run(MarkAuditSpaceDeleted(Did::new(WORLD)))
+        .await
+        .unwrap()
+        .unwrap();
     let before = fixture.visible().await;
     assert!(
         !request(

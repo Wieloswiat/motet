@@ -65,17 +65,21 @@ impl Op for WriteRecords {
     }
 }
 
-async fn start(store: Arc<dyn ObjectStore>, public: bool) -> Handle {
+async fn open(store: Arc<dyn ObjectStore>) -> Handle {
     let shard = Shard::open(store, "spaces", Arc::new(MasterKey::from_bytes(&[29; 32])))
         .await
         .expect("open fixture shard");
-    let handle = spawn(
+    spawn(
         shard,
         Options {
             max_batch: 8,
             checkpoint_every: Duration::from_secs(3600),
         },
-    );
+    )
+}
+
+async fn start(store: Arc<dyn ObjectStore>, public: bool) -> Handle {
+    let handle = open(store).await;
     handle
         .run(Bootstrap { public })
         .await
@@ -167,12 +171,10 @@ async fn bootstrap_creates_a_readable_owner_group_and_reopen_preserves_it() {
             public
         );
         drop(handle);
-        let reopened = Shard::open(Arc::clone(&store), "spaces", Arc::new(MasterKey::from_bytes(&[29; 32])))
-            .await
-            .unwrap();
+        let reopened = open(store).await;
         assert_eq!(reopened.reader().scan(b"s/", None, usize::MAX).await.unwrap(), before);
         assert_eq!(
-            spaces::access(&reopened.reader(), &gms, Some(OWNER)).await.unwrap(),
+            spaces::access(reopened.reader(), &gms, Some(OWNER)).await.unwrap(),
             MemberAccess::FULL
         );
     }
@@ -307,47 +309,99 @@ async fn conditional_writes_refuse_stale_versions_and_hide_private_meta() {
     );
 }
 
-#[derive(Debug)]
-struct Recreate(SpaceUri);
+struct CreateModality(SpaceUri);
 
-impl Op for Recreate {
+impl Op for CreateModality {
     type Output = ();
     type Error = SpaceError;
 
-    async fn run(self, txn: &mut Txn<'_>) -> Result<(), Self::Error> {
-        spaces::delete(txn, &self.0).await?;
-        spaces::create(txn, &self.0, serde_json::from_value(json!({"grants":[]}))?, false).await?;
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        spaces::create(txn, &self.0, serde_json::from_value(json!({"grants":[]}))?, true).await?;
         Ok(())
     }
 }
 
-/// Catches deleting the oplog with a Space: a syncer resuming an older
-/// cursor must see the removals before the recreated URI's new records.
+struct DeleteSpace(SpaceUri);
+
+impl Op for DeleteSpace {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        spaces::delete(txn, &self.0).await
+    }
+}
+
+/// The shard must preserve both the retirement and the removals a syncer missed.
+/// Catches forgetting the tombstone or replacing it with a new lifetime after recovery.
 #[tokio::test]
-async fn recreating_a_space_retains_a_complete_delta_from_its_previous_generation() {
+async fn retired_space_key_and_record_removals_survive_recovery() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let handle = start(store, false).await;
+    let handle = start(Arc::clone(&store), false).await;
     let world = Did::new(WORLD);
-    let gms = spaces::world_space(&world, GMS).unwrap();
+    let space: SpaceUri = format!("at:space/{world}/at.motet.pilot.space.scene/retired")
+        .parse()
+        .unwrap();
+    handle.run(CreateModality(space.clone())).await.unwrap().unwrap();
+    let generation = spaces::info(handle.reader(), &space).await.unwrap().generation;
+    let members = spaces::world_space(&world, MEMBERS).unwrap();
+    let index = "group.opensocial.space";
+    assert_eq!(
+        json_record(handle.reader(), &members, index, &generation).await["space"],
+        space.to_string()
+    );
     let storage = spaces::storage::ReadStorage::new(handle.reader(), &world);
-    let before = storage.read_oplog(&gms, None, 100).await.unwrap();
+    let before = storage.read_oplog(&space, None, 100).await.unwrap();
     let last = before.ops.last().unwrap();
     let cursor = atproto_space::storage::OplogCursor::new(last.rev.clone(), last.idx);
-    let generation = spaces::info(handle.reader(), &gms).await.unwrap().generation;
-    handle.run(Recreate(gms.clone())).await.unwrap().unwrap();
-    let delta = storage.read_oplog(&gms, Some(&cursor), 100).await.unwrap();
+    handle.run(DeleteSpace(space.clone())).await.unwrap().unwrap();
+    drop(handle);
+
+    let reopened = open(store).await;
+    assert!(matches!(
+        reopened.run(CreateModality(space.clone())).await.unwrap(),
+        Err(SpaceError::Conflict)
+    ));
+    let info = spaces::info(reopened.reader(), &space).await.unwrap();
+    assert!(info.deleted);
+    assert_eq!(info.generation, generation);
+    assert!(
+        spaces::record(reopened.reader(), &members, index, &generation)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let storage = spaces::storage::ReadStorage::new(reopened.reader(), &world);
+    let delta = storage.read_oplog(&space, Some(&cursor), 100).await.unwrap();
     assert_eq!(
         delta.ops.iter().map(|op| op.action.as_str()).collect::<Vec<_>>(),
-        ["delete", "create"]
-    );
-    assert_ne!(
-        spaces::info(handle.reader(), &gms).await.unwrap().generation,
-        generation
+        ["delete"]
     );
     let records = storage
-        .list_records(&gms, "group.opensocial.access", None, 100, true)
+        .list_records(&space, "group.opensocial.access", None, 100, true)
         .await
-        .unwrap();
-    assert_eq!(records.records.len(), 1);
-    assert_eq!(records.records[0].repo_rev, delta.state.rev.unwrap());
+        .unwrap()
+        .records;
+    assert_eq!(records, [] as [atproto_space::storage::RecordRow; 0]);
+}
+
+/// The storage operation must refuse built-in deletions, even without HTTP guards.
+/// Catches losing the World’s authority records or its audit destination from another caller.
+#[tokio::test]
+async fn built_in_spaces_cannot_be_deleted() {
+    let handle = start(Arc::new(InMemory::new()), false).await;
+    let world = Did::new(WORLD);
+    for kind in [META, MEMBERS, GMS] {
+        let space = spaces::world_space(&world, kind).unwrap();
+        let before = json_record(handle.reader(), &space, "group.opensocial.access", "self").await;
+        assert!(matches!(
+            handle.run(DeleteSpace(space.clone())).await.unwrap(),
+            Err(SpaceError::Invalid(_))
+        ));
+        assert!(!spaces::info(handle.reader(), &space).await.unwrap().deleted);
+        assert_eq!(
+            json_record(handle.reader(), &space, "group.opensocial.access", "self").await,
+            before
+        );
+    }
 }

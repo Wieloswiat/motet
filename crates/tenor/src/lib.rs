@@ -41,6 +41,7 @@ pub mod keys;
 pub mod pds;
 mod plc_genesis;
 pub mod publication;
+mod reader_access;
 pub mod repo;
 mod repo_writes;
 mod scenes;

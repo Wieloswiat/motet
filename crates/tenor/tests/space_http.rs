@@ -1878,10 +1878,10 @@ async fn service_token_jti_is_required_for_mutations_not_queries() {
     }
 }
 
-/// A delegation belongs to one Space generation and to its exact signed claims.
-/// Catches reusing a signed JTI for another Space or after deleting and recreating its URI.
+/// A delegation belongs to one Space and to its exact signed claims.
+/// Catches accepting a signed JTI with a different Space in its claims.
 #[tokio::test]
-async fn world_delegation_binding_cannot_cross_space_or_generation() {
+async fn world_delegation_binding_cannot_cross_spaces() {
     let f = Fixture::new().await;
     let target = space();
     let token = world_delegation(&f, MEMBER, &f.member, &target).await;
@@ -1895,30 +1895,93 @@ async fn world_delegation_binding_cannot_cross_space_or_generation() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json_body(response).await["error"], "InvalidDelegationToken");
     assert_eq!(f.mint_token(&token, &target).await.status(), StatusCode::OK);
+}
 
+struct RestoreLegacySpaceGeneration(SpaceUri);
+
+impl Op for RestoreLegacySpaceGeneration {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        let mut info = spaces::info_txn(txn, &self.0).await?;
+        let generation = Tid::decode(&info.generation).expect("the fixture uses a TID generation");
+        info.generation = Tid::next_after(&generation).to_string();
+        txn.put(keys::space_info(&self.0), serde_json::to_vec(&info)?.into());
+        Ok(())
+    }
+}
+
+/// Keep generation binding for data written by a tenor that allowed reuse.
+/// Catches authorizing a delegation from the original generation of an already-reused URI.
+#[tokio::test]
+async fn a_legacy_replacement_cannot_reuse_old_delegation() {
+    let f = Fixture::new().await;
+    let created = f
+        .write(
+            OWNER,
+            &f.owner,
+            "group.opensocial.createSpace",
+            create_scene_space("legacy"),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let scene: SpaceUri = json_body(created).await["space"].as_str().unwrap().parse().unwrap();
+    let old = world_delegation(&f, MEMBER, &f.member, &scene).await;
+    f.handle
+        .run(RestoreLegacySpaceGeneration(scene.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    let denied = f.mint_token(&old, &scene).await;
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(denied).await["error"], "InvalidDelegationToken");
+    let fresh = world_delegation(&f, MEMBER, &f.member, &scene).await;
+    assert_eq!(f.mint_token(&fresh, &scene).await.status(), StatusCode::OK);
+}
+
+/// Retirement cannot revive a reader’s existing delegation or make old records readable.
+/// Catches a deleted URI becoming a live target again when its owner creates another Space.
+#[tokio::test]
+async fn retired_space_uri_rejects_reuse_and_stale_grants() {
+    let f = Fixture::new().await;
     let create = "group.opensocial.createSpace";
-    let first = f.write(OWNER, &f.owner, create, create_scene_space("recreated")).await;
+    let input = create_scene_space("retired");
+    let first = f.write(OWNER, &f.owner, create, input.clone()).await;
     assert_eq!(first.status(), StatusCode::OK);
     let uri = json_body(first).await["space"].as_str().unwrap().to_owned();
     let scene: SpaceUri = uri.parse().unwrap();
-    let old = world_delegation(&f, MEMBER, &f.member, &scene).await;
+    let delegation = world_delegation(&f, MEMBER, &f.member, &scene).await;
+    let minted = f.mint_for(MEMBER, &f.member, &scene).await;
+    assert_eq!(minted.status(), StatusCode::OK);
+    let credential = json_body(minted).await["credential"].as_str().unwrap().to_owned();
+    let query = [("space", uri.as_str()), ("repo", WORLD)];
+    let headers = f.headers(&credential, MacProfile::Commit);
+    let get_repo = "com.atproto.space.getRepo";
+    assert_eq!(f.get(get_repo, &query, headers.clone()).await.status(), StatusCode::OK);
+
     assert_eq!(
         f.write(OWNER, &f.owner, "group.opensocial.deleteSpace", json!({"space": &uri}))
             .await
             .status(),
         StatusCode::OK
     );
-    assert_eq!(
-        f.write(OWNER, &f.owner, create, create_scene_space("recreated"))
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    let response = f.mint_token(&old, &scene).await;
+    let refused = f.write(OWNER, &f.owner, create, input).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(refused).await["error"], "SpaceAlreadyExists");
+    let response = f.mint_token(&delegation, &scene).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(json_body(response).await["error"], "InvalidDelegationToken");
-    let fresh = world_delegation(&f, MEMBER, &f.member, &scene).await;
-    assert_eq!(f.mint_token(&fresh, &scene).await.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["error"], "SpaceDeleted");
+    assert!(!f.get(get_repo, &query, headers).await.status().is_success());
+
+    let new = f.write(OWNER, &f.owner, create, create_scene_space("new")).await;
+    assert_eq!(new.status(), StatusCode::OK);
+    let new_space: SpaceUri = json_body(new).await["space"].as_str().unwrap().parse().unwrap();
+    let denied = f.mint_token(&delegation, &new_space).await;
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(denied).await["error"], "InvalidDelegationToken");
+    let fresh = world_delegation(&f, MEMBER, &f.member, &new_space).await;
+    assert_eq!(f.mint_token(&fresh, &new_space).await.status(), StatusCode::OK);
 }
 
 /// Abandoned delegation origins are reclaimed after expiry without deleting live origins.

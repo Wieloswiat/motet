@@ -411,27 +411,19 @@ async fn check_role(txn: &Txn<'_>, members: &SpaceUri, added: &BTreeSet<&str>, r
 }
 
 async fn insert_info(txn: &mut Txn<'_>, space: &SpaceUri, indexed: bool) -> Result<SpaceInfo, SpaceError> {
-    let prior = txn
-        .get(&keys::space_info(space))
-        .await?
-        .map(|value| decode::<SpaceInfo>(&value))
-        .transpose()?;
-    if prior.as_ref().is_some_and(|info| !info.deleted) {
+    let key = keys::space_info(space);
+    // A tombstone reserves the URI so old scopes cannot name a new Space.
+    if txn.get(&key).await?.is_some() {
         return Err(SpaceError::Conflict);
     }
-    let generation = prior
-        .as_ref()
-        .and_then(|info| Tid::decode(&info.generation).ok())
-        .map_or_else(Tid::new, |prior| Tid::next_after(&prior))
-        .to_string();
     let info = SpaceInfo {
         space: space.clone(),
-        generation,
+        generation: Tid::new().to_string(),
         deleted: false,
         indexed,
         allowed_clients: None,
     };
-    txn.put(keys::space_info(space), encode(&info)?);
+    txn.put(key, encode(&info)?);
     Ok(info)
 }
 
@@ -472,10 +464,10 @@ pub async fn create(
     Ok(written)
 }
 
-/// Delete a modality Space, retaining a tombstone and durable notifications.
-/// Recreating it gets a different generation, invalidating old credentials.
+/// Delete a modality Space, retaining a permanent tombstone and durable notifications.
 pub async fn delete(txn: &mut Txn<'_>, space: &SpaceUri) -> Result<(), SpaceError> {
-    if matches!(space.space_type.as_str(), META | MEMBERS) {
+    let kind = space.space_type.as_str();
+    if matches!(kind, META | MEMBERS) || (kind == GMS && space.space_key.as_str() == "self") {
         return Err(SpaceError::Invalid("reserved Space".into()));
     }
     let mut info = info_txn(txn, space).await?;
@@ -484,8 +476,7 @@ pub async fn delete(txn: &mut Txn<'_>, space: &SpaceUri) -> Result<(), SpaceErro
     txn.put(keys::space_info(space), encode(&info)?);
     notify::queue_deletion(txn, space, &info.generation).await?;
     credentials::reconcile(txn, &Did::new(&space.space_did)).await?;
-    // Keep the full history, including deletion ops. A recreated URI then
-    // resumes after the old revision without silently dropping an oplog tail.
+    // Keep deletion ops so syncers with an older cursor do not keep stale records.
     let mut deletes = Vec::new();
     for (_, value) in txn
         .scan(

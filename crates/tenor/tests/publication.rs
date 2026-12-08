@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atproto_identity::key::to_public;
+use atproto_record::tid::Tid;
 use atproto_repo::{MemoryRepository, RecordPath, RepoConfig};
 use atproto_space::space_repo::OpAction;
 use atproto_space::storage::SpaceRepoStorage;
@@ -646,26 +647,20 @@ async fn byte_identical_reversions_publish_new_admissions_but_retries_do_not() {
     }
 }
 
-struct RecreatePrivateSpace;
+struct RestoreLegacySpaceGeneration;
 
-impl Op for RecreatePrivateSpace {
+impl Op for RestoreLegacySpaceGeneration {
     type Output = ();
     type Error = PublicationError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<(), Self::Error> {
         let space = spaces::world_space(&Did::new(WORLD), GMS)?;
-        spaces::delete(txn, &space).await?;
-        spaces::create(
-            txn,
-            &space,
-            spaces::AccessRecord {
-                public: Some(false),
-                grants: vec![],
-                extra: serde_json::Map::new(),
-            },
-            false,
-        )
-        .await?;
+        // A pre-retirement snapshot may already contain a replacement at this URI.
+        let mut info = spaces::info_txn(txn, &space).await?;
+        let generation = Tid::decode(&info.generation).expect("the fixture uses a TID generation");
+        info.generation = Tid::next_after(&generation).to_string();
+        let saved = serde_json::to_vec(&info).expect("the fixture inventory row serializes");
+        txn.put(keys::space_info(&space), saved.into());
         Ok(())
     }
 }
@@ -676,7 +671,7 @@ impl Op for RecreatePrivateSpace {
 async fn queued_private_admissions_cannot_enter_a_recreated_space() {
     let (store, handle) = fixture(Audience::Private).await;
     admitted(admit(&handle, "private", &post(b"old audience"), None).await);
-    handle.run(RecreatePrivateSpace).await.unwrap().unwrap();
+    handle.run(RestoreLegacySpaceGeneration).await.unwrap().unwrap();
     drop(handle);
     let handle = open(store).await;
     let drained = publication::drain(&handle).await.unwrap();

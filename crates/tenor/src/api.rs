@@ -116,6 +116,7 @@ pub fn router<R: Records + 'static>(
     let service = crate::spaces::http::register(crate::sync::methods(service), &spaces);
     let service = crate::repo_writes::register(service, &state.shard);
     let service = crate::scenes::register(service, &state.shard);
+    let service = crate::reader_access::register(service, &state.shard);
     Ok(service
         .into_router(state)?
         .merge(well_known)

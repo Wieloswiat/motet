@@ -57,6 +57,12 @@ without a public declaration. Enforce permanent Space-key non-reuse across
 restart and recovery, refuse deletion of well-known `self` Spaces, and refuse
 World-origin delegations to remote authorities.
 
+The tenor's `at.motet.pilot.tenor.checkReaderAccess` checks an explicit member
+read grant and returns the current Space generation. A member service token
+identifies the member, not the OAuth client, so the query refuses every Space
+with an application allowlist. It does not replace credential minting, renew
+an AppView lease on its own, or serve private records.
+
 **Files:** `appview/src/private_spaces/{credentials,discovery,access}.rs`;
 `appview/src/auth/{pds,store,mod}.rs`, config and `service` migrations;
 `tenor/src/spaces/{http,credentials,mod}.rs`, store keys and Space creation

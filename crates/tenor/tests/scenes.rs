@@ -31,6 +31,11 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+#[path = "fixtures/audit_space.rs"]
+mod audit_space;
+
+use audit_space::MarkAuditSpaceDeleted;
+
 const WORLD: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
 const OWNER: &str = "did:plc:owner";
 const GM: &str = "did:plc:gm";
@@ -126,17 +131,6 @@ impl Op for UpdateMembers {
         let members = spaces::world_space(&Did::new(WORLD), spaces::MEMBERS)?;
         spaces::write_as_world(txn, &members, self.0).await?;
         Ok(())
-    }
-}
-
-struct DeleteAuditSpace;
-
-impl Op for DeleteAuditSpace {
-    type Output = ();
-    type Error = SpaceError;
-
-    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
-        spaces::delete(txn, &spaces::world_space(&Did::new(WORLD), spaces::GMS)?).await
     }
 }
 
@@ -647,10 +641,10 @@ async fn audit_failure_rolls_back_the_public_record_and_cast_decision() {
     let scene = opened["scene"].as_str().expect("scene key").to_owned();
     let before = f.get_scene(&scene).await;
     f.handle()
-        .run(DeleteAuditSpace)
+        .run(MarkAuditSpaceDeleted(Did::new(WORLD)))
         .await
-        .expect("delete reaches writer")
-        .expect("audit Space deleted");
+        .expect("damaged state fixture reaches writer")
+        .expect("audit Space is marked deleted");
     let (status, _) = f
         .post(
             SET_CAST,

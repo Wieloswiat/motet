@@ -35,6 +35,11 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
 
+#[path = "fixtures/audit_space.rs"]
+mod audit_space;
+
+use audit_space::MarkAuditSpaceDeleted;
+
 const SHARD: &str = "authenticated-admission";
 const WORLD: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
 const OTHER_WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -135,17 +140,6 @@ impl Op for AdminWrites {
     async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
         spaces::write_as_world(txn, &space(spaces::MEMBERS), self.0).await?;
         Ok(())
-    }
-}
-
-struct DeleteAuditSpace;
-
-impl Op for DeleteAuditSpace {
-    type Output = ();
-    type Error = SpaceError;
-
-    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
-        spaces::delete(txn, &space(spaces::GMS)).await
     }
 }
 
@@ -853,10 +847,10 @@ async fn audit_failure_rolls_back_the_decision_while_automatic_ingestion_still_w
     let fixture = Fixture::new(None).await;
     fixture
         .handle
-        .run(DeleteAuditSpace)
+        .run(MarkAuditSpaceDeleted(Did::new(WORLD)))
         .await
-        .expect("writer accepts deletion")
-        .expect("audit Space deleted");
+        .expect("writer accepts damaged state fixture")
+        .expect("audit Space is marked deleted");
     let alice = fixture.client(ALICE);
     let token = token(&alice, WORLD, METHOD);
     let (status, result) = send(&alice, body(ALICE, "rollback", "rollback"), &token).await;
