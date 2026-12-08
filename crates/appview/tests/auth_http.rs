@@ -28,8 +28,8 @@ use url::Url;
 
 const ORIGIN: &str = support::ORIGIN;
 const APPVIEW_DID: &str = "did:web:motet.example";
-const ALICE: &str = "did:plc:aliceaccount000000000000";
-const BOB: &str = "did:plc:bobaccount00000000000000";
+const ALICE: &str = "did:plc:aliceaccount222222222222";
+const BOB: &str = "did:plc:bobaccount22222222222222";
 const SESSION_COOKIE: &str = "__Host-motet_session";
 
 async fn setup() -> (SessionStore, axum::Router) {

@@ -224,7 +224,8 @@ export async function signUp(page: Page): Promise<Account> {
 
 export async function signOut(page: Page): Promise<void> {
 	await page.getByRole('button', { name: 'Sign out' }).click();
-	await expect(page.getByRole('link', { name: 'Sign in', exact: true }).first()).toBeVisible();
+	await expect(page).toHaveURL(`${app}/sign-in`);
+	await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
 	const anonymous = await page.request.get(`${app}/xrpc/${getSession.GetSessionNsid}`);
 	expect(anonymous.status(), 'sign-out must revoke the AppView session').toBe(401);
 }
