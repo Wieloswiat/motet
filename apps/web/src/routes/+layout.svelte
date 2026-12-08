@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import '../app.css';
 	import favicon from '#lib/assets/favicon.svg';
@@ -8,8 +7,8 @@
 	import type { LayoutProps } from './$types';
 
 	let { children, data }: LayoutProps = $props();
-	let onHome = $derived(page.url.pathname === resolve('/'));
-	let onSignIn = $derived(page.url.pathname === resolve('/sign-in'));
+	let onHome = $derived(page.route.id === '/');
+	let onSignIn = $derived(page.route.id === '/sign-in');
 </script>
 
 <svelte:head>
