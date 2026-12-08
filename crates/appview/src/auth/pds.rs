@@ -19,7 +19,7 @@ use atproto_oauth::scopes::{ScopesSet, SpaceAction, SpaceTarget};
 use atproto_oauth::workflow::{OAuthClient, TokenResponse};
 use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
-use atproto_space_client::{RecordWritten, SpaceRecord};
+use atproto_space_client::{ClientIdentity, RecordWritten, SpaceRecord};
 use chrono::Utc;
 use motet_net::Fetcher;
 use motet_rules::{Cid as RecordCid, RecordUri as RecordRef, StrongRef};
@@ -34,6 +34,7 @@ use uuid::Uuid;
 use super::store::{SessionRef, SessionStore, StoreError};
 
 const GET_SERVICE_AUTH: &str = "com.atproto.server.getServiceAuth";
+const GET_SPACE_DELEGATION: &str = "com.atproto.space.getDelegationToken";
 const CREATE_RECORD: &str = "com.atproto.repo.createRecord";
 const GET_RECORD: &str = "com.atproto.repo.getRecord";
 const MEMBERS_SCENE: &str = "at.motet.pilot.space.membersScene";
@@ -95,6 +96,8 @@ pub enum PdsError {
     Status(StatusCode),
     #[error("the OAuth grant must permit writing and reading the author's records in this Space")]
     PrivatePostConsent,
+    #[error("the member has not consented to read the entire Space")]
+    SpaceReadConsent,
     #[error("the private post key contains a different record")]
     PrivatePostConflict,
     #[error("the PDS returned an invalid response")]
@@ -138,10 +141,85 @@ impl fmt::Debug for PdsClient {
     }
 }
 
+/// An explicitly consented, refreshed grant. Only its PDS can mint the delegation.
+pub(crate) struct SpaceReadGrant<'a> {
+    fetcher: &'a Fetcher,
+    space: &'a SpaceUri,
+    grant: Grant,
+}
+
+impl SpaceReadGrant<'_> {
+    pub(crate) fn did(&self) -> &str {
+        &self.grant.did
+    }
+
+    pub(crate) fn pds(&self) -> &str {
+        &self.grant.pds
+    }
+
+    pub(crate) async fn delegate(&self) -> Result<String, PdsError> {
+        let mut url = method_url(self.fetcher, self.pds(), GET_SPACE_DELEGATION)?;
+        url.query_pairs_mut().append_pair("space", &self.space.to_string());
+        let response = resource_call(self.fetcher, &self.grant, Method::GET, &url, None).await?;
+        let result: ServiceAuthResponse =
+            serde_json::from_value(successful_body(response)?).map_err(|_| PdsError::Response)?;
+        Ok(result.token)
+    }
+}
+
 impl PdsClient {
     #[must_use]
     pub fn new(fetcher: Fetcher, store: SessionStore, oauth: OAuthClient) -> Self {
         Self { fetcher, store, oauth }
+    }
+
+    pub(crate) fn private_space_fetcher(&self) -> &Fetcher {
+        &self.fetcher
+    }
+
+    pub(crate) fn client_id(&self) -> &str {
+        &self.oauth.client_id
+    }
+
+    pub(crate) fn attest_space(&self, space: &SpaceUri) -> Result<String, PdsError> {
+        ClientIdentity {
+            client_id: self.client_id(),
+            signing_key: &self.oauth.private_signing_key_data,
+            kid: None,
+        }
+        .attest(space)
+        .map_err(|_| PdsError::Proof)
+    }
+
+    pub(crate) async fn space_read_grant<'a>(
+        &'a self,
+        session: &SessionRef,
+        space: &'a SpaceUri,
+    ) -> Result<SpaceReadGrant<'a>, PdsError> {
+        let grant = self.fresh_grant(session).await?;
+        require_space_read(&grant, space)?;
+        Ok(SpaceReadGrant {
+            fetcher: &self.fetcher,
+            space,
+            grant,
+        })
+    }
+
+    pub(crate) async fn check_live_space_grant(
+        &self,
+        session: &SessionRef,
+        member: &str,
+        space: &SpaceUri,
+    ) -> Result<(), PdsError> {
+        let stored = self
+            .store
+            .get_session_by_ref::<Grant>(session)
+            .await?
+            .ok_or(PdsError::Session)?;
+        if stored.grant.did != member {
+            return Err(PdsError::Session);
+        }
+        require_space_read(&stored.grant, space)
     }
 
     /// Ask the member's PDS for a token for exactly `audience` and `method`.
@@ -512,6 +590,18 @@ impl PrivatePost<'_> {
     }
 }
 
+fn require_space_read(grant: &Grant, space: &SpaceUri) -> Result<(), PdsError> {
+    let target = SpaceTarget::new(
+        space.space_type.as_str(),
+        &space.space_did,
+        space.space_key.as_str(),
+        SpaceAction::Read,
+    );
+    ScopesSet::from_scope_string_for(&grant.scope, &grant.did)
+        .assert_space(&target)
+        .map_err(|_| PdsError::SpaceReadConsent)
+}
+
 fn require_private_post_scopes(grant: &Grant, space: &SpaceUri) -> Result<(), PdsError> {
     let scopes = ScopesSet::from_scope_string_for(&grant.scope, &grant.did);
     let kind = space.space_type.as_str();
@@ -560,7 +650,7 @@ fn dpop_key(grant: &Grant) -> KeyData {
     KeyData::new(KeyType::P256Private, grant.dpop_private_key.clone())
 }
 
-fn validate_endpoint(fetcher: &Fetcher, endpoint: &str) -> Result<Url, PdsError> {
+pub(crate) fn validate_endpoint(fetcher: &Fetcher, endpoint: &str) -> Result<Url, PdsError> {
     let url = Url::parse(endpoint).map_err(|_| PdsError::Endpoint)?;
     if url.host().is_none()
         || !url.username().is_empty()
