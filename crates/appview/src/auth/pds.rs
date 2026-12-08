@@ -9,18 +9,24 @@ use std::fmt;
 use atproto_client::client::{
     Auth, CallLimits, DpopBody, DpopPresentation, XrpcResponse, dpop_call_as, is_nonce_challenge, xrpc_call_with_limits,
 };
+use atproto_dasl::{Cid, compute_cid_from_json};
 use atproto_identity::key::{KeyData, KeyType};
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_oauth::dpop::{auth_dpop, dpop_with_nonce};
 use atproto_oauth::encoding::FromBase64;
 use atproto_oauth::jwt::{Claims, Header, JoseClaims, mint};
+use atproto_oauth::scopes::{ScopesSet, SpaceAction, SpaceTarget};
 use atproto_oauth::workflow::{OAuthClient, TokenResponse};
+use atproto_record::tid::Tid;
+use atproto_space::{RecordUri, SpaceUri};
+use atproto_space_client::{RecordWritten, SpaceRecord};
 use chrono::Utc;
 use motet_net::Fetcher;
+use motet_rules::{Cid as RecordCid, RecordUri as RecordRef, StrongRef};
 use reqwest::header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
@@ -30,6 +36,10 @@ use super::store::{SessionRef, SessionStore, StoreError};
 const GET_SERVICE_AUTH: &str = "com.atproto.server.getServiceAuth";
 const CREATE_RECORD: &str = "com.atproto.repo.createRecord";
 const GET_RECORD: &str = "com.atproto.repo.getRecord";
+const MEMBERS_SCENE: &str = "at.motet.pilot.space.membersScene";
+const CREATE_SPACE_RECORD: &str = "com.atproto.space.createRecord";
+const GET_SPACE_RECORD: &str = "com.atproto.space.getRecord";
+const POST: &str = "at.motet.pilot.post";
 // Leave room for modest clock skew within the service's one-minute cap.
 const SERVICE_TOKEN_LIFETIME_SECS: i64 = 55;
 // Refresh before a token expires while a request is in flight.
@@ -77,12 +87,16 @@ pub enum PdsError {
     Session,
     #[error("the PDS or token endpoint is not permitted")]
     Endpoint,
-    #[error("the requested audience or method is invalid")]
+    #[error("the PDS request is invalid")]
     InvalidRequest,
     #[error("the PDS request failed")]
     Transport,
     #[error("the PDS refused the request with HTTP {0}")]
     Status(StatusCode),
+    #[error("the OAuth grant must permit writing and reading the author's records in this Space")]
+    PrivatePostConsent,
+    #[error("the private post key contains a different record")]
+    PrivatePostConflict,
     #[error("the PDS returned an invalid response")]
     Response,
     #[error("the OAuth grant could not be refreshed")]
@@ -102,6 +116,13 @@ pub enum Revocation {
     LocalOnly,
     /// The issuer accepted the revocation request.
     Remote,
+}
+
+/// Whether the caller has already made an attempt for this durable intent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrivatePostAttempt {
+    First,
+    Resume,
 }
 
 /// Uses the member's OAuth grant, never a password or a tenor-issued session.
@@ -244,6 +265,63 @@ impl PdsClient {
         successful_body(response).map(Some)
     }
 
+    /// Create an author's post in an already-authorized scene Space, never the public repo.
+    ///
+    /// The caller resolves the scene's immutable Space URI from current authority
+    /// policy, binds it to the durable intent before the first attempt, and reuses
+    /// the same session, Space, TID and record after interruption. The Space host
+    /// is not a request destination: the member's stored PDS grant selects both
+    /// the host and author. The PDS must have granted Space create and own-repo
+    /// read scopes. Scope refusal is returned to the caller for re-consent.
+    ///
+    /// A resumed intent reads first. A lost or ambiguous create response, or a
+    /// key collision, also triggers exact readback. A different record is never
+    /// overwritten. If a failed create remains unconfirmed, return the failure
+    /// instead of creating again inside this call.
+    pub async fn publish_private_post_by_ref(
+        &self,
+        session: &SessionRef,
+        space: &SpaceUri,
+        rkey: &str,
+        record: &Value,
+        attempt: PrivatePostAttempt,
+    ) -> Result<StrongRef, PdsError> {
+        if Tid::decode(rkey).is_err()
+            || space.space_type.as_str() != MEMBERS_SCENE
+            || Tid::decode(space.space_key.as_str()).is_err()
+            || record.get("$type").and_then(Value::as_str) != Some(POST)
+            || record.get("world").and_then(Value::as_str) != Some(space.space_did.as_str())
+            || record.get("scene").and_then(Value::as_str) != Some(space.space_key.as_str())
+        {
+            return Err(PdsError::InvalidRequest);
+        }
+        let cid = compute_cid_from_json(record).map_err(|_| PdsError::InvalidRequest)?;
+        let grant = self.fresh_grant(session).await?;
+        require_private_post_scopes(&grant, space)?;
+        let uri = RecordUri::new(space.clone(), grant.did.clone(), POST.into(), rkey.into()).to_string();
+        let post = PrivatePost {
+            space,
+            rkey,
+            record,
+            uri,
+            cid,
+        };
+        if attempt == PrivatePostAttempt::Resume && post.confirm(&self.fetcher, &grant).await? {
+            return Ok(post.strong_ref());
+        }
+        match post.create(&self.fetcher, &grant).await {
+            Ok(()) => Ok(post.strong_ref()),
+            Err(failure) if failure.check_readback => {
+                if post.confirm(&self.fetcher, &grant).await? {
+                    Ok(post.strong_ref())
+                } else {
+                    Err(failure.error)
+                }
+            }
+            Err(failure) => Err(failure.error),
+        }
+    }
+
     /// Delete the local session before attempting RFC 7009 grant revocation.
     ///
     /// A concurrent refresh is serialized with deletion. On remote failure
@@ -346,6 +424,111 @@ impl PdsClient {
         grant.expires_at = expires_at;
         Ok(grant)
     }
+}
+
+struct PrivatePost<'a> {
+    space: &'a SpaceUri,
+    rkey: &'a str,
+    record: &'a Value,
+    uri: String,
+    cid: Cid,
+}
+
+struct WriteFailure {
+    error: PdsError,
+    check_readback: bool,
+}
+
+impl PrivatePost<'_> {
+    fn strong_ref(self) -> StrongRef {
+        StrongRef {
+            uri: RecordRef::new(self.uri),
+            cid: RecordCid::new(self.cid.to_string()),
+        }
+    }
+
+    fn matches_ref(&self, uri: &str, cid: &str) -> bool {
+        uri == self.uri && cid.parse::<Cid>().is_ok_and(|cid| cid == self.cid)
+    }
+
+    async fn create(&self, fetcher: &Fetcher, grant: &Grant) -> Result<(), WriteFailure> {
+        let url = method_url(fetcher, &grant.pds, CREATE_SPACE_RECORD).map_err(|error| WriteFailure {
+            error,
+            check_readback: false,
+        })?;
+        let body = json!({
+            "space": self.space.to_string(), "repo": grant.did,
+            "collection": POST, "rkey": self.rkey, "validate": true, "record": self.record,
+        });
+        let response = resource_call(fetcher, grant, Method::POST, &url, Some(&body))
+            .await
+            .map_err(|error| WriteFailure {
+                check_readback: matches!(error, PdsError::Transport | PdsError::Response),
+                error,
+            })?;
+        if !response.status.is_success() {
+            return Err(WriteFailure {
+                check_readback: response.status.is_server_error()
+                    || xrpc_error(&response) == Some("RecordAlreadyExists"),
+                error: PdsError::Status(response.status),
+            });
+        }
+        if response
+            .body
+            .and_then(|body| serde_json::from_value::<RecordWritten>(body).ok())
+            .is_some_and(|written| self.matches_ref(&written.uri, &written.cid))
+        {
+            return Ok(());
+        }
+        Err(WriteFailure {
+            error: PdsError::Response,
+            check_readback: true,
+        })
+    }
+
+    async fn confirm(&self, fetcher: &Fetcher, grant: &Grant) -> Result<bool, PdsError> {
+        let mut url = method_url(fetcher, &grant.pds, GET_SPACE_RECORD)?;
+        url.query_pairs_mut()
+            .append_pair("space", &self.space.to_string())
+            .append_pair("repo", &grant.did)
+            .append_pair("collection", POST)
+            .append_pair("rkey", self.rkey);
+        let response = resource_call(fetcher, grant, Method::GET, &url, None).await?;
+        if response.status == StatusCode::NOT_FOUND && xrpc_error(&response) == Some("RecordNotFound") {
+            return Ok(false);
+        }
+        let record: SpaceRecord = serde_json::from_value(successful_body(response)?).map_err(|_| PdsError::Response)?;
+        let actual_cid = compute_cid_from_json(&record.value).map_err(|_| PdsError::Response)?;
+        // A grant's own-repo read has no Space-credential MAC. Check the
+        // response names the exact record and that its decoded value hashes
+        // to the returned CID before treating an occupied key as evidence.
+        if record.uri != self.uri || !record.cid.parse::<Cid>().is_ok_and(|cid| cid == actual_cid) {
+            return Err(PdsError::Response);
+        }
+        if actual_cid != self.cid || record.value != *self.record {
+            return Err(PdsError::PrivatePostConflict);
+        }
+        Ok(true)
+    }
+}
+
+fn require_private_post_scopes(grant: &Grant, space: &SpaceUri) -> Result<(), PdsError> {
+    let scopes = ScopesSet::from_scope_string_for(&grant.scope, &grant.did);
+    let kind = space.space_type.as_str();
+    let key = space.space_key.as_str();
+    let create = SpaceTarget::with_collection(kind, &space.space_did, key, SpaceAction::Create, POST);
+    let read = SpaceTarget::new(kind, &space.space_did, key, SpaceAction::ReadSelf);
+    // Do not write with a grant that cannot reconcile a lost response. No
+    // Space declaration was resolved here, so require a collection grant
+    // that matches without relying on the server's declared defaults.
+    if scopes.assert_space(&create).is_err() || scopes.assert_space(&read).is_err() {
+        return Err(PdsError::PrivatePostConsent);
+    }
+    Ok(())
+}
+
+fn xrpc_error(response: &XrpcResponse) -> Option<&str> {
+    response.body.as_ref()?.get("error")?.as_str()
 }
 
 /// Create the short-lived private-key JWT used for this authorization server.
