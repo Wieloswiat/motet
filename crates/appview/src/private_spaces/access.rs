@@ -1,4 +1,4 @@
-//! Local reader leases; the authority and shared invalidation store remain future work.
+//! Local reader leases; no invalidation is shared across instances.
 //!
 //! Callers serialize mutations and output, supply a monotonic serving clock, and discard
 //! leases on clock discontinuity. These types do not authenticate identities or credentials.
@@ -205,6 +205,12 @@ impl PrivateResponse {
     #[must_use]
     pub const fn new(audience: SpaceGeneration, content: Vec<u8>) -> Self {
         Self { audience, content }
+    }
+
+    /// The Space incarnation was fixed when these bytes were staged.
+    #[must_use]
+    pub(super) const fn audience(&self) -> &SpaceGeneration {
+        &self.audience
     }
 
     /// Consume one response at the output boundary. Recheck after any queued delay.

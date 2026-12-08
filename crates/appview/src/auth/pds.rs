@@ -211,15 +211,25 @@ impl PdsClient {
         member: &str,
         space: &SpaceUri,
     ) -> Result<(), PdsError> {
+        let grant = self.stored_grant(session).await?;
+        if grant.did != member {
+            return Err(PdsError::Session);
+        }
+        require_space_read(&grant, space)
+    }
+
+    /// Read the authenticated subject of an already-authorized internal session.
+    pub(crate) async fn live_session_did(&self, session: &SessionRef) -> Result<String, PdsError> {
+        Ok(self.stored_grant(session).await?.did)
+    }
+
+    async fn stored_grant(&self, session: &SessionRef) -> Result<Grant, PdsError> {
         let stored = self
             .store
             .get_session_by_ref::<Grant>(session)
             .await?
             .ok_or(PdsError::Session)?;
-        if stored.grant.did != member {
-            return Err(PdsError::Session);
-        }
-        require_space_read(&stored.grant, space)
+        Ok(stored.grant)
     }
 
     /// Ask the member's PDS for a token for exactly `audience` and `method`.

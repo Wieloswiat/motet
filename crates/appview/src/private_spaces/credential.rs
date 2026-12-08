@@ -22,6 +22,10 @@ use url::Url;
 use crate::auth::pds::{PdsClient, PdsError, validate_endpoint};
 use crate::auth::store::SessionRef;
 
+#[path = "reader.rs"]
+mod reader;
+pub use reader::{ReaderError, ReaderRequest};
+
 const AUTHORIZE: &str = "xrpc/com.atproto.space.authorizeSpaceSync";
 const PDS_SERVICE: &str = "#atproto_pds";
 const TENOR_SERVICE: &str = "#motet_tenor";
@@ -322,3 +326,7 @@ fn live(iat: u64, exp: u64) -> bool {
 #[cfg(test)]
 #[path = "credential_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reader_tests.rs"]
+mod reader_tests;
