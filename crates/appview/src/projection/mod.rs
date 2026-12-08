@@ -17,11 +17,15 @@ use atproto_space::from_legacy_space_uri;
 use motet_log::Seq;
 use sqlx::{Connection, PgConnection, PgPool};
 
-use crate::archive::{Archive, ArchiveError};
+use crate::archive::private::{Locator, PrivateArchiveError, RepoScope, RepoState, SnapshotEvidence};
+use crate::archive::{Archive, ArchiveError, ArchivedBatch};
 use crate::event::{Action, Event, RecordEvent, SpaceRecordEvent};
+use crate::private_spaces::snapshot::VerifiedSceneRepo;
+
+mod private;
 
 /// Bump with any change to `schema.sql` or to what [`apply`] writes.
-pub const PROJECTION_VERSION: i32 = 5;
+pub const PROJECTION_VERSION: i32 = 6;
 
 /// The schema the API reads.
 pub const LIVE: &str = "projection";
@@ -36,6 +40,12 @@ pub enum ProjectionError {
     Db(#[from] sqlx::Error),
     #[error(transparent)]
     Archive(#[from] ArchiveError),
+    #[error(transparent)]
+    PrivateArchive(#[from] PrivateArchiveError),
+    #[error("private projection database operation failed")]
+    PrivateDb,
+    #[error("private projection does not match the authenticated snapshot history")]
+    PrivateState,
     #[error("archive sequence {incoming} does not follow projection watermark {previous:?}")]
     ArchiveOrder { previous: Option<i64>, incoming: Seq },
     #[error("archive segment {seq} has a {action:?} without {missing}")]
@@ -62,6 +72,7 @@ pub async fn ensure(pool: &PgPool, archive: &Archive) -> Result<(), ProjectionEr
     };
     match current {
         Some((version, applied)) if version == PROJECTION_VERSION => {
+            check_private_store(pool, archive).await?;
             let from = applied.map_or(0, |s| u64::try_from(s).unwrap_or(0) + 1);
             replay(pool, archive, LIVE, from).await
         }
@@ -69,8 +80,26 @@ pub async fn ensure(pool: &PgPool, archive: &Archive) -> Result<(), ProjectionEr
     }
 }
 
-/// Rebuilds the projections from the archive alone, with no network access,
-/// then swaps them in. Readers keep the old tables until the swap.
+/// Authenticate one previously applied envelope so a live checkpoint cannot
+/// mask a missing store or a wrong master. Full validation requires replay.
+async fn check_private_store(pool: &PgPool, archive: &Archive) -> Result<(), ProjectionError> {
+    let head: Option<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT archive_seq, evidence FROM projection.private_heads LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ProjectionError::PrivateDb)?;
+    if let Some((seq, locator)) = head {
+        let seq = seq.try_into().map_err(|_| ProjectionError::PrivateState)?;
+        let store = archive.private_store().ok_or(ArchiveError::PrivateUnavailable(seq))?;
+        store.read_evidence(seq, Locator::from_bytes(&locator)?).await?;
+    }
+    Ok(())
+}
+
+/// Rebuilds the projections from the archive and protected evidence.
+///
+/// Run with ingestion stopped. Readers keep the old tables until the swap;
+/// rebuilding never reads private record bodies or keys.
 pub async fn rebuild(pool: &PgPool, archive: &Archive) -> Result<(), ProjectionError> {
     create(pool, NEXT).await?;
     replay(pool, archive, NEXT, 0).await?;
@@ -103,14 +132,22 @@ async fn create(pool: &PgPool, schema: &'static str) -> Result<(), ProjectionErr
 
 async fn replay(pool: &PgPool, archive: &Archive, schema: &'static str, from: Seq) -> Result<(), ProjectionError> {
     let mut conn = pool.acquire().await?;
-    for (seq, events) in archive.read_from(from).await? {
-        apply(&mut conn, schema, seq, &events).await?;
+    for (seq, batch) in archive.batches_from(from).await? {
+        match batch {
+            ArchivedBatch::Public(events) => apply(&mut conn, schema, seq, &events).await?,
+            ArchivedBatch::Private(locator) => {
+                let store = archive.private_store().ok_or(ArchiveError::PrivateUnavailable(seq))?;
+                let (scope, evidence) = store.read_evidence(seq, locator).await?;
+                apply_batch(&mut conn, schema, seq, ApplyBatch::Private(&scope, &evidence, locator)).await?;
+            }
+        }
     }
     Ok(())
 }
 
 /// Applies one archive segment to the projections in `schema`, atomically
 /// with recording that it was applied.
+///
 /// Refuse both an already-applied position and a gap. The canonical archive,
 /// not a retry of the SQL operation, tells catch-up what bytes to apply.
 pub async fn apply(
@@ -118,6 +155,35 @@ pub async fn apply(
     schema: &'static str,
     seq: Seq,
     events: &[Event],
+) -> Result<(), ProjectionError> {
+    apply_batch(conn, schema, seq, ApplyBatch::Public(events)).await
+}
+
+pub(crate) enum ApplyBatch<'a> {
+    Public(&'a [Event]),
+    Private(&'a RepoScope, &'a SnapshotEvidence, Locator),
+}
+
+pub(crate) async fn plan_private(
+    pool: &PgPool,
+    scope: &RepoScope,
+    snapshot: &VerifiedSceneRepo,
+) -> Result<RepoState, ProjectionError> {
+    let mut tx = pool.begin().await.map_err(|_| ProjectionError::PrivateDb)?;
+    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL search_path TO projection")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ProjectionError::PrivateDb)?;
+    let state = private::plan(&mut tx, scope, snapshot).await?;
+    tx.commit().await.map_err(|_| ProjectionError::PrivateDb)?;
+    Ok(state)
+}
+
+pub(crate) async fn apply_batch(
+    conn: &mut PgConnection,
+    schema: &'static str,
+    seq: Seq,
+    batch: ApplyBatch<'_>,
 ) -> Result<(), ProjectionError> {
     let mut tx = conn.begin().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET LOCAL search_path TO {schema}")))
@@ -134,10 +200,25 @@ pub async fn apply(
     if previous.map_or(Some(0), |value| value.checked_add(1)) != Some(position) {
         return Err(bad_order());
     }
+    match batch {
+        ApplyBatch::Public(events) => apply_public(&mut tx, seq, events).await?,
+        ApplyBatch::Private(scope, evidence, locator) => {
+            private::apply(&mut tx, position, scope, evidence, locator).await?;
+        }
+    }
+    sqlx::query("UPDATE meta SET archive_seq = $1")
+        .bind(position)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_public(conn: &mut PgConnection, seq: Seq, events: &[Event]) -> Result<(), ProjectionError> {
     for event in events {
         match event {
-            Event::Record(record) => apply_record(&mut tx, seq, record).await?,
-            Event::SpaceRecord(record) => apply_space_record(&mut tx, seq, record).await?,
+            Event::Record(record) => apply_record(conn, seq, record).await?,
+            Event::SpaceRecord(record) => apply_space_record(conn, seq, record).await?,
             // Account and identity events carry no repo revision. Ordering
             // them against a redelivery is open (Tap's event IDs are the
             // candidate); until then the last one delivered wins.
@@ -148,7 +229,7 @@ pub async fn apply(
                 )
                 .bind(did)
                 .bind(handle)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
             }
             Event::Account { did, active, status } => {
@@ -159,16 +240,11 @@ pub async fn apply(
                 .bind(did)
                 .bind(active)
                 .bind(status)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
             }
         }
     }
-    sqlx::query("UPDATE meta SET archive_seq = $1")
-        .bind(position)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
     Ok(())
 }
 

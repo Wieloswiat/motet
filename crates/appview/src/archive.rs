@@ -24,11 +24,24 @@ pub mod private;
 
 /// The segment format this code writes and reads.
 pub const FORMAT: u32 = 1;
+const PRIVATE_FORMAT: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Segment {
     format: u32,
     events: Vec<Event>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateSegment {
+    format: u32,
+    evidence: private::Locator,
+}
+
+pub(crate) enum ArchivedBatch {
+    Public(Vec<Event>),
+    Private(private::Locator),
 }
 
 #[derive(Debug, Error)]
@@ -41,6 +54,10 @@ pub enum ArchiveError {
     NotWritten,
     #[error(transparent)]
     Read(#[from] ReadError),
+    #[error("segment {0} contains a private archive reference")]
+    PrivateReference(Seq),
+    #[error("segment {0} needs a configured protected archive store")]
+    PrivateUnavailable(Seq),
     #[error("segment {seq} can't be read: {reason}")]
     Corrupt { seq: Seq, reason: String },
 }
@@ -49,17 +66,43 @@ pub enum ArchiveError {
 #[derive(Clone, Debug)]
 pub struct Archive {
     log: Log,
+    private: Option<Arc<private::PrivateStore>>,
 }
 
 impl Archive {
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Self {
         Self {
             log: Log::new(store, prefix),
+            private: None,
         }
     }
 
-    /// Every segment from `from` on, decoded.
+    /// Explicit in-process construction. Public archive settings cannot supply
+    /// private credentials or become a fallback for missing private storage.
+    #[must_use]
+    pub fn with_private_store(mut self, store: Arc<private::PrivateStore>) -> Self {
+        self.private = Some(store);
+        self
+    }
+
+    pub(crate) fn private_store(&self) -> Option<&Arc<private::PrivateStore>> {
+        self.private.as_ref()
+    }
+
+    /// Read public-only history. Encountering a private position is an error,
+    /// not an instruction to skip it and expose later positions.
     pub async fn read_from(&self, from: Seq) -> Result<Vec<(Seq, Vec<Event>)>, ArchiveError> {
+        self.batches_from(from)
+            .await?
+            .into_iter()
+            .map(|(seq, batch)| match batch {
+                ArchivedBatch::Public(events) => Ok((seq, events)),
+                ArchivedBatch::Private(_) => Err(ArchiveError::PrivateReference(seq)),
+            })
+            .collect()
+    }
+
+    pub(crate) async fn batches_from(&self, from: Seq) -> Result<Vec<(Seq, ArchivedBatch)>, ArchiveError> {
         self.log
             .read_from(from)
             .await?
@@ -98,6 +141,24 @@ impl ArchiveWriter {
         }
         let bytes =
             Bytes::from(serde_json::to_vec(&SegmentRef { format: FORMAT, events }).expect("events always serialize"));
+        self.append_encoded(bytes).await
+    }
+
+    pub(crate) fn next(&self) -> Seq {
+        self.writer.next()
+    }
+
+    pub(crate) async fn append_private(&mut self, evidence: private::Locator) -> Result<Seq, ArchiveError> {
+        // A private locator is a fixed array of bytes; it has no private record metadata.
+        let bytes = serde_json::to_vec(&PrivateSegment {
+            format: PRIVATE_FORMAT,
+            evidence,
+        })
+        .expect("an opaque locator always serializes");
+        self.append_encoded(bytes.into()).await
+    }
+
+    async fn append_encoded(&mut self, bytes: Bytes) -> Result<Seq, ArchiveError> {
         let fail = |e| match e {
             AppendError::Fenced(seq) => ArchiveError::Fenced(seq),
             AppendError::Unknown { seq, .. } | AppendError::Unresolved(seq) => ArchiveError::Unresolved(seq),
@@ -113,16 +174,24 @@ impl ArchiveWriter {
     }
 }
 
-fn decode(seq: Seq, bytes: &[u8]) -> Result<Vec<Event>, ArchiveError> {
-    let segment: Segment = serde_json::from_slice(bytes).map_err(|e| ArchiveError::Corrupt {
-        seq,
-        reason: e.to_string(),
-    })?;
-    if segment.format != FORMAT {
-        return Err(ArchiveError::Corrupt {
-            seq,
-            reason: format!("format {} is not {FORMAT}", segment.format),
-        });
+fn decode(seq: Seq, bytes: &[u8]) -> Result<ArchivedBatch, ArchiveError> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: u32,
     }
-    Ok(segment.events)
+    let invalid = || ArchiveError::Corrupt {
+        seq,
+        reason: "invalid archive segment".into(),
+    };
+    // Never interpolate a JSON decode error: an invalid segment can contain
+    // attacker-supplied strings, including private fields in the wrong place.
+    match serde_json::from_slice::<Header>(bytes).map_err(|_| invalid())?.format {
+        FORMAT => serde_json::from_slice::<Segment>(bytes)
+            .map(|segment| ArchivedBatch::Public(segment.events))
+            .map_err(|_| invalid()),
+        PRIVATE_FORMAT => serde_json::from_slice::<PrivateSegment>(bytes)
+            .map(|segment| ArchivedBatch::Private(segment.evidence))
+            .map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
 }

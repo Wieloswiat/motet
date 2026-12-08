@@ -157,13 +157,28 @@ Each implementation contract has one home in the workspace:
   skipping `getRecord` whenever the Space commit `rev` has not advanced past
   the projected revision.
 
+- **Private snapshot archive, internal only** ([ADR 0022](../adr/0022-private-space-ingestion.md)):
+  AppView can append a verified members-scene repository snapshot using the
+  public indexer's archive order. Public segments stay V1; a private V2
+  segment contains only an opaque locator for separately stored, encrypted
+  evidence. Each revision records changed pins and removals, not the full
+  manifest. An unchanged version needs no new payload or key; the index
+  checks a historical version's payload only if that version reappears. Both
+  replay and planning check the scoped keys against the authenticated
+  repository digest. A snapshot contains at most 4,096 records, and a
+  private evidence object is capped at 8 MiB before encryption. Replay does
+  not read bodies or body keys. It stops if the evidence store, its master
+  key, or a required evidence object is missing. Run rebuilds with ingestion
+  stopped. The projection retains each author's last observed removal even if
+  that address returns with the same CID. This is not a timeline across author
+  and World repositories, or proof of erasure. No production settings, job, or
+  reader route uses this path.
+
 ## Still to come
 
 - **Private Spaces in the AppView** ([ADR 0022](../adr/0022-private-space-ingestion.md)):
-  cached 1-hour member-delegated sync credentials, immediate central lease
-  invalidation, lightweight stateless non-logged authority access checks on
-  60-second reader-lease expiry, create-only author-scoped TIDs for private
-  posts, and encrypted private archive objects with tombstones and `erasures/`.
+  connecting member sync credentials, reader leases, and the private archive to
+  live ingestion and serving; recording erasure and removing payload keys.
 - **Public repo-deletion filtering in SQL** ([ADR 0026](../adr/0026-request-driven-tenor.md)):
   hiding author-deleted public posts directly in `projection/schema.sql` as
   soon as Tap clears `records.cid`, without waiting for `at.motet.pilot.closing`.

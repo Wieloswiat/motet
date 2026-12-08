@@ -1,12 +1,14 @@
 //! Restricted object storage for a verified private scene repo. This module
 //! never appends the archive, applies projections, or grants reader access.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{BufMut as _, Bytes, BytesMut};
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use motet_log::Seq;
 use motet_spaces::SpaceId;
 use object_store::path::Path;
@@ -16,7 +18,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::private_spaces::access::SpaceGeneration;
-use crate::private_spaces::snapshot::VerifiedSceneRepo;
+use crate::private_spaces::snapshot::{SnapshotRecord, VerifiedSceneRepo};
 
 mod envelope;
 mod evidence;
@@ -27,6 +29,8 @@ const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_EVIDENCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WRAPPED_BYTES: usize = 4096;
 const ENVELOPE_HEADROOM: usize = 128;
+const REAPPEARANCE_CONCURRENCY: usize = 8;
+const REAPPEARANCE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum PrivateArchiveError {
@@ -42,6 +46,12 @@ pub enum PrivateArchiveError {
     Write,
     #[error("protected archive object is unavailable")]
     Read,
+    #[error("protected archive object is missing")]
+    Missing,
+    #[error("a historical private version is missing and cannot be restored by a snapshot")]
+    HistoricalVersion,
+    #[error("verified private snapshot revision is older or conflicts with the checkpoint")]
+    Revision,
 }
 
 /// The ordinary archive may store this locator and nothing about its audience.
@@ -54,6 +64,14 @@ impl Locator {
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| PrivateArchiveError::Random)?;
         Ok(Self(id))
+    }
+
+    pub(crate) const fn bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub(crate) fn from_bytes(encoded: &[u8]) -> Result<Self, PrivateArchiveError> {
+        encoded.try_into().map(Self).map_err(|_| PrivateArchiveError::Envelope)
     }
 
     fn path(self, prefix: &str) -> Path {
@@ -85,7 +103,7 @@ impl RepoScope {
         }
     }
 
-    fn check(&self, snapshot: &VerifiedSceneRepo) -> Result<(), PrivateArchiveError> {
+    pub(crate) fn check(&self, snapshot: &VerifiedSceneRepo) -> Result<(), PrivateArchiveError> {
         let approved = snapshot.expected_audience();
         if approved.space != self.space
             || approved.generation != self.generation
@@ -115,9 +133,10 @@ impl fmt::Debug for PrivateStore {
 /// Private metadata only. Payload bytes and titles are never embedded here.
 #[derive(Serialize, Deserialize)]
 pub struct SnapshotEvidence {
-    pub(crate) rev: String,
-    pub(crate) digest: [u8; 32],
+    pub(crate) previous: Option<SnapshotHead>,
+    pub(crate) head: SnapshotHead,
     pub(crate) versions: Vec<ArchivedRecord>,
+    pub(crate) removed: Vec<RecordAddress>,
 }
 
 impl fmt::Debug for SnapshotEvidence {
@@ -126,12 +145,68 @@ impl fmt::Debug for SnapshotEvidence {
     }
 }
 
-/// Canonical record address and exact CID inside its parent evidence scope.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct RecordPin {
+pub(crate) struct SnapshotHead {
+    pub rev: String,
+    pub digest: [u8; 32],
+}
+
+impl SnapshotHead {
+    pub(crate) fn verified(snapshot: &VerifiedSceneRepo) -> Result<Self, PrivateArchiveError> {
+        Ok(Self {
+            rev: snapshot.commit().rev.clone(),
+            digest: snapshot
+                .commit()
+                .data
+                .as_slice()
+                .try_into()
+                .map_err(|_| PrivateArchiveError::Envelope)?,
+        })
+    }
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub(crate) struct RecordAddress {
     pub collection: String,
     pub rkey: String,
+}
+
+/// Canonical record address and exact CID inside its parent evidence scope.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub(crate) struct RecordPin {
+    #[serde(flatten)]
+    pub address: RecordAddress,
     pub cid: String,
+}
+
+impl RecordPin {
+    pub(crate) fn from_record(record: &SnapshotRecord) -> Self {
+        Self {
+            address: RecordAddress {
+                collection: record.collection.clone(),
+                rkey: record.rkey.clone(),
+            },
+            cid: record.cid.to_string(),
+        }
+    }
+}
+
+pub(crate) struct RepoState {
+    pub scope: RepoScope,
+    pub head: Option<(Seq, SnapshotHead)>,
+    pub current: BTreeMap<RecordAddress, String>,
+    pub known: BTreeMap<RecordPin, Locator>,
+}
+
+impl RepoState {
+    pub(crate) fn empty(scope: RepoScope) -> Self {
+        Self {
+            scope,
+            head: None,
+            current: BTreeMap::new(),
+            known: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -140,6 +215,16 @@ pub struct ArchivedRecord {
     pub(crate) payload: Locator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision: Option<WorldDecision>,
+}
+
+impl ArchivedRecord {
+    pub(crate) fn decision(&self) -> Result<Option<serde_json::Value>, PrivateArchiveError> {
+        self.decision
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| PrivateArchiveError::Envelope)
+    }
 }
 
 impl fmt::Debug for ArchivedRecord {
@@ -174,13 +259,23 @@ impl PrivateStore {
 
     /// Write complete evidence and its separately erasable record versions.
     /// Nothing becomes reachable by replay until the caller appends the locator.
-    pub async fn stage(
+    #[cfg(test)]
+    async fn stage(
         &self,
         seq: Seq,
         scope: &RepoScope,
         snapshot: &VerifiedSceneRepo,
     ) -> Result<StagedSnapshot, PrivateArchiveError> {
-        scope.check(snapshot)?;
+        self.stage_delta(seq, &RepoState::empty(scope.clone()), snapshot).await
+    }
+
+    pub(crate) async fn stage_delta(
+        &self,
+        seq: Seq,
+        baseline: &RepoState,
+        snapshot: &VerifiedSceneRepo,
+    ) -> Result<StagedSnapshot, PrivateArchiveError> {
+        baseline.scope.check(snapshot)?;
         if snapshot
             .records()
             .iter()
@@ -188,17 +283,12 @@ impl PrivateStore {
         {
             return Err(PrivateArchiveError::Limit);
         }
-        let digest = snapshot
-            .commit()
-            .data
-            .as_slice()
-            .try_into()
-            .map_err(|_| PrivateArchiveError::Envelope)?;
+        let head = SnapshotHead::verified(snapshot)?;
         let mut stage = StagedSnapshot {
             locator: Locator::random()?,
             created: Vec::new(),
         };
-        if let Err(error) = self.write_snapshot(seq, scope, snapshot, digest, &mut stage).await {
+        if let Err(error) = self.write_snapshot(seq, baseline, snapshot, head, &mut stage).await {
             self.abandon(stage).await;
             return Err(error);
         }
@@ -208,35 +298,81 @@ impl PrivateStore {
     async fn write_snapshot(
         &self,
         seq: Seq,
-        scope: &RepoScope,
+        baseline: &RepoState,
         snapshot: &VerifiedSceneRepo,
-        digest: [u8; 32],
+        head: SnapshotHead,
         stage: &mut StagedSnapshot,
     ) -> Result<(), PrivateArchiveError> {
-        let versions: Vec<_> = snapshot
-            .records()
-            .iter()
-            .map(|record| {
-                Ok(ArchivedRecord {
-                    pin: RecordPin {
-                        collection: record.collection.clone(),
-                        rkey: record.rkey.clone(),
-                        cid: record.cid.to_string(),
-                    },
-                    payload: Locator::random()?,
-                    decision: WorldDecision::from_record(record)?,
-                })
+        let scope = &baseline.scope;
+        let mut present = BTreeSet::new();
+        let mut versions = Vec::new();
+        let mut payloads = Vec::new();
+        let mut reappeared = Vec::new();
+        for (index, record) in snapshot.records().iter().enumerate() {
+            let pin = RecordPin::from_record(record);
+            if !present.insert(pin.address.clone()) {
+                return Err(PrivateArchiveError::Envelope);
+            }
+            // Carry forward from the previously verified checkpoint, without
+            // reading or copying unchanged record bodies.
+            if baseline.current.get(&pin.address) == Some(&pin.cid) {
+                continue;
+            }
+            let existing = baseline.known.get(&pin).copied();
+            let archived = ArchivedRecord {
+                pin,
+                payload: match existing {
+                    Some(id) => id,
+                    None => Locator::random()?,
+                },
+                decision: WorldDecision::from_record(record)?,
+            };
+            if existing.is_some() {
+                reappeared.push(versions.len());
+            } else {
+                payloads.push((versions.len(), index));
+            }
+            versions.push(archived);
+        }
+        // A reappearing version never authorizes recreating its body. Check
+        // only those versions, with the snapshot's count bound and a deadline.
+        let checks = futures::stream::iter(reappeared)
+            .map(|index| {
+                let version = versions.get(index);
+                async move {
+                    let version = version.ok_or(PrivateArchiveError::Envelope)?;
+                    self.read_payload(scope, &version.pin, version.payload)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| match error {
+                            PrivateArchiveError::Missing => PrivateArchiveError::HistoricalVersion,
+                            other => other,
+                        })
+                }
             })
-            .collect::<Result<_, PrivateArchiveError>>()?;
+            .buffer_unordered(REAPPEARANCE_CONCURRENCY)
+            .try_for_each(|()| async { Ok(()) });
+        tokio::time::timeout(REAPPEARANCE_TIMEOUT, checks)
+            .await
+            .map_err(|_| PrivateArchiveError::Read)??;
+        let removed = baseline
+            .current
+            .keys()
+            .filter(|address| !present.contains(*address))
+            .cloned()
+            .collect();
         let evidence = SnapshotEvidence {
-            rev: snapshot.commit().rev.clone(),
-            digest,
+            previous: baseline.head.as_ref().map(|(_, head)| head.clone()),
+            head,
             versions,
+            removed,
         };
         let locator = stage.locator;
         let packed = self.seal_evidence(seq, locator, scope, &evidence)?;
-        for (archived, record) in evidence.versions.iter().zip(snapshot.records()) {
-            self.write_payload(scope, archived, &record.value, stage).await?;
+        for (version, record) in payloads {
+            let version = evidence.versions.get(version).ok_or(PrivateArchiveError::Envelope)?;
+            let record = snapshot.records().get(record).ok_or(PrivateArchiveError::Envelope)?;
+            self.write_payload(scope, version, &record.value, stage).await?;
         }
         self.put(stage, locator.path("evidence"), packed).await
     }
@@ -303,13 +439,13 @@ impl PrivateStore {
 
     /// Opening a version authenticates the scope and CID from its evidence. A
     /// missing body or wrapped key is an error, not evidence of erasure.
-    pub async fn read_payload(
+    pub(crate) async fn read_payload(
         &self,
         scope: &RepoScope,
-        record: &ArchivedRecord,
-    ) -> Result<Vec<u8>, PrivateArchiveError> {
-        let id = record.payload;
-        let identity = (scope, &record.pin);
+        pin: &RecordPin,
+        id: Locator,
+    ) -> Result<Zeroizing<Vec<u8>>, PrivateArchiveError> {
+        let identity = (scope, pin);
         let wrapped = self.get(id.path("keys"), MAX_WRAPPED_BYTES).await?;
         let (key, ()): (_, ()) = self
             .sealer
@@ -317,11 +453,11 @@ impl PrivateStore {
         let sealed = self
             .get(id.path("payload"), MAX_RECORD_BYTES + ENVELOPE_HEADROOM)
             .await?;
-        let plain = key.open(&self.context("payload", id, &identity)?, &sealed)?;
+        let plain = Zeroizing::new(key.open(&self.context("payload", id, &identity)?, &sealed)?);
         if plain.len() > MAX_RECORD_BYTES {
             return Err(PrivateArchiveError::Limit);
         }
-        if atproto_dasl::cid::compute_cid(&plain).to_string() != record.pin.cid {
+        if atproto_dasl::cid::compute_cid(&plain).to_string() != pin.cid {
             return Err(PrivateArchiveError::Envelope);
         }
         Ok(plain)
@@ -369,7 +505,10 @@ impl PrivateStore {
     }
 
     async fn get(&self, path: Path, limit: usize) -> Result<Bytes, PrivateArchiveError> {
-        let response = self.store.get(&path).await.map_err(|_| PrivateArchiveError::Read)?;
+        let response = self.store.get(&path).await.map_err(|error| match error {
+            object_store::Error::NotFound { .. } => PrivateArchiveError::Missing,
+            _ => PrivateArchiveError::Read,
+        })?;
         let length = usize::try_from(response.meta.size).map_err(|_| PrivateArchiveError::Limit)?;
         if length > limit {
             return Err(PrivateArchiveError::Limit);

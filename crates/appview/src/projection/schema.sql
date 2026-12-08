@@ -182,3 +182,49 @@ WHERE a.rank = 1
             AND c.scene = a.scene
             AND c.place->'epoch' = to_jsonb(a.epoch) AND c.place->'seq' = to_jsonb(a.place_seq)
     );
+
+-- Members-only projections store scoped pins, not record bodies or titles.
+CREATE TABLE private_heads (
+    space text NOT NULL,
+    generation text NOT NULL,
+    repo text NOT NULL,
+    rev text COLLATE "C" NOT NULL,
+    digest bytea NOT NULL CHECK (octet_length(digest) = 32),
+    archive_seq bigint NOT NULL,
+    evidence bytea NOT NULL CHECK (octet_length(evidence) = 16),
+    PRIMARY KEY (space, generation, repo)
+);
+CREATE TABLE private_versions (
+    space text NOT NULL,
+    generation text NOT NULL,
+    repo text NOT NULL,
+    collection text NOT NULL,
+    rkey text NOT NULL,
+    cid text NOT NULL,
+    payload bytea NOT NULL CHECK (octet_length(payload) = 16),
+    decision jsonb,
+    PRIMARY KEY (space, generation, repo, collection, rkey, cid)
+);
+-- A returned address must not inherit an older admission. This records
+-- observed removals in the author's own repo, not inferred payload loss.
+CREATE TABLE private_removals (
+    space text NOT NULL,
+    generation text NOT NULL,
+    repo text NOT NULL,
+    collection text NOT NULL,
+    rkey text NOT NULL,
+    last_removed_rev text COLLATE "C" NOT NULL,
+    last_removed_seq bigint NOT NULL,
+    PRIMARY KEY (space, generation, repo, collection, rkey)
+);
+CREATE TABLE private_current (
+    space text NOT NULL,
+    generation text NOT NULL,
+    repo text NOT NULL,
+    collection text NOT NULL,
+    rkey text NOT NULL,
+    cid text NOT NULL,
+    PRIMARY KEY (space, generation, repo, collection, rkey),
+    FOREIGN KEY (space, generation, repo, collection, rkey, cid)
+        REFERENCES private_versions (space, generation, repo, collection, rkey, cid)
+);

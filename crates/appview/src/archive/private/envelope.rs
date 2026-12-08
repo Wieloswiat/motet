@@ -19,7 +19,9 @@ pub(super) struct Sealer(XChaCha20Poly1305);
 
 impl Sealer {
     pub(super) fn new(master: Zeroizing<[u8; KEY_BYTES]>) -> Self {
-        Self(XChaCha20Poly1305::new((&*master).into()))
+        let cipher = XChaCha20Poly1305::new((&*master).into());
+        drop(master);
+        Self(cipher)
     }
 
     /// The associated data identifies this wrapped key even when replay has

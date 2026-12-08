@@ -38,7 +38,7 @@ use super::credential;
 
 const MAX_WIRE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_STORED_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RECORDS: usize = 4_096;
+pub(crate) const MAX_RECORDS: usize = 4_096;
 pub(super) const DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
