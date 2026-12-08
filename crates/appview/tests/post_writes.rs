@@ -56,6 +56,7 @@ const OWNER: &str = "did:web:owner.example";
 const AUTHOR: &str = "did:web:alice.example";
 const OTHER_AUTHOR: &str = "did:web:bob.example";
 const SCENE: &str = "scene";
+const SPACE_ONLY_SCENE: &str = "space-only";
 const ORIGIN: &str = "https://motet.example";
 const SUBMIT: &str = "at.motet.pilot.play.submitAdmission";
 
@@ -152,6 +153,26 @@ impl Op for Initialize {
     }
 }
 
+struct AddSpaceOnlyScene;
+
+impl Op for AddSpaceOnlyScene {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), Self::Error> {
+        let members = spaces::world_space(&Did::new(WORLD), spaces::MEMBERS).expect("members Space");
+        let scene = json!({"$type":"at.motet.pilot.scene","title":"Members only","state":"open",
+            "cast":[OWNER,AUTHOR],"openedBy":OWNER,"createdAt":"2026-10-26T00:00:00Z"});
+        spaces::write_as_world(
+            txn,
+            &members,
+            vec![SpaceWrite::create("at.motet.pilot.scene", SPACE_ONLY_SCENE, &scene)?],
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 struct RemoveAuthor;
 
 impl Op for RemoveAuthor {
@@ -176,6 +197,11 @@ impl Op for RemoveAuthor {
     }
 }
 
+struct SceneCheckPause {
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct Network {
     key: KeyData,
     fail_pds: AtomicBool,
@@ -183,6 +209,9 @@ struct Network {
     conflict_pds: AtomicBool,
     reads: AtomicUsize,
     fail_tenor: AtomicBool,
+    fail_scene_check: AtomicBool,
+    scene_replies: Mutex<VecDeque<Option<(StatusCode, Value)>>>,
+    scene_check_pause: Mutex<Option<SceneCheckPause>>,
     tenor_faults: Mutex<VecDeque<StatusCode>>,
     failing_op: Mutex<Option<String>>,
     visible: AtomicBool,
@@ -353,6 +382,27 @@ struct TenorProxy {
     network: Arc<Network>,
 }
 
+async fn public_scene(State(proxy): State<TenorProxy>, request: Request) -> Response {
+    assert!(!request.headers().contains_key(header::AUTHORIZATION));
+    let pause = proxy
+        .network
+        .scene_check_pause
+        .lock()
+        .expect("scene check pause")
+        .take();
+    if let Some(pause) = pause {
+        pause.reached.send(()).expect("test observes the check");
+        pause.resume.await.expect("test releases the check");
+    }
+    if let Some(Some((status, body))) = proxy.network.scene_replies.lock().expect("scene replies").pop_front() {
+        return (status, Json(body)).into_response();
+    }
+    if proxy.network.fail_scene_check.load(Ordering::SeqCst) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"Unavailable"}))).into_response();
+    }
+    proxy.router.oneshot(request).await.expect("public tenor response")
+}
+
 async fn forward(State(proxy): State<TenorProxy>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let bytes = to_bytes(body, 16_384).await.expect("admission request");
@@ -423,6 +473,9 @@ impl Fixture {
             conflict_pds: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
             fail_tenor: AtomicBool::new(false),
+            fail_scene_check: AtomicBool::new(false),
+            scene_replies: Mutex::new(VecDeque::new()),
+            scene_check_pause: Mutex::new(None),
             tenor_faults: Mutex::new(VecDeque::new()),
             failing_op: Mutex::new(None),
             visible: AtomicBool::new(false),
@@ -488,6 +541,7 @@ impl Fixture {
         };
         let (tenor_url, tenor_task) = serve(
             axum::Router::new()
+                .route("/xrpc/com.atproto.repo.getRecord", get(public_scene))
                 .route("/xrpc/at.motet.pilot.play.submitAdmission", post(forward))
                 .with_state(proxy),
         )
@@ -566,6 +620,10 @@ impl Fixture {
     }
 
     fn post_request_as(cookie: &str, op: &str, body: &str) -> Request {
+        Self::scene_post_request(cookie, op, body, SCENE)
+    }
+
+    fn scene_post_request(cookie: &str, op: &str, body: &str, scene: &str) -> Request {
         Request::builder()
             .method("POST")
             .uri("/xrpc/at.motet.pilot.createPost")
@@ -573,7 +631,7 @@ impl Fixture {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, format!("__Host-motet_session={cookie}"))
             .body(Body::from(
-                json!({"op":op,"world":WORLD,"scene":SCENE,"body":body, "register":"in-character"}).to_string(),
+                json!({"op":op,"world":WORLD,"scene":scene,"body":body, "register":"in-character"}).to_string(),
             ))
             .expect("request")
     }
@@ -697,6 +755,127 @@ async fn invalid_post_operations_are_rejected_before_publication() {
     assert_eq!(jobs, 0);
 }
 
+/// A Space scene is not evidence that the author wants the public PDS to see
+/// their draft. Refusing it only at tenor admission would disclose the prose.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn space_only_scene_never_enters_the_public_outbox_or_pds() {
+    let fixture = Fixture::new(false).await;
+    fixture
+        .tenor
+        .run(AddSpaceOnlyScene)
+        .await
+        .expect("writer")
+        .expect("Space scene");
+    let op = atproto_record::tid::Tid::new().to_string();
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(Fixture::scene_post_request(
+            &fixture.cookie,
+            &op,
+            "private prose",
+            SPACE_ONLY_SCENE,
+        ))
+        .await
+        .expect("AppView response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let other = json!({"$type":"at.motet.pilot.scene","title":"Public scene","state":"open",
+        "cast":[OWNER,AUTHOR],"openedBy":OWNER,"createdAt":"2026-10-26T00:00:00Z"});
+    let cid = atproto_dasl::cid::compute_cid(&atproto_dasl::to_vec_from_json(&other).expect("scene bytes"));
+    let wrong = json!({"uri":format!("at://{WORLD}/at.motet.pilot.scene/{SCENE}"),"cid":cid.to_string(),"value":other});
+    fixture
+        .network
+        .scene_replies
+        .lock()
+        .expect("scene replies")
+        .push_back(Some((StatusCode::OK, wrong)));
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(Fixture::scene_post_request(
+            &fixture.cookie,
+            &op,
+            "private prose",
+            SPACE_ONLY_SCENE,
+        ))
+        .await
+        .expect("AppView response");
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "another public record is not proof"
+    );
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM service.outbox")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("outbox");
+    assert_eq!(jobs, 0, "even the local public outbox must not receive private prose");
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
+}
+
+/// A positive preflight at enqueue is not a lasting permission to send.
+/// If the send's fresh proof fails, leave a retryable unattempted job.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn lost_scene_proof_between_enqueue_and_send_does_not_publish() {
+    let fixture = Fixture::new(false).await;
+    *fixture.network.scene_replies.lock().expect("scene replies") = VecDeque::from([
+        None,
+        Some((StatusCode::SERVICE_UNAVAILABLE, json!({"error":"Unavailable"}))),
+    ]);
+    let (status, answer) = fixture.post().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
+    let state: (String, String, bool) = sqlx::query_as(
+        "SELECT state, payload->>'stage', next_attempt_at > created_at + interval '1 second' FROM service.outbox",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("queued send");
+    assert_eq!(state, ("queued".into(), "publish".into(), true));
+}
+
+/// A recovered send must re-check its claim after waiting for the host. A
+/// stale worker must not reach the PDS once this lease is available to others.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn expired_publish_claim_cannot_resend_after_scene_verification() {
+    let fixture = Fixture::new(true).await;
+    assert_eq!(fixture.post().await.0, StatusCode::BAD_GATEWAY);
+    let writes = fixture.network.writes.load(Ordering::SeqCst);
+    fixture.network.fail_pds.store(false, Ordering::SeqCst);
+    let (reached, checking) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *fixture.network.scene_check_pause.lock().expect("scene check pause") = Some(SceneCheckPause { reached, resume });
+    sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp()")
+        .execute(&fixture.pool)
+        .await
+        .expect("make a recovered create due");
+    let (stop, worker) = fixture.worker();
+    tokio::time::timeout(Duration::from_secs(10), checking)
+        .await
+        .expect("worker reaches authority check")
+        .expect("test can observe the proof check");
+    sqlx::query(
+        "UPDATE service.outbox SET lease_until = clock_timestamp() - interval '1 second', \
+         next_attempt_at = clock_timestamp() + interval '1 hour'",
+    )
+    .execute(&fixture.pool)
+    .await
+    .expect("expire the worker's claim without a replacement");
+    stop.send(true).expect("stop worker after this attempt");
+    release.send(()).expect("complete the public-scene proof");
+    worker.await.expect("worker exits");
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), writes);
+    let stage: String = sqlx::query_scalar("SELECT payload->>'stage' FROM service.outbox WHERE state = 'queued'")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("the live worker can still recover the original job");
+    assert_eq!(stage, "publishing");
+}
+
 /// A lost browser response must not create a second record or admission when
 /// the client retries; accepting changed content would silently misattribute it.
 #[tokio::test]
@@ -726,6 +905,7 @@ async fn fault_lost_appview_response_reuses_post_and_rejects_changed_content() {
     let (status, original) = fixture.status(&uri).await;
     assert_eq!(status, StatusCode::OK, "{original}");
     assert_eq!(original["status"], "admitted");
+    fixture.network.fail_scene_check.store(true, Ordering::SeqCst);
     let (status, retried) = fixture.post_with(&op, "Hello").await;
     assert_eq!(status, StatusCode::OK, "{retried}");
     assert_eq!(retried, original);
@@ -974,6 +1154,23 @@ async fn fault_uncertain_pds_failure_waits_for_recovery_without_phantom_admissio
     );
     fixture.network.fail_pds.store(false, Ordering::SeqCst);
     fixture.network.visible.store(true, Ordering::SeqCst);
+    fixture.network.fail_scene_check.store(true, Ordering::SeqCst);
+    let writes = fixture.network.writes.load(Ordering::SeqCst);
+    let op_id: String =
+        sqlx::query_scalar("UPDATE service.outbox SET next_attempt_at = clock_timestamp() RETURNING op_id")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("make a guarded retry due");
+    let (status, answer) = fixture.post_with(&op_id, "Hello").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), writes);
+    let stage: String = sqlx::query_scalar("SELECT payload->>'stage' FROM service.outbox WHERE state = 'queued'")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("uncertainty is preserved");
+    assert_eq!(stage, "publishing");
+
+    fixture.network.fail_scene_check.store(false, Ordering::SeqCst);
     sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp()")
         .execute(&fixture.pool)
         .await
@@ -1109,8 +1306,8 @@ async fn removed_member_gets_forbidden_refusal_without_a_publication() {
     );
 }
 
-/// A tenor outage must not prevent later PDS writes, and recovery must submit
-/// admissions in posting order. Otherwise one pending post can stall or reorder
+/// An admission endpoint outage must not prevent later authorized PDS writes,
+/// and recovery must submit admissions in posting order. Otherwise one pending post can stall or reorder
 /// everything the author writes during the outage.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]

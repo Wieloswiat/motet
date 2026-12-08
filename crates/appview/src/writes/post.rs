@@ -64,6 +64,14 @@ enum Admission {
     Refused { reason: String },
 }
 
+struct PublicSend<'a> {
+    world: &'a str,
+    scene: &'a str,
+    rkey: &'a str,
+    record: &'a Value,
+    recovering: bool,
+}
+
 struct Published<'a> {
     world: &'a str,
     uri: &'a str,
@@ -76,6 +84,26 @@ fn upstream_failure() -> XrpcError {
         name: "UpstreamFailure",
         message: "The post could not be published to the author's PDS.".into(),
     }
+}
+
+fn scene_unavailable() -> XrpcError {
+    XrpcError::Protocol {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        name: "UpstreamFailure",
+        message: "The World host could not confirm a public scene.".into(),
+    }
+}
+
+fn publication_uncertain() -> XrpcError {
+    XrpcError::Protocol {
+        status: StatusCode::BAD_GATEWAY,
+        name: "UpstreamFailure",
+        message: "The post may have been published; Motet is checking the author's PDS.".into(),
+    }
+}
+
+fn operation_reused() -> XrpcError {
+    XrpcError::InvalidRequest("operation was already used for a different post".into())
 }
 
 fn forbidden() -> XrpcError {
@@ -122,20 +150,14 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
         "body": request.body,
         "register": request.register,
     });
-    let record = json!({
-        "$type": POST,
-        "world": request.world,
-        "scene": request.scene,
-        "body": request.body,
-        "register": request.register,
-        "createdAt": Datetime::now().to_string(),
-    });
-    let world = record.get("world").and_then(Value::as_str).ok_or(XrpcError::Internal)?;
-    let payload = json!({ "stage": "publish", "world": world, "rkey": request.op, "record": record });
-    let id = outbox::enqueue_post(&state.pool, &did, &request.op, &payload, &identity, &session)
+    let id = match outbox::existing_post(&state.pool, &did, &request.op, &identity)
         .await
         .map_err(internal)?
-        .ok_or_else(|| XrpcError::InvalidRequest("operation was already used for a different post".into()))?;
+    {
+        Some((id, true)) => id,
+        Some((_, false)) => return Err(operation_reused()),
+        None => enqueue_public(&state, &did, &session, &request, &identity).await?,
+    };
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let owner = Uuid::now_v7().to_string();
@@ -175,17 +197,55 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
             return response(outcome);
         }
         if tokio::time::Instant::now() >= deadline {
-            // A timed-out create may still commit; keep the job for read-back.
-            return Err(upstream_failure());
+            // The request deadline does not tell us whether the PDS saw a create.
+            return Err(publication_uncertain());
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+async fn enqueue_public(
+    state: &State,
+    author: &str,
+    session: &SessionRef,
+    request: &CreatePost,
+    identity: &Value,
+) -> Result<Uuid, XrpcError> {
+    let proof = state.client.is_public_scene(&request.world, &request.scene).await;
+    if !matches!(proof, Ok(true)) {
+        // A concurrent request can win insertion while this one checks the host.
+        return match outbox::existing_post(&state.pool, author, &request.op, identity)
+            .await
+            .map_err(internal)?
+        {
+            Some((id, true)) => Ok(id),
+            Some((_, false)) => Err(operation_reused()),
+            None if matches!(proof, Ok(false)) => Err(XrpcError::NotFound),
+            None => Err(scene_unavailable()),
+        };
+    }
+    let record = json!({
+        "$type": POST,
+        "world": request.world,
+        "scene": request.scene,
+        "body": request.body,
+        "register": request.register,
+        "createdAt": Datetime::now().to_string(),
+    });
+    let payload = json!({ "stage": "publish", "world": request.world, "rkey": request.op, "record": record });
+    outbox::enqueue_post(&state.pool, author, &request.op, &payload, identity, session)
+        .await
+        .map_err(internal)?
+        .ok_or_else(operation_reused)
 }
 
 fn response(outcome: Value) -> Result<Response, XrpcError> {
     if outcome.get("error").is_some() {
         return Err(match outcome.get("error").and_then(Value::as_str) {
             Some("forbidden") => forbidden(),
+            Some("scene_not_public") => XrpcError::NotFound,
+            Some("scene_unavailable") => scene_unavailable(),
+            Some("publication_uncertain") => publication_uncertain(),
             Some("conflict") => XrpcError::InvalidRequest("post record key is already in use".into()),
             _ => upstream_failure(),
         });
@@ -217,9 +277,14 @@ pub(crate) async fn process(
                 outbox::finish(pool, job, owner, true, &json!({"error": "upstream"})).await?;
                 return Ok(());
             };
-            if !recovering && !outbox::mark_publishing(pool, job, owner).await? {
+            let scene = record
+                .get("scene")
+                .and_then(Value::as_str)
+                .filter(|value| atproto_record::record_key::is_valid_record_key(value));
+            let Some(scene) = scene.filter(|_| record.get("world").and_then(Value::as_str) == Some(world)) else {
+                outbox::finish(pool, job, owner, true, &json!({"error": "upstream"})).await?;
                 return Ok(());
-            }
+            };
             let existing = if recovering {
                 match auth.pds().get_record_by_ref(&session, POST, rkey).await {
                     Ok(value) => value,
@@ -232,46 +297,27 @@ pub(crate) async fn process(
                         return Ok(());
                     }
                     Err(_) => {
-                        outbox::reschedule(pool, job, owner, &json!({"error": "upstream"})).await?;
+                        outbox::reschedule(pool, job, owner, &json!({"error": "publication_uncertain"})).await?;
                         return Ok(());
                     }
                 }
             } else {
                 None
             };
-            let (value, read_back) = if let Some(value) = existing {
-                (value, true)
+            let published = if let Some(value) = existing {
+                Some((value, true))
             } else {
-                let written = auth
-                    .pds()
-                    .create_record_by_ref(&session, POST, Some(rkey), record.clone())
-                    .await;
-                match written {
-                    Ok(value) => (value, false),
-                    Err(PdsError::Store(StoreError::Busy)) => {
-                        // Session locking failed before createRecord could be sent.
-                        outbox::retry_publication(pool, job, owner).await?;
-                        return Ok(());
-                    }
-                    Err(
-                        PdsError::Session
-                        | PdsError::Refresh
-                        | PdsError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
-                    ) => {
-                        outbox::pause(pool, job, owner, &json!({"error": "forbidden"})).await?;
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        if let Ok(Some(value)) = auth.pds().get_record_by_ref(&session, POST, rkey).await {
-                            (value, true)
-                        } else {
-                            // The write may still complete. Read it back before
-                            // trying the same create-only key again.
-                            outbox::reschedule(pool, job, owner, &json!({"error": "upstream"})).await?;
-                            return Ok(());
-                        }
-                    }
-                }
+                let send = PublicSend {
+                    world,
+                    scene,
+                    rkey,
+                    record,
+                    recovering,
+                };
+                send_public_record(pool, auth, client, job, owner, &session, send).await?
+            };
+            let Some((value, read_back)) = published else {
+                return Ok(());
             };
             if read_back && value.get("value") != Some(record) {
                 outbox::finish(pool, job, owner, true, &json!({"error": "conflict"})).await?;
@@ -303,6 +349,78 @@ pub(crate) async fn process(
             submit(pool, auth, client, job, owner, &session, Published { world, uri, cid }).await
         }
     }
+}
+
+async fn send_public_record(
+    pool: &PgPool,
+    auth: &auth::Server,
+    client: &Client,
+    job: &Job,
+    owner: &str,
+    session: &SessionRef,
+    send: PublicSend<'_>,
+) -> sqlx::Result<Option<(Value, bool)>> {
+    let PublicSend {
+        world,
+        scene,
+        rkey,
+        record,
+        recovering,
+    } = send;
+    if !mark_verified_send(pool, client, job, owner, world, scene, recovering).await? {
+        return Ok(None);
+    }
+    let written = auth
+        .pds()
+        .create_record_by_ref(session, POST, Some(rkey), record.clone())
+        .await;
+    match written {
+        Ok(value) => Ok(Some((value, false))),
+        Err(PdsError::Store(StoreError::Busy)) => {
+            // Session locking failed before createRecord could be sent.
+            if recovering {
+                outbox::reschedule(pool, job, owner, &json!({"error": "publication_uncertain"})).await?;
+            } else {
+                outbox::retry_publication(pool, job, owner).await?;
+            }
+            Ok(None)
+        }
+        Err(
+            PdsError::Session | PdsError::Refresh | PdsError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        ) => {
+            outbox::pause(pool, job, owner, &json!({"error": "forbidden"})).await?;
+            Ok(None)
+        }
+        Err(_) => {
+            if let Ok(Some(value)) = auth.pds().get_record_by_ref(session, POST, rkey).await {
+                Ok(Some((value, true)))
+            } else {
+                // The write may still complete. Read it back before
+                // trying the same create-only key again.
+                outbox::reschedule(pool, job, owner, &json!({"error": "publication_uncertain"})).await?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+async fn mark_verified_send(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    owner: &str,
+    world: &str,
+    scene: &str,
+    recovering: bool,
+) -> sqlx::Result<bool> {
+    match client.is_public_scene(world, scene).await {
+        Ok(true) => return outbox::mark_publishing(pool, job, owner).await,
+        // A prior create may still land; keep the job for read-back without sending.
+        _ if recovering => outbox::reschedule(pool, job, owner, &json!({"error": "publication_uncertain"})).await?,
+        Ok(false) => outbox::finish(pool, job, owner, true, &json!({"error": "scene_not_public"})).await?,
+        Err(_) => outbox::reschedule(pool, job, owner, &json!({"error": "scene_unavailable"})).await?,
+    };
+    Ok(false)
 }
 
 async fn submit(

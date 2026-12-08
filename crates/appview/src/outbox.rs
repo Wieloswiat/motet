@@ -38,6 +38,22 @@ pub async fn enqueue(pool: &PgPool, account: &str, op_id: &str, kind: &str, payl
         .ok_or(sqlx::Error::RowNotFound)
 }
 
+/// Look up a retry without inserting its body or depending on the scene host.
+pub(crate) async fn existing_post(
+    pool: &PgPool,
+    account: &str,
+    op_id: &str,
+    request: &Value,
+) -> sqlx::Result<Option<(Uuid, bool)>> {
+    let row: Option<(Uuid, String, Option<Value>)> =
+        sqlx::query_as("SELECT id, kind, request FROM service.outbox WHERE account = $1 AND op_id = $2")
+            .bind(account)
+            .bind(op_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(id, kind, stored)| (id, kind == POST_KIND && stored.as_ref() == Some(request))))
+}
+
 pub(crate) async fn enqueue_post(
     pool: &PgPool,
     account: &str,
@@ -156,12 +172,13 @@ pub async fn finish(pool: &PgPool, job: &Job, owner: &str, failed: bool, outcome
     Ok(done.rows_affected() == 1)
 }
 
-/// Marks the create-only PDS call as in flight before it can be sent.
+/// Claims the send boundary again after remote scene verification. Preserve
+/// `publishing` on a resend because an earlier request may still succeed.
 pub(crate) async fn mark_publishing(pool: &PgPool, job: &Job, owner: &str) -> sqlx::Result<bool> {
     let updated = sqlx::query(
         "UPDATE service.outbox SET payload = jsonb_set(payload, '{stage}', '\"publishing\"'::jsonb) \
          WHERE id = $1 AND lease_owner = $2 AND attempts = $3 AND state = 'queued' \
-           AND lease_until > clock_timestamp() AND payload->>'stage' = 'publish'",
+           AND lease_until > clock_timestamp() AND payload->>'stage' IN ('publish', 'publishing')",
     )
     .bind(job.id)
     .bind(owner)

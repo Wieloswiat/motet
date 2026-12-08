@@ -13,6 +13,7 @@ use serde_json::Value;
 use url::Url;
 
 const TENOR_FRAGMENT: &str = "motet_tenor";
+const SCENE_COLLECTION: &str = "at.motet.pilot.scene";
 
 /// A resolved destination and the service-auth audience it represents.
 /// Only this module can construct one, after checking its endpoint.
@@ -132,6 +133,46 @@ impl Client {
         })
     }
 
+    /// Check the exact scene in the World's current public repository. This
+    /// is an audience check only while a public scene can never become private.
+    pub(crate) async fn is_public_scene(&self, world: &str, scene: &str) -> Result<bool, ClientError> {
+        let target = self.world_target(world).await?;
+        let mut url = method_url(&target, "com.atproto.repo.getRecord")?;
+        url.query_pairs_mut()
+            .append_pair("repo", world)
+            .append_pair("collection", SCENE_COLLECTION)
+            .append_pair("rkey", scene);
+        let response = self
+            .fetcher
+            .get(url.as_str())
+            .await
+            .map_err(|_| ClientError::Upstream)?;
+        let record: Value = serde_json::from_slice(&response.body).map_err(|_| ClientError::Upstream)?;
+        if matches!(response.status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
+            && record.get("error").and_then(Value::as_str) == Some("RecordNotFound")
+        {
+            return Ok(false);
+        }
+        let uri = format!("at://{world}/{SCENE_COLLECTION}/{scene}");
+        let value = record.get("value").ok_or(ClientError::Upstream)?;
+        let cid = record
+            .get("cid")
+            .and_then(Value::as_str)
+            .and_then(|cid| cid.parse::<atproto_dasl::cid::Cid>().ok())
+            .ok_or(ClientError::Upstream)?;
+        if response.status != StatusCode::OK
+            || record.get("uri").and_then(Value::as_str) != Some(uri.as_str())
+            || value.get("$type").and_then(Value::as_str) != Some(SCENE_COLLECTION)
+        {
+            return Err(ClientError::Upstream);
+        }
+        let bytes = atproto_dasl::to_vec_from_json(value).map_err(|_| ClientError::Upstream)?;
+        if atproto_dasl::cid::compute_cid(&bytes) != cid {
+            return Err(ClientError::Upstream);
+        }
+        Ok(true)
+    }
+
     /// Resolve an account identifier and require both halves of a handle binding.
     pub async fn member_did(&self, identifier: &str) -> Result<String, ClientError> {
         let parsed = parse_input(identifier)
@@ -182,14 +223,7 @@ impl Client {
     /// Submit to a previously checked target. The token must name that target
     /// and the exact method; its issuer and permissions are checked by the tenor.
     pub async fn post(&self, target: &Target, bearer: &str, method: &str, body: &Value) -> Result<Value, ClientError> {
-        if !atproto_record::nsid::is_valid_nsid(method) {
-            return Err(ClientError::InvalidRequest("invalid tenor method".into()));
-        }
-        let url = Url::parse(&format!(
-            "{}/xrpc/{method}",
-            target.endpoint.as_str().trim_end_matches('/')
-        ))
-        .map_err(|_| ClientError::Upstream)?;
+        let url = method_url(target, method)?;
         self.fetcher
             .check_destination(&url)
             .map_err(|_| ClientError::Upstream)?;
@@ -213,14 +247,7 @@ impl Client {
         method: &str,
         params: &[(&str, &str)],
     ) -> Result<Value, ClientError> {
-        if !atproto_record::nsid::is_valid_nsid(method) {
-            return Err(ClientError::InvalidRequest("invalid tenor method".into()));
-        }
-        let mut url = Url::parse(&format!(
-            "{}/xrpc/{method}",
-            target.endpoint.as_str().trim_end_matches('/')
-        ))
-        .map_err(|_| ClientError::Upstream)?;
+        let mut url = method_url(target, method)?;
         url.query_pairs_mut().extend_pairs(params.iter().copied());
         self.fetcher
             .check_destination(&url)
@@ -259,6 +286,17 @@ impl Client {
         }
         value.ok_or(ClientError::Upstream)
     }
+}
+
+fn method_url(target: &Target, method: &str) -> Result<Url, ClientError> {
+    if !atproto_record::nsid::is_valid_nsid(method) {
+        return Err(ClientError::InvalidRequest("invalid tenor method".into()));
+    }
+    Url::parse(&format!(
+        "{}/xrpc/{method}",
+        target.endpoint.as_str().trim_end_matches('/')
+    ))
+    .map_err(|_| ClientError::Upstream)
 }
 
 // An unavailable directory is retryable; an absent DID is not.
