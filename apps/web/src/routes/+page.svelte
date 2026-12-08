@@ -128,12 +128,6 @@
 				</div>
 			</section>
 		{/if}
-
-		<footer class="home-footer">
-			<a class="m-button m-button--variant_text m-button--size_sm" href={resolve('/design')}>
-				Design system &amp; sample screens
-			</a>
-		</footer>
 	</main>
 </div>
 
@@ -268,11 +262,5 @@
 	}
 	.recent-row {
 		grid-template-columns: 3px minmax(0, 1fr);
-	}
-	.home-footer {
-		display: flex;
-		align-items: center;
-		padding-top: 12px;
-		border-top: 1px solid var(--line);
 	}
 </style>
