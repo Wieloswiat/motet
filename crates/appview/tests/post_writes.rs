@@ -394,7 +394,14 @@ async fn public_scene(State(proxy): State<TenorProxy>, request: Request) -> Resp
         pause.reached.send(()).expect("test observes the check");
         pause.resume.await.expect("test releases the check");
     }
-    if let Some(Some((status, body))) = proxy.network.scene_replies.lock().expect("scene replies").pop_front() {
+    let reply = proxy
+        .network
+        .scene_replies
+        .lock()
+        .expect("scene replies")
+        .pop_front()
+        .flatten();
+    if let Some((status, body)) = reply {
         return (status, Json(body)).into_response();
     }
     if proxy.network.fail_scene_check.load(Ordering::SeqCst) {
@@ -1164,11 +1171,12 @@ async fn fault_uncertain_pds_failure_waits_for_recovery_without_phantom_admissio
     let (status, answer) = fixture.post_with(&op_id, "Hello").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
     assert_eq!(fixture.network.writes.load(Ordering::SeqCst), writes);
-    let stage: String = sqlx::query_scalar("SELECT payload->>'stage' FROM service.outbox WHERE state = 'queued'")
-        .fetch_one(&fixture.pool)
-        .await
-        .expect("uncertainty is preserved");
-    assert_eq!(stage, "publishing");
+    let publication_stage: String =
+        sqlx::query_scalar("SELECT payload->>'stage' FROM service.outbox WHERE state = 'queued'")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("uncertainty is preserved");
+    assert_eq!(publication_stage, "publishing");
 
     fixture.network.fail_scene_check.store(false, Ordering::SeqCst);
     sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp()")
