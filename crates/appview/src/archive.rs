@@ -20,6 +20,8 @@ use thiserror::Error;
 
 use crate::event::Event;
 
+pub mod private;
+
 /// The segment format this code writes and reads.
 pub const FORMAT: u32 = 1;
 
