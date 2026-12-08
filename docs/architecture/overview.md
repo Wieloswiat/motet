@@ -49,7 +49,7 @@ decisions live in [the ADRs](../adr/README.md).
   exports come later.
 - **The web app** (`apps/web`) talks only to the AppView. The root `/` home
   page shows real sign-in state, links to `/new-world` (`Start a World`),
-  navigates to Worlds by handle or DID (`/w/[world]`), and links to `/design`.
+  navigates to Worlds by handle or DID (`/w/[world]`).
   Sample-data design studies — including the sample shelves moved to
   `/design/shelves` — stay clearly labeled under `/design`
   ([ADR 0020](../adr/0020-appview-backed-web-screens.md)). Real screens use
