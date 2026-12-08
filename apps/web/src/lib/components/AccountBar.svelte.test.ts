@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { DEFAULT_PREFERENCES, updatePreferences } from '#lib/motet/preferences.js';
+import '../../app.css';
 import AccountBar from './AccountBar.svelte';
 
 const session = { did: 'did:plc:cbkjy5n7bk3ax2wplmtjofq2', handle: 'alice.motet.test' };
