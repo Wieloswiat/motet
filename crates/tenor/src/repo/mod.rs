@@ -7,7 +7,6 @@ mod commit_car;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::sync::LazyLock;
 
 use atproto_dasl::{BlockStorage, Cid};
 use atproto_lexicon::validation::{BaseCatalog, SchemaDef, ValidateFlags};
@@ -187,14 +186,7 @@ pub fn record_from_json(value: &Value) -> Result<Bytes, RepoError> {
 }
 
 fn catalog() -> Result<&'static BaseCatalog, RepoError> {
-    static CATALOG: LazyLock<Result<BaseCatalog, String>> = LazyLock::new(|| {
-        let mut catalog = BaseCatalog::new();
-        for (_, json) in motet_lexicons::SCHEMAS {
-            catalog.add_schema_json(json).map_err(|e| e.to_string())?;
-        }
-        Ok(catalog)
-    });
-    CATALOG.as_ref().map_err(|e| RepoError::Catalog(e.clone()))
+    motet_lexicons::catalog().map_err(|error| RepoError::Catalog(error.to_owned()))
 }
 
 pub(crate) fn validate_address(collection: &str, rkey: &str) -> Result<(), RepoError> {

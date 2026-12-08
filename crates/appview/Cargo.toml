@@ -17,6 +17,7 @@ async-trait.workspace = true
 atproto-client.workspace = true
 atproto-dasl.workspace = true
 atproto-identity = { workspace = true, features = ["hickory-dns"] }
+atproto-lexicon.workspace = true
 atproto-oauth.workspace = true
 atproto-record.workspace = true
 atproto-space.workspace = true
@@ -30,6 +31,7 @@ chacha20poly1305.workspace = true
 clap.workspace = true
 futures.workspace = true
 getrandom.workspace = true
+motet-lexicons.workspace = true
 motet-log.workspace = true
 motet-net.workspace = true
 motet-rules.workspace = true
@@ -44,6 +46,7 @@ sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
@@ -51,7 +54,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["ws"] }
-motet-lexicons.workspace = true
 # Real tenor shards and routers exercise public Space reads in-process.
 motet-tenor.workspace = true
 motet-testkit = { workspace = true, features = ["services"] }

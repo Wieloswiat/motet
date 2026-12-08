@@ -3161,6 +3161,7 @@ dependencies = [
  "atproto-client",
  "atproto-dasl",
  "atproto-identity",
+ "atproto-lexicon",
  "atproto-oauth",
  "atproto-record",
  "atproto-space",
@@ -3193,6 +3194,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -3225,6 +3227,7 @@ dependencies = [
 name = "motet-lexicons"
 version = "0.0.0"
 dependencies = [
+ "atproto-lexicon",
  "proptest",
  "serde",
  "serde_json",

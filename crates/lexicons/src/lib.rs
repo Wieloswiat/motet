@@ -12,7 +12,22 @@ mod generated;
 
 pub use generated::*;
 
+use std::sync::LazyLock;
+
+use atproto_lexicon::validation::BaseCatalog;
 use serde::{Deserialize, Serialize};
+
+/// The exact offline schema catalog shared by record writers and ingesters.
+pub fn catalog() -> Result<&'static BaseCatalog, &'static str> {
+    static CATALOG: LazyLock<Result<BaseCatalog, String>> = LazyLock::new(|| {
+        let mut catalog = BaseCatalog::new();
+        for (_, schema) in SCHEMAS {
+            catalog.add_schema_json(schema).map_err(|error| error.to_string())?;
+        }
+        Ok(catalog)
+    });
+    CATALOG.as_ref().map_err(String::as_str)
+}
 
 /// A record type: its collection NSID and record-key kind.
 pub trait Record {

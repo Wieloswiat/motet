@@ -4,13 +4,14 @@ use std::{fmt, sync::Arc};
 
 use atproto_client::client::{Auth, CallLimits, DpopBody, xrpc_call_with_limits};
 use atproto_identity::key::{KeyData, KeyType, generate_key, identify_key, to_public};
-use atproto_identity::model::Document;
+use atproto_identity::model::{Document, VerificationMethod};
 use atproto_identity::traits::IdentityResolver;
 use atproto_record::tid::Tid;
 use atproto_space::credential::{CLOCK_SKEW_SECS, DELEGATION_TOKEN_TTL_SECS};
 use atproto_space::{SpaceUri, verify_delegation_token, verify_space_credential};
-use atproto_space_client::{SpaceAccess, SpaceCredentialGrant, WriterPage};
+use atproto_space_client::{SpaceAccess, SpaceCredentialGrant, WriterPage, kem_key_from_document};
 use chrono::Utc;
+use motet_lexicons::at_motet_pilot_space_membersscene::NSID as MEMBERS_SCENE;
 use motet_net::Fetcher;
 use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode};
@@ -22,6 +23,9 @@ use url::Url;
 use crate::auth::pds::{PdsClient, PdsError, validate_endpoint};
 use crate::auth::store::SessionRef;
 
+use super::access::SpaceGeneration;
+use super::snapshot::{self, RepoHost, VerifiedSceneRepo};
+
 #[path = "reader.rs"]
 mod reader;
 pub use reader::{ReaderError, ReaderRequest};
@@ -30,7 +34,6 @@ const AUTHORIZE: &str = "xrpc/com.atproto.space.authorizeSpaceSync";
 const PDS_SERVICE: &str = "#atproto_pds";
 const TENOR_SERVICE: &str = "#motet_tenor";
 const MEMBERS: &str = "group.opensocial.members";
-const MEMBERS_SCENE: &str = "at.motet.pilot.space.membersScene";
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -114,11 +117,7 @@ impl<'pds> Client<'pds> {
         }
         let authority = self.authority(world).await?;
         let member = self.resolve(sponsor.did()).await?;
-        if member
-            .service
-            .iter()
-            .any(|entry| names_service(&member, &entry.id, TENOR_SERVICE))
-        {
+        if is_tenor(&member) {
             return Err(Error::Sponsor);
         }
         let pds = service(&member, PDS_SERVICE, "AtprotoPersonalDataServer")
@@ -152,23 +151,7 @@ impl<'pds> Client<'pds> {
         cursor: Option<&str>,
         limit: Option<u32>,
     ) -> Result<WriterPage, Error> {
-        if !Arc::ptr_eq(&credential.instance, &self.instance)
-            || credential.session != *session
-            || &credential.space != space
-            || !live(credential.grant.claims.iat, credential.grant.claims.exp)
-        {
-            return Err(Error::Binding);
-        }
-        let authority = self.authority(&space.space_did).await?;
-        if authority.origin != credential.authority.origin
-            || authority.key.key_type() != credential.authority.key.key_type()
-            || authority.key.bytes() != credential.authority.key.bytes()
-        {
-            return Err(Error::Binding);
-        }
-        self.pds
-            .check_live_space_grant(session, &credential.member, space)
-            .await?;
+        let (authority, _) = self.bound_authority(session, space, credential).await?;
         let fetcher = self.fetcher();
         let mut access = SpaceAccess::credential(fetcher.client(), authority.origin.as_str(), &credential.grant);
         access.limits.max_response_bytes = fetcher.max_response_bytes();
@@ -178,6 +161,95 @@ impl<'pds> Client<'pds> {
                 atproto_space_client::SpaceClientError::Refused { .. } => Error::ReadRefused,
                 _ => Error::Unavailable,
             })
+    }
+
+    /// Verify a complete repo in the intended members-scene generation.
+    /// `expected` must come from an authority observation. STAR proves the
+    /// repo contents, not the generation or the right to serve those bytes.
+    pub async fn snapshot(
+        &self,
+        session: &SessionRef,
+        credential: &MemberCredential,
+        expected: &SpaceGeneration,
+        author: &str,
+    ) -> Result<VerifiedSceneRepo, snapshot::Error> {
+        tokio::time::timeout(
+            snapshot::DEADLINE,
+            self.snapshot_before_deadline(session, credential, expected, author),
+        )
+        .await
+        .map_err(|_| snapshot::Error::Deadline)?
+    }
+
+    async fn snapshot_before_deadline(
+        &self,
+        session: &SessionRef,
+        credential: &MemberCredential,
+        expected: &SpaceGeneration,
+        author: &str,
+    ) -> Result<VerifiedSceneRepo, snapshot::Error> {
+        if expected.space.kind != MEMBERS_SCENE || atproto_lexicon::validation::syntax::validate_did(author).is_err() {
+            return Err(snapshot::Error::Audience);
+        }
+        let space = known_space(&expected.space.authority, &expected.space.space_ref())?;
+        let (authority, world_document) = self.bound_authority(session, &space, credential).await?;
+        let host = if author == space.space_did {
+            RepoHost {
+                endpoint: authority.origin,
+                kem: kem_key(&world_document).ok_or(snapshot::Error::Author)?,
+            }
+        } else {
+            let document = self.resolve(author).await.map_err(|_| snapshot::Error::Author)?;
+            if is_tenor(&document) {
+                return Err(snapshot::Error::Author);
+            }
+            let endpoint = service(&document, PDS_SERVICE, "AtprotoPersonalDataServer")
+                .and_then(|endpoint| origin(self.fetcher(), endpoint))
+                .ok_or(snapshot::Error::Author)?;
+            if endpoint == authority.origin {
+                return Err(snapshot::Error::Author);
+            }
+            RepoHost {
+                endpoint,
+                kem: kem_key(&document).ok_or(snapshot::Error::Author)?,
+            }
+        };
+        let snapshot = snapshot::fetch(self.fetcher(), host, &space, author, expected, &credential.grant).await?;
+        if !live(credential.grant.claims.iat, credential.grant.claims.exp) {
+            return Err(Error::Binding.into());
+        }
+        self.pds
+            .check_live_space_grant(session, &credential.member, &space)
+            .await
+            .map_err(Error::from)?;
+        Ok(snapshot)
+    }
+
+    async fn bound_authority(
+        &self,
+        session: &SessionRef,
+        space: &SpaceUri,
+        credential: &MemberCredential,
+    ) -> Result<(Authority, Document), Error> {
+        if !Arc::ptr_eq(&credential.instance, &self.instance)
+            || credential.session != *session
+            || &credential.space != space
+            || !live(credential.grant.claims.iat, credential.grant.claims.exp)
+        {
+            return Err(Error::Binding);
+        }
+        let document = self.resolve(&space.space_did).await?;
+        let authority = self.authority_from(&document)?;
+        if authority.origin != credential.authority.origin
+            || authority.key.key_type() != credential.authority.key.key_type()
+            || authority.key.bytes() != credential.authority.key.bytes()
+        {
+            return Err(Error::Binding);
+        }
+        self.pds
+            .check_live_space_grant(session, &credential.member, space)
+            .await?;
+        Ok((authority, document))
     }
 
     async fn exchange(
@@ -219,17 +291,20 @@ impl<'pds> Client<'pds> {
     }
 
     async fn authority(&self, world: &str) -> Result<Authority, Error> {
-        let document = self.resolve(world).await?;
+        self.authority_from(&self.resolve(world).await?)
+    }
+
+    fn authority_from(&self, document: &Document) -> Result<Authority, Error> {
         for (fragment, kind) in [
             (PDS_SERVICE, "AtprotoPersonalDataServer"),
             (TENOR_SERVICE, "MotetTenor"),
         ] {
-            let endpoint = service(&document, fragment, kind).and_then(|endpoint| origin(self.fetcher(), endpoint));
+            let endpoint = service(document, fragment, kind).and_then(|endpoint| origin(self.fetcher(), endpoint));
             if endpoint.as_ref() != Some(&self.hosted_origin) {
                 return Err(Error::Authority);
             }
         }
-        let key = signing_key(&document).ok_or(Error::Authority)?;
+        let key = signing_key(document).ok_or(Error::Authority)?;
         Ok(Authority {
             origin: self.hosted_origin.clone(),
             key,
@@ -267,6 +342,13 @@ fn known_space(world: &str, raw: &str) -> Result<SpaceUri, Error> {
     }
 }
 
+fn is_tenor(document: &Document) -> bool {
+    document
+        .service
+        .iter()
+        .any(|entry| names_service(document, &entry.id, TENOR_SERVICE))
+}
+
 fn names_service(document: &Document, id: &str, fragment: &str) -> bool {
     id == fragment || id.strip_prefix(document.id.as_str()) == Some(fragment)
 }
@@ -286,6 +368,23 @@ fn service<'doc>(document: &'doc Document, fragment: &str, kind: &str) -> Option
 fn signing_key(document: &Document) -> Option<KeyData> {
     let key = identify_key(document.verification_method_multibase("atproto")?).ok()?;
     matches!(key.key_type(), KeyType::K256Public | KeyType::P256Public).then_some(key)
+}
+
+fn kem_key(document: &Document) -> Option<KeyData> {
+    let mut matching = document.verification_method.iter().filter(|method| {
+        let id = match method {
+            VerificationMethod::Multikey { id, .. } => Some(id.as_str()),
+            VerificationMethod::Other { extra } => extra.get("id").and_then(serde_json::Value::as_str),
+        };
+        id.is_some_and(|id| names_service(document, id, "#atproto_kem"))
+    });
+    let method = matching.next()?;
+    if matching.next().is_some()
+        || matches!(method, VerificationMethod::Multikey { controller, .. } if controller != &document.id)
+    {
+        return None;
+    }
+    kem_key_from_document(document).ok()
 }
 
 fn origin(fetcher: &Fetcher, endpoint: &str) -> Option<Url> {
