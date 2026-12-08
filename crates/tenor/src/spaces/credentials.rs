@@ -6,7 +6,7 @@
 //! current access and records both replay identities and the issued credential.
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atproto_identity::key::{
     KeyData, KeyType, SignaturePolicy, generate_key, identify_key, to_public, validate_with_policy,
@@ -36,6 +36,10 @@ use super::{SpaceError, SpaceInfo, access, access_txn, decode, encode, info, inf
 use crate::keys::Purpose;
 use crate::shard::{Handle, Op, SubmitError, Txn};
 use crate::store::{Reader, keys};
+
+mod admission_fence;
+
+pub(crate) use admission_fence::AdmissionFence;
 
 const ATTESTATION_TYP: &str = "atproto-client-attestation+jwt";
 const MAX_ATTESTATION_LIFETIME_SECS: u64 = 300;
@@ -366,6 +370,7 @@ impl Op for SweepCredentials {
                         "credential expiry index disagrees with ledger".into(),
                     ));
                 }
+                release_admission_fence(txn, &issued).await?;
                 txn.delete(ledger_key.to_vec());
             }
             txn.delete(key.to_vec());
@@ -437,6 +442,7 @@ pub(super) struct AdmissionRead {
     pub(super) endpoint: String,
     pub(super) retire_at: u64,
     intent: [u8; 32],
+    fence: AdmissionFence,
 }
 
 pub(crate) struct AdmissionGrant {
@@ -448,6 +454,17 @@ pub(crate) struct AdmissionProof {
     pub(crate) claims: SpaceCredential,
     generation: String,
     signing_key: String,
+    retire_at: u64,
+}
+
+impl AdmissionProof {
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        let deadline = UNIX_EPOCH.checked_add(Duration::from_secs(self.retire_at))?;
+        deadline
+            .duration_since(SystemTime::now())
+            .ok()
+            .filter(|remaining| !remaining.is_zero())
+    }
 }
 
 // The point read has a five-second timeout; retire the credential even if its
@@ -461,7 +478,11 @@ pub(crate) async fn mint_admission(
     member: &Did,
     endpoint: String,
     intent: [u8; 32],
-) -> Result<AdmissionGrant, SpaceError> {
+    fence: AdmissionFence,
+) -> Result<Option<AdmissionGrant>, SpaceError> {
+    if fence.is_busy(txn).await? {
+        return Ok(None);
+    }
     if state.deleted || !app_allowed(&state, None) || !access_txn(txn, &state.space, Some(member.as_str())).await?.read
     {
         return Err(SpaceError::NotAuthorized);
@@ -482,6 +503,7 @@ pub(crate) async fn mint_admission(
         ADMISSION_TTL_SECS,
     )?;
     let grant = SpaceCredentialGrant::from_parts(minted.token, binding).map_err(invalid_key)?;
+    let retire_at = grant.claims.iat.saturating_add(ADMISSION_RETIRE_SECS);
     let issued = IssuedCredential {
         space: state.space,
         generation: state.generation.clone(),
@@ -491,8 +513,9 @@ pub(crate) async fn mint_admission(
         registration: None,
         admission: Some(AdmissionRead {
             endpoint,
-            retire_at: grant.claims.iat.saturating_add(ADMISSION_RETIRE_SECS),
+            retire_at,
             intent,
+            fence,
         }),
         revoked: false,
     };
@@ -504,16 +527,19 @@ pub(crate) async fn mint_admission(
     if txn.get(&key).await?.is_some() {
         return Err(SpaceError::Conflict);
     }
+    let read = issued.admission.as_ref().ok_or(SpaceError::NotAuthorized)?;
+    read.fence.claim(txn, &issued.claims.jti, read.retire_at)?;
     store_issued(txn, key, &issued)?;
     notify::schedule_admission_revocation(txn, &issued, false)?;
-    Ok(AdmissionGrant {
+    Ok(Some(AdmissionGrant {
         grant,
         proof: AdmissionProof {
             claims: issued.claims,
             generation: state.generation,
             signing_key,
+            retire_at,
         },
-    })
+    }))
 }
 
 fn invalid_key(_: impl std::fmt::Display) -> SpaceError {
@@ -535,6 +561,7 @@ pub(crate) async fn recheck_admission(
     member: &Did,
     proof: &AdmissionProof,
     intent: [u8; 32],
+    fence: &AdmissionFence,
 ) -> Result<(), SpaceError> {
     let (_, issued) = admission_row(txn, &state.space, &proof.claims.jti)
         .await?
@@ -542,7 +569,10 @@ pub(crate) async fn recheck_admission(
     let admission = issued.admission.as_ref().ok_or(SpaceError::NotAuthorized)?;
     check_issued(&issued, state, &proof.claims).map_err(CredentialError::into_space_error)?;
     if now_secs() >= admission.retire_at
+        || admission.retire_at != proof.retire_at
         || admission.intent != intent
+        || &admission.fence != fence
+        || !fence.owns(txn, &issued.claims.jti).await?
         || proof.generation != state.generation
         || issued.member.as_deref() != Some(member.as_str())
         || notify::is_revoked_txn(txn, &state.space, &issued.claims.jti).await?
@@ -565,6 +595,7 @@ pub(crate) async fn retire_admission(txn: &mut Txn<'_>, space: &SpaceUri, jti: &
     };
     if issued.admission.is_some() && !issued.revoked {
         notify::schedule_admission_revocation(txn, &issued, true)?;
+        release_admission_fence(txn, &issued).await?;
         issued.revoked = true;
         txn.put(key, encode(&issued)?);
     }
@@ -577,8 +608,16 @@ pub(super) async fn mark_admission_revoked(txn: &mut Txn<'_>, space: &SpaceUri, 
         return Ok(());
     };
     if issued.admission.is_some() && !issued.revoked {
+        release_admission_fence(txn, &issued).await?;
         issued.revoked = true;
         txn.put(key, encode(&issued)?);
+    }
+    Ok(())
+}
+
+async fn release_admission_fence(txn: &mut Txn<'_>, issued: &IssuedCredential) -> Result<(), SpaceError> {
+    if let Some(read) = &issued.admission {
+        read.fence.release(txn, &issued.claims.jti).await?;
     }
     Ok(())
 }
@@ -1053,6 +1092,7 @@ pub async fn reconcile(txn: &mut Txn<'_>, world: &Did) -> Result<(), SpaceError>
             continue;
         }
         issued.revoked = true;
+        release_admission_fence(txn, &issued).await?;
         if let Some(id) = &issued.registration {
             notify::withdraw_revoked(txn, &issued.space, id, &issued.claims.jti).await?;
         }

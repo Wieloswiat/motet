@@ -333,6 +333,14 @@ pub fn space_credential_expiry(expires: u64, credential: &[u8]) -> Vec<u8> {
     join(&[SPACE_CREDENTIAL_EXPIRY, &expires.to_be_bytes(), credential])
 }
 
+pub(crate) fn admission_op_slot(digest: &[u8; 32]) -> Vec<u8> {
+    join(&[b"s/admission-op/", digest])
+}
+
+pub(crate) fn admission_token_slot(digest: &[u8; 32]) -> Vec<u8> {
+    join(&[b"s/admission-token/", digest])
+}
+
 /// Replay identities are issuer-scoped; a length prefix prevents ambiguous joins.
 #[must_use]
 pub fn space_delegation_replay(issuer: &str, jti: &str) -> Vec<u8> {

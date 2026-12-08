@@ -178,9 +178,13 @@ impl Actor {
         fresh_time(txn, self.expires_at).await.map(|_| ())
     }
 
+    pub(crate) fn token_id(&self) -> Result<&str, SpaceError> {
+        token_id(self.jti.as_deref())
+    }
+
     /// Check a mutation token without spending it during a network read-back.
     pub(crate) async fn check_unused(&self, txn: &Txn<'_>) -> Result<(), SpaceError> {
-        let jti = token_id(self.jti.as_deref())?;
+        let jti = self.token_id()?;
         let now = fresh_time(txn, self.expires_at).await?;
         if let Some(raw) = txn.get(&keys::service_token(&self.member, jti)).await?
             && token_expiration(&raw)? > now

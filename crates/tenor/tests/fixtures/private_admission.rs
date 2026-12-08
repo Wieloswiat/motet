@@ -308,15 +308,55 @@ async fn verifies_remote_private_version_and_rechecks_role_before_publication() 
     task.abort();
 }
 
-/// Dropping an in-flight read must not leave the remote grant in use after restart.
+/// Concurrent requests must not give the repo another grant for the same
+/// operation or service token, and failed verification must not spend either.
+#[tokio::test]
+async fn concurrent_private_admissions_share_one_live_read() {
+    let f = Fixture::with_scene_policy(true).await;
+    let (pds, task) = personal_pds(&f, open_space(&f).await).await;
+    let input = submit(&pds, "overlap");
+    let token = f.token(PLAYER, WORLD, ADMIT);
+    pds.block.store(true, Ordering::SeqCst);
+    pds.tamper.store(true, Ordering::SeqCst);
+    let compete = async {
+        tokio::time::timeout(Duration::from_secs(3), pds.started.notified())
+            .await
+            .expect("first PDS read started");
+        let different_token = f.token(PLAYER, WORLD, ADMIT);
+        for (request, competing_token) in [
+            (input.clone(), &token),
+            (input.clone(), &different_token),
+            (submit(&pds, "different-op"), &token),
+        ] {
+            let (status, response) = f.post_token(ADMIT, request, competing_token).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response["status"], "pending");
+            assert_eq!(pds.requests.lock().expect("fixture lock").len(), 1);
+        }
+        pds.proceed.notify_one();
+    };
+    let ((status, failed), ()) = tokio::join!(f.post_token(ADMIT, input.clone(), &token), compete);
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["status"], "pending");
+    let (status, admitted) = f.post_token(ADMIT, input, &token).await;
+    assert_eq!(status, StatusCode::OK, "{admitted}");
+    assert_eq!(admitted["status"], "admitted");
+    assert_eq!(pds.requests.lock().expect("fixture lock").len(), 2);
+    task.abort();
+}
+
+/// A crashed caller's reservation expires even before its durable notification
+/// runs. Both the cancelled and replacement grants are retired after restart.
 #[tokio::test]
 async fn cancelled_private_admission_retires_its_grant_after_restart() {
     let mut f = Fixture::with_scene_policy(true).await;
     let space = open_space(&f).await;
     let (pds, task) = personal_pds(&f, space).await;
     pds.block.store(true, Ordering::SeqCst);
+    let input = submit(&pds, "cancel");
+    let token = f.token(PLAYER, WORLD, ADMIT);
     {
-        let request = f.post(ADMIT, submit(&pds, "cancel"), PLAYER);
+        let request = f.post_token(ADMIT, input.clone(), &token);
         tokio::select! {
             response = request => panic!("the PDS never released the read: {response:?}"),
             reached = tokio::time::timeout(Duration::from_secs(3), pds.started.notified()) => reached.expect("read reaches PDS"),
@@ -324,23 +364,6 @@ async fn cancelled_private_admission_retires_its_grant_after_restart() {
     }
     pds.proceed.notify_one();
     f.reopen().await;
-    tokio::time::timeout(Duration::from_secs(16), async {
-        loop {
-            spaces::notify::deliver_due(f.handle(), &f.fetcher, &pds.resolver)
-                .await
-                .expect("deliver queued revocations");
-            if !pds.revoked.lock().expect("fixture lock").is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("scheduled revocation survives the dropped request and writer restart");
-    assert_eq!(
-        *pds.revoked.lock().expect("fixture lock"),
-        *pds.requests.lock().expect("fixture lock")
-    );
     assert_eq!(
         motet_tenor::publication::drain(f.handle())
             .await
@@ -348,5 +371,19 @@ async fn cancelled_private_admission_retires_its_grant_after_restart() {
             .published,
         0
     );
+    // No notifier runs on this fixture until explicitly driven below.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let (status, retried) = f.post_token(ADMIT, input, &token).await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried["status"], "admitted");
+    spaces::notify::deliver_due(f.handle(), &f.fetcher, &pds.resolver)
+        .await
+        .expect("both revocation notices survive");
+    let mut revoked = pds.revoked.lock().expect("fixture lock").clone();
+    let mut minted = pds.requests.lock().expect("fixture lock").clone();
+    assert_eq!(minted.len(), 2);
+    revoked.sort_unstable();
+    minted.sort_unstable();
+    assert_eq!(revoked, minted);
     task.abort();
 }

@@ -12,7 +12,7 @@ use atproto_identity::key::KeyData;
 use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_space::RecordUri;
-use atproto_space_client::{KemKeySource, SpaceAccess, SpaceCredentialGrant, kem_keys::kem_key_from_document};
+use atproto_space_client::{KemKeySource, SpaceAccess, SpaceClientError, SpaceCredentialGrant, kem_key_from_document};
 use motet_lexicons::{Record, at_motet_pilot_post::Post};
 use motet_net::Fetcher;
 use motet_rules::{Cid, Did, SceneId, StrongRef};
@@ -57,24 +57,65 @@ impl KemKeySource for PrivateTarget {
     }
 }
 
+// Deliberately keep only categories. SDK error fields can carry URLs, tokens,
+// arbitrary remote error text or content from the private record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivateReadFailure {
+    IdentityUnavailable,
+    InvalidRepoOrigin,
+    MissingKemKey,
+    TransportUnavailable,
+    RepoRefused,
+    UnverifiedMac,
+    UnverifiedResponse,
+    ChangedVersion,
+    InvalidRecord,
+    AttemptExpired,
+    Invariant,
+}
+
+impl From<SpaceClientError> for PrivateReadFailure {
+    fn from(error: SpaceClientError) -> Self {
+        match error {
+            SpaceClientError::Transport { .. } => Self::TransportUnavailable,
+            SpaceClientError::Refused { .. } => Self::RepoRefused,
+            SpaceClientError::InvalidSpaceMac { .. }
+            | SpaceClientError::MissingMac { .. }
+            | SpaceClientError::MacMismatch { .. }
+            // The pinned client attempts a key refresh after a MAC mismatch;
+            // this target refuses refresh rather than contacting another host.
+            | SpaceClientError::KemKeyUnavailable { .. } => Self::UnverifiedMac,
+            SpaceClientError::Signing { .. } | SpaceClientError::InvalidHost { .. }
+            | SpaceClientError::InvalidSpaceUri { .. } | SpaceClientError::InvalidCredential { .. }
+            | SpaceClientError::InvalidRequest { .. } => Self::Invariant,
+            _ => Self::UnverifiedResponse,
+        }
+    }
+}
+
 impl Pds {
-    pub(crate) async fn private_target(&self, author: &str) -> Option<PrivateTarget> {
-        let document = self.resolver.resolve(author).await.ok()?;
+    pub(crate) async fn private_target(&self, author: &str) -> Result<PrivateTarget, PrivateReadFailure> {
+        let document = self
+            .resolver
+            .resolve(author)
+            .await
+            .map_err(|_| PrivateReadFailure::IdentityUnavailable)?;
+        let invalid = PrivateReadFailure::InvalidRepoOrigin;
         if document.id != author {
-            return None;
+            return Err(invalid);
         }
         let mut services = document
             .service
             .iter()
             .filter(|service| service.id == "#atproto_pds" || service.id.strip_prefix(author) == Some("#atproto_pds"));
-        let service = services.next()?;
+        let service = services.next().ok_or(invalid)?;
         if services.next().is_some() || service.r#type.as_str() != Some("AtprotoPersonalDataServer") {
-            return None;
+            return Err(invalid);
         }
-        let endpoint = service.service_endpoint.as_uri()?;
-        let url = url::Url::parse(endpoint).ok()?;
+        let endpoint = service.service_endpoint.as_uri().ok_or(invalid)?;
+        let url = url::Url::parse(endpoint).map_err(|_| invalid)?;
         if !self.fetcher.allows_private_network() {
-            validate_service_endpoint(endpoint).ok()?;
+            validate_service_endpoint(endpoint).map_err(|_| invalid)?;
         }
         if !matches!(url.scheme(), "http" | "https")
             || url.host().is_none()
@@ -84,46 +125,58 @@ impl Pds {
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return None;
+            return Err(invalid);
         }
-        self.fetcher.check_destination(&url).ok()?;
-        Some(PrivateTarget {
+        self.fetcher.check_destination(&url).map_err(|_| invalid)?;
+        Ok(PrivateTarget {
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             author: author.to_owned(),
-            kem: kem_key_from_document(&document).ok()?,
+            kem: kem_key_from_document(&document).map_err(|_| PrivateReadFailure::MissingKemKey)?,
         })
     }
 
-    /// False means this call did not verify the exact version, not that it is absent.
+    /// Only a response authenticated for the exact URI can report a changed version.
     pub(crate) async fn verify_private(
         &self,
         target: &PrivateTarget,
         uri: &RecordUri,
         cid: &atproto_dasl::Cid,
         grant: &SpaceCredentialGrant,
-    ) -> bool {
-        if target.author != uri.author_did || grant.claims.sub != uri.space.to_string() {
-            return false;
+        remaining: Duration,
+    ) -> Result<(), PrivateReadFailure> {
+        if target.author != uri.author_did
+            || grant.claims.sub != uri.space.to_string()
+            || grant.claims.iss != uri.space.space_did
+        {
+            return Err(PrivateReadFailure::Invariant);
         }
         let mut access = SpaceAccess::credential(self.fetcher.client(), &target.endpoint, grant).with_kem_keys(target);
-        access.limits.timeout = Duration::from_secs(5);
+        access.limits.timeout = remaining.min(Duration::from_secs(5));
         access.limits.max_response_bytes = self.fetcher.max_response_bytes().min(1024 * 1024);
-        let Ok(record) =
-            atproto_space_client::get_record(access, &uri.space, &uri.author_did, Post::NSID, &uri.rkey).await
-        else {
-            return false;
-        };
+        let record =
+            atproto_space_client::get_record(access, &uri.space, &uri.author_did, Post::NSID, &uri.rkey).await?;
         // The SDK verifies the exact URI, record MAC and content CID. This
         // extra comparison pins the version the caller actually asked for.
-        if record.cid.parse::<atproto_dasl::Cid>().as_ref().ok() != Some(cid)
-            || record.value.get("$type").and_then(serde_json::Value::as_str) != Some(Post::NSID)
+        let proven_cid = record
+            .cid
+            .parse::<atproto_dasl::Cid>()
+            .map_err(|_| PrivateReadFailure::Invariant)?;
+        if proven_cid != *cid {
+            return Err(PrivateReadFailure::ChangedVersion);
+        }
+        if record.value.get("$type").and_then(serde_json::Value::as_str) != Some(Post::NSID)
             || record.value.get("world").and_then(serde_json::Value::as_str) != Some(uri.space.space_did.as_str())
             || record.value.get("scene").and_then(serde_json::Value::as_str) != Some(uri.space.space_key.as_str())
         {
-            return false;
+            return Err(PrivateReadFailure::InvalidRecord);
         }
-        crate::repo::record_from_json(&record.value)
-            .is_ok_and(|bytes| crate::repo::validate_record(Post::NSID, &uri.rkey, &bytes).is_ok())
+        let bytes = crate::repo::record_from_json(&record.value).map_err(|_| PrivateReadFailure::InvalidRecord)?;
+        crate::repo::validate_record(Post::NSID, &uri.rkey, &bytes).map_err(|error| match error {
+            crate::repo::RepoError::Catalog(_) | crate::repo::RepoError::UnknownCollection(_) => {
+                PrivateReadFailure::Invariant
+            }
+            _ => PrivateReadFailure::InvalidRecord,
+        })
     }
 }
 

@@ -8,7 +8,7 @@ use motet_rules::{Cid, SceneId};
 use sha2::{Digest as _, Sha256};
 
 use super::{Actor, AdmitError, Command, Decision, Handle, Op, Outcome, ReadBack, Request, SubmitError, Txn, receipt};
-use crate::pds::Pds;
+use crate::pds::{Pds, PrivateReadFailure};
 use crate::spaces::{self, MEMBERS_SCENE, SpaceError, SpaceInfo, credentials};
 
 #[derive(Clone)]
@@ -18,6 +18,7 @@ struct PrivateRequest {
     uri: RecordUri,
     cid: atproto_dasl::Cid,
     intent: [u8; 32],
+    fence: credentials::AdmissionFence,
 }
 
 impl PrivateRequest {
@@ -48,12 +49,14 @@ impl PrivateRequest {
         request.post.cid = Cid::new(cid.to_string());
         let intent =
             Sha256::digest(serde_json::to_vec(&(&request.op, &request.post)).map_err(SpaceError::from)?).into();
+        let fence = credentials::AdmissionFence::for_request(&actor, &request.op)?;
         Ok(Self {
             actor,
             request,
             uri,
             cid,
             intent,
+            fence,
         })
     }
 
@@ -113,8 +116,9 @@ pub(crate) async fn admit_private(
         Prepared::Read(generation) => generation,
         Prepared::Done(decision) => return Ok(decision),
     };
-    let Some(target) = pds.private_target(&private.uri.author_did).await else {
-        return pending(shard, private).await;
+    let target = match pds.private_target(&private.uri.author_did).await {
+        Ok(target) => target,
+        Err(failure) => return read_failed(shard, private, failure).await,
     };
     let minted = shard
         .run(Mint {
@@ -127,16 +131,21 @@ pub(crate) async fn admit_private(
         Prepared::Read(grant) => grant,
         Prepared::Done(decision) => return Ok(decision),
     };
-    let verified = pds.verify_private(&target, &private.uri, &private.cid, &grant).await;
+    let verified = if let Some(remaining) = proof.remaining() {
+        pds.verify_private(&target, &private.uri, &private.cid, &grant, remaining)
+            .await
+    } else {
+        Err(PrivateReadFailure::AttemptExpired)
+    };
     drop(grant);
     let retire = Retire {
         space: private.uri.space.clone(),
         jti: proof.claims.jti.clone(),
     };
     // The mint also queued timed retirement if the process stops here.
-    if !verified {
+    if let Err(failure) = verified {
         shard.run(retire).await??;
-        return pending(shard, private).await;
+        return read_failed(shard, private, failure).await;
     }
     let error = match shard.run(Decide { private, proof }).await {
         Ok(Ok(decision)) => return Ok(decision),
@@ -147,9 +156,25 @@ pub(crate) async fn admit_private(
     Err(error)
 }
 
-async fn pending(shard: &Handle, private: PrivateRequest) -> Result<Decision, AdmitError> {
+async fn read_failed(
+    shard: &Handle,
+    private: PrivateRequest,
+    failure: PrivateReadFailure,
+) -> Result<Decision, AdmitError> {
+    if failure == PrivateReadFailure::Invariant {
+        return Err(AdmitError::PrivateReadInvariant);
+    }
+    tracing::debug!(
+        ?failure,
+        "private admission point read did not verify the submitted version"
+    );
+    let pending = if failure == PrivateReadFailure::ChangedVersion {
+        Decision::NotFound
+    } else {
+        Decision::Unreachable
+    };
     match shard.run(Preflight(private)).await?? {
-        Prepared::Read(_) => Ok(Decision::Unreachable),
+        Prepared::Read(_) => Ok(pending),
         Prepared::Done(decision) => Ok(decision),
     }
 }
@@ -164,6 +189,9 @@ impl Op for Preflight {
         let state = self.0.authorized(txn).await?;
         if let Some(outcome) = self.0.prior(txn).await? {
             return Ok(Prepared::Done(Decision::Decided(Ok(outcome))));
+        }
+        if self.0.fence.is_busy(txn).await? {
+            return Ok(Prepared::Done(Decision::Unreachable));
         }
         Ok(Prepared::Read(state.generation))
     }
@@ -194,9 +222,16 @@ impl Op for Mint {
         if world.check(&private.read_back(), None).is_err() {
             return Err(SpaceError::NotAuthorized.into());
         }
-        Ok(Prepared::Read(
-            credentials::mint_admission(txn, state, &private.actor.member, self.endpoint, private.intent).await?,
-        ))
+        let grant = credentials::mint_admission(
+            txn,
+            state,
+            &private.actor.member,
+            self.endpoint,
+            private.intent,
+            private.fence,
+        )
+        .await?;
+        Ok(grant.map_or(Prepared::Done(Decision::Unreachable), Prepared::Read))
     }
 }
 
@@ -216,7 +251,15 @@ impl Op for Decide {
             credentials::retire_admission(txn, &private.uri.space, &self.proof.claims.jti).await?;
             return Ok(Decision::Decided(Ok(outcome)));
         }
-        credentials::recheck_admission(txn, &state, &private.actor.member, &self.proof, private.intent).await?;
+        credentials::recheck_admission(
+            txn,
+            &state,
+            &private.actor.member,
+            &self.proof,
+            private.intent,
+            &private.fence,
+        )
+        .await?;
         // The rules command checks current cast, open state and sanctions.
         // Token consumption, decision, audit and exact Space publication are one operation.
         private.actor.consume(txn).await?;

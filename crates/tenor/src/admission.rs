@@ -81,6 +81,8 @@ pub enum AdmitError {
     ActorMismatch,
     #[error("invalid private post reference")]
     InvalidPrivatePost,
+    #[error("private admission read invariant failed")]
+    PrivateReadInvariant,
     #[error(transparent)]
     Shard(#[from] SubmitError),
     #[error(transparent)]
