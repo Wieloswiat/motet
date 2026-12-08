@@ -60,9 +60,11 @@ real player data.
    equivalent CNAME) records for `motet.at`, `tenor.motet.at` and
    `*.worlds.motet.at`. Caddy obtains individual World certificates only for
    handles already assigned by the tenor. Never point a wildcard at an
-   unrestricted on-demand certificate listener. The edge Service is private;
-   a separate public listener must route 80/443 to it. Do not steal 443 from
-   an existing NetBird reverse proxy.
+   unrestricted on-demand certificate listener. The edge Service stays private. Apply `kubectl apply -k edge` and
+   `kubectl apply -k router` from this directory. The router owns the public
+   IPv4 TCP ports 80/443; only Motet SNI names go to Caddy. Other TLS, including
+   NetBird certificate challenges, passes through unchanged to
+   `netbird-reverse-proxy.netbird-proxy.svc.cluster.local:443`.
 
 ## Verify and roll back
 
@@ -74,8 +76,16 @@ World. Check that the public relay is connected and Tap's archive deliveries
 are being acknowledged. Complete OAuth, World creation and a post with a
 consenting account before announcing those user journeys as tested.
 
+NetBird must remain a ClusterIP backend without its own `hostPort` while the
+router is running. Its certificate store is retained separately on the node
+at `/var/netbird-proxy/certs`. To revert to the old public listener, first
+scale the router to zero and wait for its pod to stop. Restore NetBird’s
+`hostIP: 51.77.216.114` and `hostPort: 443` on its TCP 443 port, keeping the
+certificate volume. Verify the TLS certificate on a known NetBird service.
+This rollback disconnects Motet, not the underlying NetBird node.
+
 For an application rollback reapply the previous known-good **digest set**
 after checking database migration compatibility; a pod rollback does not undo
-a PostgreSQL migration. To take the site offline, remove its public routing
-or scale down the application deployments. Never delete the namespace, Secrets,
+a PostgreSQL migration. To take only Motet offline, scale down its edge and application deployments;
+leave the shared router running for NetBird. Never delete the namespace, Secrets,
 claims or state directories as part of a rollout.

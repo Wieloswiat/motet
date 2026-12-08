@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-router
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: motet-router }
+  template:
+    metadata:
+      labels: { app: motet-router }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: kourai-ovh }
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: haproxy
+          image: docker.io/library/haproxy@sha256:6e68cf7542cc9e23f052ce6bf95af9d3373685fe1f766caa58a6620188f34099
+          args: [haproxy, -W, -db, -f, /etc/router/haproxy.cfg]
+          ports:
+            - { name: http, containerPort: 8080, hostIP: 51.77.216.114, hostPort: 80 }
+            - { name: https, containerPort: 8443, hostIP: 51.77.216.114, hostPort: 443 }
+          readinessProbe:
+            tcpSocket: { port: https }
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/router, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: motet-router }
