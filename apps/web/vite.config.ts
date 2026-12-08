@@ -54,6 +54,7 @@ export default defineConfig(({ command }) => ({
 				extends: './vite.config.ts',
 				test: {
 					name: 'client',
+					sequence: { groupOrder: 2 },
 					setupFiles: ['./test/stryker-browser.ts'],
 					provide: {
 						strykerActiveMutant: process.env.__STRYKER_ACTIVE_MUTANT__ ?? ''
@@ -73,6 +74,9 @@ export default defineConfig(({ command }) => ({
 				extends: './vite.config.ts',
 				test: {
 					name: 'server',
+					// Run full-cost key derivations before Chromium starts competing for CPU.
+					maxWorkers: 1,
+					sequence: { groupOrder: 1 },
 					environment: 'node',
 					include: ['src/**/*.{test,spec}.{js,ts}'],
 					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}']
