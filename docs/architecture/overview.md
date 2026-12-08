@@ -47,13 +47,13 @@ decisions live in [the ADRs](../adr/README.md).
   ([ADR 0008](../adr/0008-rendering.md),
   [ADR 0027](../adr/0027-typst-rendering.md)). Image proxying, email and World
   exports come later.
-- **The web app** (`apps/web`) talks only to the AppView. The root `/` home
-  page shows real sign-in state, links to `/new-world` (`Start a World`),
-  navigates to Worlds by handle or DID (`/w/[world]`).
-  Sample-data design studies — including the sample shelves moved to
-  `/design/shelves` — stay clearly labeled under `/design`
-  ([ADR 0020](../adr/0020-appview-backed-web-screens.md)). Real screens use
-  Motet's default appearance until World theme records are projected.
+- **The web app** (`apps/web`) talks only to the AppView. Home uses the shelves
+  design: recent Worlds visited in this browser, a link to create a World,
+  and a lookup by handle or DID. Recents are not a list of memberships. The
+  original Your Worlds, Continue and Discover shelves still need account,
+  reading-progress and discovery data. `/design` lists the sample-data screens;
+  it is not a player directory. Real screens use Motet's default appearance
+  until World theme records are projected ([ADR 0020](../adr/0020-appview-backed-web-screens.md)).
 - **The Theme Creator** (`apps/theme-creator`) edits a theme record. It remains
   the standalone exported tool, not yet wired to World storage.
 

@@ -1,14 +1,13 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import AccountBar from '#lib/components/AccountBar.svelte';
 	import { readRecentWorlds, type RecentWorld } from '#lib/motet/recent-worlds.js';
 	import { world } from '#lib/motet/world.js';
-	import type { PageProps } from './$types';
 	import { parseWorldTarget } from './world-target.js';
 
-	let { data }: PageProps = $props();
+	let lookupOpen = $state(false);
+	let lookupInput: HTMLInputElement;
 	let actor = $state('');
 	let targetError = $state('');
 	let recentWorlds = $state<RecentWorld[]>([]);
@@ -19,12 +18,22 @@
 		recentWorlds = readRecentWorlds();
 	});
 
+	async function toggleLookup(): Promise<void> {
+		lookupOpen = !lookupOpen;
+
+		if (lookupOpen) {
+			await tick();
+			lookupInput.focus();
+		}
+	}
+
 	async function openWorld(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 		const parsed = parseWorldTarget(actor);
 
 		if (!parsed.ok) {
 			targetError = parsed.message;
+			lookupInput.focus();
 
 			return;
 		}
@@ -38,229 +47,206 @@
 	<title>Motet</title>
 </svelte:head>
 
-<div {@attach world(pageRef)} class="m-page__root m-page__root--ground_canvas home-root">
-	<header class="home-header">
-		<span class="wordmark">motet</span>
-		<nav aria-label="Account">
-			<AccountBar session={data.session} showSignedOutLabel />
-		</nav>
-	</header>
-
+<div {@attach world(pageRef)} class="m-page__root home-root">
 	<main class="m-page__main home-main" id="main-content" tabindex="-1">
-		<section class="hero" aria-labelledby="home-heading">
-			<h1 id="home-heading">Motet</h1>
-			<p class="lead">
-				Play-by-forum roleplaying. Your posts and characters belong to your account, and each World
-				keeps its scenes in order.
-			</p>
-			{#if data.session}
-				<p class="account-did">{data.session.did}</p>
-			{/if}
-		</section>
-
-		<div class="cards">
-			<section class="home-card" aria-labelledby="start-world-heading">
-				<div class="card-copy">
-					<h2 id="start-world-heading">Create a new World</h2>
-					<p>
-						Reserve a World handle, save an encrypted recovery key on this device, and open public
-						scenes.
-					</p>
-				</div>
-				<div class="card-actions">
-					<a class="m-button m-button--variant_filled" href={resolve('/new-world')}>
-						Start a World
+		<section class="shelf" aria-labelledby="recent-worlds-heading">
+			<div class="shelf-heading">
+				<h1 id="recent-worlds-heading">Recent Worlds</h1>
+				<div class="shelf-actions">
+					<a class="m-button m-button--variant_text m-button--size_sm" href={resolve('/new-world')}>
+						<span class="m-icon" aria-hidden="true">add</span><span>Start a World</span>
 					</a>
+					<button
+						class="m-button m-button--variant_text m-button--size_sm"
+						type="button"
+						aria-expanded={lookupOpen}
+						aria-controls="world-lookup"
+						onclick={toggleLookup}
+					>
+						<span class="m-icon" aria-hidden="true">search</span><span>Find a World</span>
+					</button>
 				</div>
-			</section>
+			</div>
 
-			<section class="home-card" aria-labelledby="open-world-heading">
-				<div class="card-copy">
-					<h2 id="open-world-heading">Visit an existing World</h2>
-					<p>Enter a World’s handle or DID to read its public scenes or join play.</p>
-				</div>
-				<form class="world-form" onsubmit={openWorld} novalidate>
-					<div class="m-field__root">
-						<label class="m-field__label" for="world-actor">World handle or DID</label>
-						<div class="m-input__root">
-							<input
-								class="m-input__control"
-								id="world-actor"
-								name="world"
-								bind:value={actor}
-								type="text"
-								placeholder="your-world.example.com or did:plc:…"
-								autocomplete="off"
-								autocapitalize="none"
-								spellcheck="false"
-								aria-invalid={targetError ? 'true' : undefined}
-								aria-describedby={targetError ? 'world-actor-error' : undefined}
-								required
-							/>
+			<div id="world-lookup" hidden={!lookupOpen}>
+				<form class="lookup" onsubmit={openWorld} novalidate>
+					<div class="lookup-fields">
+						<div class="m-field__root lookup-field">
+							<label class="m-field__label" for="world-actor">World handle or DID</label>
+							<div class="m-input__root">
+								<input
+									class="m-input__control"
+									id="world-actor"
+									name="world"
+									bind:this={lookupInput}
+									bind:value={actor}
+									type="text"
+									autocomplete="off"
+									autocapitalize="none"
+									spellcheck="false"
+									aria-invalid={targetError ? 'true' : undefined}
+									aria-describedby={targetError ? 'world-actor-error' : undefined}
+									required
+								/>
+							</div>
 						</div>
+						<button class="m-button m-button--variant_outline" type="submit">Open World</button>
 					</div>
 					{#if targetError}
 						<p class="form-error" id="world-actor-error" role="alert">{targetError}</p>
 					{/if}
-					<div class="card-actions">
-						<button class="m-button m-button--variant_outline" type="submit">Open World</button>
-					</div>
 				</form>
-			</section>
-		</div>
+			</div>
 
-		{#if recentWorlds.length > 0}
-			<section class="recent" aria-labelledby="recent-worlds-heading">
-				<h2 id="recent-worlds-heading">Recent Worlds</h2>
-				<div class="recent-list">
+			{#if recentWorlds.length > 0}
+				<ul class="recent-list">
 					{#each recentWorlds as entry (entry.actor)}
-						<a
-							class="m-scene-row__root m-scene-row__root--unread_false recent-row"
-							href={resolve('/w/[world]', { world: entry.actor })}
-						>
-							<span class="m-scene-row__marker" aria-hidden="true"></span>
-							<span class="m-scene-row__main">
-								<span class="m-scene-row__title">{entry.name}</span>
-								<span class="m-scene-row__where">{entry.actor}</span>
-							</span>
-						</a>
+						<li>
+							<a class="recent-row" href={resolve('/w/[world]', { world: entry.actor })}>
+								<span class="m-icon recent-icon" aria-hidden="true">public</span>
+								<span class="recent-label">
+									<span class="recent-name">{entry.name}</span>
+									{#if entry.actor !== entry.name}
+										<span class="recent-address">{entry.actor}</span>
+									{/if}
+								</span>
+								<span class="m-icon recent-chevron" aria-hidden="true">chevron_right</span>
+							</a>
+						</li>
 					{/each}
+				</ul>
+			{:else}
+				<div class="empty-shelf">
+					<span class="m-icon recent-icon" aria-hidden="true">history</span>
+					<p>No recent Worlds yet.</p>
 				</div>
-			</section>
-		{/if}
+			{/if}
+		</section>
 	</main>
 </div>
 
 <style>
 	.home-root {
-		box-sizing: border-box;
-		min-height: 100dvh;
 		display: flex;
 		flex-direction: column;
-	}
-	.home-header {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		flex-wrap: wrap;
-		gap: 12px 24px;
-		max-width: 920px;
-		width: 100%;
-		box-sizing: border-box;
-		margin: 0 auto;
-		padding: 20px 24px 0;
-	}
-	.wordmark {
-		font: 600 20px/1 var(--font-ui);
-		letter-spacing: -0.02em;
-		color: var(--ink);
 	}
 	.home-main {
-		max-width: 920px;
-		width: 100%;
 		box-sizing: border-box;
-		margin: 0 auto;
-		padding: 40px 24px 56px;
-		display: flex;
-		flex-direction: column;
-		gap: 32px;
+		width: 100%;
+		max-width: 920px;
+		margin-inline: auto;
+		padding: clamp(24px, 5vw, 56px) clamp(16px, 4vw, 32px) 56px;
 	}
-	.hero {
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-		max-width: 640px;
+	.shelf {
+		display: grid;
+		gap: 16px;
 	}
-	.hero h1 {
+	.shelf-heading,
+	.shelf-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 4px 8px;
+	}
+	.shelf-heading {
+		justify-content: space-between;
+		column-gap: 16px;
+	}
+	.shelf-heading h1 {
 		margin: 0;
-		font-family: var(--font-display);
-		font-weight: var(--display-weight, 600);
-		font-size: calc(40px * var(--display-adjust, 1));
-		line-height: 1.1;
+		font: 600 20px/28px var(--font-ui);
 		color: var(--ink);
 	}
-	.lead {
-		margin: 0;
-		font-size: 16px;
-		line-height: 1.55;
-		color: var(--ink-muted);
+	.shelf-actions .m-button {
+		min-block-size: 40px;
 	}
-	.account-did {
-		margin: 0;
-		font-size: 13px;
-		color: var(--ink-muted);
-		overflow-wrap: anywhere;
-	}
-	.cards {
+	.lookup {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
-		gap: 20px;
-		align-items: stretch;
-	}
-	.home-card {
-		display: flex;
-		flex-direction: column;
-		justify-content: space-between;
-		gap: 20px;
-		padding: 24px;
-		background-color: var(--surface-raised);
-		border: 1px solid var(--line);
-		border-radius: var(--radius-xl);
-		corner-shape: var(--corner-shape);
-		box-shadow: var(--elevation-1), var(--edge-light);
-	}
-	.card-copy {
-		display: flex;
-		flex-direction: column;
 		gap: 8px;
 	}
-	.card-copy h2 {
-		margin: 0;
-		font: 600 20px/26px var(--font-ui);
-		color: var(--ink);
-	}
-	.card-copy p {
-		margin: 0;
-		font-size: 14px;
-		line-height: 1.5;
-		color: var(--ink-muted);
-	}
-	.world-form {
+	.lookup-fields {
 		display: flex;
-		flex-direction: column;
-		gap: 14px;
+		flex-wrap: wrap;
+		align-items: end;
+		gap: 8px 12px;
+	}
+	.lookup-field {
+		flex: 1 1 240px;
+		max-width: 440px;
+		min-width: 0;
 	}
 	.form-error {
 		margin: 0;
 		font-size: 13px;
 		color: var(--danger-ink, var(--ink));
 	}
-	.card-actions {
-		display: flex;
-		gap: 8px;
-		flex-wrap: wrap;
-		align-items: center;
-	}
-	.recent {
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-	}
-	.recent h2 {
-		margin: 0;
-		font: 600 18px/24px var(--font-ui);
-		color: var(--ink);
-	}
+	.empty-shelf,
 	.recent-list {
-		display: flex;
-		flex-direction: column;
-		background-color: var(--surface-raised);
+		margin: 0;
 		border: 1px solid var(--line);
 		border-radius: var(--radius-lg);
 		corner-shape: var(--corner-shape);
-		overflow: hidden;
+	}
+	.empty-shelf {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		padding: 24px 16px;
+		border-style: dashed;
+		color: var(--ink-muted);
+	}
+	.empty-shelf p {
+		margin: 0;
+		font: 400 14px/20px var(--font-ui);
+	}
+	.recent-list {
+		padding: 0;
+		list-style: none;
+		background: var(--surface);
+	}
+	.recent-list li + li {
+		border-block-start: 1px solid var(--line);
 	}
 	.recent-row {
-		grid-template-columns: 3px minmax(0, 1fr);
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		align-items: center;
+		gap: 12px;
+		padding: 12px 16px;
+		border-radius: var(--radius-lg);
+		color: var(--ink);
+		text-decoration: none;
+	}
+	.recent-row:hover .recent-name {
+		text-decoration: underline;
+	}
+	.recent-row:focus-visible {
+		outline: 2px solid var(--focus);
+		outline-offset: -2px;
+	}
+	.recent-label {
+		display: grid;
+		gap: 2px;
+		overflow-wrap: anywhere;
+	}
+	.recent-name {
+		font: 600 15px/20px var(--font-ui);
+	}
+	.recent-address {
+		font: 400 13px/18px var(--font-ui);
+		color: var(--ink-muted);
+	}
+	.recent-icon {
+		display: grid;
+		place-items: center;
+		width: 36px;
+		height: 36px;
+		border: 1px solid var(--line);
+		border-radius: 50%;
+		background: var(--surface);
+		color: var(--ink-muted);
+	}
+	.recent-chevron {
+		color: var(--ink-muted);
 	}
 </style>

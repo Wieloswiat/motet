@@ -1,83 +1,76 @@
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
 import '../app.css';
 import HomePage from './+page.svelte';
 
 const localUpdate = { timeout: 1000 };
 
 afterEach(() => {
-	vi.unstubAllGlobals();
+	localStorage.removeItem('motet.recentWorlds.v1');
 });
 
 describe('Motet home page', () => {
-	// Players should find real World actions, not sample Worlds or gallery navigation.
-	it('offers signed-out readers real World actions without linking sample screens', async () => {
-		const screen = await render(HomePage, {
-			data: { session: null },
-			params: {}
-		});
+	// New readers should see the empty shelf and real actions, not demo Worlds or gallery routes.
+	it('offers a real start action when there are no recent Worlds', async () => {
+		const screen = await render(HomePage);
 
 		await expect
-			.element(screen.getByRole('heading', { name: 'Motet', level: 1 }), localUpdate)
+			.element(screen.getByRole('heading', { name: 'Recent Worlds', level: 1 }), localUpdate)
 			.toBeVisible();
-		await expect.element(screen.getByText('Not signed in'), localUpdate).toBeVisible();
-		await expect
-			.element(screen.getByRole('link', { name: 'Sign in', exact: true }), localUpdate)
-			.toHaveAttribute('href', '/sign-in');
+		await expect.element(screen.getByText('No recent Worlds yet.'), localUpdate).toBeVisible();
 		await expect
 			.element(screen.getByRole('link', { name: 'Start a World', exact: true }), localUpdate)
 			.toHaveAttribute('href', '/new-world');
-		expect(document.querySelector('a[href^="/design"]')).toBeNull();
+		expect(document.querySelector('a[href^="/design"], a[href="/search"]')).toBeNull();
 		expect(document.body.textContent).not.toContain('The Gilded Reach');
 	});
 
-	// A signed-in reader must see their authenticated handle, DID and sign-out
-	// control, and a failed sign-out request must surface an alert rather than failing silently.
-	it('shows the signed-in account and reports sign-out failures', async () => {
-		vi.stubGlobal('fetch', () => Promise.reject(new TypeError('network down')));
+	// The shelf must use saved visits, newest first; read order must not become alphabetical.
+	it('shows stored World links in visit order', async () => {
+		recordRecentWorld('amber.example.net', 'Amber Keep');
+		recordRecentWorld('zelda.example.net', 'Zelda Reach');
+		const screen = await render(HomePage);
+		const links = screen.getByRole('list').getByRole('link');
 
-		const screen = await render(HomePage, {
-			data: {
-				session: {
-					did: 'did:plc:cbkjy5n7bk3ax2wplmtjofq2',
-					handle: 'alice.motet.test'
-				}
-			},
-			params: {}
-		});
-
+		await expect.element(links.nth(0), localUpdate).toHaveAttribute('href', '/w/zelda.example.net');
+		await expect.element(links.nth(1), localUpdate).toHaveAttribute('href', '/w/amber.example.net');
 		await expect
-			.element(screen.getByText('Signed in as alice.motet.test'), localUpdate)
+			.element(screen.getByRole('link', { name: /Zelda Reach/ }), localUpdate)
 			.toBeVisible();
 		await expect
-			.element(screen.getByText('did:plc:cbkjy5n7bk3ax2wplmtjofq2'), localUpdate)
-			.toBeVisible();
-
-		await screen.getByRole('button', { name: 'Sign out', exact: true }).click();
-		await expect
-			.element(screen.getByRole('alert'), localUpdate)
-			.toHaveTextContent('Could not sign out. Please try again.');
+			.element(screen.getByText('No recent Worlds yet.'), localUpdate)
+			.not.toBeInTheDocument();
 	});
 
-	// Blank or path-like World inputs must show an inline alert instead of
-	// navigating away from the home page.
-	it('validates the Open World form before navigating', async () => {
-		const screen = await render(HomePage, {
-			data: { session: null },
-			params: {}
-		});
+	// Lookup stays out of the way until requested and focuses the field for keyboard input.
+	// Invalid requests must produce an inline alert, not navigate away or lose the open form.
+	it('reveals and focuses lookup only on demand, then rejects blank and path-like input', async () => {
+		const screen = await render(HomePage);
+		const toggle = screen.getByRole('button', { name: 'Find a World', exact: true });
+		const input = screen.getByRole('textbox', { name: 'World handle or DID' });
 
-		await screen.getByRole('button', { name: 'Open World', exact: true }).click();
+		await expect.element(input, localUpdate).not.toBeInTheDocument();
+		toggle.element().focus();
+		await userEvent.keyboard('{Enter}');
+		await expect.element(toggle, localUpdate).toHaveAttribute('aria-expanded', 'true');
+		await expect.element(input, localUpdate).toHaveFocus();
+
+		await userEvent.keyboard('{Enter}');
 		await expect
 			.element(screen.getByRole('alert'), localUpdate)
 			.toHaveTextContent('Enter a World handle or DID.');
 
-		const input = screen.getByLabelText('World handle or DID');
 		await userEvent.fill(input, 'https://motet.test/w/bad');
 		await screen.getByRole('button', { name: 'Open World', exact: true }).click();
 		await expect
 			.element(screen.getByRole('alert'), localUpdate)
 			.toHaveTextContent('Enter a World handle or DID, not a URL or path.');
+		await expect.element(input, localUpdate).toHaveAttribute('aria-invalid', 'true');
+
+		await toggle.click();
+		await expect.element(toggle, localUpdate).toHaveAttribute('aria-expanded', 'false');
+		await expect.element(input, localUpdate).not.toBeInTheDocument();
 	});
 });

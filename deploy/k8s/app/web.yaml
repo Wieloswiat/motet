@@ -40,6 +40,11 @@ spec:
               value: 'https://motet.at'
             - name: MOTET_APPVIEW_PUBLIC_ORIGIN
               value: 'https://motet.at'
+            - name: MOTET_APPVIEW_DEFAULT_PDS
+              valueFrom:
+                configMapKeyRef:
+                  name: motet-signup
+                  key: MOTET_APPVIEW_DEFAULT_PDS
             - name: MOTET_WORLD_HANDLE_DOMAIN
               value: 'worlds.motet.at'
           resources:

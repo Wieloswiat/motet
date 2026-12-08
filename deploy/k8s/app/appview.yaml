@@ -65,7 +65,10 @@ spec:
             - name: MOTET_APPVIEW_SERVICE_DID
               value: 'did:web:motet.at#motet_appview'
             - name: MOTET_APPVIEW_DEFAULT_PDS
-              value: 'https://bsky.social'
+              valueFrom:
+                configMapKeyRef:
+                  name: motet-signup
+                  key: MOTET_APPVIEW_DEFAULT_PDS
             - name: MOTET_APPVIEW_TENOR_URL
               value: 'https://tenor.motet.at'
             - name: MOTET_APPVIEW_TENOR_DID

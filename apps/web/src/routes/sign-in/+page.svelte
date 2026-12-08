@@ -5,4 +5,4 @@
 	let { data }: PageProps = $props();
 </script>
 
-<SignIn returnTo={data.returnTo} />
+<SignIn returnTo={data.returnTo} signupHost={data.signupHost} />

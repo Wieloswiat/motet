@@ -38,23 +38,24 @@
 	let phase = $state<Phase>('details');
 	let name = $state('');
 	let handle = $state('');
-	let passphrase = $state('');
-	let showPassphrase = $state(false);
+	let downloadPassphrase = $state('');
+	let showDownloadPassphrase = $state(false);
 	let verifyPassphrase = $state('');
 	let showVerifyPassphrase = $state(false);
 	let changingPassphrase = $state(false);
-	let replacementPassphrase = $state('');
-	let showReplacementPassphrase = $state(false);
 	let backupFile = $state<File | null>(null);
 	let created = $state<finishWorld.FinishWorldOutput | null>(null);
 	let busy = $state(false);
-	let downloaded = $state(false);
+	let backupDownloads = $state(0);
 	let canEdit = $state(false);
 	let message = $state('');
 	let attempt = $state.raw<Attempt | null>(null);
 	let disposed = false;
 	let polling: AbortController | null = null;
 	let stepCard = $state<HTMLElement | null>(null);
+	let downloadPassphraseInput = $state<HTMLInputElement | null>(null);
+	let backupFileInput = $state<HTMLInputElement | null>(null);
+	let changePassphraseButton = $state<HTMLButtonElement | null>(null);
 
 	function focusPhaseHeading(): void {
 		void tick().then(() => {
@@ -75,12 +76,33 @@
 				: 1
 	);
 
+	function creationError(error?: XrpcError): string {
+		if (!canEdit) return 'We couldn’t confirm creation. Keep this page open and retry.';
+
+		// AppView forwards handle failures as InvalidRequest. Map only known messages to help text.
+		if (error?.error === 'InvalidRequest') {
+			switch (error.message) {
+				case 'handle is already in use or reserved':
+					return 'That handle is taken. Edit the details to choose another.';
+				case "handle is invalid or outside the tenor's configured domains":
+					return worldHandleDomain
+						? `Edit the details and enter a full handle ending in .${worldHandleDomain}, without an @.`
+						: 'Edit the details and enter a full handle, without an @.';
+				case 'World name exceeds 640 bytes':
+					return 'Edit the details and choose a shorter World name.';
+			}
+		}
+
+		return 'We couldn’t create your World. Retry or edit the details.';
+	}
+
 	async function createWorld(): Promise<void> {
 		if (busy || (phase !== 'details' && phase !== 'creation-error')) return;
 
 		busy = true;
 		phase = 'creating';
 		message = '';
+		focusPhaseHeading();
 
 		try {
 			if (attempt === null) {
@@ -147,11 +169,7 @@
 			focusPhaseHeading();
 		} catch (error) {
 			canEdit = attempt?.finish === undefined;
-			const detail = error instanceof XrpcError ? ` ${error.message}` : '';
-
-			message = canEdit
-				? `World creation could not continue.${detail} Retry or edit the details.`
-				: `World creation could not be confirmed.${detail} Your owner key and signed request remain on this page. Retry the same request; do not start another World.`;
+			message = creationError(error instanceof XrpcError ? error : undefined);
 
 			phase = 'creation-error';
 			focusPhaseHeading();
@@ -174,21 +192,24 @@
 		focusPhaseHeading();
 	}
 
-	async function replaceBackupPassphrase(event: SubmitEvent): Promise<void> {
-		event.preventDefault();
-
-		if (busy || !replacementPassphrase) return;
-
-		passphrase = replacementPassphrase;
-		replacementPassphrase = '';
-		verifyPassphrase = '';
-		backupFile = null;
-		changingPassphrase = false;
-		await downloadBackup();
+	function changeBackupPassphrase(): void {
+		changingPassphrase = true;
+		message = '';
+		void tick().then(() => downloadPassphraseInput?.focus());
 	}
 
-	async function downloadBackup(): Promise<void> {
-		if (busy || created === null || attempt === null) return;
+	function cancelPassphraseChange(): void {
+		changingPassphrase = false;
+		downloadPassphrase = '';
+		showDownloadPassphrase = false;
+		message = '';
+		void tick().then(() => changePassphraseButton?.focus());
+	}
+
+	async function downloadBackup(event: SubmitEvent): Promise<void> {
+		event.preventDefault();
+
+		if (busy || !downloadPassphrase || created === null || attempt === null) return;
 
 		busy = true;
 		message = '';
@@ -197,7 +218,7 @@
 			const backup = await exportBackup({
 				key: attempt.key,
 				worldDid: created.did,
-				passphrase
+				passphrase: downloadPassphrase
 			});
 
 			const url = URL.createObjectURL(new Blob([backup], { type: 'application/json' }));
@@ -207,10 +228,17 @@
 			link.download = `${created.handle}-owner-key.json`;
 			link.click();
 			window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
-			downloaded = true;
+			// Check the newly downloaded copy rather than a file selected before changing the passphrase.
+			backupFile = null;
+			verifyPassphrase = '';
+			showVerifyPassphrase = false;
+			downloadPassphrase = '';
+			showDownloadPassphrase = false;
+			changingPassphrase = false;
+			backupDownloads += 1;
+			void tick().then(() => backupFileInput?.focus());
 		} catch {
-			message =
-				'Could not prepare the encrypted backup. Your key remains on this page; try the download again.';
+			message = 'Could not download the backup. Try again before leaving this page.';
 		} finally {
 			busy = false;
 		}
@@ -260,16 +288,15 @@
 			}
 
 			if (!disposed) {
-				message =
-					'Your verified World is not visible in the AppView yet. Wait a moment and retry the lookup.';
+				message = 'Your World isn’t visible yet. Wait a moment and retry.';
 				phase = 'publication-error';
+				focusPhaseHeading();
 			}
 		} catch {
 			if (!disposed) {
-				message = controller.signal.aborted
-					? 'Your verified World is not visible in the AppView yet. Wait a moment and retry the lookup.'
-					: 'The AppView could not check your World. Your backup is safe; retry the lookup.';
+				message = 'Could not find your World yet. Your backup is safe. Wait a moment and retry.';
 				phase = 'publication-error';
+				focusPhaseHeading();
 			}
 		} finally {
 			window.clearTimeout(timeout);
@@ -279,7 +306,8 @@
 	}
 
 	async function confirmBackup(): Promise<void> {
-		if (busy || backupFile === null || created === null || attempt === null) return;
+		if (busy || changingPassphrase || backupFile === null || created === null || attempt === null)
+			return;
 
 		busy = true;
 		message = '';
@@ -292,7 +320,6 @@
 			});
 
 			attempt = null;
-			passphrase = '';
 			verifyPassphrase = '';
 			backupFile = null;
 			phase = 'publishing';
@@ -324,9 +351,7 @@
 			(attempt !== null || phase === 'creating') &&
 			phase !== 'ready' &&
 			!willUnload &&
-			!window.confirm(
-				'Your owner key has not been verified. Leaving this page may lose it. Leave anyway?'
-			)
+			!window.confirm('Your recovery backup isn’t checked yet. Leave anyway?')
 		) {
 			cancel();
 		}
@@ -340,229 +365,196 @@
 
 <div {@attach world(pageRef)} class="m-page__root">
 	<main class="m-page__main" id="main-content" tabindex="-1">
-		<div class="cw">
-			<div class="cw-main" bind:this={stepCard}>
-				<div class="heading">
-					<a class="m-button m-button--variant_text m-button--size_sm" href={resolve('/')}>
-						Home
-					</a>
-					<h1>Start a World</h1>
+		<div class="cw-main" bind:this={stepCard}>
+			<h1>Start a World</h1>
+
+			{#if !signedIn && phase === 'details'}
+				<section class="cw-card" aria-labelledby="sign-in-heading">
+					<h2 class="cw-h" id="sign-in-heading">Sign in to start a World</h2>
+					<p class="cw-note">Your account will be the World’s first owner.</p>
+					<a
+						class="m-button m-button--variant_filled action"
+						href={resolve('/sign-in?returnTo=%2Fnew-world')}>Sign in</a
+					>
+				</section>
+			{:else}
+				<div class="m-steps__root">
+					<ol class="m-steps__list" aria-label="World setup progress">
+						{#each ['The World', 'Backup', 'Ready'] as title, index (title)}
+							<li
+								class="m-steps__step"
+								data-state={currentStep > index + 1
+									? 'complete'
+									: currentStep === index + 1
+										? 'current'
+										: 'upcoming'}
+								aria-current={currentStep === index + 1 ? 'step' : undefined}
+							>
+								<span class="m-steps__marker" aria-hidden="true">{index + 1}</span>
+								<span class="m-steps__text"><span class="m-steps__title">{title}</span></span>
+							</li>
+						{/each}
+					</ol>
 				</div>
 
-				{#if !signedIn && phase === 'details'}
-					<section class="cw-card" aria-labelledby="sign-in-heading">
-						<h2 class="cw-h" id="sign-in-heading">Sign in to start a World</h2>
-						<p class="cw-note">Your account will be the World’s first owner.</p>
-						<a
-							class="m-button m-button--variant_filled action"
-							href={resolve('/sign-in?returnTo=%2Fnew-world')}>Sign in</a
-						>
-					</section>
-				{:else}
-					<div class="m-steps__root">
-						<ol class="m-steps__list" aria-label="World setup progress">
-							{#each ['The World', 'Back up the key', 'Ready'] as title, index (title)}
-								<li
-									class="m-steps__step"
-									data-state={currentStep > index + 1
-										? 'complete'
-										: currentStep === index + 1
-											? 'current'
-											: 'upcoming'}
-									aria-current={currentStep === index + 1 ? 'step' : undefined}
-								>
-									<span class="m-steps__marker" aria-hidden="true">{index + 1}</span>
-									<span class="m-steps__text"><span class="m-steps__title">{title}</span></span>
-								</li>
-							{/each}
-						</ol>
+				{#if phase === 'details'}
+					<form
+						class="cw-card m-vt-pane"
+						aria-labelledby="world-details-heading"
+						onsubmit={submitDetails}
+					>
+						<h2 class="cw-h" id="world-details-heading" tabindex="-1">The World</h2>
+						<div class="m-field__root">
+							<label class="m-field__label" for="world-name">World name</label>
+							<div class="m-input__root">
+								<input
+									class="m-input__control"
+									id="world-name"
+									type="text"
+									bind:value={name}
+									maxlength="640"
+									disabled={attempt !== null}
+									required
+								/>
+							</div>
+						</div>
+						<div class="m-field__root">
+							<label class="m-field__label" for="world-handle">World handle</label>
+							<div class="m-input__root">
+								<input
+									class="m-input__control"
+									id="world-handle"
+									type="text"
+									bind:value={handle}
+									placeholder={`your-world.${worldHandleDomain ?? 'example.com'}`}
+									autocomplete="off"
+									autocapitalize="none"
+									disabled={attempt !== null}
+									spellcheck="false"
+									aria-describedby="world-handle-help"
+									required
+								/>
+							</div>
+							<p class="m-field__help" id="world-handle-help">
+								{#if worldHandleDomain}
+									Enter the full handle, ending in .{worldHandleDomain}.
+								{:else}
+									Enter the full handle, including its domain.
+								{/if}
+							</p>
+						</div>
+						<p class="cw-note">Visibility: Public</p>
+						<div class="actions">
+							<button
+								class="m-button m-button--variant_filled"
+								type="submit"
+								disabled={busy || !name.trim() || !handle.trim()}>Create World</button
+							>
+						</div>
+					</form>
+				{:else if phase === 'creating'}
+					<div class="cw-card" role="status">
+						<h2 class="cw-h" tabindex="-1">Creating your World</h2>
+						<p class="cw-note">Keep this page open.</p>
 					</div>
-
-					{#if phase === 'details'}
-						<form
-							class="cw-card m-vt-pane"
-							aria-labelledby="world-details-heading"
-							onsubmit={submitDetails}
-						>
-							<h2 class="cw-h" id="world-details-heading" tabindex="-1">The World</h2>
-							<div class="m-field__root">
-								<label class="m-field__label" for="world-name">World name</label>
-								<div class="m-input__root">
-									<input
-										class="m-input__control"
-										id="world-name"
-										type="text"
-										bind:value={name}
-										maxlength="640"
-										disabled={attempt !== null}
-										required
-									/>
-								</div>
-							</div>
-							<div class="m-field__root">
-								<label class="m-field__label" for="world-handle">World handle</label>
-								<div class="m-input__root">
-									<input
-										class="m-input__control"
-										id="world-handle"
-										type="text"
-										bind:value={handle}
-										placeholder={`your-world.${worldHandleDomain ?? 'example.com'}`}
-										autocomplete="off"
-										autocapitalize="none"
-										disabled={attempt !== null}
-										spellcheck="false"
-										aria-describedby="world-handle-help"
-										required
-									/>
-								</div>
-								<p class="m-field__help" id="world-handle-help">
-									{#if worldHandleDomain}
-										Enter the full handle, ending in .{worldHandleDomain}.
-									{:else}
-										Enter the full handle, including a domain supported by your tenor.
-									{/if}
-								</p>
-							</div>
-							<div class="m-field__root">
-								<span class="m-field__label">Visibility</span>
-								<p class="cw-note">Public. Anyone can read public scenes.</p>
-							</div>
-							<div class="m-field__root">
-								<label class="m-field__label" for="backup-passphrase">Backup passphrase</label>
-								<div class="m-input__root">
-									<input
-										class="m-input__control"
-										id="backup-passphrase"
-										type={showPassphrase ? 'text' : 'password'}
-										bind:value={passphrase}
-										autocomplete="new-password"
-										aria-describedby="backup-passphrase-help"
-										required
-									/>
-									<span class="m-input__addon" data-side="end">
-										<button
-											type="button"
-											class="m-button m-button--variant_text m-button--size_sm"
-											aria-pressed={showPassphrase}
-											onclick={() => (showPassphrase = !showPassphrase)}
-										>
-											{showPassphrase ? 'Hide' : 'Show'}
-										</button>
-									</span>
-								</div>
-								<p class="m-field__help" id="backup-passphrase-help">
-									Choose a passphrase you can keep separate from the backup file. It never leaves
-									this browser.
-								</p>
-							</div>
-							<div class="actions">
-								<button
-									class="m-button m-button--variant_filled"
-									type="submit"
-									disabled={busy || !name.trim() || !handle.trim() || !passphrase}
-									>Create World</button
-								>
-							</div>
-						</form>
-					{:else if phase === 'creating'}
-						<div class="cw-card" role="status">
-							<h2 class="cw-h" tabindex="-1">Creating your World</h2>
-							<p class="cw-note">
-								Keep this page open while your browser signs the World’s identity.
-							</p>
+				{:else if phase === 'creation-error'}
+					<div class="cw-card">
+						<h2 class="cw-h" tabindex="-1">Creation needs attention</h2>
+						<p role="alert">{message}</p>
+						<div class="actions">
+							{#if canEdit}<button
+									class="m-button m-button--variant_text"
+									type="button"
+									onclick={editDetails}>Edit details</button
+								>{/if}
+							<button
+								class="m-button m-button--variant_filled"
+								type="button"
+								onclick={createWorld}
+								disabled={busy}>Retry creation</button
+							>
 						</div>
-					{:else if phase === 'creation-error'}
-						<div class="cw-card">
-							<h2 class="cw-h" tabindex="-1">Creation needs attention</h2>
-							<p role="alert">{message}</p>
-							<div class="actions">
-								{#if canEdit}<button
-										class="m-button m-button--variant_text"
-										type="button"
-										onclick={editDetails}>Edit details</button
-									>{/if}
-								<button
-									class="m-button m-button--variant_filled"
-									type="button"
-									onclick={createWorld}
-									disabled={busy}>Retry creation</button
-								>
-							</div>
-						</div>
-					{:else if phase === 'backup' && created !== null}
-						<section class="cw-card" aria-labelledby="backup-heading">
-							<h2 class="cw-h" id="backup-heading" tabindex="-1">Back up the owner key</h2>
-							<p>
-								Your World has been created. Download its encrypted owner key and store it somewhere
-								safe. Keep the passphrase in a separate place.
-							</p>
-							<p class="cw-note">World DID: <span class="identifier">{created.did}</span></p>
-							<div class="backup-actions">
-								<button
-									class="m-button m-button--variant_outline action"
-									type="button"
-									onclick={downloadBackup}
-									disabled={busy}
-									>{busy && !downloaded ? 'Preparing backup…' : 'Download encrypted backup'}</button
-								>
-								<button
-									class="m-button m-button--variant_text m-button--size_sm"
-									type="button"
-									aria-expanded={changingPassphrase}
-									onclick={() => (changingPassphrase = !changingPassphrase)}
-								>
-									Use a different passphrase
-								</button>
-							</div>
-							{#if changingPassphrase}
-								<form class="verify" onsubmit={replaceBackupPassphrase}>
-									<div class="m-field__root">
-										<label class="m-field__label" for="replacement-passphrase"
-											>New backup passphrase</label
-										>
-										<div class="m-input__root">
-											<input
-												class="m-input__control"
-												id="replacement-passphrase"
-												type={showReplacementPassphrase ? 'text' : 'password'}
-												bind:value={replacementPassphrase}
-												autocomplete="new-password"
-												required
-											/>
-											<span class="m-input__addon" data-side="end">
-												<button
-													type="button"
-													class="m-button m-button--variant_text m-button--size_sm"
-													aria-pressed={showReplacementPassphrase}
-													onclick={() => (showReplacementPassphrase = !showReplacementPassphrase)}
-												>
-													{showReplacementPassphrase ? 'Hide' : 'Show'}
-												</button>
-											</span>
-										</div>
+					</div>
+				{:else if phase === 'backup' && created !== null}
+					<section class="cw-card" aria-labelledby="backup-heading">
+						<h2 class="cw-h" id="backup-heading" tabindex="-1">Save a recovery backup</h2>
+						<p id="backup-warning">
+							Keep the backup file and passphrase in separate safe places. Without them, you could
+							lose control of your World.
+						</p>
+						{#if backupDownloads === 0 || changingPassphrase}
+							<form class="download" onsubmit={downloadBackup}>
+								<div class="m-field__root">
+									<label class="m-field__label" for="download-passphrase">
+										{changingPassphrase ? 'New backup passphrase' : 'Choose a backup passphrase'}
+									</label>
+									<div class="m-input__root">
+										<input
+											class="m-input__control"
+											id="download-passphrase"
+											type={showDownloadPassphrase ? 'text' : 'password'}
+											bind:this={downloadPassphraseInput}
+											bind:value={downloadPassphrase}
+											autocomplete="new-password"
+											aria-describedby="backup-warning"
+											disabled={busy}
+											required
+										/>
+										<span class="m-input__addon" data-side="end">
+											<button
+												type="button"
+												class="m-button m-button--variant_text m-button--size_sm"
+												aria-label={`${showDownloadPassphrase ? 'Hide' : 'Show'} download passphrase`}
+												onclick={() => (showDownloadPassphrase = !showDownloadPassphrase)}
+											>
+												{showDownloadPassphrase ? 'Hide' : 'Show'}
+											</button>
+										</span>
 									</div>
+								</div>
+								<div class="backup-actions">
 									<button
-										class="m-button m-button--variant_tonal action"
+										class="m-button m-button--variant_outline"
 										type="submit"
-										disabled={busy || !replacementPassphrase}
+										disabled={busy || !downloadPassphrase}
+										>{busy ? 'Preparing backup…' : 'Download backup'}</button
 									>
-										Download with new passphrase
-									</button>
-								</form>
-							{/if}
-							{#if downloaded}
-								<form class="verify" onsubmit={submitBackupVerification}>
-									<h3>Check your backup</h3>
-									<p class="cw-note">
-										Re-import the downloaded file and enter its passphrase before continuing.
-									</p>
+									{#if changingPassphrase}
+										<button
+											class="m-button m-button--variant_text"
+											type="button"
+											disabled={busy}
+											onclick={cancelPassphraseChange}>Cancel</button
+										>
+									{/if}
+								</div>
+							</form>
+						{:else}
+							<button
+								class="m-button m-button--variant_text m-button--size_sm action"
+								type="button"
+								bind:this={changePassphraseButton}
+								onclick={changeBackupPassphrase}
+								disabled={busy}>Use a different passphrase</button
+							>
+						{/if}
+						{#if backupDownloads > 0}
+							{#key backupDownloads}
+								<form
+									class="verify"
+									aria-labelledby="verify-heading"
+									onsubmit={submitBackupVerification}
+								>
+									<h3 id="verify-heading">Check your backup</h3>
+									<p class="cw-note">Choose the downloaded file and enter its passphrase.</p>
 									<div class="m-field__root">
 										<label class="m-field__label" for="backup-file">Backup file</label>
 										<input
 											id="backup-file"
+											bind:this={backupFileInput}
 											type="file"
 											accept=".json,application/json"
+											disabled={busy || changingPassphrase}
 											required
 											onchange={(event) => {
 												backupFile = event.currentTarget.files?.[0] ?? null;
@@ -578,13 +570,14 @@
 												type={showVerifyPassphrase ? 'text' : 'password'}
 												bind:value={verifyPassphrase}
 												autocomplete="off"
+												disabled={busy || changingPassphrase}
 												required
 											/>
 											<span class="m-input__addon" data-side="end">
 												<button
 													type="button"
 													class="m-button m-button--variant_text m-button--size_sm"
-													aria-pressed={showVerifyPassphrase}
+													aria-label={`${showVerifyPassphrase ? 'Hide' : 'Show'} verification passphrase`}
 													onclick={() => (showVerifyPassphrase = !showVerifyPassphrase)}
 												>
 													{showVerifyPassphrase ? 'Hide' : 'Show'}
@@ -595,89 +588,56 @@
 									<button
 										class="m-button m-button--variant_filled action"
 										type="submit"
-										disabled={busy || backupFile === null || !verifyPassphrase}
-										>{busy ? 'Verifying…' : 'Verify backup'}</button
+										disabled={busy ||
+											changingPassphrase ||
+											backupFile === null ||
+											!verifyPassphrase}
+										>{busy && !changingPassphrase ? 'Verifying…' : 'Verify backup'}</button
 									>
 								</form>
-							{/if}
-							{#if message}<p role="alert">{message}</p>{/if}
-						</section>
-					{:else if phase === 'publishing'}
-						<div class="cw-card" role="status">
-							<h2 class="cw-h" tabindex="-1">Finding your World</h2>
-							<p>
-								Your backup is verified. Waiting for the AppView to find your World may take a
-								moment.
-							</p>
-						</div>
-					{:else if phase === 'publication-error'}
-						<div class="cw-card">
-							<h2 class="cw-h" tabindex="-1">World lookup needs attention</h2>
-							<p role="alert">{message}</p>
-							<button
-								class="m-button m-button--variant_filled action"
-								type="button"
-								onclick={waitForWorld}
-								disabled={busy}>Retry lookup</button
-							>
-						</div>
-					{:else if phase === 'ready' && created !== null}
-						<section class="cw-card" aria-labelledby="ready-heading">
-							<h2 class="cw-h" id="ready-heading" tabindex="-1">World ready</h2>
-							<p>
-								Your encrypted backup was verified. Keep the file and passphrase safe; they are
-								needed to recover your World.
-							</p>
-							<p class="cw-note">@{created.handle}</p>
-							<a
-								class="m-button m-button--variant_filled action"
-								href={resolve('/w/[world]', { world: created.handle })}>Go to World</a
-							>
-						</section>
-					{/if}
+							{/key}
+						{/if}
+						{#if message}<p role="alert">{message}</p>{/if}
+					</section>
+				{:else if phase === 'publishing'}
+					<div class="cw-card" role="status">
+						<h2 class="cw-h" tabindex="-1">Finding your World</h2>
+						<p>This may take a moment.</p>
+					</div>
+				{:else if phase === 'publication-error'}
+					<div class="cw-card">
+						<h2 class="cw-h" tabindex="-1">Your World isn’t visible yet</h2>
+						<p role="alert">{message}</p>
+						<button
+							class="m-button m-button--variant_filled action"
+							type="button"
+							onclick={waitForWorld}
+							disabled={busy}>Retry</button
+						>
+					</div>
+				{:else if phase === 'ready' && created !== null}
+					<section class="cw-card" aria-labelledby="ready-heading">
+						<h2 class="cw-h" id="ready-heading" tabindex="-1">World ready</h2>
+						<p class="cw-note">@{created.handle}</p>
+						<a
+							class="m-button m-button--variant_filled action"
+							href={resolve('/w/[world]', { world: created.handle })}>Go to World</a
+						>
+					</section>
 				{/if}
-			</div>
-			{#if signedIn && phase !== 'ready'}
-				<aside class="cw-side" aria-labelledby="owner-key-heading">
-					<h2 id="owner-key-heading">Your owner key</h2>
-					<p>
-						Your browser creates the key that can recover this World. Motet and your tenor never
-						receive its private half.
-					</p>
-					<p>
-						Keep the encrypted backup and its passphrase in separate safe places. If you lose the
-						key, you can lose control of the World’s identity.
-					</p>
-				</aside>
 			{/if}
 		</div>
 	</main>
 </div>
 
 <style>
-	.cw {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 24px 40px;
-		align-items: flex-start;
-	}
 	.cw-main {
-		flex: 999 1 520px;
-		min-width: 0;
 		display: flex;
 		flex-direction: column;
 		gap: 20px;
 		max-width: 720px;
 	}
-	.heading {
-		display: grid;
-		gap: 4px;
-	}
-	.heading a {
-		justify-self: start;
-		margin-inline-start: -8px;
-	}
-	.heading h1 {
+	.cw-main h1 {
 		margin: 0;
 		font: 600 28px/34px var(--font-ui);
 	}
@@ -722,43 +682,18 @@
 		align-items: center;
 		gap: 8px 12px;
 	}
+	.download,
 	.verify {
 		display: flex;
 		flex-direction: column;
 		gap: 14px;
+	}
+	.verify {
 		border-top: 1px solid var(--line);
 		padding-top: 20px;
 	}
 	.verify h3 {
 		margin: 0;
 		font: 600 17px/24px var(--font-ui);
-	}
-	.identifier {
-		overflow-wrap: anywhere;
-	}
-	.cw-side {
-		flex: 1 1 300px;
-		min-width: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-		color: var(--ink-muted);
-	}
-	.cw-side h2 {
-		margin: 0;
-		font: 600 15px/20px var(--font-ui);
-		color: var(--ink);
-	}
-	.cw-side p {
-		margin: 0;
-		font-size: 14px;
-		line-height: 1.5;
-	}
-	@media (min-width: 1000px) {
-		.cw-side {
-			position: sticky;
-			top: calc(var(--chrome-offset, 72px) + 16px);
-			max-width: 380px;
-		}
 	}
 </style>

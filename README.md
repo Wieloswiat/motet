@@ -70,8 +70,11 @@ World creation (`/new-world`) and World lookup (`/w/[world]`), keeping the
 owner's rotation key in the browser; sample design screens (including
 `/design/shelves`) live under `/design`. The web server requires
 `MOTET_APPVIEW_PUBLIC_ORIGIN` to name the trusted AppView origin (the dev shell
-sets it); it never forwards session cookies to a request's Host header. The
-Theme Creator runs separately with `theme-creator`.
+sets it); it never forwards session cookies to a request's Host header. Give
+both the web server and AppView the same `MOTET_APPVIEW_DEFAULT_PDS` at runtime.
+The sign-in page displays this provider for signup; without a valid origin it
+only offers existing-account sign-in. The Theme Creator runs separately with
+`theme-creator`.
 
 The [OVH Kubernetes runbook](deploy/k8s/README.md) covers the single-node deployment,
 image delivery, public routing, and backup limits.

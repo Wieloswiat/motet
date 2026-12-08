@@ -159,6 +159,15 @@ export async function currentSession(page: Page): Promise<getSession.GetSessionO
 	return response.json();
 }
 
+async function expectAccount(page: Page, handle: string): Promise<void> {
+	const menu = page.getByRole('button', { name: 'Account menu' });
+	await menu.click({ timeout: interactionTimeout });
+	await expect(
+		page.getByRole('dialog', { name: 'Account', exact: true }).getByText(handle, { exact: true })
+	).toBeVisible();
+	await page.keyboard.press('Escape');
+}
+
 export async function signUp(page: Page): Promise<Account> {
 	const label = uniqueLabel('u');
 	const handle = `${label}.pds.motet.test`;
@@ -181,7 +190,9 @@ export async function signUp(page: Page): Promise<Account> {
 	const [started, request] = await Promise.all([
 		start,
 		authorization,
-		page.getByRole('button', { name: 'Create an account' }).click()
+		page
+			.getByRole('button', { name: `Create an account at ${new URL(pds).hostname}`, exact: true })
+			.click()
 	]);
 
 	expect(started.status(), 'the AppView must issue the PDS authorization URL').toBe(200);
@@ -201,9 +212,7 @@ export async function signUp(page: Page): Promise<Account> {
 	await page.getByRole('checkbox', { name: "Don't stay signed in on this browser" }).check();
 	await page.getByRole('button', { name: 'Create account', exact: true }).click();
 	await page.getByRole('button', { name: /^Allow as / }).click({ timeout: interactionTimeout });
-	await expect(page.getByText(`Signed in as ${handle}`, { exact: true })).toBeVisible({
-		timeout: interactionTimeout
-	});
+	await expectAccount(page, handle);
 
 	const session = await currentSession(page);
 	expect(session.handle).toBe(handle);
@@ -223,7 +232,8 @@ export async function signUp(page: Page): Promise<Account> {
 }
 
 export async function signOut(page: Page): Promise<void> {
-	await page.getByRole('button', { name: 'Sign out' }).click();
+	await page.getByRole('button', { name: 'Account menu' }).click();
+	await page.getByRole('button', { name: 'Sign out', exact: true }).click();
 	await expect(page).toHaveURL(`${app}/sign-in`);
 	await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
 	const anonymous = await page.request.get(`${app}/xrpc/${getSession.GetSessionNsid}`);
@@ -252,9 +262,7 @@ export async function signIn(page: Page, account: Account): Promise<void> {
 	await page.getByLabel('Password', { exact: true }).fill(account.password);
 	await page.getByRole('button', { name: 'Continue', exact: true }).click();
 	await page.getByRole('button', { name: /^Allow as / }).click({ timeout: interactionTimeout });
-	await expect(page.getByText(`Signed in as ${account.handle}`, { exact: true })).toBeVisible({
-		timeout: interactionTimeout
-	});
+	await expectAccount(page, account.handle);
 	const session = await currentSession(page);
 	expect(session.did, 'sign-in must restore the same account').toBe(account.did);
 	expect(session.handle).toBe(account.handle);
@@ -391,7 +399,7 @@ export async function createWorld(
 	await page.goto('/new-world');
 	await page.getByLabel('World name').fill(name);
 	await page.getByLabel('World handle').fill(handle);
-	await page.getByLabel('Backup passphrase').fill(passphrase);
+	await expect(page.getByLabel('Choose a backup passphrase')).toHaveCount(0);
 
 	let reservationAttempts = 0;
 	let firstInput: beginWorld.BeginWorldInput | undefined;
@@ -436,7 +444,6 @@ export async function createWorld(
 			await page.reload();
 			await page.getByLabel('World name').fill(name);
 			await page.getByLabel('World handle').fill(handle);
-			await page.getByLabel('Backup passphrase').fill(passphrase);
 		}
 	}
 
@@ -477,11 +484,11 @@ export async function createWorld(
 	const created: finishWorld.FinishWorldOutput = await creation.json();
 	expect(created.did).toMatch(/^did:plc:/);
 	expect(created.handle).toBe(handle);
-	await expect(page.getByRole('heading', { name: 'Back up the owner key' })).toBeVisible({
-		timeout: interactionTimeout
-	});
+	const backupHeading = page.getByRole('heading', { name: 'Save a recovery backup' });
+	await expect(backupHeading).toBeFocused({ timeout: interactionTimeout });
+	await page.getByLabel('Choose a backup passphrase').fill(passphrase);
 	const downloadEvent = page.waitForEvent('download', { timeout: interactionTimeout });
-	await page.getByRole('button', { name: 'Download encrypted backup' }).click();
+	await page.getByRole('button', { name: 'Download backup' }).click();
 	const download = await downloadEvent;
 	expect(download.suggestedFilename()).toMatch(/owner-key\.json$/);
 	const path = await download.path();
@@ -497,15 +504,18 @@ export async function createWorld(
 		reservationInput.rotationKey
 	);
 
-	await page.getByLabel('Backup file').setInputFiles(path);
-	await page.getByLabel('Backup passphrase').fill(wrongPassphrase);
+	const backupFileInput = page.getByLabel('Backup file');
+	const verifyPassphrase = page.getByLabel('Backup passphrase', { exact: true });
+	await expect(backupFileInput).toBeFocused();
+	await backupFileInput.setInputFiles(path);
+	await verifyPassphrase.fill(wrongPassphrase);
 	await page.getByRole('button', { name: 'Verify backup' }).click();
 	await expect(page.getByRole('alert')).toHaveText(
 		'Could not verify backup. Check the file and passphrase.',
 		{ timeout: interactionTimeout }
 	);
 	await expect(page.getByRole('heading', { name: 'World ready' })).toHaveCount(0);
-	await page.getByLabel('Backup passphrase').fill(passphrase);
+	await verifyPassphrase.fill(passphrase);
 	browserErrors?.worldProvisioning(handle);
 	await page.getByRole('button', { name: 'Verify backup' }).click();
 	await expect(page.getByRole('heading', { name: 'World ready' })).toBeVisible({

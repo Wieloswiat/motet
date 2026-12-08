@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import '../app.css';
 	import favicon from '#lib/assets/favicon.svg';
@@ -7,7 +8,6 @@
 	import type { LayoutProps } from './$types';
 
 	let { children, data }: LayoutProps = $props();
-	let onHome = $derived(page.route.id === '/');
 	let onSignIn = $derived(page.route.id === '/sign-in');
 </script>
 
@@ -17,11 +17,16 @@
 
 <a class="m-skip-link" href="#main-content">Skip to main content</a>
 
-{#if !onHome}
-	<nav class="account-nav" aria-label="Account">
-		<AccountBar session={data.session} showSignInLink={!onSignIn} />
-	</nav>
-{/if}
+<header class="site-header">
+	<div class="m-chrome__root site-chrome">
+		<nav class="m-chrome__island" aria-label="Motet">
+			<a class="m-chrome__home" href={resolve('/')} aria-label="Motet home">motet</a>
+		</nav>
+		<nav class="m-chrome__island" aria-label="Account">
+			<AccountBar session={data.session} showSignInLink={!onSignIn} />
+		</nav>
+	</div>
+</header>
 {#if data.sessionUnavailable}
 	<div class="session-banner">
 		<SessionUnavailableNotice />
@@ -30,15 +35,8 @@
 {@render children()}
 
 <style>
-	.account-nav {
-		position: relative;
-		z-index: 40;
-		display: flex;
-		align-items: center;
-		justify-content: flex-end;
-		gap: 12px;
-		padding: 8px max(16px, env(safe-area-inset-right, 0px)) 8px
-			max(16px, env(safe-area-inset-left, 0px));
+	.site-header {
+		height: var(--chrome-offset, 72px);
 	}
 	.session-banner {
 		position: relative;
@@ -48,16 +46,16 @@
 	}
 	/* Demo screens render their own floating corner chrome, so hide the duplicate bar
 	   and float the outage banner cleanly below the islands without pushing World backdrops down. */
-	:global(body:has(.m-chrome__root)) .account-nav {
+	:global(body:has(.m-chrome__root:not(.site-chrome))) .site-header {
 		display: none;
 	}
-	:global(body:has(.m-chrome__root)) .session-banner {
+	:global(body:has(.m-chrome__root:not(.site-chrome))) .session-banner {
 		position: fixed;
 		top: var(--chrome-offset, 72px);
 		inset-inline: 0;
 		pointer-events: none;
 	}
-	:global(body:has(.m-chrome__root)) .session-banner > :global(*) {
+	:global(body:has(.m-chrome__root:not(.site-chrome))) .session-banner > :global(*) {
 		max-width: 1080px;
 		margin-inline: auto;
 		pointer-events: auto;

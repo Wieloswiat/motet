@@ -24,7 +24,6 @@
 <div {@attach world(pageRef)} class="m-world__root">
 	<main class="m-world__page overview" id="main-content" tabindex="-1">
 		<header class="world-heading">
-			<a class="m-button m-button--variant_text m-button--size_sm home" href={resolve('/')}>Home</a>
 			<h1>{data.world.displayName ?? data.world.handle ?? data.world.did}</h1>
 			{#if data.world.handle}<p class="identity">@{data.world.handle}</p>{/if}
 			<p class="identity did">{data.world.did}</p>
@@ -53,9 +52,7 @@
 				>
 					<span class="m-icon m-alert__icon" aria-hidden="true">error</span>
 					<div class="m-alert__content">
-						<div class="m-alert__description">
-							Scenes could not be loaded from the AppView. Please try again.
-						</div>
+						<div class="m-alert__description">Scenes couldn’t be loaded. Please try again.</div>
 					</div>
 				</div>
 			{:else}
@@ -120,9 +117,6 @@
 		flex-direction: column;
 		align-items: flex-start;
 		gap: 6px;
-	}
-	.home {
-		margin-inline-start: -8px;
 	}
 	.world-heading h1 {
 		margin: 0;

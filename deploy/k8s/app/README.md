@@ -1,10 +1,10 @@
 # Motet application workloads
 
 The OVH rollout supplies the namespaces, PostgreSQL, S3, ingress, and image
-pins. This base supplies only the four Deployments and their ClusterIP
-Services. Apply the rollout overlay, not this base, to enable Tap with its
-egress firewall. The AppView, tenor, and Tap each run one replica. Do not
-scale them without revisiting their writer and delivery contracts.
+pins. This base supplies the four Deployments, their ClusterIP Services, and
+shared signup configuration. Apply the rollout overlay, not this base, to enable
+Tap with its egress firewall. The AppView, tenor, and Tap each run one replica.
+Do not scale them without revisiting their writer and delivery contracts.
 
 ## Credentials
 
@@ -29,6 +29,14 @@ PostgreSQL migrations on startup. Pin the AppView, tenor, web, and Tap images to
 same source revision in the rollout overlay. The AppView and tenor need images
 that support `MOTET_S3_ALLOW_HTTP`, which applies only to their private S3
 endpoints. Do not enable `MOTET_ALLOW_PRIVATE_NETWORK` in production.
+
+## Signup provider
+
+Set `MOTET_APPVIEW_DEFAULT_PDS` in `app/kustomization.yaml` to the HTTPS origin
+of the signup provider. The generated ConfigMap supplies the same setting to
+both services: the web server displays its hostname, and AppView starts OAuth
+signup with that provider. Existing users still sign in through their own
+account host.
 
 ## Public routes
 

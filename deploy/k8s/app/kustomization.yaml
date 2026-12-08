@@ -5,3 +5,8 @@ resources:
   - tap.yaml
   - tenor.yaml
   - web.yaml
+configMapGenerator:
+  - name: motet-signup
+    namespace: motet
+    literals:
+      - MOTET_APPVIEW_DEFAULT_PDS=https://bsky.social
