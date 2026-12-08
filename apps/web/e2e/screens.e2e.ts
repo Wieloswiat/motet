@@ -76,9 +76,7 @@ test('the root home page exposes real navigation without sample World shelves', 
 		'/new-world'
 	);
 	await expect(page.getByRole('button', { name: 'Open World', exact: true })).toBeVisible();
-	await expect(
-		page.getByRole('link', { name: 'Design system & sample screens', exact: true })
-	).toHaveAttribute('href', '/design');
+	await expect(page.locator('a[href^="/design"]')).toHaveCount(0);
 	await expect(page.getByText('The Gilded Reach')).toHaveCount(0);
 	expect(errors).toEqual([]);
 });

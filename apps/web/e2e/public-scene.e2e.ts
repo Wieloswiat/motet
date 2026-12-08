@@ -253,7 +253,7 @@ test('anonymous readers navigate a public World and reload its exact admitted sc
 		await reader.getByRole('link', { name: 'All scenes', exact: true }).click();
 		await expect(reader.getByRole('heading', { name: 'Scenes', exact: true })).toBeVisible();
 		await expect(reader.getByRole('link', { name: 'Open scene', exact: true })).toHaveCount(0);
-		await reader.getByRole('link', { name: fixture.title, exact: true }).click();
+		await reader.getByRole('link', { name: `${fixture.title} open`, exact: true }).click();
 		await expectScene(reader, fixture, [fixture.first]);
 		await expectAnonymousScene(reader);
 		await reader.reload();
