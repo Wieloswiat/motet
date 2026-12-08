@@ -481,40 +481,7 @@ async fn members_scene_stays_out_of_public_repo_and_firehose_across_retry() {
     let record = atproto_dasl::from_slice_to_json(&row.value).expect("signed record is DRISL");
     assert_eq!(record["title"], request["title"]);
     assert_eq!(record["cast"], json!([GM, PLAYER]));
-    assert!(
-        spaces::access(reader, &space, Some(MEMBER))
-            .await
-            .expect("Space access reads")
-            .read
-    );
-    assert!(
-        !spaces::access(reader, &space, None)
-            .await
-            .expect("Space access reads")
-            .read
-    );
-    assert!(
-        f.handle()
-            .run(CheckCast {
-                scene: scene.into(),
-                author: PLAYER
-            })
-            .await
-            .expect("writer response")
-            .expect("rules cast check")
-            .is_ok()
-    );
-    assert_eq!(
-        f.handle()
-            .run(CheckCast {
-                scene: scene.into(),
-                author: MEMBER
-            })
-            .await
-            .expect("writer response")
-            .expect("rules cast check"),
-        Err(Refusal::NotInCast)
-    );
+    assert_scene_audiences(&f, scene, &space).await;
     let missing = f.public_scene(scene).await;
     assert_eq!(missing.0, StatusCode::BAD_REQUEST);
     assert_eq!(missing.1["error"], "RecordNotFound");
@@ -570,6 +537,44 @@ async fn members_scene_stays_out_of_public_repo_and_firehose_across_retry() {
     let audit = f.audit().await;
     assert_eq!(audit.len(), 1);
     assert_eq!(audit[0]["subject"], created["uri"]);
+}
+
+async fn assert_scene_audiences(f: &Fixture, scene: &str, space: &atproto_space::SpaceUri) {
+    let reader = f.handle().reader();
+    assert!(
+        spaces::access(reader, space, Some(MEMBER))
+            .await
+            .expect("Space access reads")
+            .read
+    );
+    assert!(
+        !spaces::access(reader, space, None)
+            .await
+            .expect("Space access reads")
+            .read
+    );
+    assert!(
+        f.handle()
+            .run(CheckCast {
+                scene: scene.into(),
+                author: PLAYER
+            })
+            .await
+            .expect("writer response")
+            .expect("rules cast check")
+            .is_ok()
+    );
+    assert_eq!(
+        f.handle()
+            .run(CheckCast {
+                scene: scene.into(),
+                author: MEMBER
+            })
+            .await
+            .expect("writer response")
+            .expect("rules cast check"),
+        Err(Refusal::NotInCast)
+    );
 }
 
 async fn reject_public_author_post(f: &Fixture, scene: &str, space: &atproto_space::SpaceUri) {
@@ -726,7 +731,7 @@ impl Op for AuthorityVersion {
     fn run(self, txn: &mut Txn<'_>) -> impl Future<Output = Result<u64, SpaceError>> + Send {
         std::future::ready(
             txn.world(&self.0)
-                .map(|world| world.authority_rev())
+                .map(motet_rules::world::World::authority_rev)
                 .ok_or(SpaceError::NotFound),
         )
     }
