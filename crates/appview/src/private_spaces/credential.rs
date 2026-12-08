@@ -29,6 +29,9 @@ use super::snapshot::{self, RepoHost, VerifiedSceneRepo};
 #[path = "reader.rs"]
 mod reader;
 pub use reader::{ReaderError, ReaderRequest};
+#[path = "scene.rs"]
+mod scene;
+pub use scene::{SceneError, StagedScene};
 
 const AUTHORIZE: &str = "xrpc/com.atproto.space.authorizeSpaceSync";
 const PDS_SERVICE: &str = "#atproto_pds";

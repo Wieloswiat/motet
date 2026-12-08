@@ -21,7 +21,7 @@ use crate::private_spaces::access::SpaceGeneration;
 use crate::private_spaces::snapshot::{SnapshotRecord, VerifiedSceneRepo};
 
 mod envelope;
-mod evidence;
+pub(crate) mod evidence;
 use envelope::{DataKey, Sealer};
 use evidence::WorldDecision;
 

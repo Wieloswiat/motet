@@ -9,6 +9,7 @@ use atproto_oauth::workflow::OAuthClient;
 use atproto_record::datetime::Datetime;
 use atproto_space::credential::create_delegation_token;
 use atproto_space::space_repo::OpAction;
+use atproto_space::{RecordUri, sync::SerializedRecord};
 use axum::extract::{Query, Request, State};
 use axum::middleware::Next;
 use axum::response::IntoResponse as _;
@@ -16,6 +17,10 @@ use axum::{Json, Router, routing::get};
 use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_tenor_checkreaderaccess::NSID;
 use motet_lexicons::group_opensocial_membership::Membership;
+use motet_lexicons::{
+    at_motet_pilot_admission::Admission, at_motet_pilot_closing::Closing, at_motet_pilot_post::Post,
+    at_motet_pilot_scene::Scene,
+};
 use motet_net::Policy;
 use motet_rules::Did;
 use motet_spaces::SpaceId;
@@ -30,14 +35,20 @@ use motet_tenor::spaces::{self, ProfileInput, SpaceError, SpaceWrite};
 use motet_tenor::world::{Status, WorldInfo, bootstrap_members_only};
 use motet_xrpc::Caller;
 use object_store::memory::InMemory;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use super::*;
 use crate::MIGRATOR;
+use crate::archive::{Archive, private::PrivateStore};
 use crate::auth::pds::Grant;
 use crate::auth::store::SessionStore;
+use crate::indexer::{Indexer, PrivateIngestScope};
 use crate::private_spaces::access::{PrivateResponse, SpaceGeneration};
+use crate::private_spaces::snapshot::verified_fixture;
+use crate::projection;
 
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const ALICE: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -208,6 +219,11 @@ fn serve(listener: TcpListener, router: Router) -> Running {
 }
 
 async fn session(store: &SessionStore, did: &str, endpoint: &str, access_token: &str) -> SessionRef {
+    let cookie = session_cookie(store, did, endpoint, access_token).await;
+    SessionRef::from_cookie(&cookie).expect("sealed fixture session")
+}
+
+async fn session_cookie(store: &SessionStore, did: &str, endpoint: &str, access_token: &str) -> String {
     let grant = Grant {
         did: did.into(),
         handle: "member.example.test".into(),
@@ -221,11 +237,10 @@ async fn session(store: &SessionStore, did: &str, endpoint: &str, access_token: 
         scope: format!("atproto rpc:{NSID}?aud=* space:{MEMBERS_SCENE}?authority={WORLD}&action=read"),
         dpop_private_key: vec![1; 32],
     };
-    let cookie = store
+    store
         .create_session(&grant, Utc::now() + chrono::Duration::minutes(10))
         .await
-        .expect("seal session");
-    SessionRef::from_cookie(&cookie).expect("sealed fixture session")
+        .expect("seal session")
 }
 
 struct TenorFixture {
@@ -410,11 +425,302 @@ async fn scene_audience(fixture: &TenorFixture) -> (SpaceGeneration, u64) {
     (audience, roster_generation)
 }
 
+const STAMP: &str = "2026-12-08T00:00:00Z";
+const FIRST_REV: &str = "3k5c5oqqa2222";
+
+fn snapshot_record(collection: &str, key: &str, value: &serde_json::Value) -> SerializedRecord {
+    SerializedRecord::encode(collection, key, value).expect("canonical record")
+}
+
+fn snapshot_scene(scene: &str) -> SerializedRecord {
+    snapshot_record(
+        Scene::NSID,
+        scene,
+        &json!({
+            "$type": Scene::NSID, "title": "Private scene", "state": "open", "cast": [BOB],
+            "openedBy": BOB, "createdAt": STAMP,
+        }),
+    )
+}
+
+fn snapshot_post(scene: &str, key: &str, body: &str) -> SerializedRecord {
+    snapshot_record(
+        Post::NSID,
+        key,
+        &json!({
+            "$type": Post::NSID, "world": WORLD, "scene": scene, "body": body,
+            "register": "out-of-character", "createdAt": STAMP,
+        }),
+    )
+}
+
+fn pin(space: &SpaceUri, repo: &str, record: &SerializedRecord) -> serde_json::Value {
+    let uri = RecordUri::new(
+        space.clone(),
+        repo.into(),
+        record.collection.clone(),
+        record.rkey.clone(),
+    );
+    json!({"uri": uri.to_string(), "cid": record.cid.to_string()})
+}
+
+fn snapshot_admission(space: &SpaceUri, key: &str, record: &SerializedRecord, seq: u64) -> SerializedRecord {
+    snapshot_record(
+        Admission::NSID,
+        key,
+        &json!({
+            "$type": Admission::NSID, "post": pin(space, BOB, record), "author": BOB,
+            "scene": space.space_key.as_str(), "place": {"epoch": 1, "seq": seq},
+            "authorityRev": 1, "createdAt": STAMP,
+        }),
+    )
+}
+
+async fn ingest_snapshot(
+    indexer: &mut Indexer,
+    audience: &SpaceGeneration,
+    repo: &str,
+    rev: &str,
+    mut records: Vec<SerializedRecord>,
+) {
+    records.sort_by_cached_key(SerializedRecord::path);
+    let snapshot = verified_fixture(audience, repo, rev, records).await;
+    indexer
+        .ingest_private(PrivateIngestScope::new(&mut audience.clone(), repo), &snapshot)
+        .await
+        .expect("archive verified snapshot");
+}
+
+async fn scene_archive(
+    pool: &PgPool,
+    audience: &SpaceGeneration,
+    space: &SpaceUri,
+) -> (Archive, Arc<PrivateStore>, String) {
+    let store = Arc::new(PrivateStore::new(
+        motet_testkit::services::bucket(),
+        [14; 32],
+        Zeroizing::new([15; 32]),
+    ));
+    let archive = Archive::new(motet_testkit::services::bucket(), "archive").with_private_store(Arc::clone(&store));
+    let mut indexer = Indexer::start(pool.clone(), &archive)
+        .await
+        .expect("open private scene archive");
+    let key = space.space_key.as_str();
+    let early = snapshot_post(key, "3k5c5oqqa2223", "Early admitted passage");
+    let late = snapshot_post(key, "3k5c5oqqa2224", "Late admitted passage");
+    let removed = snapshot_post(key, "3k5c5oqqa2225", "Deleted and reappeared prose");
+    let closed = snapshot_post(key, "3k5c5oqqa2226", "Closed prose");
+    let changed = snapshot_post(key, "3k5c5oqqa2227", "Ambiguous restored prose");
+    let pending = snapshot_post(key, "3k5c5oqqa2232", "Prose seen in another generation only");
+    let draft = snapshot_post(key, "3k5c5oqqa2233", "Unadmitted prose");
+    let retired = snapshot_post(key, "3k5c5oqqa2234", "Retired World admission");
+    let closed_admission = snapshot_admission(space, "3k5c5oqqa2242", &closed, 6);
+    let closing = snapshot_record(
+        Closing::NSID,
+        "3k5c5oqqa2243",
+        &json!({
+            "$type": Closing::NSID, "admission": pin(space, WORLD, &closed_admission), "post": pin(space, BOB, &closed),
+            "scene": key, "place": {"epoch": 1, "seq": 6}, "createdAt": STAMP,
+        }),
+    );
+    let other = SpaceGeneration {
+        generation: audience.generation ^ 1,
+        ..audience.clone()
+    };
+    ingest_snapshot(&mut indexer, &other, BOB, FIRST_REV, vec![pending.clone()]).await;
+    let mut world = vec![
+        snapshot_scene(key),
+        snapshot_admission(space, "3k5c5oqqa2244", &early, 2),
+        snapshot_admission(space, "3k5c5oqqa2245", &late, 10),
+        snapshot_admission(space, "3k5c5oqqa2246", &removed, 4),
+        closed_admission,
+        closing,
+        snapshot_admission(space, "3k5c5oqqa2247", &changed, 8),
+        snapshot_admission(space, "3k5c5oqqa2252", &pending, 12),
+        snapshot_admission(space, "3k5c5oqqa2253", &pending, 14),
+        snapshot_admission(space, "3k5c5oqqa2254", &early, 14),
+    ];
+    let retired_admission = snapshot_admission(space, "3k5c5oqqa2255", &retired, 11);
+    world.push(retired_admission.clone());
+    ingest_snapshot(&mut indexer, audience, WORLD, FIRST_REV, world.clone()).await;
+    let mut posts = vec![early, late, closed, draft, retired];
+    let stable = posts.len();
+    posts.extend([removed.clone(), changed.clone()]);
+    ingest_snapshot(&mut indexer, audience, BOB, FIRST_REV, posts.clone()).await;
+    posts.truncate(stable);
+    posts.push(snapshot_post(key, &changed.rkey, "Unadmitted author edit"));
+    ingest_snapshot(&mut indexer, audience, BOB, "3k5c5oqqa2232", posts.clone()).await;
+    posts.pop();
+    posts.extend([removed, changed]);
+    ingest_snapshot(&mut indexer, audience, BOB, "3k5c5oqqa2233", posts).await;
+
+    // World snapshots remove and return the exact admission at place 11.
+    // Its author never removes or edits the post.
+    world.pop();
+    ingest_snapshot(&mut indexer, audience, WORLD, "3k5c5oqqa2232", world.clone()).await;
+    world.push(retired_admission);
+    ingest_snapshot(&mut indexer, audience, WORLD, "3k5c5oqqa2233", world).await;
+
+    let foreign_key = "3k5c5oqqa2262";
+    let foreign_space = SpaceGeneration {
+        space: SpaceId {
+            key: foreign_key.into(),
+            ..audience.space.clone()
+        },
+        generation: audience.generation,
+    };
+    ingest_snapshot(
+        &mut indexer,
+        &foreign_space,
+        WORLD,
+        FIRST_REV,
+        vec![snapshot_scene(foreign_key)],
+    )
+    .await;
+    (archive, store, foreign_space.space.space_ref())
+}
+
+async fn joined_page(
+    pool: &PgPool,
+    client: &Client<'_>,
+    audience: &SpaceGeneration,
+    space: &SpaceUri,
+    bob: &SessionRef,
+    sponsor: &MemberCredential,
+) -> (Arc<PrivateStore>, Vec<u8>) {
+    let (archive, store, foreign_space) = scene_archive(pool, audience, space).await;
+    let scene = space.space_key.as_str();
+    let bob_page = || client.stage_admitted_scene(bob, pool, &store, WORLD, scene, None);
+    let original = bob_page()
+        .await
+        .expect("authorized page")
+        .release(sponsor)
+        .await
+        .expect("current reader");
+    let output: serde_json::Value = serde_json::from_slice(&original).expect("page JSON");
+    assert_eq!(output.pointer("/scene/value/title"), Some(&json!("Private scene")));
+    let places = output["places"].as_array().expect("place list");
+    let prose: Vec<_> = places
+        .iter()
+        .map(|p| {
+            (
+                p["place"]["seq"].as_u64().unwrap(),
+                p.pointer("/post/value/body").and_then(serde_json::Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        prose,
+        [
+            (2, Some("Early admitted passage")),
+            (4, None),
+            (6, None),
+            (10, Some("Late admitted passage"))
+        ]
+    );
+
+    let first_post = snapshot_post(scene, "3k5c5oqqa2223", "Early admitted passage");
+    let admitted = pin(space, BOB, &first_post);
+    assert_eq!(places[0].pointer("/post/uri"), admitted.get("uri"));
+    assert_eq!(places[0].pointer("/post/cid"), admitted.get("cid"));
+    assert_eq!(places[1].get("post"), Some(&serde_json::Value::Null));
+    assert_eq!(places[2].get("post"), Some(&serde_json::Value::Null));
+
+    // Both scene bodies hash to the same CID. A locator copied from the other
+    // Space must still fail closed, and replay must restore the correct pin.
+    let transplant = sqlx::query(
+        "UPDATE projection.private_versions AS target SET payload=source.payload
+         FROM projection.private_versions AS source WHERE target.space=$1 AND source.space=$2
+           AND target.collection=$3 AND source.collection=target.collection AND source.cid=target.cid",
+    )
+    .bind(audience.space.space_ref())
+    .bind(foreign_space)
+    .bind(Scene::NSID)
+    .execute(pool)
+    .await
+    .expect("install foreign locator");
+    assert_eq!(transplant.rows_affected(), 1);
+    assert!(matches!(bob_page().await, Err(SceneError::Unavailable)));
+    projection::rebuild(pool, &archive)
+        .await
+        .expect("rebuild offline from archive");
+    let rebuilt = bob_page()
+        .await
+        .expect("rebuilt page")
+        .release(sponsor)
+        .await
+        .expect("live reader after rebuild");
+    assert_eq!(rebuilt, original);
+    (store, original)
+}
+
+async fn check_reader_bindings(
+    client: &Client<'_>,
+    alice: &SessionRef,
+    audience: &SpaceGeneration,
+    roster_generation: u64,
+    pds_state: &PlayerPds,
+    sponsor: &MemberCredential,
+) {
+    let response = || PrivateResponse::new(audience.clone(), BODY.to_vec());
+    let old = SpaceGeneration {
+        generation: roster_generation,
+        ..audience.clone()
+    };
+    let wrong_generation = client
+        .check_reader(alice, PrivateResponse::new(old, BODY.to_vec()))
+        .await
+        .expect_err("the roster generation cannot identify the scene");
+    assert!(
+        matches!(wrong_generation, ReaderError::Audience),
+        "{wrong_generation:?}"
+    );
+    let wrong = client
+        .check_reader(alice, response())
+        .await
+        .expect("Alice can initially read");
+    pds_state.wrong_issuer.store(true, Ordering::SeqCst);
+    let wrong_issuer = wrong.release(sponsor).await.expect_err("Bob cannot impersonate Alice");
+    assert!(matches!(wrong_issuer, ReaderError::Unavailable), "{wrong_issuer:?}");
+    pds_state.wrong_issuer.store(false, Ordering::SeqCst);
+
+    assert_eq!(
+        client
+            .check_reader(alice, response())
+            .await
+            .unwrap()
+            .release(sponsor)
+            .await
+            .unwrap(),
+        BODY
+    );
+}
+
+async fn denies_before_projection(
+    client: &Client<'_>,
+    alice: &SessionRef,
+    pool: &PgPool,
+    private: &PrivateStore,
+    key: &str,
+) {
+    let closed_pool = PgPoolOptions::new().connect_lazy_with(pool.connect_options().as_ref().clone());
+    closed_pool.close().await;
+    for key in [key, "3k5c5oqqa2272"] {
+        // A terminated pool would fail the page lookup. Neither request may reach it.
+        assert!(matches!(
+            client
+                .stage_admitted_scene(alice, &closed_pool, private, WORLD, key, None)
+                .await,
+            Err(SceneError::Reader(ReaderError::NotFound))
+        ));
+    }
+}
+
 /// Losing membership blocks an already-staged reply even when the other
 /// reader's signed sync grant is still accepted. Also catches an old incarnation,
 /// accepting a token for the other session's subject, and stale fallback on outage.
 #[tokio::test]
-#[ignore = "requires PostgreSQL (MOTET_TEST_DATABASE_URL)"]
+#[ignore = "integration: uses isolated PostgreSQL and S3"]
 async fn revoked_reader_cannot_release_staged_bytes_while_bob_still_syncs() {
     let (pds_origin, pds_listener) = listen().await;
     let pds_state = Arc::new(PlayerPds {
@@ -435,9 +741,12 @@ async fn revoked_reader_cannot_release_staged_bytes_while_bob_still_syncs() {
     let space = &fixture.space;
     let pool = motet_testkit::services::database().await;
     MIGRATOR.run(&pool).await.expect("AppView migrations");
-    let store = SessionStore::new(pool, [12; 32]);
+    let store = SessionStore::new(pool.clone(), [12; 32]);
     let alice = session(&store, ALICE, &pds_origin, "alice-fixture").await;
     let bob = session(&store, BOB, &pds_origin, "bob-fixture").await;
+    let expired_cookie = session_cookie(&store, ALICE, &pds_origin, "unused-fixture").await;
+    let logged_out = SessionRef::from_cookie(&expired_cookie).expect("session reference");
+    store.revoke(&expired_cookie).await.expect("log out the other session");
     let pds = PdsClient::new(
         fetcher.clone(),
         store,
@@ -457,43 +766,25 @@ async fn revoked_reader_cannot_release_staged_bytes_while_bob_still_syncs() {
     )
     .await;
     let (audience, roster_generation) = scene_audience(&fixture).await;
+    let (private, original_page) = joined_page(&pool, &client, &audience, space, &bob, &sponsor).await;
+    let key = space.space_key.as_str();
+    assert!(matches!(
+        client
+            .stage_admitted_scene(&logged_out, &pool, &private, WORLD, key, None)
+            .await,
+        Err(SceneError::Reader(ReaderError::Session))
+    ));
+    let alice_page = client
+        .stage_admitted_scene(&alice, &pool, &private, WORLD, key, None)
+        .await
+        .expect("Alice stages a page before removal");
+    check_reader_bindings(&client, &alice, &audience, roster_generation, &pds_state, &sponsor).await;
     let response = || PrivateResponse::new(audience.clone(), BODY.to_vec());
-    let old = SpaceGeneration {
-        generation: roster_generation,
-        ..audience.clone()
-    };
-    let wrong_generation = client
-        .check_reader(&alice, PrivateResponse::new(old, BODY.to_vec()))
-        .await
-        .expect_err("the roster generation cannot identify the scene");
-    assert!(
-        matches!(wrong_generation, ReaderError::Audience),
-        "{wrong_generation:?}"
-    );
-    let wrong = client
-        .check_reader(&alice, response())
-        .await
-        .expect("Alice can initially read");
-    pds_state.wrong_issuer.store(true, Ordering::SeqCst);
-    let wrong_issuer = wrong.release(&sponsor).await.expect_err("Bob cannot impersonate Alice");
-    assert!(matches!(wrong_issuer, ReaderError::Unavailable), "{wrong_issuer:?}");
-    pds_state.wrong_issuer.store(false, Ordering::SeqCst);
-
     let pending = client
         .check_reader(&alice, response())
         .await
         .expect("Alice can still read");
     let bob_pending = client.check_reader(&bob, response()).await.expect("Bob can read");
-    assert_eq!(
-        client
-            .check_reader(&alice, response())
-            .await
-            .unwrap()
-            .release(&sponsor)
-            .await
-            .unwrap(),
-        BODY
-    );
     fixture
         .shard
         .run(RemoveAlice)
@@ -506,6 +797,19 @@ async fn revoked_reader_cannot_release_staged_bytes_while_bob_still_syncs() {
         .expect_err("removed Alice cannot receive the staged bytes");
     assert!(matches!(removed, ReaderError::NotFound), "{removed:?}");
     assert_eq!(bob_pending.release(&sponsor).await.unwrap(), BODY);
+    assert!(matches!(
+        alice_page.release(&sponsor).await,
+        Err(SceneError::Reader(ReaderError::NotFound))
+    ));
+    denies_before_projection(&client, &alice, &pool, &private, key).await;
+    let bob_page = client
+        .stage_admitted_scene(&bob, &pool, &private, WORLD, key, None)
+        .await
+        .expect("Bob still reads");
+    assert_eq!(
+        bob_page.release(&sponsor).await.expect("Bob still sponsors"),
+        original_page
+    );
 
     let pending = client.check_reader(&bob, response()).await.expect("Bob still reads");
     fixture.unavailable.store(true, Ordering::SeqCst);

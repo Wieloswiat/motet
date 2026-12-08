@@ -23,6 +23,7 @@ use crate::event::{Action, Event, RecordEvent, SpaceRecordEvent};
 use crate::private_spaces::snapshot::VerifiedSceneRepo;
 
 mod private;
+pub(crate) mod private_scene;
 
 /// Bump with any change to `schema.sql` or to what [`apply`] writes.
 pub const PROJECTION_VERSION: i32 = 6;

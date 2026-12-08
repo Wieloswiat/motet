@@ -9,41 +9,41 @@ use crate::private_spaces::snapshot::SnapshotRecord;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-pub(super) enum WorldDecision {
+pub(crate) enum WorldDecision {
     Admission(AdmissionFacts),
     Closing(ClosingFacts),
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct AdmissionFacts {
-    post: Pin,
-    author: String,
-    scene: String,
-    place: Place,
+pub(crate) struct AdmissionFacts {
+    pub(crate) post: Pin,
+    pub(crate) author: String,
+    pub(crate) scene: String,
+    pub(crate) place: Place,
     authority_rev: u64,
-    replaces: Option<String>,
+    pub(crate) replaces: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct ClosingFacts {
-    admission: Pin,
-    post: Pin,
-    scene: String,
-    place: Place,
+pub(crate) struct ClosingFacts {
+    pub(crate) admission: Pin,
+    pub(crate) post: Pin,
+    pub(crate) scene: String,
+    pub(crate) place: Place,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Pin {
-    uri: String,
-    cid: String,
+pub(crate) struct Pin {
+    pub(crate) uri: String,
+    pub(crate) cid: String,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Place {
-    epoch: u64,
-    seq: u64,
+pub(crate) struct Place {
+    pub(crate) epoch: u64,
+    pub(crate) seq: u64,
 }
 
 impl WorldDecision {

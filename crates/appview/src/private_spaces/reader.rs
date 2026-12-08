@@ -6,6 +6,7 @@ use std::time::Instant;
 use atproto_client::client::{Auth, CallLimits, xrpc_call_with_limits};
 use atproto_record::tid::Tid;
 use atproto_space::SpaceUri;
+use motet_spaces::SpaceId;
 use motet_spaces::serving::{DEFAULT_BOUND_MILLIS, Decision};
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
@@ -15,7 +16,7 @@ use thiserror::Error;
 
 use crate::auth::pds::PdsError;
 use crate::auth::store::SessionRef;
-use crate::private_spaces::access::{PrivateResponse, ReaderLease, VerificationResult};
+use crate::private_spaces::access::{PrivateResponse, ReaderLease, SpaceGeneration, VerificationResult};
 
 use super::{Client, MemberCredential, TENOR_SERVICE, known_space};
 
@@ -40,15 +41,21 @@ pub enum ReaderError {
     Stale,
 }
 
-/// One staged response and its request-local reader lease. It cannot be reused
-/// for another response, session or client. No verdict is shared or cached.
-pub struct ReaderRequest<'client, 'pds> {
+/// A live reader check before any private content is staged.
+pub(super) struct CheckedReader<'client, 'pds> {
     client: &'client Client<'pds>,
     session: SessionRef,
     reader: String,
     space: SpaceUri,
     started: Instant,
     lease: ReaderLease,
+    audience: SpaceGeneration,
+}
+
+/// One staged response and its request-local reader lease. It cannot be reused
+/// for another response, session or client. No verdict is shared or cached.
+pub struct ReaderRequest<'client, 'pds> {
+    checked: CheckedReader<'client, 'pds>,
     response: PrivateResponse,
 }
 
@@ -66,15 +73,30 @@ impl<'pds> Client<'pds> {
         session: &SessionRef,
         response: PrivateResponse,
     ) -> Result<ReaderRequest<'_, 'pds>, ReaderError> {
-        let started = Instant::now();
         let audience = response.audience();
         let space =
             known_space(&audience.space.authority, &audience.space.space_ref()).map_err(|_| ReaderError::Audience)?;
+        self.begin_reader(session, space).await?.stage(response)
+    }
+
+    pub(super) async fn begin_reader(
+        &self,
+        session: &SessionRef,
+        space: SpaceUri,
+    ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
+        let started = Instant::now();
         let reader = self.pds.live_session_did(session).await?;
+        let generation = self.verify_reader(session, &reader, &space).await?;
+        let audience = SpaceGeneration {
+            space: SpaceId {
+                authority: space.space_did.clone(),
+                kind: space.space_type.as_str().into(),
+                key: space.space_key.as_str().into(),
+            },
+            generation,
+        };
         let mut lease = ReaderLease::new(reader.clone(), audience.clone());
         let check = lease.start_verification(0);
-        self.verify_reader(session, &reader, &space, audience.generation)
-            .await?;
         lease.finish_verification(
             check,
             VerificationResult::Granted {
@@ -84,24 +106,18 @@ impl<'pds> Client<'pds> {
         if lease.decision(elapsed_millis(started)) != Decision::Serve {
             return Err(ReaderError::Stale);
         }
-        Ok(ReaderRequest {
+        Ok(CheckedReader {
             client: self,
             session: *session,
             reader,
             space,
             started,
             lease,
-            response,
+            audience,
         })
     }
 
-    async fn verify_reader(
-        &self,
-        session: &SessionRef,
-        reader: &str,
-        space: &SpaceUri,
-        generation: u64,
-    ) -> Result<(), ReaderError> {
+    async fn verify_reader(&self, session: &SessionRef, reader: &str, space: &SpaceUri) -> Result<u64, ReaderError> {
         let authority = self.authority(&space.space_did).await.map_err(|error| match error {
             super::Error::Unavailable => ReaderError::Unavailable,
             _ => ReaderError::Authority,
@@ -157,13 +173,29 @@ impl<'pds> Client<'pds> {
         let verdict: Verdict = serde_json::from_value(verdict.body.ok_or(ReaderError::Unavailable)?)
             .map_err(|_| ReaderError::Unavailable)?;
         let current = Tid::decode(&verdict.generation).map_err(|_| ReaderError::Unavailable)?;
-        if current.encode() != verdict.generation || current.as_u64() != generation {
-            return Err(ReaderError::Audience);
+        if current.encode() != verdict.generation {
+            return Err(ReaderError::Unavailable);
         }
         if self.pds.live_session_did(session).await? != reader {
             return Err(ReaderError::Session);
         }
-        Ok(())
+        Ok(current.as_u64())
+    }
+}
+
+impl<'client, 'pds> CheckedReader<'client, 'pds> {
+    pub(super) const fn audience(&self) -> &SpaceGeneration {
+        &self.audience
+    }
+
+    pub(super) fn stage(self, response: PrivateResponse) -> Result<ReaderRequest<'client, 'pds>, ReaderError> {
+        if response.audience() != self.audience() {
+            return Err(ReaderError::Audience);
+        }
+        Ok(ReaderRequest {
+            checked: self,
+            response,
+        })
     }
 }
 
@@ -172,35 +204,40 @@ impl ReaderRequest<'_, '_> {
     /// before releasing the bytes. A final grant cannot extend the initial
     /// request's lifetime. This is not a shared invalidation mechanism: changes
     /// after the final authority observation can still race output.
-    pub async fn release(mut self, sponsor: &MemberCredential) -> Result<Vec<u8>, ReaderError> {
-        if self.lease.decision(elapsed_millis(self.started)) != Decision::Serve {
+    pub async fn release(self, sponsor: &MemberCredential) -> Result<Vec<u8>, ReaderError> {
+        let Self { checked, response } = self;
+        if checked.lease.decision(elapsed_millis(checked.started)) != Decision::Serve {
             return Err(ReaderError::Stale);
         }
-        self.client
-            .list_writers(&sponsor.session, &self.space, sponsor, None, Some(1))
+        checked
+            .client
+            .list_writers(&sponsor.session, &checked.space, sponsor, None, Some(1))
             .await
             .map_err(|_| ReaderError::Sponsor)?;
-        let audience = self.response.audience().clone();
-        if let Err(error) = self
+        let generation = checked
             .client
-            .verify_reader(&self.session, &self.reader, &self.space, audience.generation)
-            .await
-        {
-            self.lease.invalidate();
-            return Err(error);
+            .verify_reader(&checked.session, &checked.reader, &checked.space)
+            .await?;
+        if generation != checked.audience.generation {
+            return Err(ReaderError::Audience);
         }
-        let permit = self
+        let permit = checked
             .lease
-            .permit(Some(&self.reader), &audience, true, elapsed_millis(self.started))
-            .ok_or(ReaderError::Stale)?;
-        self.response
-            .release(
-                &self.lease,
-                &permit,
-                Some(&self.reader),
-                &audience,
+            .permit(
+                Some(&checked.reader),
+                &checked.audience,
                 true,
-                elapsed_millis(self.started),
+                elapsed_millis(checked.started),
+            )
+            .ok_or(ReaderError::Stale)?;
+        response
+            .release(
+                &checked.lease,
+                &permit,
+                Some(&checked.reader),
+                &checked.audience,
+                true,
+                elapsed_millis(checked.started),
             )
             .ok_or(ReaderError::Stale)
     }
