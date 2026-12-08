@@ -654,6 +654,7 @@
 		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
 			const form =
 				event.currentTarget instanceof HTMLElement ? event.currentTarget.closest('form') : null;
+
 			form?.requestSubmit();
 		}
 	}

@@ -46,7 +46,9 @@
 
 	const summary = $derived.by(() => {
 		if (value.length === 0) return none;
+
 		if (!multiple) return word(value[0] ?? '');
+
 		if (value.length === options.length) return all;
 
 		const names = value.map(word);

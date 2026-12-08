@@ -64,6 +64,7 @@
 
 		return languages.filter((lang) => {
 			if (multiple && value.includes(lang.code)) return false;
+
 			if (!q) return true;
 
 			return (

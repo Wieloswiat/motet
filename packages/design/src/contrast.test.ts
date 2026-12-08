@@ -8,13 +8,17 @@ import type * as MotetEngine from './engine/motet.js';
 const css = readFileSync(new URL('./tokens.css', import.meta.url), 'utf8');
 const engineSource = readFileSync(new URL('./engine/motet.js', import.meta.url), 'utf8');
 
-function loadEngine(): typeof MotetEngine {
-	const mod: { exports: Partial<typeof MotetEngine> } = { exports: {} };
+function loadEngine(cssApi?: Pick<typeof CSS, 'supports'>): typeof MotetEngine {
+	const engineModule = { exports: {} };
 
-	vm.runInNewContext(engineSource, { module: mod, exports: mod.exports });
+	vm.runInNewContext(engineSource, {
+		module: engineModule,
+		exports: engineModule.exports,
+		CSS: cssApi
+	});
 
 	// SAFETY: motet.js unconditionally assigns its complete public API to module.exports.
-	return mod.exports as typeof MotetEngine;
+	return engineModule.exports as typeof MotetEngine;
 }
 
 const motet = loadEngine();
@@ -310,21 +314,21 @@ describe('tokens.css', () => {
 });
 
 describe('World theme engine contrast guarantees', () => {
+	const browserEngine = loadEngine({
+		supports: (property) => property === 'corner-shape' || property === 'backdrop-filter'
+	});
+
 	// Every shipped preset must meet AA (standard) and AAA (high) on every role,
 	// and audit() must enforce high-contrast targets rather than approving AA-only fills.
-	it.each(Object.entries(motet.presets))(
+	it.each(Object.entries(browserEngine.presets))(
 		'preset %s passes standard and high contrast across light and dark modes',
 		(_key, record) => {
 			for (const mode of ['light', 'dark'] as const) {
 				for (const level of ['standard', 'high'] as const) {
-					const compiled = motet.compileWorld(record, {
-						mode,
-						contrast: level,
-						supports: { cornerShape: true, backdrop: true }
-					});
+					const compiled = browserEngine.compileWorld(record, { mode, contrast: level });
 
 					const textMin = level === 'high' ? 7 : 4.5;
-					const results = motet.audit(compiled.palette);
+					const results = browserEngine.audit(compiled.palette);
 
 					for (const check of results) {
 						expect(check.pass, `${_key} ${mode}/${level} ${check.role}`).toBe(true);
@@ -345,6 +349,9 @@ describe('World theme engine contrast guarantees', () => {
 					expect(contrast(hexMap['info-ink']!, hexMap['info-soft']!)).toBeGreaterThanOrEqual(
 						textMin
 					);
+
+					// If feature detection falls back to solid chrome, this test no longer checks blending.
+					expect(Number.parseFloat(compiled.vars['chrome-blur'] ?? '')).toBeGreaterThan(0);
 
 					for (const backdrop of ['#000000', '#ffffff']) {
 						const chromeUnder = compositeHex(compiled.vars['chrome-bg']!, backdrop);
@@ -412,10 +419,14 @@ describe('World theme engine contrast guarantees', () => {
 	// must override World styling without stripping the World's colour palette.
 	it('applies reader display, paragraph, count, and focus overrides while preserving World colours', () => {
 		const record = motet.presets.neon;
+
+		if (record === undefined) throw new Error('The neon preset is missing');
+
 		const plainDisplay = motet.compileWorld(record, {
 			mode: 'dark',
 			reader: { plainDisplay: true, paragraphs: 'spaced', hideCounts: true, focus: true }
 		});
+
 		const baseline = motet.compileWorld(record, { mode: 'dark' });
 
 		expect(plainDisplay.vars.accent).toBe(baseline.vars.accent);

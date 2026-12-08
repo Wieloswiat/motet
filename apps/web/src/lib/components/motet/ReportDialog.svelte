@@ -90,7 +90,9 @@
 
 	const defaults = (currentReason: Reason): Service[] => {
 		if (currentReason === 'rules') return ['world'];
+
 		if (currentReason === 'spam' || currentReason === 'imperson') return ['motet'];
+
 		if (currentReason === 'other') return inWorld ? ['world'] : ['motet'];
 
 		return inWorld ? ['world', 'motet'] : ['motet'];

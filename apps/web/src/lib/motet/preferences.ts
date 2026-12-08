@@ -1,7 +1,9 @@
 import type { CompileOptions, ReaderPrefs } from '@motet/design/engine';
 
 export type ThemeChoice = 'system' | 'light' | 'dark' | 'contrast-light' | 'contrast-dark';
+
 export type ParagraphChoice = 'world' | 'spaced' | 'indented';
+
 export type DensityChoice = 'comfortable' | 'standard' | 'compact';
 
 export interface StoredPreferences {
@@ -39,6 +41,7 @@ const VALID_THEMES: readonly ThemeChoice[] = [
 	'contrast-light',
 	'contrast-dark'
 ];
+
 const VALID_PARAGRAPHS: readonly ParagraphChoice[] = ['world', 'spaced', 'indented'];
 const VALID_DENSITIES: readonly DensityChoice[] = ['comfortable', 'standard', 'compact'];
 
@@ -101,9 +104,13 @@ export function htmlAttributesFor(prefs: StoredPreferences): string {
 	const attrs: string[] = [];
 
 	if (prefs.theme !== 'system') attrs.push(`data-theme="${prefs.theme}"`);
+
 	if (prefs.reduceMotion) attrs.push('data-reduce-motion=""');
+
 	if (prefs.reduceTransparency) attrs.push('data-reduce-transparency=""');
+
 	if (prefs.hideCounts) attrs.push('data-hide-counts="on"');
+
 	if (prefs.focus) attrs.push('data-focus="on"');
 
 	return attrs.length > 0 ? ` ${attrs.join(' ')}` : '';

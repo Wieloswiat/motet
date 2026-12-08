@@ -34,9 +34,11 @@ export function recordRecentWorld(actor: string, name: string): void {
 
 	const cleanActor = actor.trim();
 	const cleanName = name.trim() || cleanActor;
+
 	const existing = readRecentWorlds().filter(
 		(entry) => entry.actor.toLowerCase() !== cleanActor.toLowerCase()
 	);
+
 	const next = [{ actor: cleanActor, name: cleanName }, ...existing].slice(0, MAX_RECENT);
 
 	try {
