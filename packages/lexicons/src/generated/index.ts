@@ -29,6 +29,7 @@ export * as at_motet_pilot_roll_result from './at_motet_pilot_roll_result.js';
 export * as at_motet_pilot_scene from './at_motet_pilot_scene.js';
 export * as at_motet_pilot_setscenecast from './at_motet_pilot_setscenecast.js';
 export * as at_motet_pilot_space_gms from './at_motet_pilot_space_gms.js';
+export * as at_motet_pilot_space_membersscene from './at_motet_pilot_space_membersscene.js';
 export * as at_motet_pilot_tenor_checkreaderaccess from './at_motet_pilot_tenor_checkreaderaccess.js';
 export * as at_motet_pilot_tenor_createworld from './at_motet_pilot_tenor_createworld.js';
 export * as at_motet_pilot_tenor_reserveworld from './at_motet_pilot_tenor_reserveworld.js';

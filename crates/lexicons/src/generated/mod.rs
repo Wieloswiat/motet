@@ -29,6 +29,7 @@ pub mod at_motet_pilot_roll_result;
 pub mod at_motet_pilot_scene;
 pub mod at_motet_pilot_setscenecast;
 pub mod at_motet_pilot_space_gms;
+pub mod at_motet_pilot_space_membersscene;
 pub mod at_motet_pilot_tenor_checkreaderaccess;
 pub mod at_motet_pilot_tenor_createworld;
 pub mod at_motet_pilot_tenor_reserveworld;
@@ -136,6 +137,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.scene", include_str!("../../../../lexicons/at/motet/pilot/scene.json")),
     ("at.motet.pilot.setSceneCast", include_str!("../../../../lexicons/at/motet/pilot/setSceneCast.json")),
     ("at.motet.pilot.space.gms", include_str!("../../../../lexicons/at/motet/pilot/space/gms.json")),
+    ("at.motet.pilot.space.membersScene", include_str!("../../../../lexicons/at/motet/pilot/space/membersScene.json")),
     ("at.motet.pilot.tenor.checkReaderAccess", include_str!("../../../../lexicons/at/motet/pilot/tenor/checkReaderAccess.json")),
     ("at.motet.pilot.tenor.createWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/createWorld.json")),
     ("at.motet.pilot.tenor.reserveWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/reserveWorld.json")),

@@ -20,6 +20,7 @@ use motet_rules::{Cid, Did, RecordUri, SceneId, StrongRef};
 use motet_tenor::admission::{FetchError, Fetched, Records};
 use motet_tenor::identity::Hosting;
 use motet_tenor::keys::{MasterKey, Purpose};
+use motet_tenor::scenes::{OpenInput, OpenMembersScene};
 use motet_tenor::shard::{self, Handle, Op, Options, Shard, Txn};
 use motet_tenor::spaces::{self, ProfileInput, SpaceError, SpaceWrite};
 use motet_tenor::store::keys;
@@ -72,10 +73,13 @@ fn write(collection: &str, rkey: &str, value: &Value) -> SpaceWrite {
 }
 
 fn membership(actor: &str, roles: &[&str]) -> Value {
-    json!({"member": actor, "roles": roles, "createdAt": "2026-10-26T00:00:00Z"})
+    json!({"$type":"group.opensocial.membership", "member": actor, "roles": roles, "createdAt": "2026-10-26T00:00:00Z"})
 }
 
-struct Setup;
+struct Setup {
+    members_only: bool,
+    profile: ProfileInput,
+}
 
 impl Op for Setup {
     type Output = ();
@@ -83,10 +87,8 @@ impl Op for Setup {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
         let world = Did::new(WORLD);
-        txn.begin_world(world.clone(), 1).expect("fixture World begins once");
         txn.generate_key(&world, Purpose::Signing).expect("fixture signing key");
         txn.generate_key(&world, Purpose::Kem).expect("fixture KEM key");
-        repo::genesis(txn, &world).await?;
         let info = WorldInfo {
             did: world.clone(),
             handle: "fixture.motet.test".into(),
@@ -103,17 +105,30 @@ impl Op for Setup {
                 extra: HashMap::new(),
             },
         };
-        txn.put(keys::world_info(&world), serde_json::to_vec(&info)?.into());
-        spaces::bootstrap(txn, &world, &Did::new(OWNER), ProfileInput::default()).await?;
+        if self.members_only {
+            motet_tenor::world::bootstrap_members_only(txn, &info, self.profile).await?;
+        } else {
+            txn.begin_world(world.clone(), 1).expect("fixture World begins once");
+            txn.put(keys::world_info(&world), serde_json::to_vec(&info)?.into());
+            repo::genesis(txn, &world).await?;
+            spaces::bootstrap(txn, &world, &Did::new(OWNER), self.profile).await?;
+        }
+        let membership_for = |actor, role| {
+            let mut roles = vec![role];
+            if self.members_only {
+                roles.push(spaces::WORLD_MEMBER_ROLE);
+            }
+            membership(actor, &roles)
+        };
         spaces::write_as_world(
             txn,
             &spaces::world_space(&world, spaces::MEMBERS)?,
             vec![
                 write("group.opensocial.role", "player", &json!({"displayName": "Player"})),
                 write("group.opensocial.role", "member", &json!({"displayName": "Member"})),
-                write("group.opensocial.membership", GM, &membership(GM, &["gm"])),
-                write("group.opensocial.membership", PLAYER, &membership(PLAYER, &["player"])),
-                write("group.opensocial.membership", MEMBER, &membership(MEMBER, &["member"])),
+                write("group.opensocial.membership", GM, &membership_for(GM, "gm")),
+                write("group.opensocial.membership", PLAYER, &membership_for(PLAYER, "player")),
+                write("group.opensocial.membership", MEMBER, &membership_for(MEMBER, "member")),
             ],
         )
         .await?;
@@ -181,6 +196,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_scene_policy(false).await
+    }
+
+    async fn with_scene_policy(members_only: bool) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let handle = running(
             Shard::open(Arc::clone(&store), "scenes", Arc::new(MasterKey::from_bytes(&[64; 32])))
@@ -188,7 +207,10 @@ impl Fixture {
                 .expect("fresh scene shard opens"),
         );
         handle
-            .run(Setup)
+            .run(Setup {
+                members_only,
+                profile: ProfileInput::default(),
+            })
             .await
             .expect("setup reaches writer")
             .expect("World bootstrap succeeds");
@@ -298,6 +320,33 @@ impl Fixture {
         self.post_token(method, body, &self.token(actor, WORLD, method)).await
     }
 
+    async fn open_members(&self, body: Value, token: &str) -> Result<Value, motet_xrpc::XrpcError> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs();
+        let resolver = DidResolver::new(self.fetcher.clone(), self.plc.origin());
+        let caller = motet_xrpc::service_auth::verify(token, &resolver, |aud| aud == WORLD, OPEN, now)
+            .await
+            .expect("signed fixture caller");
+        let input: OpenInput = serde_json::from_value(body).expect("writer input has the fixture shape");
+        let operation = OpenMembersScene::new(caller, input)?;
+        self.handle()
+            .run(operation)
+            .await
+            .expect("writer response")
+            .map(|result| serde_json::to_value(result).expect("scene result serializes"))
+    }
+
+    async fn reader_access(&self, space: &str, actor: &str) -> (StatusCode, Value) {
+        let method = "at.motet.pilot.tenor.checkReaderAccess";
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("space", space)
+            .finish();
+        let req = Request::get(format!("/xrpc/{method}?{query}"))
+            .header("authorization", format!("Bearer {}", self.token(actor, WORLD, method)))
+            .body(Body::empty())
+            .expect("reader check request");
+        response(self.router().oneshot(req).await.expect("reader access response")).await
+    }
+
     async fn controls(&self, world: &str, token: &str) -> (StatusCode, Value) {
         let request = Request::get(format!("/xrpc/{CONTROLS}?world={world}"))
             .header("authorization", format!("Bearer {token}"))
@@ -306,10 +355,14 @@ impl Fixture {
         response(self.router().oneshot(request).await.expect("controls response")).await
     }
 
-    async fn get_scene(&self, scene: &str) -> Value {
+    async fn public_scene(&self, scene: &str) -> (StatusCode, Value) {
         let path = format!("/xrpc/com.atproto.repo.getRecord?repo={WORLD}&collection={SCENE}&rkey={scene}");
         let request = Request::get(path).body(Body::empty()).expect("record query");
-        let (status, body) = response(self.router().oneshot(request).await.expect("record response")).await;
+        response(self.router().oneshot(request).await.expect("record response")).await
+    }
+
+    async fn get_scene(&self, scene: &str) -> Value {
+        let (status, body) = self.public_scene(scene).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     }
@@ -378,6 +431,437 @@ async fn response(response: axum::response::Response) -> (StatusCode, Value) {
         .await
         .expect("response body");
     (status, serde_json::from_slice(&body).expect("JSON response"))
+}
+
+const MEMBERS_SPACE_TYPE: &str = "at.motet.pilot.space.membersScene";
+const WRITE_MEMBERSHIP: &str = "group.opensocial.membership";
+
+fn private_input(op: &str) -> Value {
+    json!({"world": WORLD, "op": op, "title": "Members' unpublished scene", "cast": [PLAYER]})
+}
+
+/// The explicit operation commits one Space and one rules scene without emitting public data.
+/// Catches mode changes on retry or a public route accepting its record key.
+#[tokio::test]
+async fn members_scene_stays_out_of_public_repo_and_firehose_across_retry() {
+    let mut f = Fixture::with_scene_policy(true).await;
+    let world = Did::new(WORLD);
+    let request = private_input("members-open");
+    let reader = f.handle().reader();
+    let head = repo::head(reader, &world)
+        .await
+        .expect("public repo reads")
+        .expect("World repo exists")
+        .cid;
+    let events = reader
+        .scan(keys::EVENTS, None, usize::MAX)
+        .await
+        .expect("public firehose scan");
+    assert!(!f.post(OPEN, request.clone(), GM).await.0.is_success());
+    assert!(
+        f.open_members(request.clone(), &f.token(MEMBER, WORLD, OPEN))
+            .await
+            .is_err()
+    );
+    let token = f.token(GM, WORLD, OPEN);
+    let created = f
+        .open_members(request.clone(), &token)
+        .await
+        .expect("members scene opens");
+    let scene = created["scene"].as_str().expect("scene result has a key");
+    let space: atproto_space::SpaceUri = format!("at:space/{WORLD}/{MEMBERS_SPACE_TYPE}/{scene}")
+        .parse()
+        .expect("scene URI");
+    let row = spaces::record(reader, &space, SCENE, scene)
+        .await
+        .expect("scene record reads")
+        .expect("scene record exists");
+    assert_eq!(created["cid"], row.cid);
+    assert_eq!(created["uri"], format!("{space}/{WORLD}/{SCENE}/{scene}"));
+    let record = atproto_dasl::from_slice_to_json(&row.value).expect("signed record is DRISL");
+    assert_eq!(record["title"], request["title"]);
+    assert_eq!(record["cast"], json!([GM, PLAYER]));
+    assert!(
+        spaces::access(reader, &space, Some(MEMBER))
+            .await
+            .expect("Space access reads")
+            .read
+    );
+    assert!(
+        !spaces::access(reader, &space, None)
+            .await
+            .expect("Space access reads")
+            .read
+    );
+    assert!(
+        f.handle()
+            .run(CheckCast {
+                scene: scene.into(),
+                author: PLAYER
+            })
+            .await
+            .expect("writer response")
+            .expect("rules cast check")
+            .is_ok()
+    );
+    assert_eq!(
+        f.handle()
+            .run(CheckCast {
+                scene: scene.into(),
+                author: MEMBER
+            })
+            .await
+            .expect("writer response")
+            .expect("rules cast check"),
+        Err(Refusal::NotInCast)
+    );
+    let missing = f.public_scene(scene).await;
+    assert_eq!(missing.0, StatusCode::BAD_REQUEST);
+    assert_eq!(missing.1["error"], "RecordNotFound");
+    let (status, collision) = f.post(OPEN, request.clone(), GM).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(collision["error"], "Forbidden");
+    assert!(collision.get("uri").is_none());
+    for (method, body) in [
+        (OPEN, request.clone()),
+        (
+            SET_CAST,
+            json!({"world": WORLD, "scene": scene, "op":"cast","cast":[],"swapRecord":row.cid}),
+        ),
+        (
+            CLOSE,
+            json!({"world": WORLD, "scene": scene, "op":"close","swapRecord":row.cid}),
+        ),
+        (
+            "com.atproto.repo.createRecord",
+            json!({"repo":WORLD,"collection":SCENE,"rkey":scene,"record":record}),
+        ),
+    ] {
+        assert!(!f.post(method, body, OWNER).await.0.is_success(), "{method}");
+    }
+    reject_public_author_post(&f, scene, &space).await;
+    assert!(f.open_members(request.clone(), &token).await.is_err());
+    f.reopen().await;
+    let retry = f
+        .open_members(request.clone(), &f.token(GM, WORLD, OPEN))
+        .await
+        .expect("operation succeeds");
+    assert_eq!(retry, created);
+    let mut other = request;
+    other["title"] = "changed".into();
+    assert!(f.open_members(other, &f.token(GM, WORLD, OPEN)).await.is_err());
+    assert!(!f.public_scene(scene).await.0.is_success());
+    let reader = f.handle().reader();
+    assert_eq!(
+        repo::head(reader, &world)
+            .await
+            .expect("public repo reads")
+            .expect("World repo exists")
+            .cid,
+        head
+    );
+    assert_eq!(
+        reader
+            .scan(keys::EVENTS, None, usize::MAX)
+            .await
+            .expect("public firehose scan"),
+        events
+    );
+    let audit = f.audit().await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["subject"], created["uri"]);
+}
+
+async fn reject_public_author_post(f: &Fixture, scene: &str, space: &atproto_space::SpaceUri) {
+    let post = json!({"world":WORLD,"op":"public-submission","post":{
+        "uri":format!("at://{PLAYER}/at.motet.pilot.post/public-submission"),
+        "cid":atproto_dasl::cid::compute_cid(b"public author record").to_string(),
+    }});
+    scene.clone_into(&mut f.repos.scene.lock().expect("fixture scene mutex"));
+    for _ in 0..2 {
+        assert_eq!(f.post(ADMIT, post.clone(), PLAYER).await.0, StatusCode::FORBIDDEN);
+    }
+    let automatic = motet_tenor::admission::admit(
+        f.handle(),
+        &f.repos,
+        motet_tenor::admission::Request {
+            op: motet_rules::OperationId::new("public-ingestion"),
+            world: Did::new(WORLD),
+            post: StrongRef {
+                uri: motet_rules::RecordUri::new(format!("at://{PLAYER}/at.motet.pilot.post/public-submission")),
+                cid: motet_rules::Cid::new(atproto_dasl::cid::compute_cid(b"public author record").to_string()),
+            },
+            replaces: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        automatic,
+        Err(motet_tenor::admission::AdmitError::Space(SpaceError::NotAuthorized))
+    ));
+    let cast_write = json!({"repo":WORLD,"space":space.to_string(),"collection":"at.motet.pilot.post",
+    "rkey":atproto_record::tid::Tid::new().to_string(),"record":{
+        "$type":"at.motet.pilot.post","world":WORLD,"scene":scene,"body":"not a World post",
+        "register":"out-of-character","createdAt":"2026-10-26T00:00:00Z"
+    }});
+    assert!(
+        !f.post("com.atproto.space.createRecord", cast_write, PLAYER)
+            .await
+            .0
+            .is_success()
+    );
+}
+
+/// Current signed members read even when they are not cast or not yet joined at creation.
+/// Catches snapshot ACLs, unsigned widening of access, and strip-role updates.
+#[tokio::test]
+async fn members_scene_reads_follow_signed_current_memberships() {
+    let f = Fixture::with_scene_policy(true).await;
+    let created = f
+        .open_members(private_input("join"), &f.token(GM, WORLD, OPEN))
+        .await
+        .expect("operation succeeds");
+    let scene = created["scene"].as_str().expect("scene result has a key");
+    let space = format!("at:space/{WORLD}/{MEMBERS_SPACE_TYPE}/{scene}");
+    let world = Did::new(WORLD);
+    let members = spaces::world_space(&world, spaces::MEMBERS).expect("roster URI");
+    let reader = f.handle().reader();
+    let target: atproto_space::SpaceUri = space.parse().expect("scene URI");
+    let roster = members.to_string();
+    for (account, status) in [
+        (MEMBER, StatusCode::OK),
+        (PLAYER, StatusCode::OK),
+        (STRANGER, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(f.reader_access(&space, account).await.0, status);
+        assert_eq!(f.reader_access(&roster, account).await.0, status);
+        assert!(
+            !spaces::access(reader, &target, Some(account))
+                .await
+                .expect("Space access reads")
+                .write
+        );
+        assert!(
+            !spaces::access(reader, &members, Some(account))
+                .await
+                .expect("Space access reads")
+                .write
+        );
+    }
+    let change = |roles| {
+        json!({"repo": WORLD, "space": members.to_string(), "collection": WRITE_MEMBERSHIP,
+        "rkey": STRANGER, "record": membership(STRANGER, roles)})
+    };
+    let create = "com.atproto.space.createRecord";
+    assert!(!f.post(create, change(&[]), OWNER).await.0.is_success());
+    let (status, body) = f.post(create, change(&[spaces::WORLD_MEMBER_ROLE]), OWNER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let grant = spaces::access(reader, &target, Some(STRANGER))
+        .await
+        .expect("Space access reads");
+    assert!(grant.read && !grant.write);
+    assert_eq!(f.reader_access(&space, STRANGER).await.0, StatusCode::OK);
+    assert_eq!(f.reader_access(&roster, STRANGER).await.0, StatusCode::OK);
+    assert!(
+        !spaces::access(reader, &members, None)
+            .await
+            .expect("Space access reads")
+            .read
+    );
+    let generation = spaces::info(reader, &target)
+        .await
+        .expect("scene Space exists")
+        .generation;
+    let index = spaces::record(reader, &members, "group.opensocial.space", &generation)
+        .await
+        .expect("roster record reads")
+        .expect("scene has a signed roster index");
+    let index = atproto_dasl::from_slice_to_json(&index.value).expect("signed record is DRISL");
+    assert_eq!(index["space"], space);
+    assert!(
+        !f.post("com.atproto.space.putRecord", change(&[]), OWNER)
+            .await
+            .0
+            .is_success()
+    );
+    let remove = "com.atproto.space.deleteRecord";
+    let delete_role = json!({"repo":WORLD,"space":members.to_string(),"collection":"group.opensocial.role",
+        "rkey":spaces::WORLD_MEMBER_ROLE});
+    assert!(!f.post(remove, delete_role, OWNER).await.0.is_success());
+    let access = spaces::record(reader, &target, "group.opensocial.access", "self")
+        .await
+        .expect("authority state reached")
+        .expect("authority record exists");
+    let mut access = atproto_dasl::from_slice_to_json(&access.value).expect("signed record is DRISL");
+    access["public"] = true.into();
+    let widen =
+        json!({"repo":WORLD,"space":space,"collection":"group.opensocial.access","rkey":"self","record":access});
+    let (status, error) = f.post("com.atproto.space.putRecord", widen, OWNER).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("access failure reports a message")
+            .contains("keeps its members-only access")
+    );
+    assert!(
+        !spaces::access(reader, &target, None)
+            .await
+            .expect("Space access reads")
+            .read
+    );
+    let eject = json!({"repo":WORLD,"space":members.to_string(),"collection":WRITE_MEMBERSHIP,"rkey":STRANGER});
+    let (status, body) = f.post(remove, eject, OWNER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(f.reader_access(&space, STRANGER).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(f.reader_access(&roster, STRANGER).await.0, StatusCode::NOT_FOUND);
+}
+
+struct AuthorityVersion(Did);
+
+impl Op for AuthorityVersion {
+    type Output = u64;
+    type Error = SpaceError;
+
+    fn run(self, txn: &mut Txn<'_>) -> impl Future<Output = Result<u64, SpaceError>> + Send {
+        std::future::ready(
+            txn.world(&self.0)
+                .map(|world| world.authority_rev())
+                .ok_or(SpaceError::NotFound),
+        )
+    }
+}
+
+/// A failed audit cannot leave a scene, Space index, cast decision or retry receipt behind.
+#[tokio::test]
+async fn members_scene_audit_failure_rolls_back_the_writer() {
+    let f = Fixture::with_scene_policy(true).await;
+    let world = Did::new(WORLD);
+    f.handle()
+        .run(MarkAuditSpaceDeleted(world.clone()))
+        .await
+        .expect("authority state reached")
+        .expect("authority record exists");
+    let reader = f.handle().reader();
+    let spaces_before = reader.scan(b"s/", None, usize::MAX).await.expect("Space state scan");
+    let rules_before = f
+        .handle()
+        .run(AuthorityVersion(world.clone()))
+        .await
+        .expect("writer response")
+        .expect("rules state exists");
+    let events_before = reader
+        .scan(keys::EVENTS, None, usize::MAX)
+        .await
+        .expect("public firehose scan");
+    let request = private_input("rollback");
+    let token = f.token(GM, WORLD, OPEN);
+    for _ in 0..2 {
+        let error = f
+            .open_members(request.clone(), &token)
+            .await
+            .expect_err("failed audit aborts the scene");
+        assert!(matches!(error, motet_xrpc::XrpcError::NotFound));
+    }
+    assert_eq!(
+        reader.scan(b"s/", None, usize::MAX).await.expect("Space state scan"),
+        spaces_before
+    );
+    assert_eq!(
+        f.handle()
+            .run(AuthorityVersion(world.clone()))
+            .await
+            .expect("writer response")
+            .expect("rules state exists"),
+        rules_before
+    );
+    assert_eq!(
+        reader
+            .scan(keys::EVENTS, None, usize::MAX)
+            .await
+            .expect("public firehose scan"),
+        events_before
+    );
+    assert!(
+        reader
+            .get(&keys::scene_operation(&world, &Did::new(GM), "rollback"))
+            .await
+            .expect("operation reaches state")
+            .is_none()
+    );
+}
+
+/// Invalid signed Space data must undo World birth and not leave an opt-in marker.
+#[tokio::test]
+async fn failed_members_world_bootstrap_leaves_no_marker_or_world_state() {
+    let world = Did::new(WORLD);
+    let store = Arc::new(InMemory::new());
+    let handle = running(
+        Shard::open(store, "failed-bootstrap", Arc::new(MasterKey::from_bytes(&[64; 32])))
+            .await
+            .expect("operation reaches state"),
+    );
+    let result = handle
+        .run(Setup {
+            members_only: true,
+            profile: ProfileInput {
+                display_name: Some("x".repeat(2_000)),
+                ..ProfileInput::default()
+            },
+        })
+        .await
+        .expect("operation succeeds");
+    assert!(matches!(result, Err(SpaceError::Repo(_))));
+    let reader = handle.reader();
+    assert!(
+        reader
+            .get(&keys::members_only_scenes(&world))
+            .await
+            .expect("state read succeeds")
+            .is_none()
+    );
+    assert!(
+        reader
+            .get(&keys::world_info(&world))
+            .await
+            .expect("state read succeeds")
+            .is_none()
+    );
+    assert!(repo::head(reader, &world).await.expect("state read succeeds").is_none());
+    assert_eq!(
+        spaces::list_spaces(reader, &world)
+            .await
+            .expect("state read succeeds")
+            .len(),
+        0
+    );
+    assert!(matches!(
+        handle.run(AuthorityVersion(world)).await.expect("state read succeeds"),
+        Err(SpaceError::NotFound)
+    ));
+}
+
+/// Profile visibility and role IDs are not consent to switch an existing World.
+/// Catches opting a legacy World in after any public scene can exist.
+#[tokio::test]
+async fn private_profile_does_not_opt_a_legacy_world_into_members_scenes() {
+    let f = Fixture::new().await;
+    assert!(matches!(
+        f.handle()
+            .run(Setup {
+                members_only: true,
+                profile: ProfileInput::default()
+            })
+            .await
+            .expect("operation reaches state"),
+        Err(SpaceError::Conflict)
+    ));
+    assert!(
+        f.open_members(private_input("legacy"), &f.token(GM, WORLD, OPEN))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.post(OPEN, private_input("legacy"), GM).await.0, StatusCode::OK);
 }
 
 /// A scene receipt is retryable with a fresh JWT, but a spent JWT never

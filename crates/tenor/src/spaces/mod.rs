@@ -19,6 +19,7 @@ use atproto_space::storage::{RecordRow, SpaceRepoStorage};
 use atproto_space::{LtHash, SpaceUri};
 use bytes::Bytes;
 use motet_lexicons::Record;
+use motet_lexicons::at_motet_pilot_space_membersscene::NSID as MEMBERS_SCENE;
 pub use motet_lexicons::group_opensocial_access::Access as AccessRecord;
 pub use motet_lexicons::group_opensocial_defs::RoleId;
 use motet_lexicons::group_opensocial_defs::{GroupGrant, SpaceGrant};
@@ -42,6 +43,8 @@ pub const MEMBERS: &str = "group.opensocial.members";
 pub const GMS: &str = "at.motet.pilot.space.gms";
 pub const OWNER_ROLE: &str = "owner";
 pub const GM_ROLE: &str = "gm";
+/// On explicitly opted-in Worlds, every membership must have this signed role.
+pub const WORLD_MEMBER_ROLE: &str = "motet-world-member";
 
 /// An authority refusal is distinct from a failed storage operation.
 #[derive(Debug, thiserror::Error)]
@@ -336,6 +339,11 @@ fn reject_blobs(value: &serde_json::Value) -> Result<(), SpaceError> {
 async fn validate_authority_records(txn: &Txn<'_>, space: &SpaceUri, writes: &[SpaceWrite]) -> Result<(), SpaceError> {
     let world = Did::new(&space.space_did);
     let members = world_space(&world, MEMBERS)?;
+    let check_baseline = *space == members
+        && writes
+            .iter()
+            .any(|write| matches!(write.collection.as_str(), Membership::NSID | Role::NSID))
+        && crate::world::members_only_scenes(txn, &world).await?;
     let mut added_roles = BTreeSet::new();
     for write in writes {
         if write.collection == Role::NSID && write.action != OpAction::Delete {
@@ -358,10 +366,26 @@ async fn validate_authority_records(txn: &Txn<'_>, space: &SpaceUri, writes: &[S
         if write.collection == AccessRecord::NSID && (write.rkey != "self" || write.action == OpAction::Delete) {
             return Err(SpaceError::Invalid("each Space must keep access/self".into()));
         }
+        if check_baseline
+            && write.collection == Role::NSID
+            && write.rkey == WORLD_MEMBER_ROLE
+            && write.action == OpAction::Delete
+        {
+            return Err(SpaceError::Invalid("the World member role cannot be deleted".into()));
+        }
         let Some(value) = &write.value else { continue };
         if write.collection == AccessRecord::NSID {
             let access: AccessRecord =
                 atproto_dasl::from_slice(value).map_err(|e| SpaceError::Invalid(e.to_string()))?;
+            if space.space_type.as_str() == MEMBERS_SCENE
+                && (access.public != Some(false)
+                    || access.grants != members_scene_access(space).grants
+                    || access.extra.keys().any(|key| key != "$type"))
+            {
+                return Err(SpaceError::Invalid(
+                    "a World members scene keeps its members-only access".into(),
+                ));
+            }
             let mut seen = BTreeSet::new();
             for grant in &access.grants {
                 if !seen.insert(grant.role.as_str()) {
@@ -382,6 +406,11 @@ async fn validate_authority_records(txn: &Txn<'_>, space: &SpaceUri, writes: &[S
                     return Err(SpaceError::Invalid("duplicate membership role".into()));
                 }
                 check_role(txn, &members, &added_roles, role).await?;
+            }
+            if check_baseline && !seen.contains(WORLD_MEMBER_ROLE) {
+                return Err(SpaceError::Invalid(
+                    "membership must include the World member role".into(),
+                ));
             }
         } else if write.collection == Permissions::NSID {
             let permissions: Permissions =
@@ -447,9 +476,43 @@ pub async fn create(
     access: AccessRecord,
     indexed: bool,
 ) -> Result<SpaceCommitted, SpaceError> {
-    if matches!(space.space_type.as_str(), META | MEMBERS) {
+    if matches!(space.space_type.as_str(), META | MEMBERS | MEMBERS_SCENE) {
         return Err(SpaceError::Invalid("reserved Space".into()));
     }
+    create_space(txn, space, access, indexed).await
+}
+
+fn member_read_grant(space: &SpaceUri) -> SpaceGrant {
+    SpaceGrant {
+        role: WORLD_MEMBER_ROLE.into(),
+        scopes: vec![format!(
+            "space:{}?skey={}&collection=*&action=read",
+            space.space_type, space.space_key
+        )],
+        extra: serde_json::Map::new(),
+    }
+}
+
+fn members_scene_access(space: &SpaceUri) -> AccessRecord {
+    AccessRecord {
+        public: Some(false),
+        grants: vec![member_read_grant(space)],
+        extra: serde_json::Map::new(),
+    }
+}
+
+pub(crate) async fn create_members_scene(txn: &mut Txn<'_>, world: &Did, scene: &Tid) -> Result<SpaceUri, SpaceError> {
+    let space: SpaceUri = format!("at:space/{world}/{MEMBERS_SCENE}/{scene}").parse()?;
+    create_space(txn, &space, members_scene_access(&space), true).await?;
+    Ok(space)
+}
+
+async fn create_space(
+    txn: &mut Txn<'_>,
+    space: &SpaceUri,
+    access: AccessRecord,
+    indexed: bool,
+) -> Result<SpaceCommitted, SpaceError> {
     let info = insert_info(txn, space, indexed).await?;
     let written = write_as_world(
         txn,
@@ -467,7 +530,7 @@ pub async fn create(
 /// Delete a modality Space, retaining a permanent tombstone and durable notifications.
 pub async fn delete(txn: &mut Txn<'_>, space: &SpaceUri) -> Result<(), SpaceError> {
     let kind = space.space_type.as_str();
-    if matches!(kind, META | MEMBERS) || (kind == GMS && space.space_key.as_str() == "self") {
+    if matches!(kind, META | MEMBERS | MEMBERS_SCENE) || (kind == GMS && space.space_key.as_str() == "self") {
         return Err(SpaceError::Invalid("reserved Space".into()));
     }
     let mut info = info_txn(txn, space).await?;
@@ -527,6 +590,15 @@ fn owner_access(public: bool) -> AccessRecord {
     }
 }
 
+fn bootstrap_role(display_name: &str, default: bool) -> Role {
+    Role {
+        default: Some(default),
+        description: None,
+        display_name: display_name.into(),
+        extra: serde_json::Map::new(),
+    }
+}
+
 /// Create the opensocial creation set and Motet's GM Space inside the World
 /// creation operation. Call after keys and the public repo genesis exist.
 pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: ProfileInput) -> Result<(), SpaceError> {
@@ -536,23 +608,29 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
     let meta_info = insert_info(txn, &meta, true).await?;
     let members_info = insert_info(txn, &members, true).await?;
     let gms_info = insert_info(txn, &gms, true).await?;
-    let role = Role {
-        default: Some(false),
-        description: None,
-        display_name: "Owner".into(),
-        extra: serde_json::Map::new(),
-    };
-    let gm_role = Role {
-        default: Some(false),
-        description: None,
-        display_name: "GM".into(),
-        extra: serde_json::Map::new(),
-    };
+    let members_only = crate::world::members_only_scenes(txn, world).await?;
+    let mut assignable = vec![OWNER_ROLE.into(), GM_ROLE.into()];
+    let mut owner_roles = vec![OWNER_ROLE.into()];
+    let mut members_access = owner_access(false);
+    let mut writes = vec![
+        SpaceWrite::create(Role::NSID, OWNER_ROLE, &bootstrap_role("Owner", false))?,
+        SpaceWrite::create(Role::NSID, GM_ROLE, &bootstrap_role("GM", false))?,
+    ];
+    if members_only {
+        assignable.push(WORLD_MEMBER_ROLE.into());
+        owner_roles.push(WORLD_MEMBER_ROLE.into());
+        members_access.grants.push(member_read_grant(&members));
+        writes.push(SpaceWrite::create(
+            Role::NSID,
+            WORLD_MEMBER_ROLE,
+            &bootstrap_role("World member", true),
+        )?);
+    }
     let permissions = Permissions {
         grants: vec![
             GroupGrant {
                 role: OWNER_ROLE.into(),
-                assignable: vec![OWNER_ROLE.into(), GM_ROLE.into()],
+                assignable,
                 scopes: vec![
                     "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete".into(),
                     "repo:*".into(),
@@ -581,24 +659,18 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
     let membership = Membership {
         created_at: Datetime::now().into_string(),
         member: owner.to_string(),
-        roles: vec![OWNER_ROLE.into()],
+        roles: owner_roles,
         extra: serde_json::Map::new(),
     };
-    write_as_world(
-        txn,
-        &members,
-        vec![
-            SpaceWrite::create(Role::NSID, OWNER_ROLE, &role)?,
-            SpaceWrite::create(Role::NSID, GM_ROLE, &gm_role)?,
-            SpaceWrite::create(Permissions::NSID, "self", &permissions)?,
-            SpaceWrite::create(Membership::NSID, owner.as_str(), &membership)?,
-            SpaceWrite::create(AccessRecord::NSID, "self", &owner_access(false))?,
-            index_write(&meta_info)?,
-            index_write(&members_info)?,
-            index_write(&gms_info)?,
-        ],
-    )
-    .await?;
+    writes.extend([
+        SpaceWrite::create(Permissions::NSID, "self", &permissions)?,
+        SpaceWrite::create(Membership::NSID, owner.as_str(), &membership)?,
+        SpaceWrite::create(AccessRecord::NSID, "self", &members_access)?,
+        index_write(&meta_info)?,
+        index_write(&members_info)?,
+        index_write(&gms_info)?,
+    ]);
+    write_as_world(txn, &members, writes).await?;
     let public = profile.public;
     let profile = Profile {
         avatar: None,

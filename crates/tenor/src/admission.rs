@@ -19,7 +19,7 @@ use motet_rules::{Cid, Did, OperationId, SceneId, StrongRef};
 use thiserror::Error;
 
 use crate::authorization::Actor;
-use crate::shard::{Applied, Entry, Handle, Op, Rejected, SubmitError, Txn};
+use crate::shard::{Applied, Handle, Op, Rejected, SubmitError, Txn};
 use crate::spaces::SpaceError;
 
 /// A post version as its author's PDS returned it.
@@ -154,15 +154,13 @@ async fn admit_inner(
         }
         None => {
             shard
-                .submit(Entry::Apply {
+                .run(AdmitPublic {
                     world: request.world,
                     op: request.op,
-                    command: Command::Admit {
-                        post: read_back,
-                        replaces: request.replaces,
-                    },
+                    post: read_back,
+                    replaces: request.replaces,
                 })
-                .await?
+                .await??
         }
     };
     Ok(Decision::Decided(applied))
@@ -181,6 +179,41 @@ async fn pending(
         return Ok(Decision::Decided(Ok(receipt)));
     }
     Ok(decision)
+}
+
+// These paths verify only a public author repo, not a record in the scene's Space.
+async fn require_public_readback(txn: &Txn<'_>, world: &Did) -> Result<(), AdmitError> {
+    if crate::world::members_only_scenes(txn, world).await? {
+        return Err(SpaceError::NotAuthorized.into());
+    }
+    Ok(())
+}
+
+struct AdmitPublic {
+    world: Did,
+    op: OperationId,
+    post: ReadBack,
+    replaces: Option<Cid>,
+}
+
+impl Op for AdmitPublic {
+    type Output = Applied;
+    type Error = AdmitError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Applied, AdmitError> {
+        require_public_readback(txn, &self.world).await?;
+        Ok(txn
+            .command(
+                self.world,
+                self.op,
+                Command::Admit {
+                    post: self.post,
+                    replaces: self.replaces,
+                },
+            )
+            .await
+            .map_err(SubmitError::from)?)
+    }
 }
 
 struct CheckRequest {
@@ -214,6 +247,7 @@ impl Op for CheckRequest {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, AdmitError> {
         self.actor.check_unused(txn).await?;
+        require_public_readback(txn, &self.actor.world).await?;
         if let Some(outcome) = receipt(
             txn,
             &self.actor,
@@ -242,6 +276,7 @@ impl Op for AdmitAs {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Applied, AdmitError> {
         self.actor.check_unused(txn).await?;
+        require_public_readback(txn, &self.actor.world).await?;
         if let Some(outcome) = receipt(txn, &self.actor, &self.op, &self.post.post, self.replaces.as_ref())? {
             self.actor.consume(txn).await?;
             return Ok(Ok(outcome));

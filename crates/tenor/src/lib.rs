@@ -44,7 +44,7 @@ pub mod publication;
 mod reader_access;
 pub mod repo;
 mod repo_writes;
-mod scenes;
+pub mod scenes;
 pub mod shard;
 pub mod spaces;
 pub mod store;

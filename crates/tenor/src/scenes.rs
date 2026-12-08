@@ -1,13 +1,15 @@
-//! Public scene mutations share a shard transaction with rules and attribution.
+//! Scene records share a shard transaction with their rules and attribution.
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
 use atproto_dasl::{BlockStorage, Cid};
 use atproto_record::{datetime::Datetime, tid::Tid};
+use atproto_space::space_repo::OpAction;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use motet_rules::world::{Command, Outcome};
 use motet_rules::{Did, OperationId, SceneId};
 use motet_xrpc::server::{Input, Service};
@@ -18,11 +20,12 @@ use serde_json::{Value, json};
 use crate::authorization::Actor;
 use crate::repo::{self, RepoError, Write};
 use crate::shard::{Handle, Op, Rejected, Txn};
-use crate::spaces::SpaceError;
+use crate::spaces::{self, SpaceError, SpaceWrite};
 use crate::store::keys;
 
 const SCENE: &str = "at.motet.pilot.scene";
 const OPEN: &str = "at.motet.pilot.play.openScene";
+const OPEN_MEMBERS_INTENT: &str = "openMembersScene";
 const SET_CAST: &str = "at.motet.pilot.play.setSceneCast";
 const CLOSE: &str = "at.motet.pilot.play.closeScene";
 const CONTROLS: &str = "at.motet.pilot.play.getSceneControls";
@@ -69,14 +72,51 @@ pub(crate) fn register<S: Clone + Send + Sync + 'static>(mut service: Service<S>
 }
 
 #[derive(Deserialize, Serialize)]
-struct OpenInput {
-    op: String,
-    world: String,
-    title: String,
-    location: Option<String>,
-    arc: Option<String>,
+#[expect(missing_debug_implementations, reason = "scene requests can contain private prose")]
+pub struct OpenInput {
+    pub op: String,
+    pub world: String,
+    pub title: String,
+    pub location: Option<String>,
+    pub arc: Option<String>,
     #[serde(default)]
-    cast: Vec<String>,
+    pub cast: Vec<String>,
+}
+
+/// The explicit private open operation. It is not registered as a public method.
+/// The trusted caller supplies the verified member and request, not the Space URI.
+#[expect(
+    missing_debug_implementations,
+    reason = "the staged request can contain private prose"
+)]
+pub struct OpenMembersScene(Mutate);
+
+impl OpenMembersScene {
+    pub fn new(caller: Caller, input: OpenInput) -> Result<Self, XrpcError> {
+        if !matches!(&caller, Caller::Service { lxm, .. } if lxm == OPEN) {
+            return Err(XrpcError::AuthRequired);
+        }
+        let request = serde_json::to_value(&input).map_err(internal)?;
+        let (world, op, change) = parse_open(input)?;
+        let actor = Actor::from_caller(caller, world).map_err(space_error)?;
+        Ok(Self(Mutate {
+            actor,
+            method: OPEN,
+            op,
+            request,
+            change,
+            members_only: true,
+        }))
+    }
+}
+
+impl Op for OpenMembersScene {
+    type Output = Changed;
+    type Error = XrpcError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, Self::Error> {
+        self.0.run(txn).await
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -98,11 +138,11 @@ struct CloseInput {
     swap_record: String,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Changed {
-    scene: String,
-    uri: String,
-    cid: String,
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Changed {
+    pub scene: String,
+    pub uri: String,
+    pub cid: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -136,6 +176,7 @@ struct Mutate {
     op: String,
     request: Value,
     change: Change,
+    members_only: bool,
 }
 
 fn invalid(error: impl Display) -> XrpcError {
@@ -143,7 +184,7 @@ fn invalid(error: impl Display) -> XrpcError {
 }
 
 fn internal(error: impl Display) -> XrpcError {
-    tracing::error!(%error, "public scene operation failed");
+    tracing::error!(%error, "scene operation failed");
     XrpcError::Internal
 }
 
@@ -199,6 +240,26 @@ fn cast(values: Vec<String>) -> Result<BTreeSet<Did>, XrpcError> {
         .collect()
 }
 
+fn parse_open(body: OpenInput) -> Result<(Did, String, Change), XrpcError> {
+    key(&body.op)?;
+    if let Some(value) = &body.location {
+        key(value)?;
+    }
+    if let Some(value) = &body.arc {
+        key(value)?;
+    }
+    Ok((
+        world(body.world)?,
+        body.op,
+        Change::Open {
+            title: body.title,
+            location: body.location,
+            arc: body.arc,
+            cast: cast(body.cast)?,
+        },
+    ))
+}
+
 async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     if method == CONTROLS {
         let [(name, target)] = input.params.as_slice() else {
@@ -213,27 +274,7 @@ async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: In
     }
     let request: Value = serde_json::from_slice(&input.body).map_err(invalid)?;
     let (world, op, change) = match method {
-        OPEN => {
-            let body: OpenInput = serde_json::from_slice(&input.body).map_err(invalid)?;
-            key(&body.op)?;
-            if let Some(value) = &body.location {
-                key(value)?;
-            }
-            if let Some(value) = &body.arc {
-                key(value)?;
-            }
-            let world = world(body.world)?;
-            (
-                world,
-                body.op,
-                Change::Open {
-                    title: body.title,
-                    location: body.location,
-                    arc: body.arc,
-                    cast: cast(body.cast)?,
-                },
-            )
-        }
+        OPEN => parse_open(serde_json::from_slice(&input.body).map_err(invalid)?)?,
         SET_CAST => {
             let body: CastInput = serde_json::from_slice(&input.body).map_err(invalid)?;
             key(&body.op)?;
@@ -273,6 +314,7 @@ async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: In
             op,
             request,
             change,
+            members_only: false,
         })
         .await
         .map_err(internal)??;
@@ -413,6 +455,79 @@ async fn prepare(
     })
 }
 
+async fn write_public(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    scene: &str,
+    record: Bytes,
+    swap: Option<Cid>,
+) -> Result<(String, String), XrpcError> {
+    let collection = repo::Nsid::new(SCENE).map_err(repo_error)?;
+    let write = if let Some(swap) = swap {
+        Write::Update {
+            collection,
+            rkey: scene.into(),
+            record,
+            swap: Some(swap),
+        }
+    } else {
+        Write::Create {
+            collection,
+            rkey: scene.into(),
+            record,
+        }
+    };
+    let committed = repo::commit(txn, world, vec![write], None).await.map_err(repo_error)?;
+    let (uri, cid) = committed
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(|| internal("missing scene result"))?;
+    Ok((uri, cid.ok_or_else(|| internal("scene write has no CID"))?.to_string()))
+}
+
+async fn write_members(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    scene: &str,
+    record: Bytes,
+) -> Result<(String, String), XrpcError> {
+    if txn
+        .get(&keys::repo_record(world, SCENE, scene))
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(internal("members scene key already exists in the public repo"));
+    }
+    let tid = scene.parse().map_err(internal)?;
+    let space = spaces::create_members_scene(txn, world, &tid)
+        .await
+        .map_err(space_error)?;
+    let committed = spaces::write_as_world(
+        txn,
+        &space,
+        vec![SpaceWrite {
+            action: OpAction::Create,
+            collection: SCENE.into(),
+            rkey: scene.into(),
+            value: Some(record.into()),
+            swap: None,
+        }],
+    )
+    .await
+    .map_err(space_error)?;
+    let result = committed
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(|| internal("missing scene result"))?;
+    Ok((
+        result.uri,
+        result.cid.ok_or_else(|| internal("scene write has no CID"))?,
+    ))
+}
+
 impl Op for Mutate {
     type Output = Changed;
     type Error = XrpcError;
@@ -429,47 +544,46 @@ impl Op for Mutate {
         if txn.world(world).is_none() {
             return Err(internal("hosted World has no rules state"));
         }
+        if crate::world::members_only_scenes(txn, world)
+            .await
+            .map_err(space_error)?
+            != self.members_only
+        {
+            return Err(XrpcError::Protocol {
+                status: StatusCode::FORBIDDEN,
+                name: "Forbidden",
+                message: "the World does not allow this kind of scene write".into(),
+            });
+        }
+        let intent = if self.members_only {
+            OPEN_MEMBERS_INTENT
+        } else {
+            self.method
+        };
         let receipt_key = keys::scene_operation(world, &self.actor.member, &self.op);
         if let Some(raw) = txn.get(&receipt_key).await.map_err(internal)? {
             let receipt: Receipt = serde_json::from_slice(&raw).map_err(internal)?;
-            if receipt.method != self.method || receipt.request != self.request {
+            if receipt.method != intent || receipt.request != self.request {
                 return Err(invalid("operation ID was already used for a different request"));
             }
             return Ok(receipt.result);
         }
         let (scene, record, command, swap) = prepare(self.change, &self.actor, txn).await?;
-        let collection = repo::Nsid::new(SCENE).map_err(repo_error)?;
         let encoded = repo::record_from_json(&record).map_err(repo_error)?;
-        let write = if let Some(swap) = swap {
-            Write::Update {
-                collection,
-                rkey: scene.clone(),
-                record: encoded,
-                swap: Some(swap),
-            }
-        } else {
-            Write::Create {
-                collection,
-                rkey: scene.clone(),
-                record: encoded,
-            }
-        };
         let operation = OperationId::new(format!("scene/{}/{}", self.actor.member, self.op));
         match txn.command(world.clone(), operation, command).await.map_err(internal)? {
             Ok(Outcome::AuthorityChanged { .. }) => {}
             Err(Rejected::UnknownWorld(_)) | Ok(Outcome::Refused(_)) => return Err(XrpcError::NotFound),
             other => return Err(internal(format!("unexpected rules outcome: {other:?}"))),
         }
-        let committed = repo::commit(txn, world, vec![write], None).await.map_err(repo_error)?;
-        let (uri, cid) = committed
-            .results
-            .into_iter()
-            .next()
-            .ok_or_else(|| internal("missing scene result"))?;
-        let cid = cid.ok_or_else(|| internal("scene write has no CID"))?.to_string();
-        self.actor.audit(txn, self.method, &uri).await.map_err(space_error)?;
+        let (uri, cid) = if self.members_only {
+            write_members(txn, world, &scene, encoded).await?
+        } else {
+            write_public(txn, world, &scene, encoded, swap).await?
+        };
+        self.actor.audit(txn, intent, &uri).await.map_err(space_error)?;
         let receipt = Receipt {
-            method: self.method.into(),
+            method: intent.into(),
             request: self.request,
             result: Changed { scene, uri, cid },
         };

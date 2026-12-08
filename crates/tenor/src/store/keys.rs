@@ -196,6 +196,11 @@ pub fn world_info(world: &Did) -> Vec<u8> {
 }
 
 #[must_use]
+pub fn members_only_scenes(world: &Did) -> Vec<u8> {
+    join(&[b"w/", world.as_str().as_bytes(), b"/members-only-scenes"])
+}
+
+#[must_use]
 pub fn world_rules(world: &Did) -> Vec<u8> {
     join(&[b"w/", world.as_str().as_bytes(), RULES_SUFFIX])
 }

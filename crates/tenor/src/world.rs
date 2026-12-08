@@ -11,6 +11,7 @@ use crate::event::Event;
 use crate::identity::{self, IdentityError};
 use crate::keys::Purpose;
 use crate::shard::{Op, Txn};
+use crate::spaces::{self, ProfileInput, SpaceError};
 use crate::store::{Reader, keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,51 @@ pub async fn get(reader: &Reader, did: &Did) -> Result<Option<WorldInfo>, Identi
         .await?
         .map(|raw| serde_json::from_slice(&raw).map_err(Into::into))
         .transpose()
+}
+
+const MEMBERS_ONLY_V1: &[u8] = b"v1";
+
+pub(crate) async fn members_only_scenes(txn: &Txn<'_>, world: &Did) -> Result<bool, SpaceError> {
+    match txn.get(&keys::members_only_scenes(world)).await?.as_deref() {
+        None => Ok(false),
+        Some(MEMBERS_ONLY_V1) => Ok(true),
+        Some(_) => Err(SpaceError::Invalid("unknown World scene policy version".into())),
+    }
+}
+
+fn store_identity(txn: &mut Txn<'_>, info: &WorldInfo) -> Result<(), serde_json::Error> {
+    txn.put(keys::world_info(&info.did), serde_json::to_vec(info)?.into());
+    txn.put(
+        keys::handle(&info.handle),
+        Bytes::copy_from_slice(info.did.as_str().as_bytes()),
+    );
+    Ok(())
+}
+
+/// Start a fresh members-only World with signed membership and empty scene state.
+///
+/// The identity caller must supply verified World metadata and install its keys first.
+/// This has no XRPC entry point: legacy reservations still use regular bootstrap.
+pub async fn bootstrap_members_only(
+    txn: &mut Txn<'_>,
+    info: &WorldInfo,
+    profile: ProfileInput,
+) -> Result<(), SpaceError> {
+    let world = &info.did;
+    let policy = keys::members_only_scenes(world);
+    if txn.world(world).is_some()
+        || txn.get(&keys::world_info(world)).await?.is_some()
+        || txn.get(&keys::handle(&info.handle)).await?.is_some()
+        || txn.get(&policy).await?.is_some()
+    {
+        return Err(SpaceError::Conflict);
+    }
+    txn.begin_world(world.clone(), info.epoch)
+        .map_err(|_| SpaceError::Conflict)?;
+    store_identity(txn, info)?;
+    crate::repo::genesis(txn, world).await?;
+    txn.put(policy, Bytes::from_static(MEMBERS_ONLY_V1));
+    spaces::bootstrap(txn, world, &info.owner, profile).await
 }
 
 /// Only the identity orchestrator constructs this after reconciling PLC.
@@ -90,11 +136,7 @@ impl Op for CreateWorld {
             created: Datetime::now().to_string(),
             document: self.document,
         };
-        txn.put(keys::world_info(&info.did), serde_json::to_vec(&info)?.into());
-        txn.put(
-            keys::handle(&info.handle),
-            Bytes::copy_from_slice(info.did.as_str().as_bytes()),
-        );
+        store_identity(txn, &info)?;
         txn.delete(keys::reserved_handle(&info.handle));
         txn.begin_world(info.did.clone(), info.epoch)
             .map_err(|_| IdentityError::Inconsistent)?;

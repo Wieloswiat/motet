@@ -1,0 +1,19 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.space.membersScene",
+	"description": "A scene readable by the World's members. The tenor writes the World scene and admissions; its cast controls posting, not reading.",
+	"defs": {
+		"main": {
+			"type": "space",
+			"key": "tid",
+			"title": "World members scene",
+			"collections": [
+				"group.opensocial.access",
+				"at.motet.pilot.scene",
+				"at.motet.pilot.post",
+				"at.motet.pilot.admission",
+				"at.motet.pilot.closing"
+			]
+		}
+	}
+}
