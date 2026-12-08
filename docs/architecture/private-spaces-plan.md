@@ -16,6 +16,22 @@ Each slice owns a testable boundary. Update [testing.md](../testing.md#acceptanc
 only when the named real tests run and pass. Paths below without a prefix live
 under `crates/`.
 
+## Switching an existing World to members-only
+
+Keep the same World and its history. Once Motet confirms the switch, signed-out
+readers and nonmembers must not see formerly public scenes or their posts on
+Motet, even through an old link, search result, or cached server response.
+Members keep access to the scenes they are entitled to read; the switch does
+not widen a scene’s audience. Warn the owner before confirmation that Motet
+cannot recall copies already published to public repositories or saved elsewhere.
+
+Test the switch with an existing public scene and a reader who bookmarked it.
+After confirmation, the old link and scene listing must reveal neither title
+nor posts to that reader, while an authorized member can still read the old
+posts. Repeat after rebuilding from the same public records: replay must not
+make the scene public on Motet again. New members-only posts must never be
+written to a public repository.
+
 ## 1. Bind a reader lease to its audience and invalidation generation
 
 **Size:** about one agent-day (pure `ReaderLease` and `PrivateResponse` now
