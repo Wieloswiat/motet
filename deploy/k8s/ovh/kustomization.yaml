@@ -5,10 +5,10 @@ resources:
 images:
   - name: ghcr.io/wieloswiat/motet-appview
     newName: localhost:5000/motet-appview
-    digest: sha256:a0d58cfe964bc08228c7e5d25394042fad01e6646caa27bbcfc130644921ae23
+    digest: sha256:694339e1eeaef483e28e8a15ce5a13299a74c9f4b49b3290940bcae725f74882
   - name: ghcr.io/wieloswiat/motet-tenor
     newName: localhost:5000/motet-tenor
-    digest: sha256:e4e0c48c2d45d84a24e9d62b0883b8e3b4c300036f9782028e9461daadcddc87
+    digest: sha256:f7a9ef23160bd998ef8f7476528d1e7a4437687bd1a1549885cc014a6c7df587
   - name: ghcr.io/wieloswiat/motet-tap
     newName: localhost:5000/motet-tap
     digest: sha256:f2433f5d17825bfd7dd2ec43961552c94c96aae9ad89eed34b4e4be106da879f
