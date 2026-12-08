@@ -7,6 +7,7 @@
 	"exports": {
 		".": "./src/index.ts",
 		"./preset": "./src/panda/index.ts",
+		"./fonts.css": "./src/fonts.css",
 		"./tokens.css": "./src/tokens.css",
 		"./raw.css": "./src/panda/raw.css",
 		"./engine": {

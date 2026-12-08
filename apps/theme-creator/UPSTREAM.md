@@ -27,8 +27,8 @@ rebuilt here from the design system's Panda preset.
 
 ## Left out
 
-- `motet/fonts/`: not committed until each font's licence is confirmed
-  (ADR 0009).
+- `motet/fonts/`: the editor uses the shared design package’s licensed Material
+  Symbols instead. The export’s other fonts are not bundled (ADR 0009).
 - `motet/mglawica-bg.jpg`: the Mgławica Mocy forum's own art, not ours to
   publish.
 

@@ -34,7 +34,6 @@ test-results/
 
 # Exported from the Theme Creator; regenerated, not edited.
 packages/design/src/tokens.css
-packages/design/src/fonts.css
 
 # Exported from the Motet design system; a new export replaces them
 # (packages/design/UPSTREAM.md).

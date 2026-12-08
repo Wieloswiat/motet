@@ -32,13 +32,61 @@ build the same CSS from `src/panda/` with Panda.
 
 ## Left out
 
-- **Webfonts.** The Theme Creator export ships `fonts/*.woff2`. They are not
-  committed until each font's licence is confirmed (ADR 0009). `src/fonts.css` keeps the
-  `@font-face` rules for when they are; until then the stacks fall back to
-  system fonts and Material Symbols icons show their ligature names.
+- **Exported webfonts.** The `fonts/*.woff2` files in the Theme Creator export
+  are not copied. Use system fallbacks until each text or dice font's licence
+  is confirmed (ADR 0009). The Material Symbols below come from Google,
+  not from the export.
 - **`mglawica-bg.jpg`.** The Mgławica Mocy forum's own header art, included
   in the export only to review the sample with the art's author. It is not
   ours to publish.
+
+## Material Symbols
+
+The three `src/fonts/MaterialSymbols*-Subset.woff2` files come from Google's
+[Material Symbols variable fonts](https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/variablefont)
+(version 2.978). Google licenses them under Apache 2.0. The source font name
+records identify Google LLC as the copyright holder. See
+[`src/fonts/LICENSE.txt`](src/fonts/LICENSE.txt) for attribution, the changes
+made to the fonts, and the full license.
+
+The subsets retain the ligatures in
+[`src/panda/material-symbols-subset.txt`](src/panda/material-symbols-subset.txt),
+including names chosen by component state and demo data. The four axes are
+unchanged: `FILL` 0–1, `GRAD` −50–200, `opsz` 20–48, `wght` 100–700.
+Together the subsets are about 427 KiB, compared with about 12.3 MiB for all
+three upstream WOFF2 files.
+
+To regenerate, update the list of ligature names and run from the repository
+root. This keeps both the letters used to spell each ligature and the output
+glyph for its codepoint. Without `--no-layout-closure`, FontTools would keep
+unrelated ligatures made from the same letters.
+
+```sh
+set -eu
+revision=10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7
+source="https://raw.githubusercontent.com/google/material-design-icons/$revision/variablefont"
+icons=packages/design/src/panda/material-symbols-subset.txt
+out=packages/design/src/fonts
+work=$(mktemp -d)
+python3 -m venv "$work/venv"
+"$work/venv/bin/pip" install fonttools==4.63.0 Brotli==1.2.0
+
+for style in Outlined Rounded Sharp; do
+  font="MaterialSymbols${style}"
+  upstream="$source/$font%5BFILL%2CGRAD%2Copsz%2Cwght%5D"
+  curl -fsSL "$upstream.woff2" -o "$work/$font.woff2"
+  curl -fsSL "$upstream.codepoints" -o "$work/$font.codepoints"
+  awk '
+    NR == FNR { names[$1] = 1; next }
+    $1 in names { print "U+" $2; delete names[$1] }
+    END { for (name in names) { print "Unknown ligature: " name > "/dev/stderr"; missing = 1 } exit missing }
+  ' "$icons" "$work/$font.codepoints" > "$work/unicodes"
+  "$work/venv/bin/pyftsubset" "$work/$font.woff2" --flavor=woff2 \
+    --no-layout-closure '--layout-features=*' '--name-IDs=*' \
+    --text-file="$icons" --unicodes-file="$work/unicodes" \
+    --output-file="$out/$font-Subset.woff2"
+done
+```
 
 ## Local changes
 
