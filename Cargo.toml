@@ -58,7 +58,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 # One database per tenor shard, with its own WAL off: the shard's log is the
 # only write-ahead log (docs/adr/0014-tenor-state-in-slatedb.md). Exact pin:
 # SlateDB promises storage compatibility only between adjacent versions.
-slatedb = { version = "=0.17.0", default-features = false, features = ["aws", "wal_disable"] }
+slatedb = { version = "=0.17.0", default-features = false, features = ["aws", "moka", "wal_disable"] }
 # Sealing World keys under the tenor's master key.
 chacha20poly1305 = "0.10"
 serde = { version = "1", features = ["derive"] }

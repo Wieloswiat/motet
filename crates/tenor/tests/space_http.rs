@@ -351,16 +351,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        Self::with_store(Arc::new(InMemory::new()), Duration::from_secs(3600)).await
+    }
+
+    async fn with_store(store: Arc<dyn ObjectStore>, checkpoint_every: Duration) -> Self {
         let master = Arc::new(MasterKey::from_bytes(&[71; 32]));
         let shard = Shard::open(Arc::clone(&store), "space-http", Arc::clone(&master))
             .await
-            .expect("fresh in-memory shard opens");
+            .expect("fresh fixture shard opens");
         let handle = spawn(
             shard,
             Options {
                 max_batch: 8,
-                checkpoint_every: Duration::from_secs(3600),
+                checkpoint_every,
             },
         );
         handle
@@ -944,6 +947,90 @@ impl Op for RemoveMember {
         .await?;
         Ok(())
     }
+}
+
+struct CheckpointBarrier;
+
+impl Op for CheckpointBarrier {
+    type Output = ();
+    type Error = SpaceError;
+
+    fn run(self, _txn: &mut Txn<'_>) -> impl Future<Output = Result<(), SpaceError>> {
+        std::future::ready(Ok(()))
+    }
+}
+
+/// Membership and issuance read from warm persisted tables cannot override a
+/// later removal. A surviving holder can still read the same record.
+#[tokio::test]
+#[ignore = "integration: needs S3 (devenv up)"]
+async fn warm_space_reads_still_require_current_membership() {
+    let f = Fixture::with_store(motet_testkit::services::bucket(), Duration::from_secs(1)).await;
+    let member = f.credential().await;
+    let target = space();
+    let response = f.mint_for(OWNER, &f.owner, &target).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let owner = json_body(response).await["credential"]
+        .as_str()
+        .expect("owner credential")
+        .to_owned();
+    // RULES_AT is staged before the flush; the writer barrier waits for the
+    // flush to complete so this cannot accidentally test only the memtable.
+    let reader = f.handle.reader();
+    let applied = reader.get(keys::APPLIED).await.expect("read applied marker");
+    assert!(applied.is_some());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while reader.get(keys::RULES_AT).await.expect("read checkpoint marker") != applied {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        f.handle
+            .run(CheckpointBarrier)
+            .await
+            .expect("writer settles")
+            .expect("read-only barrier");
+    })
+    .await
+    .expect("fixture checkpoint completes");
+
+    let uri = target.to_string();
+    let query = [
+        ("space", uri.as_str()),
+        ("repo", WORLD),
+        ("collection", "group.opensocial.profile"),
+        ("rkey", "self"),
+    ];
+    let read = |credential: &str| {
+        f.get(
+            "com.atproto.space.getRecord",
+            &query,
+            f.headers(credential, MacProfile::Record),
+        )
+    };
+    assert_eq!(read(&member).await.status(), StatusCode::OK);
+    f.handle
+        .run(RemoveMember)
+        .await
+        .expect("writer accepts removal")
+        .expect("member removed");
+    let denied = read(&member).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(denied.headers()["cache-control"], "private, no-store");
+    assert!(denied.headers().get(RECORD_HEADER).is_none());
+    assert_eq!(json_body(denied).await["error"], "CredentialRevoked");
+
+    let allowed = read(&owner).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_mac_read_headers(allowed.headers(), RECORD_HEADER);
+    let mac = mac_response(allowed.headers(), RECORD_HEADER);
+    let record = json_body(allowed).await;
+    verify_record_mac(
+        record["uri"].as_str().expect("record URI"),
+        &record["cid"].as_str().expect("record CID").parse().expect("valid CID"),
+        &f.kem.key_share,
+        &f.kem.shared_secret,
+        &mac,
+    )
+    .expect("surviving holder verifies the response MAC");
 }
 
 /// A percent-encoded spelling reaches the same authorization and cache boundary as its canonical NSID.

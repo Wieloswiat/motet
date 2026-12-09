@@ -19,16 +19,26 @@ use atproto_dasl::{BlockStorage, Cid, StorageError};
 use bytes::Bytes;
 use motet_rules::Did;
 use object_store::ObjectStore;
+use slatedb::db_cache::moka::{MokaCache, MokaCacheOptions};
 use slatedb::{Db, Settings};
 
 use crate::keys::{KeyError, MasterKey, Purpose};
+
+// Cache immutable SST blocks and metadata, not record or policy decisions.
+const TABLE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The database a shard keeps its state in: `state/{shard}/` beside the
 /// shard's log, through the same object-store client so conditional writes
 /// behave the same for both.
 pub async fn open(store: Arc<dyn ObjectStore>, shard: &str) -> Result<Db, slatedb::Error> {
+    let table_cache = Arc::new(MokaCache::new_with_opts(MokaCacheOptions {
+        max_capacity: TABLE_CACHE_BYTES,
+        ..MokaCacheOptions::default()
+    }));
     Db::builder(format!("state/{shard}"), store)
         .with_settings(settings())
+        // This cache belongs to one Db, so no other shard uses its ID.
+        .with_db_cache(table_cache, 0)
         .build()
         .await
 }
