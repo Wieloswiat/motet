@@ -41,8 +41,8 @@ pub struct Config {
     pub archive_prefix: String,
 
     /// Protected archive configuration for explicitly isolated private playback and offline rebuild.
-    #[arg(long, env = "MOTET_APPVIEW_PRIVATE_ARCHIVE_CONFIG")]
-    pub private_archive_config: Option<PathBuf>,
+    #[arg(long = "private-archive-config", env = "MOTET_APPVIEW_PRIVATE_ARCHIVE_CONFIG")]
+    pub private_archive_file: Option<PathBuf>,
 
     /// Allow plain HTTP and private addresses, including federation requests. Development only.
     #[arg(long, env = "MOTET_ALLOW_PRIVATE_NETWORK")]
@@ -126,7 +126,7 @@ impl Serve {
                 "members play requires a configured private consent provider"
             );
             ensure!(
-                self.config.private_archive_config.is_some(),
+                self.config.private_archive_file.is_some(),
                 "members play requires protected archive configuration"
             );
             ensure!(
@@ -157,7 +157,7 @@ impl Config {
     /// Both serving and offline rebuild must open the same protected archive.
     /// Only the explicit file configures this client; it inherits no public defaults.
     pub async fn protected_store(&self) -> anyhow::Result<Option<Arc<PrivateStore>>> {
-        let Some(path) = self.private_archive_config.as_deref() else {
+        let Some(path) = self.private_archive_file.as_deref() else {
             return Ok(None);
         };
         Ok(Some(ProtectedArchive::load(path, self).await?))
@@ -243,6 +243,10 @@ fn zeroized_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
     String::deserialize(deserializer).map(Zeroizing::new)
 }
 
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "The octal mask names the Unix group and other permission bits."
+)]
 fn protected_file(path: &Path) -> anyhow::Result<File> {
     ensure!(
         std::fs::metadata(path)
@@ -290,7 +294,7 @@ mod tests {
             s3_region: "us-east-1".into(),
             s3_allow_http: true,
             archive_prefix: "archive".into(),
-            private_archive_config: None,
+            private_archive_file: None,
             allow_private_network: true,
             plc_directory: "https://plc.example.test".into(),
         }
@@ -351,7 +355,7 @@ mod tests {
         args.listen = "127.0.0.1:2583".parse().expect("loopback listener");
         assert!(args.validate_members_play().is_err());
         args.private_consent_pds = Some(args.default_pds.clone());
-        args.config.private_archive_config = Some("protected.json".into());
+        args.config.private_archive_file = Some("protected.json".into());
         assert!(args.validate_members_play().is_err());
         args.request_timeout_secs = 45;
         assert!(args.validate_members_play().is_ok());

@@ -7,6 +7,10 @@ use std::time::Duration;
 use clap::Args;
 
 #[derive(Debug, Clone, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These independent switches are operator controls, not states of one feature."
+)]
 pub struct Config {
     /// Maximum admitted HTTP requests before returning 503.
     #[arg(long, env = "MOTET_TENOR_MAX_IN_FLIGHT", default_value_t = 128)]
