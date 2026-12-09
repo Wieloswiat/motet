@@ -128,7 +128,7 @@ pub(crate) async fn admit_private(
     // operation nor proves it did not publish. The background publisher can
     // recover it even if this caller leaves before enqueuing the completion.
     let published = match tokio::time::timeout(PUBLICATION_WAIT, shard.run(publication)).await {
-        Ok(result) => result??,
+        Ok(result) => result.map_err(PublicationError::from)??,
         Err(_) => false,
     };
     Ok((decision, published))

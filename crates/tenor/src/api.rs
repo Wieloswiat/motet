@@ -297,6 +297,14 @@ async fn submit_admission<R: Records>(
             name: "Forbidden",
             message: "current World membership is required".into(),
         },
+        admission::AdmitError::PrivatePublication(error) => {
+            tracing::error!(kind = error.diagnostic(), "private admission publication failed");
+            XrpcError::Internal
+        }
+        _ if private => {
+            tracing::error!("private admission failed");
+            XrpcError::Internal
+        }
         error => {
             tracing::error!(%error, "admission failed");
             XrpcError::Internal

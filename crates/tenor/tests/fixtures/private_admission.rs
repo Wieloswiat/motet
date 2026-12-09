@@ -399,6 +399,81 @@ async fn signed_private_replay_checks_the_workers_exact_receipt() {
     task.abort();
 }
 
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(&mut *self.0.lock().expect("capture lock"), bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Even parser errors for private queue entries must not send protected bytes
+/// to HTTP diagnostics or publisher logs. The unreadable intent stays queued.
+#[tokio::test]
+async fn corrupt_private_publication_does_not_log_its_value() {
+    use tracing::instrument::WithSubscriber as _;
+
+    const PRIVATE_VALUE: &str = "fixture-private-scene-value-never-in-logs";
+    let f = Fixture::with_scene_policy(true).await;
+    let (pds, task) = personal_pds(&f, open_space(&f).await).await;
+    let request = submit(&pds, "bad-queue-value");
+    let handle = f.handle();
+    let key = handle
+        .run(QueuePrivate {
+            op: "bad-queue-value",
+            post: request["post"].clone(),
+        })
+        .await
+        .expect("writer response")
+        .expect("prior decision is queued");
+    let entry = handle
+        .reader()
+        .get(&key)
+        .await
+        .expect("queue read")
+        .expect("the intent");
+    let mut invalid: Value = serde_json::from_slice(&entry).expect("queue JSON");
+    // An unrecognized enum variant is included in serde's error text.
+    invalid["destination"] = json!(PRIVATE_VALUE);
+    handle
+        .run(ReplaceRow {
+            key: key.to_vec(),
+            value: serde_json::to_vec(&invalid).expect("fixture JSON").into(),
+        })
+        .await
+        .expect("writer response")
+        .expect("inject unreadable intent");
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let written = Arc::clone(&bytes);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || Capture(Arc::clone(&written)))
+        .finish();
+    let ((status, body), drained) = async {
+        let reply = f.post(ADMIT, request, PLAYER).await;
+        let drained = motet_tenor::publication::drain(handle).await.expect("publisher pass");
+        (reply, drained)
+    }
+    .with_subscriber(subscriber)
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["error"], "InternalServerError");
+    assert!(!body.to_string().contains(PRIVATE_VALUE));
+    assert_eq!((drained.published, drained.failed), (0, 1));
+    let logs = String::from_utf8(std::mem::take(&mut *bytes.lock().expect("capture lock"))).expect("trace UTF-8");
+    assert!(!logs.contains(PRIVATE_VALUE), "private payload leaked into logs");
+    assert!(logs.contains("private admission publication failed"));
+    assert!(logs.contains("publication remains queued"));
+    assert_eq!(logs.matches("invalid_record").count(), 2);
+    assert!(handle.reader().get(&key).await.expect("queue read").is_some());
+    task.abort();
+}
+
 /// A prior unpublished closing cannot roll back a new admission or be
 /// published on behalf of the submitter. The recovering worker can finish
 /// both, with a replay then attesting the new admission rather than the old.

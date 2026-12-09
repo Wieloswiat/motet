@@ -69,6 +69,23 @@ pub enum PublicationError {
     Queue(#[from] QueueError),
 }
 
+impl PublicationError {
+    // Queue payloads can be private even when corruption makes their audience
+    // unreadable. Never format the underlying errors in publication logs.
+    pub(crate) const fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::UnknownAudience => "unknown_audience",
+            Self::StaleAudience => "stale_audience",
+            Self::PredecessorUnpublished => "predecessor_unpublished",
+            Self::IntegerRange | Self::Invariant(_) | Self::Queue(QueueError::State(_)) => "invalid_state",
+            Self::Json(_) | Self::Queue(QueueError::Json(_)) => "invalid_record",
+            Self::Transaction(_) | Self::Read(_) | Self::Queue(QueueError::Transaction(_)) => "storage",
+            Self::Submit(_) => "writer",
+            Self::Repo(_) | Self::Space(_) | Self::Queue(QueueError::Space(_)) => "record_write",
+        }
+    }
+}
+
 /// The audience at admission time; unknown locations never default to public.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Destination {
@@ -529,7 +546,7 @@ pub async fn drain(handle: &Handle) -> Result<Drained, PublicationError> {
                 Ok(true) => drained.published += 1,
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "publication remains queued");
+                    tracing::warn!(kind = error.diagnostic(), "publication remains queued");
                     drained.failed += 1;
                 }
             }
