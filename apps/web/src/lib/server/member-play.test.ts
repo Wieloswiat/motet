@@ -12,9 +12,7 @@ function entry(headers: Record<string, string> = {}): Request {
 }
 
 function reply(status: number, body: Record<string, string | boolean | null> | null) {
-	return vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
-		Response.json(body, { status })
-	);
+	return vi.fn<typeof fetch>(async () => Response.json(body, { status }));
 }
 
 beforeEach(() => {
