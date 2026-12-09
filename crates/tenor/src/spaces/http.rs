@@ -49,6 +49,9 @@ use crate::authorization::{Actor, Policy};
 use crate::shard::{Handle, Op, Txn};
 use crate::store::keys;
 
+mod collection_page;
+use collection_page::CollectionPage;
+
 /// Shared by registered handlers; the identity resolver must use motet-net.
 pub struct State {
     pub shard: Handle,
@@ -431,8 +434,8 @@ enum ReadKind {
         collection: String,
         rkey: String,
     },
+    Collection(Result<CollectionPage, XrpcError>),
     Records {
-        collection: Option<String>,
         cursor: Option<String>,
         limit: u32,
         exclude_values: bool,
@@ -472,15 +475,32 @@ async fn read_repo(state: &State, nsid: &str, input: Input) -> Result<Response, 
             }
         }
         "com.atproto.space.listRecords" => {
-            let collection = parameter(&input, "collection")?;
-            if let Some(collection) = collection {
+            let cursor = parameter(&input, "cursor")?;
+            let limit = page_limit(&input, 50, 1000)?;
+            let exclude_values = flag(&input, "excludeValues")?;
+            if let Some(collection) = parameter(&input, "collection")? {
                 validate_nsid(collection).map_err(|_| invalid("invalid collection NSID"))?;
-            }
-            ReadKind::Records {
-                collection: collection.map(str::to_owned),
-                cursor: parameter(&input, "cursor")?.map(str::to_owned),
-                limit: page_limit(&input, 50, 1000)?,
-                exclude_values: flag(&input, "excludeValues")?,
+                if let Some(rkey) = cursor {
+                    validate_record_key(rkey).map_err(|_| invalid_cursor())?;
+                }
+                ReadKind::Collection(
+                    CollectionPage::prepare(
+                        state.shard.reader(),
+                        &repo,
+                        &space,
+                        collection,
+                        cursor,
+                        limit as usize,
+                        exclude_values,
+                    )
+                    .await,
+                )
+            } else {
+                ReadKind::Records {
+                    cursor: cursor.map(str::to_owned),
+                    limit,
+                    exclude_values,
+                }
             }
         }
         "com.atproto.space.listRepoOps" => ReadKind::Ops {
@@ -570,22 +590,12 @@ impl Op for ReadRepo {
                 }
                 Ok(response)
             }
+            ReadKind::Collection(page) => page?.release(&storage, &self.space).await,
             ReadKind::Records {
-                collection,
                 cursor,
                 limit,
                 exclude_values,
-            } => {
-                records_response(
-                    &storage,
-                    &self.space,
-                    collection,
-                    cursor.as_deref(),
-                    limit,
-                    exclude_values,
-                )
-                .await
-            }
+            } => records_response(&storage, &self.space, cursor.as_deref(), limit, exclude_values).await,
             ReadKind::Ops {
                 cursor,
                 limit,
@@ -653,7 +663,6 @@ async fn repo_response(
 async fn records_response(
     storage: &TxnStorage<'_, '_>,
     space: &SpaceUri,
-    collection: Option<String>,
     cursor: Option<&str>,
     limit: u32,
     exclude_values: bool,
@@ -661,9 +670,8 @@ async fn records_response(
     let mut records = Vec::with_capacity(limit as usize);
     let mut next = None;
     let mut remaining = limit;
-    let one_collection = collection.is_some();
-    let (resume_collection, resume_rkey) = match (one_collection, cursor) {
-        (false, Some(raw)) => {
+    let (resume_collection, resume_rkey) = match cursor {
+        Some(raw) => {
             let (collection, rkey) = raw
                 .split_once('\u{1}')
                 .map_or((raw, None), |(collection, rkey)| (collection, Some(rkey)));
@@ -672,15 +680,12 @@ async fn records_response(
             }
             (Some(collection), rkey)
         }
-        _ => (None, cursor),
+        None => (None, None),
     };
     if let Some(rkey) = resume_rkey {
         validate_record_key(rkey).map_err(|_| invalid_cursor())?;
     }
-    let collections = match collection {
-        Some(collection) => vec![collection],
-        None => storage.list_collections(space).await.map_err(protocol_error)?,
-    };
+    let collections = storage.list_collections(space).await.map_err(protocol_error)?;
     for collection in collections {
         if remaining == 0 {
             break;
@@ -688,7 +693,7 @@ async fn records_response(
         if resume_collection.is_some_and(|from| collection.as_str() < from) {
             continue;
         }
-        let within = if one_collection || resume_collection == Some(collection.as_str()) {
+        let within = if resume_collection == Some(collection.as_str()) {
             resume_rkey
         } else {
             None
@@ -698,9 +703,7 @@ async fn records_response(
             .await
             .map_err(protocol_error)?;
         remaining -= u32::try_from(page.records.len()).map_err(internal)?;
-        if one_collection {
-            next = page.cursor;
-        } else if remaining == 0 {
+        if remaining == 0 {
             next = page
                 .records
                 .last()

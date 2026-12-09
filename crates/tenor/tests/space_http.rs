@@ -2400,3 +2400,186 @@ async fn public_cross_world_delegation_requires_current_origin_authority() {
 #[cfg(feature = "spaces-beta-interop")]
 #[path = "fixtures/spaces-beta/interop.rs"]
 mod spaces_beta;
+
+const SEEK_COLLECTION: &str = "com.example.seek";
+
+struct WriteListRecords {
+    space: SpaceUri,
+    writes: Vec<RecordOp>,
+}
+
+impl Op for WriteListRecords {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        let owner = Did::new(WORLD);
+        let repo = SpaceRepo::<_, LtHash>::new(self.space, TxnStorage::new(txn, &owner));
+        let commit = repo.format_commit(&self.writes).await?;
+        repo.apply_commit(commit).await?;
+        Ok(())
+    }
+}
+
+async fn update_list_records(f: &Fixture, space: SpaceUri, writes: Vec<RecordOp>) {
+    f.handle
+        .run(WriteListRecords { space, writes })
+        .await
+        .expect("writer response")
+        .expect("list fixture write");
+}
+
+fn seek_record(rkey: &str, body: &str) -> RecordOp {
+    let value = atproto_dasl::to_vec(&json!({"$type": SEEK_COLLECTION, "body": body})).expect("list fixture record");
+    RecordOp {
+        action: OpAction::Create,
+        collection: SEEK_COLLECTION.into(),
+        rkey: rkey.into(),
+        cid: Some(atproto_dasl::cid::compute_cid(&value).to_string()),
+        value: Some(value),
+    }
+}
+
+async fn seek_page(
+    f: &Fixture,
+    credential: &str,
+    space: &SpaceUri,
+    limit: &str,
+    cursor: Option<&str>,
+) -> axum::response::Response {
+    let uri = space.to_string();
+    let mut query = vec![
+        ("space", uri.as_str()),
+        ("repo", WORLD),
+        ("collection", SEEK_COLLECTION),
+        ("limit", limit),
+        ("excludeValues", "true"),
+    ];
+    if let Some(cursor) = cursor {
+        query.push(("cursor", cursor));
+    }
+    f.get(
+        "com.atproto.space.listRecords",
+        &query,
+        f.headers(credential, MacProfile::Record),
+    )
+    .await
+}
+
+/// Bytes before the keyset cursor do not consume the late page's scan budget.
+/// Deleting the prior cursor leaves its position valid but cannot bring its row back.
+#[tokio::test]
+async fn single_collection_seek_ignores_large_prefix_and_accepts_a_removed_cursor() {
+    let f = Fixture::new().await;
+    let selected = space();
+    let other = spaces::world_space(&Did::new(WORLD), spaces::MEMBERS).expect("separate Space");
+    // These records exceed the bounded read when fetched from the beginning
+    // (each byte of the string occupies four JSON bytes in durable RecordRow).
+    let large = "z".repeat(800_000);
+    let mut writes: Vec<_> = (0..5).map(|i| seek_record(&format!("big-{i}"), &large)).collect();
+    writes.extend((0..256).map(|i| seek_record(&format!("small-{i:03}"), "small")));
+    writes.extend([seek_record("tail-1", "first tail"), seek_record("tail-2", "last tail")]);
+    update_list_records(&f, selected.clone(), writes).await;
+    update_list_records(
+        &f,
+        other.clone(),
+        vec![seek_record("tail-1", "belongs to another Space")],
+    )
+    .await;
+
+    let credential = f.credential().await;
+    let large_page = seek_page(&f, &credential, &selected, "1000", None).await;
+    assert_eq!(large_page.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(json_body(large_page).await.get("records").is_none());
+
+    let page = seek_page(&f, &credential, &selected, "1", Some("small-255")).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()["cache-control"], "private, no-store");
+    let page = json_body(page).await;
+    let rows = page["records"].as_array().expect("one requested record");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.first().expect("tail record")["rkey"], "tail-1");
+    assert!(rows.first().expect("tail record").get("value").is_none());
+    assert_eq!(page["cursor"], "tail-1");
+
+    update_list_records(
+        &f,
+        selected.clone(),
+        vec![RecordOp {
+            collection: SEEK_COLLECTION.into(),
+            rkey: "tail-1".into(),
+            action: OpAction::Delete,
+            value: None,
+            cid: None,
+        }],
+    )
+    .await;
+    let page = seek_page(&f, &credential, &selected, "1", page["cursor"].as_str()).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = json_body(page).await;
+    let rows = page["records"].as_array().expect("page records");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.first().expect("last row")["rkey"], "tail-2");
+    assert!(page.get("cursor").is_none());
+
+    let other_page = seek_page(&f, &credential, &other, "1", None).await;
+    assert!(!other_page.status().is_success());
+    assert!(json_body(other_page).await.get("records").is_none());
+}
+
+struct RestrictListApp(bool);
+
+impl Op for RestrictListApp {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        let space = space();
+        let mut info = spaces::info_txn(txn, &space).await?;
+        info.allowed_clients = self.0.then(|| vec!["https://approved.example/client.json".into()]);
+        txn.put(keys::space_info(&space), serde_json::to_vec(&info)?.into());
+        Ok(())
+    }
+}
+
+/// A cursor and a previously valid signature are not substitutes for current
+/// app policy or for the specific member's grant.
+#[tokio::test]
+async fn single_collection_pages_recheck_current_member_and_app_policy() {
+    let f = Fixture::new().await;
+    update_list_records(
+        &f,
+        space(),
+        vec![seek_record("first", "one"), seek_record("second", "two")],
+    )
+    .await;
+    let credential = f.credential().await;
+    let first = seek_page(&f, &credential, &space(), "1", None).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = json_body(first).await;
+    let next = first["cursor"].as_str();
+    assert_eq!(next, Some("first"));
+
+    for restricted in [true, false] {
+        f.handle
+            .run(RestrictListApp(restricted))
+            .await
+            .expect("authority policy response")
+            .expect("authority changes app policy");
+        let next_page = seek_page(&f, &credential, &space(), "1", next).await;
+        if restricted {
+            assert!(!next_page.status().is_success());
+            assert!(json_body(next_page).await.get("records").is_none());
+        } else {
+            assert_eq!(next_page.status(), StatusCode::OK);
+        }
+    }
+    f.handle
+        .run(RemoveMember)
+        .await
+        .expect("authority response")
+        .expect("membership removed");
+    let next_page = seek_page(&f, &credential, &space(), "1", next).await;
+    assert!(!next_page.status().is_success());
+    assert!(json_body(next_page).await.get("records").is_none());
+}

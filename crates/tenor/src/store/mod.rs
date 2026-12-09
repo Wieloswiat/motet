@@ -11,6 +11,7 @@
 pub mod keys;
 pub(crate) mod space_uris;
 
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,6 +60,8 @@ pub enum ReadError {
     Db(#[from] slatedb::Error),
     #[error(transparent)]
     Key(#[from] KeyError),
+    #[error("the scan exceeded its byte limit")]
+    ScanLimit,
 }
 
 /// Committed state, for everything outside the shard's writer: sync
@@ -94,15 +97,35 @@ impl Reader {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>, ReadError> {
-        let mut iter = self.db.scan_prefix(prefix, ..).await?;
-        if let Some(after) = after {
-            iter.seek(after).await?;
-        }
+        self.scan_window(prefix, after, limit, None).await
+    }
+
+    /// Like `scan`, but counts bytes before retaining each row. At most one
+    /// additional row has been read when the scan reaches its byte ceiling.
+    pub(crate) async fn scan_window(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+        mut remaining_bytes: Option<usize>,
+    ) -> Result<Vec<(Bytes, Bytes)>, ReadError> {
+        let lower = match after {
+            Some(after) if after >= prefix => {
+                let Some(suffix) = after.strip_prefix(prefix) else {
+                    return Ok(Vec::new());
+                };
+                Excluded(suffix)
+            }
+            _ => Unbounded,
+        };
+        let mut iter = self.db.scan_prefix(prefix, (lower, Unbounded)).await?;
         let mut out = Vec::new();
         while out.len() < limit {
             let Some(kv) = iter.next().await? else { break };
-            if after.is_some_and(|a| kv.key.as_ref() == a) {
-                continue;
+            if let Some(remaining) = &mut remaining_bytes {
+                *remaining = remaining
+                    .checked_sub(kv.key.len().saturating_add(kv.value.len()))
+                    .ok_or(ReadError::ScanLimit)?;
             }
             out.push((kv.key, kv.value));
         }
