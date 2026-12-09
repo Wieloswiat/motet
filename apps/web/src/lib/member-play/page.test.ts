@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readMemberScene } from './api.js';
-import { decodeMemberScenePage } from './page.js';
+import { decodeMemberScenePage, type JsonValue } from './page.js';
 
 const title = 'A quiet scene';
 const place = { epoch: 1, seq: 2 };
 const post = { kind: 'post', place, body: 'Same text', register: 'in-character' };
 const withheld = { kind: 'withheld', place };
 
-function page(places: unknown[], next?: unknown) {
+function page(places: JsonValue[], next?: JsonValue) {
 	return next === undefined ? { title, places } : { title, places, next };
 }
 
@@ -22,6 +22,7 @@ describe('decodeMemberScenePage', () => {
 
 	it('refuses the whole page if a withheld place carries content or identifiers', () => {
 		const late = { ...withheld, place: { epoch: 1, seq: 3 } };
+
 		for (const extra of [
 			{ body: 'Do not render' },
 			{ register: 'in-character' },
@@ -58,6 +59,7 @@ describe('decodeMemberScenePage', () => {
 			{ ...max, epoch: max.epoch + 1 },
 			{ ...max, seq: -1 },
 			{ ...max, seq: 0.5 },
+			{ ...max, seq: '1' },
 			{ ...max, record: 'hidden' }
 		]) {
 			expect(decodeMemberScenePage(page([{ ...withheld, place: invalid }]))).toBeNull();
@@ -79,6 +81,7 @@ describe('decodeMemberScenePage', () => {
 			.mockResolvedValueOnce(
 				Response.json(page([{ ...withheld, body: 'Do not expose this response' }]))
 			);
+
 		try {
 			await expect(readMemberScene('57f3d95a-1b7a-4bfc-a4de-c097d8320ebd')).rejects.toThrow(
 				/^Invalid member scene page$/
@@ -93,6 +96,7 @@ describe('decodeMemberScenePage', () => {
 			...withheld,
 			place: { epoch: 0, seq }
 		}));
+
 		expect(decodeMemberScenePage(page(places))).toBeNull();
 		expect(decodeMemberScenePage({ ...page([]), world: 'hidden' })).toBeNull();
 	});

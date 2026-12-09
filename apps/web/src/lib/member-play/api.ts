@@ -4,7 +4,7 @@ import {
 	at_motet_pilot_startmembersceneconsent as rosterConsent
 } from '@motet/lexicons';
 import { procedure } from '#lib/api.js';
-import { decodeMemberScenePage, type Place } from './page.js';
+import { decodeMemberScenePage, type JsonValue, type Place } from './page.js';
 
 export type { MemberPlace, MemberScenePage, Place } from './page.js';
 
@@ -102,11 +102,16 @@ export function openMemberScene(attempt: string) {
 }
 
 export async function readMemberScene(id: string, after?: Place) {
-	const reply = await procedure<{ id: string; after?: Place }, unknown>(read.ReadMemberSceneNsid, {
-		id,
-		after
-	});
+	const reply = await procedure<{ id: string; after?: Place }, JsonValue>(
+		read.ReadMemberSceneNsid,
+		{
+			id,
+			after
+		}
+	);
+
 	const page = decodeMemberScenePage(reply, after);
+
 	if (!page) throw new Error('Invalid member scene page');
 
 	return page;
