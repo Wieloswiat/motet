@@ -45,7 +45,15 @@ const RECEIPT_PURPOSE: &[u8; 28] = b"motet/appview/oauth/receipt\0";
 const RECEIPT_PROOF_SECONDS: i64 = 120;
 const MEMBERS_WORLD_PURPOSE: &[u8; 28] = b"motet/members-world-attempt\0";
 const MEMBERS_SCENE_OPEN_PURPOSE: &[u8; 28] = b"motet/members-scene-attempt\0";
+const MEMBERS_POST_PURPOSE: &[u8; 28] = b"motet/members-post-attempt1\0";
 const MAX_WAITERS_PER_SESSION: usize = 32;
+
+fn members_post_id(session: SessionRef, attempt: uuid::Uuid) -> RowId {
+    let mut digest = Sha256::new();
+    digest.update(session.as_bytes());
+    digest.update(attempt.as_bytes());
+    digest.finalize().into()
+}
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_TIMEOUT: Duration = Duration::from_secs(2);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
@@ -827,6 +835,24 @@ impl SessionStore {
             &Sha256::digest(id.as_bytes()).into(),
             sealed,
         )
+    }
+
+    pub(crate) fn seal_members_post<T: Serialize>(
+        &self,
+        session: SessionRef,
+        attempt: uuid::Uuid,
+        value: &T,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.seal(MEMBERS_POST_PURPOSE, &members_post_id(session, attempt), value)
+    }
+
+    pub(crate) fn open_members_post<T: DeserializeOwned>(
+        &self,
+        session: SessionRef,
+        attempt: uuid::Uuid,
+        sealed: Vec<u8>,
+    ) -> Result<T, StoreError> {
+        self.open(MEMBERS_POST_PURPOSE, &members_post_id(session, attempt), sealed)
     }
 
     fn open_session<T: DeserializeOwned>(&self, id: &RowId, row: StoredSession) -> Result<Session<T>, StoreError> {

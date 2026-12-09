@@ -8,6 +8,7 @@ use atproto_dasl::{DecodeConfig, from_slice_to_json_with_config};
 use atproto_identity::resolve::{InputType, parse_input};
 use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
+use motet_lexicons::{Record, at_motet_pilot_scene::Scene};
 use motet_rules::world::Place;
 use serde::Serialize;
 use serde_json::Value;
@@ -223,6 +224,52 @@ impl<'pds> Client<'pds> {
         }
         self.begin_scene_reader(session, space.clone(), expected_generation.map(|tid| tid.as_u64()))
             .await
+    }
+
+    pub(crate) async fn post_selection_generation(
+        &self,
+        session: &SessionRef,
+        selection: &SceneSelection,
+    ) -> Result<u64, ReaderError> {
+        let reader = self.begin_selected_reader(session, selection).await?;
+        Ok(reader.audience().generation)
+    }
+
+    /// Check the exact World record before sending a new author version.
+    /// A later cast change can still race the PDS write; admission decides again.
+    pub(crate) async fn check_post_author(
+        &self,
+        session: &SessionRef,
+        space: &SpaceUri,
+        generation: Option<u64>,
+        author: &str,
+    ) -> Result<u64, ReaderError> {
+        let reader = self.begin_scene_reader(session, space.clone(), generation).await?;
+        let world = reader.world_snapshot().await?;
+        let record = world
+            .records()
+            .iter()
+            .find(|record| record.collection == Scene::NSID && record.rkey == space.space_key.as_str())
+            .ok_or(ReaderError::NotFound)?;
+        let config = DecodeConfig::default().with_no_floats(true).with_int64_range_only(true);
+        let value = from_slice_to_json_with_config(&record.value, config).map_err(|_| ReaderError::Unavailable)?;
+        let scene: Scene = serde_json::from_value(value).map_err(|_| ReaderError::Unavailable)?;
+        reader.recheck_world_snapshot(world.commit()).await?;
+        if scene.state != "open" || !scene.cast.iter().any(|did| did == author) {
+            return Err(ReaderError::NotFound);
+        }
+        Ok(reader.audience().generation)
+    }
+
+    pub(crate) async fn recheck_post_scene(
+        &self,
+        session: &SessionRef,
+        space: &SpaceUri,
+        generation: u64,
+    ) -> Result<(), ReaderError> {
+        self.begin_scene_reader(session, space.clone(), Some(generation))
+            .await?;
+        Ok(())
     }
 
     /// Read one members-scene page for the live session, then stage it for a

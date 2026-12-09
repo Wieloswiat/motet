@@ -24,7 +24,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::login::{self, SCOPE};
-use super::pds::{Grant, exact_space_read_scope, space_delegation, validate_endpoint};
+use super::pds::{Grant, exact_space_post_scope, exact_space_read_scope, space_delegation, validate_endpoint};
 use super::{
     CallbackQuery, Error, Server, SessionRef, login_cookie_name, no_store, session_cookie, set_cookie, stage_login,
     trusted_origin, unique_cookie,
@@ -210,13 +210,6 @@ fn members(world: &str) -> Option<SpaceUri> {
 }
 
 impl Target {
-    fn write_scope(space: &SpaceUri) -> String {
-        format!(
-            "space:{SCENE}?authority={}&skey={}&action=create&collection={POST}",
-            space.space_did, space.space_key
-        )
-    }
-
     fn scope(&self, config: &Config) -> String {
         match self {
             Self::Prepare => format!("{SCOPE} {}", config.reserve),
@@ -231,7 +224,7 @@ impl Target {
                 let mut scope = format!("{SCOPE} {}", exact_space_read_scope(space));
                 if *write {
                     scope.push(' ');
-                    scope.push_str(&Self::write_scope(space));
+                    scope.push_str(&exact_space_post_scope(space));
                 }
                 scope
             }

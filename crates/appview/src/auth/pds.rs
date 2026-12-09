@@ -42,6 +42,7 @@ const MEMBERS_SCENE: &str = "at.motet.pilot.space.membersScene";
 const CREATE_SPACE_RECORD: &str = "com.atproto.space.createRecord";
 const GET_SPACE_RECORD: &str = "com.atproto.space.getRecord";
 const POST: &str = "at.motet.pilot.post";
+const SUBMIT_ADMISSION: &str = "at.motet.pilot.play.submitAdmission";
 // Leave room for modest clock skew within the service's one-minute cap.
 const SERVICE_TOKEN_LIFETIME_SECS: i64 = 55;
 // Refresh before a token expires while a request is in flight.
@@ -477,40 +478,50 @@ impl PdsClient {
         record: &Value,
         attempt: PrivatePostAttempt,
     ) -> Result<StrongRef, PdsError> {
-        if Tid::decode(rkey).is_err()
-            || space.space_type.as_str() != MEMBERS_SCENE
-            || Tid::decode(space.space_key.as_str()).is_err()
-            || record.get("$type").and_then(Value::as_str) != Some(POST)
-            || record.get("world").and_then(Value::as_str) != Some(space.space_did.as_str())
-            || record.get("scene").and_then(Value::as_str) != Some(space.space_key.as_str())
-        {
-            return Err(PdsError::InvalidRequest);
-        }
-        let cid = compute_cid_from_json(record).map_err(|_| PdsError::InvalidRequest)?;
+        let cid = private_post_cid(space, rkey, record)?;
         let grant = self.fresh_grant(session).await?;
         require_private_post_scopes(&grant, space)?;
         let uri = RecordUri::new(space.clone(), grant.did.clone(), POST.into(), rkey.into()).to_string();
         let post = PrivatePost {
             space,
             rkey,
-            record,
+            record: Some(record),
             uri,
             cid,
         };
-        if attempt == PrivatePostAttempt::Resume && post.confirm(&self.fetcher, &grant).await? {
-            return Ok(post.strong_ref());
+        post.publish(&self.fetcher, &grant, attempt).await?;
+        Ok(post.strong_ref())
+    }
+
+    /// Bind one request to the exact approved PDS, account, and scene grant.
+    pub(crate) async fn member_post_grant<'a>(
+        &'a self,
+        session: SessionRef,
+        author: &str,
+        provider: &str,
+        space: &'a SpaceUri,
+    ) -> Result<MemberPostGrant<'a>, PdsError> {
+        let current = self.fresh_session(&session).await?;
+        let grant = &current.grant;
+        if grant.did != author || grant.pds != provider || grant.issuer != provider {
+            return Err(PdsError::Endpoint);
         }
-        match post.create(&self.fetcher, &grant).await {
-            Ok(()) => Ok(post.strong_ref()),
-            Err(failure) if failure.check_readback => {
-                if post.confirm(&self.fetcher, &grant).await? {
-                    Ok(post.strong_ref())
-                } else {
-                    Err(failure.error)
-                }
-            }
-            Err(failure) => Err(failure.error),
+        if space.space_type.as_str() != MEMBERS_SCENE || Tid::decode(space.space_key.as_str()).is_err() {
+            return Err(PdsError::InvalidRequest);
         }
+        // A broad grant is not explicit browser consent to post in this scene.
+        require_exact_space_read(grant, space)?;
+        let create = exact_space_post_scope(space);
+        if !grant.scope.split_ascii_whitespace().any(|scope| scope == create) {
+            return Err(PdsError::PrivatePostConsent);
+        }
+        require_private_post_scopes(grant, space)?;
+        Ok(MemberPostGrant {
+            client: self,
+            session,
+            current,
+            space,
+        })
     }
 
     /// Delete the local session before attempting RFC 7009 grant revocation.
@@ -634,12 +645,94 @@ impl PreparedPublicPost {
     }
 }
 
+/// Short-lived `DPoP` grant. Callers cannot inspect or duplicate its credentials.
+pub(crate) struct MemberPostGrant<'a> {
+    client: &'a PdsClient,
+    session: SessionRef,
+    current: Session<Grant>,
+    space: &'a SpaceUri,
+}
+
+impl MemberPostGrant<'_> {
+    pub(crate) async fn confirm(&self, rkey: &str, cid: Cid) -> Result<bool, PdsError> {
+        self.ensure_current().await?;
+        self.post(rkey, cid, None)?
+            .confirm(&self.client.fetcher, &self.current.grant)
+            .await
+    }
+
+    pub(crate) async fn publish(&self, rkey: &str, cid: Cid, record: &Value) -> Result<(), PdsError> {
+        self.ensure_current().await?;
+        if private_post_cid(self.space, rkey, record)? != cid {
+            return Err(PdsError::InvalidRequest);
+        }
+        self.post(rkey, cid, Some(record))?
+            .publish(&self.client.fetcher, &self.current.grant, PrivatePostAttempt::First)
+            .await
+    }
+
+    pub(crate) async fn admission_token(&self) -> Result<String, PdsError> {
+        self.ensure_current().await?;
+        let audience = format!("{}#motet_tenor", self.space.space_did);
+        let token = self
+            .client
+            .service_token_from_grant(&self.current.grant, &audience, SUBMIT_ADMISSION)
+            .await?;
+        self.ensure_current().await?;
+        Ok(token)
+    }
+
+    async fn ensure_current(&self) -> Result<(), PdsError> {
+        let grant = &self.current.grant;
+        if !self
+            .client
+            .exact_reader_grant_is_current(&self.session, &grant.did, self.space, self.current.generation)
+            .await?
+        {
+            return Err(PdsError::Session);
+        }
+        Ok(())
+    }
+
+    fn post<'a>(&'a self, rkey: &'a str, cid: Cid, record: Option<&'a Value>) -> Result<PrivatePost<'a>, PdsError> {
+        if !Tid::decode(rkey).is_ok_and(|tid| tid.encode() == rkey) {
+            return Err(PdsError::InvalidRequest);
+        }
+        let uri = RecordUri::new(
+            self.space.clone(),
+            self.current.grant.did.clone(),
+            POST.into(),
+            rkey.into(),
+        );
+        Ok(PrivatePost {
+            space: self.space,
+            rkey,
+            record,
+            uri: uri.to_string(),
+            cid,
+        })
+    }
+}
+
 struct PrivatePost<'a> {
     space: &'a SpaceUri,
     rkey: &'a str,
-    record: &'a Value,
+    record: Option<&'a Value>,
     uri: String,
     cid: Cid,
+}
+
+fn private_post_cid(space: &SpaceUri, rkey: &str, record: &Value) -> Result<Cid, PdsError> {
+    if Tid::decode(rkey).is_err()
+        || space.space_type.as_str() != MEMBERS_SCENE
+        || Tid::decode(space.space_key.as_str()).is_err()
+        || record.get("$type").and_then(Value::as_str) != Some(POST)
+        || record.get("world").and_then(Value::as_str) != Some(space.space_did.as_str())
+        || record.get("scene").and_then(Value::as_str) != Some(space.space_key.as_str())
+    {
+        return Err(PdsError::InvalidRequest);
+    }
+    compute_cid_from_json(record).map_err(|_| PdsError::InvalidRequest)
 }
 
 struct WriteFailure {
@@ -659,14 +752,35 @@ impl PrivatePost<'_> {
         uri == self.uri && cid.parse::<Cid>().is_ok_and(|cid| cid == self.cid)
     }
 
+    async fn publish(&self, fetcher: &Fetcher, grant: &Grant, attempt: PrivatePostAttempt) -> Result<(), PdsError> {
+        if attempt == PrivatePostAttempt::Resume && self.confirm(fetcher, grant).await? {
+            return Ok(());
+        }
+        match self.create(fetcher, grant).await {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.check_readback => {
+                if self.confirm(fetcher, grant).await? {
+                    Ok(())
+                } else {
+                    Err(failure.error)
+                }
+            }
+            Err(failure) => Err(failure.error),
+        }
+    }
+
     async fn create(&self, fetcher: &Fetcher, grant: &Grant) -> Result<(), WriteFailure> {
+        let record = self.record.ok_or(WriteFailure {
+            error: PdsError::InvalidRequest,
+            check_readback: false,
+        })?;
         let url = method_url(fetcher, &grant.pds, CREATE_SPACE_RECORD).map_err(|error| WriteFailure {
             error,
             check_readback: false,
         })?;
         let body = json!({
             "space": self.space.to_string(), "repo": grant.did,
-            "collection": POST, "rkey": self.rkey, "validate": true, "record": self.record,
+            "collection": POST, "rkey": self.rkey, "validate": true, "record": record,
         });
         let response = resource_call(fetcher, grant, Method::POST, &url, Some(&body))
             .await
@@ -713,7 +827,7 @@ impl PrivatePost<'_> {
         if record.uri != self.uri || !record.cid.parse::<Cid>().is_ok_and(|cid| cid == actual_cid) {
             return Err(PdsError::Response);
         }
-        if actual_cid != self.cid || record.value != *self.record {
+        if actual_cid != self.cid || self.record.is_some_and(|expected| record.value != *expected) {
             return Err(PdsError::PrivatePostConflict);
         }
         Ok(true)
@@ -745,6 +859,13 @@ fn require_space_read(grant: &Grant, space: &SpaceUri) -> Result<(), PdsError> {
 pub(super) fn exact_space_read_scope(space: &SpaceUri) -> String {
     format!(
         "space:{}?authority={}&skey={}&action=read",
+        space.space_type, space.space_did, space.space_key
+    )
+}
+
+pub(super) fn exact_space_post_scope(space: &SpaceUri) -> String {
+    format!(
+        "space:{}?authority={}&skey={}&action=create&collection={POST}",
         space.space_type, space.space_did, space.space_key
     )
 }

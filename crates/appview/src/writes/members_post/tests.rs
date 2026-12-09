@@ -1,0 +1,184 @@
+use chrono::{Duration, Utc};
+use sqlx::PgPool;
+
+use super::store::Error;
+use super::*;
+use crate::auth::store::SessionStore;
+
+const AUTHOR: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+const WORLD: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+const PROVIDER: &str = "https://pds.example.com";
+const TENOR: &str = "https://tenor.example.com/";
+const PRIVATE_MARKER: &str = "prose must not be recoverable from the attempt";
+
+fn space() -> SpaceUri {
+    format!("at:space/{WORLD}/at.motet.pilot.space.membersScene/3k5c5oqqa2222")
+        .parse()
+        .expect("fixture Space")
+}
+
+fn draft(body: &str) -> Draft {
+    Draft {
+        body: body.into(),
+        register: Register::InCharacter,
+    }
+}
+
+fn pin(draft: &Draft, created_at: &str, rkey: &str) -> Pin {
+    let space = space();
+    let cid = record_cid(&draft.record(&space, created_at)).expect("fixture record CID");
+    Pin {
+        space: space.to_string(),
+        generation: 1,
+        tenor: TENOR.into(),
+        rkey: rkey.into(),
+        cid: cid.to_string(),
+        created_at: created_at.into(),
+        register: draft.register,
+        op: Uuid::now_v7(),
+    }
+}
+
+async fn session(vault: &SessionStore) -> Binding<'static> {
+    let cookie = vault
+        .create_session(&json!({"did":AUTHOR}), Utc::now() + Duration::hours(2))
+        .await
+        .expect("test browser session");
+    Binding {
+        author: AUTHOR,
+        provider: PROVIDER,
+        session: SessionRef::from_cookie(&cookie).expect("session"),
+    }
+}
+
+async fn peer(pool: &PgPool) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("peer AppView pool")
+}
+
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn racing_different_drafts_commit_one_immutable_pin_without_retaining_prose() {
+    let pool = motet_testkit::services::database().await;
+    crate::MIGRATOR.run(&pool).await.expect("migrations");
+    let replica = peer(&pool).await;
+    let vault = SessionStore::new(pool.clone(), [44; 32]);
+    let mirror = SessionStore::new(replica.clone(), [44; 32]);
+    let left = Journal {
+        pool: &pool,
+        seal: &vault,
+    };
+    let right = Journal {
+        pool: &replica,
+        seal: &mirror,
+    };
+    let browser = session(&vault).await;
+    let different_login = session(&vault).await;
+    let id = Uuid::now_v7();
+    let first = draft(PRIVATE_MARKER);
+    let second = draft("a different private draft");
+    let (a, b) = tokio::join!(
+        left.accept(&browser, id, pin(&first, "2026-12-01T00:00:00Z", "3k5c5oqqa2223")),
+        right.accept(&browser, id, pin(&second, "2026-12-01T00:00:01Z", "3k5c5oqqa2224")),
+    );
+    let a = a.expect("first accepted pin");
+    let b = b.expect("racing request sees the accepted pin");
+    assert_eq!(a.pin.rkey, b.pin.rkey);
+    assert_eq!(a.pin.cid, b.pin.cid);
+    assert_eq!(a.pin.op, b.pin.op);
+    let matched = [&first, &second]
+        .into_iter()
+        .filter(|draft| a.pin.record(&space(), draft).is_ok())
+        .count();
+    assert_eq!(matched, 1, "exactly one request body may ever use the accepted pin");
+    assert!(
+        right
+            .load(&different_login, id)
+            .await
+            .expect("new login lookup")
+            .is_none()
+    );
+
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT sealed FROM service.members_post_attempts WHERE id = $1")
+        .bind(id)
+        .fetch_one(&replica)
+        .await
+        .expect("one metadata row");
+    let payload: Value = mirror
+        .open_members_post(browser.session, id, sealed)
+        .expect("fixture decrypts the attempt");
+    let pin = payload
+        .get("pin")
+        .and_then(Value::as_object)
+        .expect("sealed pin object");
+    assert_eq!(pin.len(), 8);
+    assert!(!payload.to_string().contains(PRIVATE_MARKER));
+    assert!(!payload.to_string().contains("a different private draft"));
+    assert!(!pin.contains_key("body"));
+}
+
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_stale_replica_cannot_replace_the_recovery_phase_after_losing_its_claim() {
+    let pool = motet_testkit::services::database().await;
+    crate::MIGRATOR.run(&pool).await.expect("migrations");
+    let replica = peer(&pool).await;
+    let vault = SessionStore::new(pool.clone(), [51; 32]);
+    let mirror = SessionStore::new(replica.clone(), [51; 32]);
+    let left = Journal {
+        pool: &pool,
+        seal: &vault,
+    };
+    let right = Journal {
+        pool: &replica,
+        seal: &mirror,
+    };
+    let browser = session(&vault).await;
+    let id = Uuid::now_v7();
+    left.accept(
+        &browser,
+        id,
+        pin(&draft(PRIVATE_MARKER), "2026-12-01T00:00:00Z", "3k5c5oqqa2223"),
+    )
+    .await
+    .expect("stage immutable metadata");
+    let stale = left.claim(&browser, id).await.expect("first claim");
+    left.advance(&browser, id, &stale, &Progress::WriteUnconfirmed)
+        .await
+        .expect("mark possibly sent");
+    assert!(matches!(right.claim(&browser, id).await, Err(Error::Busy)));
+    sqlx::query("UPDATE service.members_post_attempts SET claim_until = clock_timestamp() WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("expire only the old claim");
+    let live = right.claim(&browser, id).await.expect("a second replica takes over");
+    assert!(matches!(live.attempt.progress, Progress::WriteUnconfirmed));
+    right
+        .advance(&browser, id, &live, &Progress::AdmissionUnconfirmed)
+        .await
+        .expect("body already confirmed");
+    assert!(matches!(
+        left.advance(&browser, id, &stale, &Progress::AwaitingAdmission).await,
+        Err(Error::Busy)
+    ));
+    left.release(&browser, id, stale)
+        .await
+        .expect("stale release is harmless");
+    assert!(matches!(left.claim(&browser, id).await, Err(Error::Busy)));
+    right
+        .advance(&browser, id, &live, &Progress::Admitted { epoch: 2, seq: 3 })
+        .await
+        .expect("exact final receipt");
+    right.release(&browser, id, live).await.expect("recovery complete");
+    assert!(matches!(
+        left.load(&browser, id)
+            .await
+            .expect("status")
+            .expect("retained")
+            .progress,
+        Progress::Admitted { epoch: 2, seq: 3 }
+    ));
+}

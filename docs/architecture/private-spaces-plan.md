@@ -329,7 +329,7 @@ absent. The opener can pass a selection from the same validated tenor result;
 Motet never reconstructs that selection from the JSON reply. A selection is
 short-lived and lives only inside the current process. The consent callback
 cannot resume it after restart or serve a page.
-No AppView route or default tenor route enables this path yet.
+Only the explicitly controlled local configuration described above enables this path.
 
 The controlled browser bridge keeps one pending scene choice per original
 AppView session in PostgreSQL. AppView stores the verified choice sealed and
@@ -342,6 +342,24 @@ choose its own actual result independently. If storing that choice fails after
 a confirmed open, AppView still reports that the scene opened. Bridge storage
 never renews the original selection window or stores private prose or a holder
 key. Losing a choice requires explicit selection again.
+
+The internal private post adapter keeps an accepted attempt's exact destination,
+record key, timestamp, and expected CID under the original browser session. It
+never stores draft prose, including in the private archive. The composer must not
+save private drafts in browser storage or restore them after a reload. An explicit
+retry can check whether the author's original PDS has the exact version and ask
+the tenor for the same admission. It cannot create a record without the original
+text. A miss does not prove a disconnected PDS request cannot still commit. An
+explicit resend must use the same text and create-only key on the original PDS.
+The adapter limits each session to 128 accepted attempts and keeps their IDs until
+that session expires, so a replay cannot silently become a new post.
+
+Checking that a scene is open and that the author is in its cast does not reserve
+permission across an external PDS request. A permission change can leave the
+version in the person's private Space repo without admitting it. Report saved,
+awaiting admission, and admitted separately; if an earlier decision cannot be
+confirmed, do not claim that it was refused. Only a verified admission lets the
+protected reader consider the post.
 
 **Files:** `tenor/src/{admission,publication,scenes}.rs`,
 `tenor/src/spaces/{access,http,mod}.rs`; `appview/src/{api,outbox}.rs`,
