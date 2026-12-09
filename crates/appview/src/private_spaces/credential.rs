@@ -34,7 +34,7 @@ mod roster;
 pub use roster::{MemberScenes, RosterError};
 #[path = "scene.rs"]
 mod scene;
-pub use scene::{SceneError, StagedScene};
+pub use scene::{SceneError, SceneSelection, StagedScene};
 
 const AUTHORIZE: &str = "xrpc/com.atproto.space.authorizeSpaceSync";
 const PDS_SERVICE: &str = "#atproto_pds";
@@ -74,6 +74,7 @@ pub enum Error {
 enum ReadConsent {
     Covering,
     Exact,
+    ExactReader,
 }
 
 struct Authority {
@@ -104,6 +105,7 @@ pub struct MemberCredential {
     space: SpaceUri,
     authority: Authority,
     grant: SpaceCredentialGrant,
+    grant_generation: i64,
 }
 
 impl fmt::Debug for MemberCredential {
@@ -139,7 +141,7 @@ impl<'pds> Client<'pds> {
     ) -> Result<MemberCredential, Error> {
         let space = known_space(world, space)?;
         let sponsor = self.pds.space_read_grant(session, &space).await?;
-        if matches!(consent, ReadConsent::Exact) {
+        if matches!(consent, ReadConsent::Exact | ReadConsent::ExactReader) {
             sponsor.require_exact_read()?;
         }
         if sponsor.did() == world {
@@ -158,8 +160,17 @@ impl<'pds> Client<'pds> {
         let key = signing_key(&member).ok_or(Error::Sponsor)?;
         let delegation = sponsor.delegate().await.map_err(Error::PdsDelegation)?;
         verify_delegation(&delegation, sponsor.did(), &space, &key)?;
+        if matches!(consent, ReadConsent::ExactReader)
+            && !self
+                .pds
+                .exact_reader_grant_is_current(session, sponsor.did(), &space, sponsor.generation())
+                .await?
+        {
+            return Err(Error::Binding);
+        }
         let grant = self.exchange(&space, &authority, &delegation).await?;
         self.pds.check_live_space_grant(session, sponsor.did(), &space).await?;
+        let grant_generation = sponsor.generation();
         Ok(MemberCredential {
             instance: Arc::clone(&self.instance),
             session: *session,
@@ -167,6 +178,7 @@ impl<'pds> Client<'pds> {
             space,
             authority,
             grant,
+            grant_generation,
         })
     }
 

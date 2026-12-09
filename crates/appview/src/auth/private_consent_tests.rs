@@ -76,18 +76,31 @@ fn a_completed_consent_has_exactly_the_requested_target_and_base() {
         .expect("fixture Space");
     let read = Target::Scene {
         space,
-        generation: OTHER_KEY.into(),
+        generation: Some(OTHER_KEY.into()),
         write: false,
     };
     let requested = read.scope(&config);
+    let exact = format!("space:{SCENE}?authority={WORLD}&skey={SCENE_KEY}&action=read");
+    assert!(exact_grant(&requested, &format!("{SCOPE} {exact}")));
+    let Target::Scene { space, generation, .. } = read else {
+        panic!("expected scene read intent")
+    };
+    let write = Target::Scene {
+        space,
+        generation,
+        write: true,
+    }
+    .scope(&config);
+    assert!(exact_grant(
+        &write,
+        &format!("{requested} space:{SCENE}?authority={WORLD}&skey={SCENE_KEY}&action=create&collection={POST}")
+    ));
     let reordered = requested.split_ascii_whitespace().rev().collect::<Vec<_>>().join(" ");
     assert!(exact_grant(&reordered, &requested), "scope order is not authority");
     for returned in [
         requested.replace(SCENE_KEY, OTHER_KEY),
-        requested.replace(
-            "rpc:at.motet.pilot.play.openMembersScene?aud=*",
-            "rpc:at.motet.pilot.play.openMembersScene?aud=did:web:wrong.example.com",
-        ),
+        format!("{requested} rpc:at.motet.pilot.play.openMembersScene?aud=*"),
+        format!("{requested} rpc:at.motet.pilot.tenor.checkReaderAccess?aud=*"),
         requested.replace("repo:at.motet.pilot.profile ", ""),
         format!("{requested} space:{SCENE}?authority={WORLD}&action=create&collection={POST}"),
     ] {

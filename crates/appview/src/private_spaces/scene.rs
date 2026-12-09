@@ -2,16 +2,19 @@
 
 use std::fmt;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atproto_dasl::{DecodeConfig, from_slice_to_json_with_config};
-use atproto_space::RecordUri;
+use atproto_identity::resolve::{InputType, parse_input};
+use atproto_record::tid::Tid;
+use atproto_space::{RecordUri, SpaceUri};
 use motet_rules::world::Place;
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
 
-use super::{Client, MEMBERS_SCENE, MemberCredential, ReaderError, ReaderRequest, known_space};
+use super::reader::CheckedReader;
+use super::{Client, MEMBERS_SCENE, MemberCredential, ReaderError, ReaderRequest, RosterError, known_space};
 use crate::archive::private::PrivateStore;
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::PrivateResponse;
@@ -19,6 +22,51 @@ use crate::projection::private_scene::{self, BodyRef};
 
 const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAGE_BYTES: usize = 1024 * 1024;
+const SELECTION_LIFETIME: Duration = Duration::from_secs(120);
+
+/// A short-lived scene choice verified by the server, not a reader grant or an OAuth continuation.
+/// It is in-process only and cannot be serialized or replayed after a restart.
+pub struct SceneSelection {
+    session: SessionRef,
+    space: SpaceUri,
+    expected_generation: Option<Tid>,
+    selected: Instant,
+}
+
+impl fmt::Debug for SceneSelection {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("SceneSelection").finish_non_exhaustive()
+    }
+}
+
+impl SceneSelection {
+    /// Use the Space and generation from a trusted, validated opener response.
+    /// This must not be constructed from a browser's claim about a receipt.
+    #[must_use]
+    pub fn from_open_receipt(session: SessionRef, space: SpaceUri, generation: &str) -> Option<Self> {
+        let tid = Tid::decode(generation).ok()?;
+        if !is_members_scene(&space) || tid.encode() != generation {
+            return None;
+        }
+        Some(Self {
+            session,
+            space,
+            expected_generation: Some(tid),
+            selected: Instant::now(),
+        })
+    }
+
+    pub(crate) fn consent_target(&self) -> Option<(SessionRef, &SpaceUri, Option<Tid>)> {
+        (self.selected.elapsed() < SELECTION_LIFETIME).then_some((self.session, &self.space, self.expected_generation))
+    }
+}
+
+fn is_members_scene(space: &SpaceUri) -> bool {
+    let scene = space.space_key.as_str();
+    space.space_type.as_str() == MEMBERS_SCENE
+        && matches!(parse_input(&space.space_did), Ok(InputType::Plc(did)) if did == space.space_did)
+        && matches!(Tid::decode(scene), Ok(tid) if tid.encode() == scene)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SceneError {
@@ -76,6 +124,54 @@ impl StagedScene<'_, '_> {
 }
 
 impl<'pds> Client<'pds> {
+    /// Accept only a positive verified roster hint from this reader's own session.
+    /// The roster does not observe the scene's incarnation or authorize its contents.
+    pub async fn select_member_scene(
+        &self,
+        session: &SessionRef,
+        world: &str,
+        scene: &str,
+    ) -> Result<SceneSelection, RosterError> {
+        let space = known_space(world, &format!("at:space/{world}/{MEMBERS_SCENE}/{scene}"))
+            .map_err(|_| RosterError::Refused)?;
+        if !is_members_scene(&space) {
+            return Err(RosterError::Refused);
+        }
+        let directory = self.member_scenes(session, world).await?;
+        if !directory.scene_keys.iter().any(|key| key == scene) {
+            return Err(RosterError::Refused);
+        }
+        Ok(SceneSelection {
+            session: *session,
+            space,
+            expected_generation: None,
+            selected: Instant::now(),
+        })
+    }
+
+    /// Stage already admitted material using only the selected reader's exact scene consent.
+    pub async fn stage_selected_scene(
+        &self,
+        session: &SessionRef,
+        pool: &PgPool,
+        store: &PrivateStore,
+        selection: &SceneSelection,
+        after: Option<Place>,
+    ) -> Result<StagedScene<'_, 'pds>, SceneError> {
+        let (owner, space, expected_generation) = selection.consent_target().ok_or(ReaderError::Stale)?;
+        if owner != *session {
+            return Err(ReaderError::Session.into());
+        }
+        tokio::time::timeout(STAGE_TIMEOUT, async {
+            let reader = self
+                .begin_scene_reader(session, space.clone(), expected_generation.map(|tid| tid.as_u64()))
+                .await?;
+            stage_page(reader, pool, store, after).await
+        })
+        .await
+        .map_err(|_| SceneError::Unavailable)?
+    }
+
     /// Read one members-scene page for the live session, then stage it for a
     /// fresh check before output. This does not expose a route or cache entry.
     pub async fn stage_admitted_scene(
@@ -91,47 +187,56 @@ impl<'pds> Client<'pds> {
             let space = known_space(world, &format!("at:space/{world}/{MEMBERS_SCENE}/{scene}"))
                 .map_err(|_| ReaderError::NotFound)?;
             let reader = self.begin_reader(session, space).await?;
-            let audience = reader.audience();
-            let plan = private_scene::plan(pool, audience, after)
-                .await?
-                .ok_or(ReaderError::NotFound)?;
-            let mut remaining = PAGE_BYTES;
-            let scene = materialize(store, plan.scene, &mut remaining).await?;
-            let mut places = Vec::with_capacity(plan.places.len());
-            for (place, body) in plan.places {
-                let post = match body {
-                    Some(body) => Some(materialize(store, body, &mut remaining).await?),
-                    None => None,
-                };
-                places.push(PlacedPost { place, post });
-            }
-            let mut output = BoundedPage(Vec::new());
-            serde_json::to_writer(
-                &mut output,
-                &Page {
-                    scene,
-                    places,
-                    next: plan.next,
-                },
-            )
-            .map_err(|error| {
-                if error.is_io() {
-                    SceneError::ByteBudget
-                } else {
-                    SceneError::Unavailable
-                }
-            })?;
-            let response = PrivateResponse::new(audience.clone(), output.0);
-            let reader = reader.stage(response)?;
-            Ok(StagedScene {
-                reader,
-                pool: pool.clone(),
-                watermark: plan.watermark,
-            })
+            stage_page(reader, pool, store, after).await
         })
         .await
         .map_err(|_| SceneError::Unavailable)?
     }
+}
+
+async fn stage_page<'client, 'pds>(
+    reader: CheckedReader<'client, 'pds>,
+    pool: &PgPool,
+    store: &PrivateStore,
+    after: Option<Place>,
+) -> Result<StagedScene<'client, 'pds>, SceneError> {
+    let audience = reader.audience();
+    let plan = private_scene::plan(pool, audience, after)
+        .await?
+        .ok_or(ReaderError::NotFound)?;
+    let mut remaining = PAGE_BYTES;
+    let scene = materialize(store, plan.scene, &mut remaining).await?;
+    let mut places = Vec::with_capacity(plan.places.len());
+    for (place, body) in plan.places {
+        let post = match body {
+            Some(body) => Some(materialize(store, body, &mut remaining).await?),
+            None => None,
+        };
+        places.push(PlacedPost { place, post });
+    }
+    let mut output = BoundedPage(Vec::new());
+    serde_json::to_writer(
+        &mut output,
+        &Page {
+            scene,
+            places,
+            next: plan.next,
+        },
+    )
+    .map_err(|error| {
+        if error.is_io() {
+            SceneError::ByteBudget
+        } else {
+            SceneError::Unavailable
+        }
+    })?;
+    let response = PrivateResponse::new(audience.clone(), output.0);
+    let reader = reader.stage(response)?;
+    Ok(StagedScene {
+        reader,
+        pool: pool.clone(),
+        watermark: plan.watermark,
+    })
 }
 
 #[derive(Serialize)]

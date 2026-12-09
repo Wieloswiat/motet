@@ -32,7 +32,7 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-use super::store::{SessionRef, SessionStore, StoreError};
+use super::store::{Session, SessionRef, SessionStore, StoreError};
 
 const GET_SERVICE_AUTH: &str = "com.atproto.server.getServiceAuth";
 const GET_SPACE_DELEGATION: &str = "com.atproto.space.getDelegationToken";
@@ -146,6 +146,7 @@ pub(crate) struct SpaceReadGrant<'a> {
     fetcher: &'a Fetcher,
     space: &'a SpaceUri,
     grant: Grant,
+    generation: i64,
 }
 
 impl SpaceReadGrant<'_> {
@@ -155,6 +156,10 @@ impl SpaceReadGrant<'_> {
 
     pub(crate) fn pds(&self) -> &str {
         &self.grant.pds
+    }
+
+    pub(crate) const fn generation(&self) -> i64 {
+        self.generation
     }
 
     pub(crate) fn require_exact_read(&self) -> Result<(), PdsError> {
@@ -195,12 +200,13 @@ impl PdsClient {
         session: &SessionRef,
         space: &'a SpaceUri,
     ) -> Result<SpaceReadGrant<'a>, PdsError> {
-        let grant = self.fresh_grant(session).await?;
-        require_space_read(&grant, space)?;
+        let current = self.fresh_session(session).await?;
+        require_space_read(&current.grant, space)?;
         Ok(SpaceReadGrant {
             fetcher: &self.fetcher,
             space,
-            grant,
+            grant: current.grant,
+            generation: current.generation,
         })
     }
 
@@ -220,6 +226,24 @@ impl PdsClient {
         space: &SpaceUri,
     ) -> Result<(), PdsError> {
         require_exact_space_read(&self.stored_member_grant(session, member).await?, space)
+    }
+
+    /// Recheck the grant used for a request-local reader without renewing it.
+    pub(crate) async fn exact_reader_grant_is_current(
+        &self,
+        session: &SessionRef,
+        member: &str,
+        space: &SpaceUri,
+        generation: i64,
+    ) -> Result<bool, PdsError> {
+        let current = self
+            .store
+            .stable_session::<Grant>(session)
+            .await?
+            .ok_or(PdsError::Session)?;
+        Ok(current.generation == generation
+            && current.grant.did == member
+            && require_exact_space_read(&current.grant, space).is_ok())
     }
 
     async fn stored_member_grant(&self, session: &SessionRef, member: &str) -> Result<Grant, PdsError> {
@@ -523,13 +547,17 @@ impl PdsClient {
     }
 
     pub(super) async fn fresh_grant(&self, session: &SessionRef) -> Result<Grant, PdsError> {
+        Ok(self.fresh_session(session).await?.grant)
+    }
+
+    async fn fresh_session(&self, session: &SessionRef) -> Result<Session<Grant>, PdsError> {
         let stored = self
             .store
             .get_session_by_ref::<Grant>(session)
             .await?
             .ok_or(PdsError::Session)?;
         if stored.grant.expires_at > Utc::now().timestamp().saturating_add(REFRESH_MARGIN_SECS) {
-            return Ok(stored.grant);
+            return Ok(stored);
         }
 
         // The store rereads the grant while holding its cross-instance lock. A
@@ -542,7 +570,7 @@ impl PdsClient {
         if refreshed.grant.expires_at <= Utc::now().timestamp() {
             return Err(PdsError::Refresh);
         }
-        Ok(refreshed.grant)
+        Ok(refreshed)
     }
 
     async fn refresh_grant(&self, mut grant: Grant) -> Result<Grant, PdsError> {

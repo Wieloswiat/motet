@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Instant;
 
-use atproto_client::client::{Auth, CallLimits, xrpc_call_with_limits};
+use atproto_client::client::{Auth, CallLimits, DpopBody, xrpc_call_with_limits};
 use atproto_record::tid::Tid;
 use atproto_space::SpaceUri;
 use motet_spaces::SpaceId;
@@ -11,14 +11,17 @@ use motet_spaces::serving::{DEFAULT_BOUND_MILLIS, Decision};
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::auth::pds::PdsError;
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::{PrivateResponse, ReaderLease, SpaceGeneration, VerificationResult};
 
-use super::{Client, MemberCredential, TENOR_SERVICE, known_space};
+use super::{
+    Client, Error as CredentialError, MemberCredential, ReadConsent, TENOR_SERVICE, authority_denied, known_space,
+};
+use motet_lexicons::at_motet_pilot_tenor_checkmembersscenereader::NSID as CHECK_MEMBERS_SCENE_READER;
 
 const CHECK_READER_ACCESS: &str = "at.motet.pilot.tenor.checkReaderAccess";
 const MAX_VERDICT_BYTES: u64 = 4096;
@@ -27,6 +30,10 @@ const MAX_VERDICT_BYTES: u64 = 4096;
 pub enum ReaderError {
     #[error("no live reader session")]
     Session,
+    #[error("the reader needs exact scene read consent")]
+    ConsentRequired,
+    #[error("the live reader grant changed while checking the scene")]
+    GrantChanged,
     #[error("the Space is unavailable to this reader")]
     NotFound,
     #[error("the configured World authority could not be verified")]
@@ -50,6 +57,13 @@ pub(super) struct CheckedReader<'client, 'pds> {
     started: Instant,
     lease: ReaderLease,
     audience: SpaceGeneration,
+    proof: ReaderProof,
+}
+
+// A reader's holder is private to this request. A sync sponsor never enters this proof.
+enum ReaderProof {
+    ServiceToken,
+    SceneCredential(Box<MemberCredential>),
 }
 
 /// One staged response and its request-local reader lease. It cannot be reused
@@ -87,6 +101,44 @@ impl<'pds> Client<'pds> {
         let started = Instant::now();
         let reader = self.pds.live_session_did(session).await?;
         let generation = self.verify_reader(session, &reader, &space).await?;
+        self.checked_reader(session, space, reader, started, generation, ReaderProof::ServiceToken)
+    }
+
+    pub(super) async fn begin_scene_reader(
+        &self,
+        session: &SessionRef,
+        space: SpaceUri,
+        expected_generation: Option<u64>,
+    ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
+        let started = Instant::now();
+        let credential = self
+            .acquire_checked(session, &space.space_did, &space.to_string(), ReadConsent::ExactReader)
+            .await
+            .map_err(acquisition_error)?;
+        let reader = credential.member.clone();
+        let generation = self.verify_scene_reader(session, &reader, &space, &credential).await?;
+        if expected_generation.is_some_and(|expected| expected != generation) {
+            return Err(ReaderError::Audience);
+        }
+        self.checked_reader(
+            session,
+            space,
+            reader,
+            started,
+            generation,
+            ReaderProof::SceneCredential(Box::new(credential)),
+        )
+    }
+
+    fn checked_reader(
+        &self,
+        session: &SessionRef,
+        space: SpaceUri,
+        reader: String,
+        started: Instant,
+        generation: u64,
+        proof: ReaderProof,
+    ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
         let audience = SpaceGeneration {
             space: SpaceId {
                 authority: space.space_did.clone(),
@@ -114,6 +166,7 @@ impl<'pds> Client<'pds> {
             started,
             lease,
             audience,
+            proof,
         })
     }
 
@@ -172,14 +225,97 @@ impl<'pds> Client<'pds> {
         }
         let verdict: Verdict = serde_json::from_value(verdict.body.ok_or(ReaderError::Unavailable)?)
             .map_err(|_| ReaderError::Unavailable)?;
-        let current = Tid::decode(&verdict.generation).map_err(|_| ReaderError::Unavailable)?;
-        if current.encode() != verdict.generation {
-            return Err(ReaderError::Unavailable);
-        }
+        let generation = canonical_generation(&verdict.generation)?;
         if self.pds.live_session_did(session).await? != reader {
             return Err(ReaderError::Session);
         }
-        Ok(current.as_u64())
+        Ok(generation)
+    }
+
+    async fn verify_scene_reader(
+        &self,
+        session: &SessionRef,
+        reader: &str,
+        space: &SpaceUri,
+        credential: &MemberCredential,
+    ) -> Result<u64, ReaderError> {
+        if credential.member != reader || credential.grant.claims.client_id.as_deref() != Some(self.pds.client_id()) {
+            return Err(ReaderError::Session);
+        }
+        let (authority, _) = self
+            .bound_authority(session, space, credential)
+            .await
+            .map_err(acquisition_error)?;
+        self.require_live_scene_grant(session, reader, space, credential.grant_generation)
+            .await?;
+        let url = authority
+            .origin
+            .join(&format!("xrpc/{CHECK_MEMBERS_SCENE_READER}"))
+            .map_err(|_| ReaderError::Authority)?;
+        let fetcher = self.fetcher();
+        fetcher.check_destination(&url).map_err(|_| ReaderError::Authority)?;
+        let signed = credential
+            .grant
+            .sign(&space.space_did)
+            .map_err(|_| ReaderError::Authority)?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in signed.iter() {
+            let mut value = HeaderValue::from_str(value).map_err(|_| ReaderError::Authority)?;
+            value.set_sensitive(true);
+            headers.insert(header::HeaderName::from_static(name), value);
+        }
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-store"));
+        let body = json!({"space":space.to_string(), "reader":reader});
+        let response = xrpc_call_with_limits(
+            fetcher.client(),
+            &Auth::None,
+            Method::POST,
+            url.as_str(),
+            Some(DpopBody::Json(&body)),
+            &headers,
+            CallLimits {
+                timeout: None,
+                max_response_bytes: Some(fetcher.max_response_bytes().min(MAX_VERDICT_BYTES)),
+            },
+        )
+        .await
+        .map_err(|_| ReaderError::Unavailable)?;
+        if response.status != StatusCode::OK {
+            let denied = response
+                .body
+                .as_ref()
+                .and_then(|body| body.get("error"))
+                .and_then(Value::as_str)
+                .is_some_and(|code| code == "NotFound" || authority_denied(code));
+            return Err(if response.status.is_client_error() && denied {
+                ReaderError::NotFound
+            } else {
+                ReaderError::Unavailable
+            });
+        }
+        let verdict: Verdict = serde_json::from_value(response.body.ok_or(ReaderError::Unavailable)?)
+            .map_err(|_| ReaderError::Unavailable)?;
+        let generation = canonical_generation(&verdict.generation)?;
+        self.require_live_scene_grant(session, reader, space, credential.grant_generation)
+            .await?;
+        Ok(generation)
+    }
+
+    async fn require_live_scene_grant(
+        &self,
+        session: &SessionRef,
+        reader: &str,
+        space: &SpaceUri,
+        generation: i64,
+    ) -> Result<(), ReaderError> {
+        if !self
+            .pds
+            .exact_reader_grant_is_current(session, reader, space, generation)
+            .await?
+        {
+            return Err(ReaderError::GrantChanged);
+        }
+        Ok(())
     }
 }
 
@@ -214,10 +350,20 @@ impl ReaderRequest<'_, '_> {
             .list_writers(&sponsor.session, &checked.space, sponsor, None, Some(1))
             .await
             .map_err(|_| ReaderError::Sponsor)?;
-        let generation = checked
-            .client
-            .verify_reader(&checked.session, &checked.reader, &checked.space)
-            .await?;
+        let generation = match &checked.proof {
+            ReaderProof::ServiceToken => {
+                checked
+                    .client
+                    .verify_reader(&checked.session, &checked.reader, &checked.space)
+                    .await?
+            }
+            ReaderProof::SceneCredential(credential) => {
+                checked
+                    .client
+                    .verify_scene_reader(&checked.session, &checked.reader, &checked.space, credential)
+                    .await?
+            }
+        };
         if generation != checked.audience.generation {
             return Err(ReaderError::Audience);
         }
@@ -252,9 +398,32 @@ impl From<PdsError> for ReaderError {
     fn from(error: PdsError) -> Self {
         match error {
             PdsError::Session => Self::Session,
+            PdsError::SpaceReadConsent => Self::ConsentRequired,
             _ => Self::Unavailable,
         }
     }
+}
+
+fn acquisition_error(error: CredentialError) -> ReaderError {
+    match error {
+        CredentialError::Pds(error) | CredentialError::PdsDelegation(error) => error.into(),
+        CredentialError::AccessDenied => ReaderError::NotFound,
+        CredentialError::Binding => ReaderError::GrantChanged,
+        CredentialError::Authority
+        | CredentialError::Space
+        | CredentialError::Sponsor
+        | CredentialError::Delegation
+        | CredentialError::Credential => ReaderError::Authority,
+        _ => ReaderError::Unavailable,
+    }
+}
+
+fn canonical_generation(value: &str) -> Result<u64, ReaderError> {
+    let generation = Tid::decode(value).map_err(|_| ReaderError::Unavailable)?;
+    if generation.encode() != value {
+        return Err(ReaderError::Unavailable);
+    }
+    Ok(generation.as_u64())
 }
 
 fn elapsed_millis(started: Instant) -> u64 {

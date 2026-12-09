@@ -431,6 +431,7 @@ async fn mint_member_sync(
         space: space.clone(),
         authority: client.authority(WORLD).await.expect("verified host"),
         grant: SpaceCredentialGrant::from_parts(minted.credential, binding).expect("key-bound sync grant"),
+        grant_generation: 0,
     })
 }
 

@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use atproto_identity::resolve::{InputType, parse_input};
-use atproto_record::tid::Tid;
 use atproto_space::SpaceUri;
 use axum::Json;
 use axum::extract::{Query, State};
@@ -30,6 +29,7 @@ use super::{
     CallbackQuery, Error, Server, SessionRef, login_cookie_name, no_store, session_cookie, set_cookie, stage_login,
     trusted_origin, unique_cookie,
 };
+use crate::private_spaces::credential::SceneSelection;
 
 #[path = "private_consent/open_scene.rs"]
 mod open_scene;
@@ -102,7 +102,7 @@ enum Target {
     Roster(SpaceUri),
     Scene {
         space: SpaceUri,
-        generation: String,
+        generation: Option<String>,
         write: bool,
     },
 }
@@ -180,19 +180,20 @@ impl Intent {
         generation: &str,
         write: bool,
     ) -> Option<Self> {
-        if space.space_type.as_str() != SCENE
-            || !world_did(&space.space_did)
-            || Tid::decode(space.space_key.as_str()).is_err()
-            || Tid::decode(generation).is_err()
-        {
-            return None;
-        }
+        let selection = SceneSelection::from_open_receipt(owner, space, generation)?;
+        Self::for_scene_selection(&selection, attempt, write)
+    }
+
+    /// Request exact read (and only on explicit post intent, create) for a validated scene.
+    #[must_use]
+    pub fn for_scene_selection(selection: &SceneSelection, attempt: Uuid, write: bool) -> Option<Self> {
+        let (owner, space, generation) = selection.consent_target()?;
         Some(Self {
             owner,
             attempt,
             target: Target::Scene {
-                space,
-                generation: generation.to_owned(),
+                space: space.clone(),
+                generation: generation.map(|generation| generation.encode()),
                 write,
             },
         })
@@ -236,11 +237,7 @@ impl Target {
             // needs explicit consent again before its next use.
             Self::Roster(space) => format!("{SCOPE} {}", exact_space_read_scope(space)),
             Self::Scene { space, write, .. } => {
-                let mut scope = format!(
-                    "{} {}",
-                    management_scope(&space.space_did),
-                    exact_space_read_scope(space)
-                );
+                let mut scope = format!("{SCOPE} {}", exact_space_read_scope(space));
                 if *write {
                     scope.push(' ');
                     scope.push_str(&Self::write_scope(space));
@@ -604,7 +601,7 @@ impl Server {
             .map_err(|_| Error::Internal)?;
         {
             let mut query_pairs = resume.query_pairs_mut();
-            if !matches!(consent.target, Target::Receipt(_)) {
+            if !matches!(consent.target, Target::Receipt(_) | Target::Scene { .. }) {
                 query_pairs.append_pair("consentAttempt", &consent.attempt.to_string());
             }
             query_pairs.append_pair("consent", status);

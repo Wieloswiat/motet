@@ -233,6 +233,14 @@ versions and serve private scene routes through `PrivateResponse`, filtering
 authorized audiences in SQL before counting or paging and keeping public routes
 public-only.
 
+The internal reader adapter requires consent for the exact selected scene. It
+uses that reader's own app-attested Space credential to check the current
+generation before staging and again before release. It also checks a separate
+sync credential before release. The roster supplies keys, not titles or reader
+rights. A validated selection is short-lived and lives only inside the current
+process; the consent callback cannot resume it after restart or serve a page.
+No AppView route or default tenor route enables this path yet.
+
 **Files:** `tenor/src/{admission,publication,scenes}.rs`,
 `tenor/src/spaces/{access,http,mod}.rs`; `appview/src/{api,outbox}.rs`,
 `writes/`, `private_spaces/`, projection schema; private scene lexicons and
