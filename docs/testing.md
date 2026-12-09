@@ -224,6 +224,13 @@ service. Stop any web preview on port 4174; Playwright starts its own.
   a signed S3 listing as the protected principal, and a 403 for the public
   and tenor principals.
 
+Playwright still starts and owns the preview on port 4174. Before running any
+browser case it also fetches the public sign-in page once over trusted
+`motet.test` HTTPS without cookies or redirects and checks for the Motet signup
+form. A ready local socket is not enough if the HTTPS proxy points elsewhere.
+The browser still checks actual navigation and OAuth; its first sign-in failure
+records only HTTP status, elapsed time, and an allowlisted error category.
+
 With those services running:
 
 ```sh

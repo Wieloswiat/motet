@@ -13,6 +13,7 @@ export default defineConfig({
 		timeout: 180_000,
 		reuseExistingServer: false
 	},
+	globalSetup: './e2e/preview-ready.ts',
 	testDir: 'e2e',
 	testMatch: '**/*.e2e.ts',
 	reporter: [['list'], ['html', { open: 'never' }]],

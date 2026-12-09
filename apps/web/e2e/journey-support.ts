@@ -7,6 +7,7 @@ import {
 } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { expect, type Page, type Route } from '@playwright/test';
+import { openSignupDocument } from './signup-navigation.js';
 import {
 	at_motet_pilot_auth_getsession as getSession,
 	at_motet_pilot_beginworld as beginWorld,
@@ -172,7 +173,7 @@ export async function signUp(page: Page): Promise<Account> {
 	const label = uniqueLabel('u');
 	const handle = `${label}.pds.motet.test`;
 	const password = `Motet-password-${randomBytes(12).toString('hex')}`;
-	await page.goto('/sign-in');
+	await openSignupDocument(page, app);
 
 	const start = page.waitForResponse(
 		(response) =>

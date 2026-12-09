@@ -1,5 +1,12 @@
 import { basename } from 'node:path';
-import type { FullResult, Reporter, TestCase, TestResult } from '@playwright/test/reporter';
+import type {
+	FullResult,
+	Reporter,
+	TestCase,
+	TestError,
+	TestResult
+} from '@playwright/test/reporter';
+import { safePreviewFailure } from './preview-ready.js';
 
 export default class MembersPlayReporter implements Reporter {
 	private passed = new Set<string>();
@@ -9,8 +16,11 @@ export default class MembersPlayReporter implements Reporter {
 		return true;
 	}
 
-	onError(): void {
-		console.error('Members-play runner failed; check the isolated stack and Playwright preview.');
+	onError(error: TestError): void {
+		console.error(
+			safePreviewFailure(error.message) ??
+				'Members-play runner failed; check the isolated stack and Playwright preview.'
+		);
 	}
 
 	onTestEnd(test: TestCase, result: TestResult): void {
