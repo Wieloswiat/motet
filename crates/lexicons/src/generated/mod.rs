@@ -42,6 +42,7 @@ pub mod at_motet_pilot_space_gms;
 pub mod at_motet_pilot_space_membersscene;
 pub mod at_motet_pilot_stagemembersworld;
 pub mod at_motet_pilot_startmembersceneconsent;
+pub mod at_motet_pilot_submitmemberspost;
 pub mod at_motet_pilot_tenor_checkmembersscenereader;
 pub mod at_motet_pilot_tenor_checkreaderaccess;
 pub mod at_motet_pilot_tenor_createmembersworld;
@@ -166,6 +167,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.space.membersScene", include_str!("../../../../lexicons/at/motet/pilot/space/membersScene.json")),
     ("at.motet.pilot.stageMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/stageMembersWorld.json")),
     ("at.motet.pilot.startMemberSceneConsent", include_str!("../../../../lexicons/at/motet/pilot/startMemberSceneConsent.json")),
+    ("at.motet.pilot.submitMembersPost", include_str!("../../../../lexicons/at/motet/pilot/submitMembersPost.json")),
     ("at.motet.pilot.tenor.checkMembersSceneReader", include_str!("../../../../lexicons/at/motet/pilot/tenor/checkMembersSceneReader.json")),
     ("at.motet.pilot.tenor.checkReaderAccess", include_str!("../../../../lexicons/at/motet/pilot/tenor/checkReaderAccess.json")),
     ("at.motet.pilot.tenor.createMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/createMembersWorld.json")),

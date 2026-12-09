@@ -1,0 +1,219 @@
+//! Native post RPC for the controlled members-play router only.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::response::{IntoResponse, Response};
+use motet_lexicons::at_motet_pilot_submitmemberspost;
+use motet_xrpc::server::{Input, Service};
+use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::api::State;
+use crate::auth::scene_continuation::SceneUse;
+use crate::private_spaces::continuation_wire;
+
+use super::{Draft, MAX_POST_BYTES, Progress, Register, retry, send, status, unavailable, validate_body};
+
+const POST: Method = Method {
+    nsid: at_motet_pilot_submitmemberspost::NSID,
+    kind: Kind::Procedure,
+    access: Access::AppviewSession,
+    // JSON can escape a single input byte as six bytes. Leave room for the
+    // other fields and bound allocation before decoding the action.
+    max_body: 6 * MAX_POST_BYTES + 1024,
+};
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
+    service.method(POST, handle)
+}
+
+/// The outer response layer calls this on the decoded method, even on errors.
+pub(crate) fn is_method(method: &str) -> bool {
+    method == POST.nsid
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum Action {
+    Send {
+        attempt: OpaqueId,
+        selection: OpaqueId,
+        body: String,
+        register: Register,
+    },
+    Retry {
+        attempt: OpaqueId,
+    },
+    Status {
+        attempt: OpaqueId,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct OpaqueId(Uuid);
+
+impl TryFrom<String> for OpaqueId {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        let uuid = Uuid::parse_str(&raw).map_err(|_| "invalid attempt ID")?;
+        if uuid.is_nil() || uuid.hyphenated().to_string() != raw {
+            return Err("invalid attempt ID");
+        }
+        Ok(Self(uuid))
+    }
+}
+
+async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let action = decode(&input)?;
+    if !matches!(caller, Caller::AppviewSession { .. }) {
+        return Err(XrpcError::AuthRequired);
+    }
+    let headers = &input.headers;
+    let progress = match action {
+        Action::Send {
+            attempt,
+            selection,
+            body,
+            register,
+        } => {
+            let selection = state
+                .auth
+                .resolve_scene_continuation(headers, selection.0, SceneUse::Post)
+                .await
+                .map_err(|error| continuation_wire::error(&error))?;
+            send(
+                &state,
+                &caller,
+                headers,
+                attempt.0,
+                &selection,
+                Draft { body, register },
+            )
+            .await?
+        }
+        Action::Retry { attempt } => retry(&state, &caller, headers, attempt.0).await?,
+        Action::Status { attempt } => status(&state, &caller, headers, attempt.0).await?,
+    };
+    output(progress)
+}
+
+fn decode(input: &Input) -> Result<Action, XrpcError> {
+    let invalid = || XrpcError::InvalidRequest("invalid private post action".into());
+    if !input.params.is_empty() {
+        return Err(invalid());
+    }
+    let action = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
+    if let Action::Send { body, .. } = &action {
+        validate_body(body)?;
+    }
+    Ok(action)
+}
+
+fn output(progress: Progress) -> Result<Response, XrpcError> {
+    // `epoch` is a u32. Do not round a u64 `seq` on the browser's behalf or
+    // alter the exact stored receipt when it cannot cross this interface.
+    if matches!(progress, Progress::Admitted { seq, .. } if seq > MAX_SAFE_INTEGER) {
+        return Err(unavailable());
+    }
+    Ok(Json(progress).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const ID: &str = "bb052945-0853-4f15-828d-bde1e0a75655";
+
+    fn input(body: &Value) -> Input {
+        Input {
+            body: serde_json::to_vec(body).expect("test request").into(),
+            ..Input::default()
+        }
+    }
+
+    #[test]
+    fn retry_and_status_cannot_carry_prose_or_a_different_target() {
+        for action in ["retry", "status"] {
+            let request = json!({"action":action, "attempt":ID});
+            assert!(decode(&input(&request)).is_ok());
+            for field in ["body", "selection", "world", "uri", "cid", "register"] {
+                let mut mixed = request.clone();
+                mixed
+                    .as_object_mut()
+                    .expect("fixture object")
+                    .insert(field.into(), json!("unexpected field"));
+                assert!(decode(&input(&mixed)).is_err(), "{action} accepted {field}");
+            }
+        }
+        assert!(
+            decode(&Input {
+                params: vec![("attempt".into(), ID.into())],
+                ..input(&json!({"action":"status", "attempt":ID}))
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn send_requires_the_opaque_post_selection_and_never_takes_an_author_or_generation() {
+        let request = json!({"action":"send", "attempt":ID, "selection":ID, "body":"text", "register":"in-character"});
+        assert!(matches!(decode(&input(&request)), Ok(Action::Send { .. })));
+        assert!(
+            decode(&input(
+                &json!({"action":"send", "attempt":ID, "body":"text", "register":"in-character"})
+            ))
+            .is_err()
+        );
+        for field in ["author", "world", "generation", "uri", "pds"] {
+            let mut mixed = request.clone();
+            mixed
+                .as_object_mut()
+                .expect("fixture object")
+                .insert(field.into(), json!("unexpected field"));
+            assert!(decode(&input(&mixed)).is_err(), "send accepted {field}");
+        }
+        let mut wrong = request;
+        wrong
+            .as_object_mut()
+            .expect("fixture object")
+            .insert("selection".into(), json!("00000000-0000-0000-0000-000000000000"));
+        assert!(decode(&input(&wrong)).is_err());
+    }
+
+    #[test]
+    fn sends_over_the_provider_byte_limit_never_reach_consent_or_pin_allocation() {
+        let at_limit = "é".repeat(MAX_POST_BYTES / 2);
+        let request = |body: &str| {
+            input(&json!({"action":"send", "attempt":ID, "selection":ID,
+            "body":body, "register":"in-character"}))
+        };
+        assert!(decode(&request(&at_limit)).is_ok());
+        assert!(decode(&request(&format!("{at_limit}a"))).is_err());
+        assert!(decode(&request("  \t\n")).is_err());
+    }
+
+    #[test]
+    fn an_admission_place_must_survive_browser_number_round_trips() {
+        assert!(
+            output(Progress::Admitted {
+                epoch: u32::MAX,
+                seq: MAX_SAFE_INTEGER
+            })
+            .is_ok()
+        );
+        assert!(
+            output(Progress::Admitted {
+                epoch: 1,
+                seq: MAX_SAFE_INTEGER + 2
+            })
+            .is_err()
+        );
+    }
+}

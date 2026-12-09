@@ -24,11 +24,15 @@ use crate::writes::client::Target;
 use self::store::{Attempt, Claim, Journal};
 
 mod store;
+mod wire;
+
+pub(crate) use wire::{is_method, register};
 #[cfg(test)]
 mod tests;
 
 const POST: &str = "at.motet.pilot.post";
 const SUBMIT: &str = "at.motet.pilot.play.submitAdmission";
+const MAX_POST_BYTES: usize = 65_536;
 const REQUEST_LIMIT: Duration = Duration::from_secs(60);
 
 /// The prose is held only by the explicit send request.
@@ -89,6 +93,13 @@ impl Pin {
         }
         Ok(record)
     }
+}
+
+fn validate_body(body: &str) -> Result<(), XrpcError> {
+    if body.len() > MAX_POST_BYTES || body.trim().is_empty() {
+        return Err(XrpcError::InvalidRequest("invalid private post length".into()));
+    }
+    Ok(())
 }
 
 impl Draft {
@@ -239,9 +250,7 @@ impl<'a> Request<'a> {
     }
 
     async fn send(&self, selection: &SceneSelection, draft: &Draft) -> Result<Progress, XrpcError> {
-        if draft.body.trim().is_empty() || draft.body.chars().count() > 65_536 {
-            return Err(XrpcError::InvalidRequest("invalid private post length".into()));
-        }
+        validate_body(&draft.body)?;
         let (session, space, generation) = selection.consent_target().ok_or(XrpcError::NotFound)?;
         if session != self.binding.session {
             return Err(XrpcError::NotFound);

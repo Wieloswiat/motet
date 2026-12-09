@@ -1,0 +1,114 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.submitMembersPost",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Controlled browser-only procedure to send a new author version, explicitly reconcile the exact accepted attempt, or read its coarse status. Retry never creates a record. Status performs no remote work. A lost response is not a refusal.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["action", "attempt"],
+					"properties": {
+						"action": {
+							"type": "string",
+							"enum": ["send", "retry", "status"]
+						},
+						"attempt": {
+							"type": "string",
+							"minLength": 36,
+							"maxLength": 36,
+							"description": "Non-nil canonical UUID for one original browser session. Keep the ID unchanged across retries."
+						},
+						"selection": {
+							"type": "string",
+							"minLength": 36,
+							"maxLength": 36,
+							"description": "Required only for send: the same session’s ready post continuation. Neither retry nor status accepts a selection."
+						},
+						"body": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 65536,
+							"description": "Required only for send. Nonblank Typst source, limited to 65,536 UTF-8 bytes. The retry journal never stores it."
+						},
+						"register": {
+							"type": "string",
+							"enum": ["in-character", "out-of-character"],
+							"description": "Required only for send."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["status"],
+					"properties": {
+						"status": {
+							"type": "string",
+							"enum": [
+								"prepared",
+								"writeUnconfirmed",
+								"awaitingAdmission",
+								"admissionUnconfirmed",
+								"admitted",
+								"refused"
+							],
+							"description": "An author-only report. prepared has not dispatched; writeUnconfirmed may have written at the personal PDS; awaitingAdmission has a verified private version; admissionUnconfirmed may already have a World admission. None of these states is an affirmative refusal."
+						},
+						"epoch": {
+							"type": "integer",
+							"minimum": 0,
+							"maximum": 4294967295,
+							"description": "World place, present only for admitted."
+						},
+						"seq": {
+							"type": "integer",
+							"minimum": 0,
+							"maximum": 9007199254740991,
+							"description": "Exact JavaScript-safe place sequence, present only for admitted. Admission does not imply reader visibility yet."
+						},
+						"reason": {
+							"type": "string",
+							"enum": [
+								"UnknownScene",
+								"SceneClosed",
+								"NotInCast",
+								"Suspended",
+								"AlreadyAdmitted",
+								"StaleEdit",
+								"SceneChanged"
+							],
+							"description": "Present only for a durable refusal from the World; transport or authorization errors are not an admission receipt."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "ConsentRequired",
+					"description": "The signed-in author needs current exact scene permission."
+				},
+				{
+					"name": "PrivatePostConflict",
+					"description": "This attempt no longer matches the original post. No replacement was sent."
+				},
+				{
+					"name": "PrivatePostInUse",
+					"description": "Another request is checking the same attempt."
+				},
+				{
+					"name": "PrivatePostAttemptLimit",
+					"description": "The original browser session has too many accepted attempts."
+				},
+				{
+					"name": "Unavailable",
+					"description": "This attempt could not be confirmed. It may have written or admitted earlier; do not start a replacement automatically."
+				}
+			]
+		}
+	}
+}
