@@ -1,13 +1,16 @@
 import {
 	at_motet_pilot_openmembersscene as open,
+	at_motet_pilot_readmemberscene as read,
 	at_motet_pilot_startmembersceneconsent as rosterConsent
 } from '@motet/lexicons';
 import { procedure } from '#lib/api.js';
+import { decodeMemberScenePage, type Place } from './page.js';
+
+export type { MemberPlace, MemberScenePage, Place } from './page.js';
 
 export const memberSceneStatusMethod = 'at.motet.pilot.getMemberSceneContinuation';
 const continuationMethod = 'at.motet.pilot.memberSceneContinuation';
 const openMethod = 'at.motet.pilot.openAndSelectMemberScene';
-const readMethod = 'at.motet.pilot.readMemberScene';
 
 const phases = ['opening', 'selected', 'authorizing', 'ready', 'denied', 'retry'] as const;
 const opaqueId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -25,15 +28,6 @@ export type MemberSceneChoice = {
 export type MemberSceneStatus = { pending: MemberSceneChoice | null; postingAvailable?: boolean };
 
 export type MemberDirectory = 'empty' | 'sole' | 'multiple' | 'incomplete';
-
-export type Place = { epoch: number; seq: number };
-
-export type MemberPlace = { place: Place } & (
-	| { kind: 'post'; body: string; register: 'in-character' | 'out-of-character' }
-	| { kind: 'withheld' }
-);
-
-export type MemberScenePage = { title: string; places: MemberPlace[]; next?: Place };
 
 export function decodeMemberSceneStatus({
 	pending,
@@ -107,8 +101,15 @@ export function openMemberScene(attempt: string) {
 	>(openMethod, { attempt });
 }
 
-export function readMemberScene(id: string, after?: Place) {
-	return procedure<{ id: string; after?: Place }, MemberScenePage>(readMethod, { id, after });
+export async function readMemberScene(id: string, after?: Place) {
+	const reply = await procedure<{ id: string; after?: Place }, unknown>(read.ReadMemberSceneNsid, {
+		id,
+		after
+	});
+	const page = decodeMemberScenePage(reply, after);
+	if (!page) throw new Error('Invalid member scene page');
+
+	return page;
 }
 
 export function followMemberConsent(authorizeUrl: string | undefined): boolean {
