@@ -15,6 +15,7 @@ fn config() -> Config {
         tenor_audience: CreationAudience::parse("did:web:tenor.example.com").expect("bare host DID"),
         reserve: format!("rpc:{RESERVE_WORLD}?aud=did:web:tenor.example.com"),
         create: format!("rpc:{CREATE_WORLD}?aud=did:web:tenor.example.com"),
+        receipt: format!("rpc:{LOOKUP_RECEIPT}?aud=did:web:tenor.example.com"),
     }
 }
 
@@ -393,4 +394,94 @@ impl CreationFixture {
         assert!(wire.authorize_url.is_none());
         assert!(wire.world.is_none(), "a ready consent is not a World or member receipt");
     }
+}
+
+/// A valid grant alone cannot spend a receipt proof, and a mismatched request
+/// must not take it away from the original owner/attempt.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn only_the_bound_live_receipt_lookup_can_spend_one_proof() {
+    let pool = motet_testkit::services::database().await;
+    MIGRATOR.run(&pool).await.expect("migrations");
+    let first = SessionStore::new(pool.clone(), [62; 32]);
+    let second = SessionStore::new(pool, [62; 32]);
+    let grant = json!({"did":WORLD, "scope":"receipt scoped owner grant"});
+    let expires_at = Utc::now() + Duration::minutes(1);
+    let cookie = first.create_session(&grant, expires_at).await.expect("owner session");
+    let owner = SessionRef::from_cookie(&cookie).expect("owner reference");
+    let cookie = first
+        .create_session(&grant, expires_at)
+        .await
+        .expect("other session, same owner");
+    let other = SessionRef::from_cookie(&cookie).expect("different session reference");
+    let attempt = Uuid::new_v4();
+    let lookup = |attempt, world, fingerprint| {
+        ReceiptLookup::from_finishing(
+            owner,
+            attempt,
+            WORLD,
+            "did:web:tenor.example.com",
+            &"A".repeat(43),
+            world,
+            fingerprint,
+        )
+        .expect("durable attempt")
+    };
+    let proof_scope = |lookup: ReceiptLookup| {
+        let intent = lookup.0;
+        let Target::Receipt(binding) = intent.target else {
+            panic!("receipt authority")
+        };
+        binding.proof_scope(intent.attempt).expect("serializable tuple")
+    };
+    let scope = proof_scope(lookup(attempt, WORLD, [1; 32]));
+    assert!(
+        !first
+            .consume_receipt_proof(&owner, 0, &scope)
+            .await
+            .expect("scope is not proof")
+    );
+    assert!(
+        first
+            .install_receipt_consent(&owner, 0, &grant, &scope)
+            .await
+            .expect("approved callback")
+    );
+    for wrong in [
+        proof_scope(lookup(Uuid::new_v4(), WORLD, [1; 32])),
+        proof_scope(lookup(attempt, WORLD, [2; 32])),
+        proof_scope(lookup(attempt, "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", [1; 32])),
+    ] {
+        assert!(
+            !second
+                .consume_receipt_proof(&owner, 1, &wrong)
+                .await
+                .expect("wrong tuple")
+        );
+    }
+    assert!(
+        !first
+            .consume_receipt_proof(&other, 1, &scope)
+            .await
+            .expect("wrong session")
+    );
+    let (a, b) = tokio::join!(
+        first.consume_receipt_proof(&owner, 1, &scope),
+        second.consume_receipt_proof(&owner, 1, &scope),
+    );
+    assert!(a.expect("first worker") ^ b.expect("second worker"));
+    assert!(!first.consume_receipt_proof(&owner, 1, &scope).await.expect("spent"));
+    assert!(
+        first
+            .install_receipt_consent(&owner, 1, &grant, &scope)
+            .await
+            .expect("fresh approved callback")
+    );
+    assert!(second.install_consent(&owner, 2, &grant).await.expect("later consent"));
+    assert!(
+        !first
+            .consume_receipt_proof(&owner, 2, &scope)
+            .await
+            .expect("superseded proof")
+    );
 }

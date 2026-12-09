@@ -4,6 +4,7 @@
 //! yet. Once the owner has signed the reservation, management adds the exact
 //! members Space and private create/open RPCs. An actual opened scene supplies
 //! its own key for narrower read/write consent; reentry needs no create RPC.
+//! Recovering a receipt is a separate, one-use approval, never a creation.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -29,6 +30,12 @@ use super::{
     CallbackQuery, Error, Server, SessionRef, login_cookie_name, no_store, session_cookie, set_cookie, stage_login,
     trusted_origin, unique_cookie,
 };
+
+#[path = "private_consent/receipt.rs"]
+mod receipt;
+
+use receipt::{LOOKUP_RECEIPT, ReceiptBinding};
+pub use receipt::{ReceiptLookup, ReceiptToken};
 
 pub(super) const CALLBACK: &str = "/oauth/private-consent/callback";
 pub(super) const STATE_PREFIX: &str = "private_";
@@ -62,6 +69,7 @@ pub(super) struct Config {
     tenor_audience: CreationAudience,
     reserve: String,
     create: String,
+    receipt: String,
 }
 
 impl Config {
@@ -71,11 +79,11 @@ impl Config {
 
     pub(super) fn metadata_scope(&self) -> String {
         format!(
-            "{SCOPE} {} {} rpc:{OPEN_SCENE}?aud=* rpc:{CHECK_READER}?aud=* \
+            "{SCOPE} {} {} {} rpc:{OPEN_SCENE}?aud=* rpc:{CHECK_READER}?aud=* \
              space:{MEMBERS}?authority=*&skey=self&action=read \
              space:{SCENE}?authority=*&skey=*&action=read \
              space:{SCENE}?authority=*&skey=*&action=create&collection={POST}",
-            self.reserve, self.create,
+            self.reserve, self.create, self.receipt,
         )
     }
 }
@@ -88,6 +96,7 @@ enum Target {
         reservation: String,
     },
     OwnerReentry(SpaceUri),
+    Receipt(ReceiptBinding),
     Scene {
         space: SpaceUri,
         generation: String,
@@ -125,11 +134,7 @@ impl Intent {
     /// Use the DID computed from the exact owner-signed verified reservation.
     #[must_use]
     pub fn from_reserved_world(owner: SessionRef, attempt: Uuid, reservation: &str, signed_did: &str) -> Option<Self> {
-        if reservation.len() != 43
-            || !reservation
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-        {
+        if !valid_reservation(reservation) {
             return None;
         }
         Some(Self {
@@ -181,6 +186,13 @@ impl Intent {
     }
 }
 
+fn valid_reservation(reservation: &str) -> bool {
+    reservation.len() == 43
+        && reservation
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
 fn world_did(value: &str) -> bool {
     matches!(parse_input(value), Ok(InputType::Plc(did)) if did == value)
 }
@@ -205,6 +217,7 @@ impl Target {
             Self::Prepare => format!("{SCOPE} {}", config.reserve),
             Self::Manage { space, .. } => format!("{} {}", management_scope(&space.space_did), config.create),
             Self::OwnerReentry(space) => management_scope(&space.space_did),
+            Self::Receipt(_) => format!("{SCOPE} {}", config.receipt),
             Self::Scene { space, write, .. } => {
                 let mut scope = format!("{} {}", management_scope(&space.space_did), read_scope(space));
                 if *write {
@@ -218,14 +231,21 @@ impl Target {
 
     fn space(&self) -> Option<&SpaceUri> {
         match self {
-            Self::Prepare => None,
+            Self::Prepare | Self::Receipt(_) => None,
             Self::Manage { space, .. } | Self::OwnerReentry(space) | Self::Scene { space, .. } => Some(space),
+        }
+    }
+
+    fn matches_owner(&self, config: &Config, grant: &Grant) -> bool {
+        match self {
+            Self::Receipt(binding) => binding.matches_owner(&config.tenor_audience, &grant.did),
+            _ => true,
         }
     }
 
     fn resume(&self) -> &'static str {
         match self {
-            Self::Prepare | Self::Manage { .. } | Self::OwnerReentry(_) => "/new-world",
+            Self::Prepare | Self::Manage { .. } | Self::OwnerReentry(_) | Self::Receipt(_) => "/new-world",
             Self::Scene { .. } => "/play/continue",
         }
     }
@@ -327,6 +347,7 @@ impl Server {
             tenor_audience,
             reserve: format!("rpc:{RESERVE_WORLD}?aud={encoded}"),
             create: format!("rpc:{CREATE_WORLD}?aud={encoded}"),
+            receipt: format!("rpc:{LOOKUP_RECEIPT}?aud={encoded}"),
         };
         Arc::get_mut(&mut self)
             .context("configure private consent before sharing the auth server")?
@@ -340,7 +361,7 @@ impl Server {
     pub async fn start_private_consent(&self, headers: &HeaderMap, intent: Intent) -> Result<Response, ConsentError> {
         let (config, current) = self.bound_owner_grant(headers, &intent).await?;
         let requested = intent.target.scope(config);
-        if covers(&current.grant, &requested) {
+        if !matches!(intent.target, Target::Receipt(_)) && covers(&current.grant, &requested) {
             return Ok(no_store(Json(json!({})).into_response()));
         }
         let grant = current.grant;
@@ -388,18 +409,31 @@ impl Server {
         let method = match intent.target {
             Target::Prepare => RESERVE_WORLD,
             Target::Manage { .. } => CREATE_WORLD,
-            Target::OwnerReentry(_) | Target::Scene { .. } => return Ok(None),
+            Target::OwnerReentry(_) | Target::Scene { .. } | Target::Receipt(_) => return Ok(None),
         };
         let Some((config, checked)) = self.checked_owner_grant(headers, intent).await? else {
             return Ok(None);
         };
+        self.mint_private_host_token(headers, intent, config, &checked, method)
+            .await
+            .map(|token| token.map(CreationToken))
+    }
+
+    async fn mint_private_host_token(
+        &self,
+        headers: &HeaderMap,
+        intent: &Intent,
+        config: &Config,
+        checked: &super::store::Session<Grant>,
+        method: &str,
+    ) -> Result<Option<String>, ConsentError> {
         let token = self
             .pds
             .service_token_from_grant(&checked.grant, &config.tenor_audience.0, method)
             .await
             .map_err(|_| ConsentError::Unavailable)?;
         let (_, live) = self.bound_owner_grant(headers, intent).await?;
-        Ok((live.generation == checked.generation).then_some(CreationToken(token)))
+        Ok((live.generation == checked.generation).then_some(token))
     }
 
     async fn checked_owner_grant(
@@ -458,6 +492,9 @@ impl Server {
         intent: &Intent,
     ) -> Result<(&Config, super::store::Session<Grant>), ConsentError> {
         let (config, _, grant) = self.approved_owner_grant(headers, Some(intent.owner)).await?;
+        if !intent.target.matches_owner(config, &grant.grant) {
+            return Err(ConsentError::Session);
+        }
         Ok((config, grant))
     }
 
@@ -530,10 +567,13 @@ impl Server {
             .map_err(|_| Error::Internal)?
             .join(consent.target.resume())
             .map_err(|_| Error::Internal)?;
-        resume
-            .query_pairs_mut()
-            .append_pair("consentAttempt", &consent.attempt.to_string())
-            .append_pair("consent", status);
+        {
+            let mut query_pairs = resume.query_pairs_mut();
+            if !matches!(consent.target, Target::Receipt(_)) {
+                query_pairs.append_pair("consentAttempt", &consent.attempt.to_string());
+            }
+            query_pairs.append_pair("consent", status);
+        }
         let mut response = Redirect::to(&resume[url::Position::BeforePath..]).into_response();
         set_cookie(&mut response, binding_cookie, "", 0)?;
         Ok(no_store(response))
@@ -556,6 +596,7 @@ impl Server {
         if current.generation != consent.generation
             || !consent.matches(&current.grant)
             || !config.accepts(&current.grant)
+            || !consent.target.matches_owner(config, &current.grant)
             || consent.requested != consent.target.scope(config)
         {
             return false;
@@ -578,10 +619,20 @@ impl Server {
         {
             return false;
         }
-        self.store
-            .install_consent(&reference, consent.generation, &candidate)
-            .await
-            .unwrap_or(false)
+        if let Target::Receipt(binding) = &consent.target {
+            let Ok(scope) = binding.proof_scope(consent.attempt) else {
+                return false;
+            };
+            self.store
+                .install_receipt_consent(&reference, consent.generation, &candidate, &scope)
+                .await
+                .unwrap_or(false)
+        } else {
+            self.store
+                .install_consent(&reference, consent.generation, &candidate)
+                .await
+                .unwrap_or(false)
+        }
     }
 
     async fn verify_candidate_read(&self, candidate: &Grant, space: &SpaceUri) -> bool {

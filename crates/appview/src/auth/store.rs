@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use thiserror::Error;
 
 const NONCE_LEN: usize = 24;
@@ -36,6 +36,8 @@ const FORMAT: u8 = 1;
 const SESSION_PURPOSE: &[u8; 28] = b"motet/appview/oauth/session\0";
 const PENDING_PURPOSE: &[u8; 28] = b"motet/appview/oauth/pending\0";
 const PRIVATE_PENDING_PURPOSE: &[u8; 28] = b"motet/appview/oauth/consent\0";
+const RECEIPT_PURPOSE: &[u8; 28] = b"motet/appview/oauth/receipt\0";
+const RECEIPT_PROOF_SECONDS: i64 = 120;
 const MEMBERS_WORLD_PURPOSE: &[u8; 28] = b"motet/members-world-attempt\0";
 const MAX_WAITERS_PER_SESSION: usize = 32;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,6 +47,39 @@ const MAX_BACKOFF: Duration = Duration::from_millis(200);
 
 type RowId = [u8; 32];
 type StoredSession = (Vec<u8>, i64, bool);
+
+// Distinct key domains keep receipt proof rows out of both OAuth callback namespaces.
+fn receipt_id(reference: &SessionRef, generation: i64, scope: &[u8]) -> RowId {
+    let mut digest = Sha256::new();
+    digest.update(RECEIPT_PURPOSE);
+    digest.update(reference.as_bytes());
+    digest.update(generation.to_be_bytes());
+    digest.update(scope);
+    digest.finalize().into()
+}
+
+struct PendingRow {
+    id: RowId,
+    binding: RowId,
+    sealed: Vec<u8>,
+    expires_at: DateTime<Utc>,
+}
+
+impl PendingRow {
+    async fn insert<'e>(self, exec: impl PgExecutor<'e>) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO service.oauth_pending_logins (id, browser_binding, sealed, expires_at) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(self.id.as_slice())
+        .bind(self.binding.as_slice())
+        .bind(self.sealed)
+        .bind(self.expires_at)
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+}
 
 /// A persistent reference to a session, not a browser bearer cookie.
 ///
@@ -257,6 +292,37 @@ impl SessionStore {
         expected_generation: i64,
         grant: &T,
     ) -> Result<bool, StoreError> {
+        self.install_consent_with_proof(reference, expected_generation, grant, None)
+            .await
+    }
+
+    /// Commit the replacement grant and one matching pending receipt proof together.
+    pub(super) async fn install_receipt_consent<T: Serialize + Sync>(
+        &self,
+        reference: &SessionRef,
+        expected_generation: i64,
+        grant: &T,
+        scope: &[u8],
+    ) -> Result<bool, StoreError> {
+        let generation = expected_generation.checked_add(1).ok_or(StoreError::Generation)?;
+        let id = receipt_id(reference, generation, scope);
+        let proof = PendingRow {
+            id,
+            binding: reference.0,
+            sealed: self.seal(RECEIPT_PURPOSE, &id, &scope)?,
+            expires_at: Utc::now() + chrono::Duration::seconds(RECEIPT_PROOF_SECONDS),
+        };
+        self.install_consent_with_proof(reference, expected_generation, grant, Some(proof))
+            .await
+    }
+
+    async fn install_consent_with_proof<T: Serialize + Sync>(
+        &self,
+        reference: &SessionRef,
+        expected_generation: i64,
+        grant: &T,
+        proof: Option<PendingRow>,
+    ) -> Result<bool, StoreError> {
         let id = &reference.0;
         let sealed = self.seal(SESSION_PURPOSE, id, grant)?;
         let Some(mut tx) = self.lock_session(id).await? else {
@@ -271,8 +337,44 @@ impl SessionStore {
         .bind(sealed)
         .execute(&mut *tx)
         .await?;
+        if result.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(proof) = proof {
+            proof.insert(&mut *tx).await?;
+        }
         tx.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(true)
+    }
+
+    /// One caller in one live browser generation can spend the exact receipt proof.
+    pub(super) async fn consume_receipt_proof(
+        &self,
+        reference: &SessionRef,
+        generation: i64,
+        scope: &[u8],
+    ) -> Result<bool, StoreError> {
+        let Some(mut tx) = self.lock_session(&reference.0).await? else {
+            return Ok(false);
+        };
+        let id = receipt_id(reference, generation, scope);
+        let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+            "DELETE FROM service.oauth_pending_logins AS pending USING service.oauth_sessions AS session \
+             WHERE pending.id = $1 AND pending.browser_binding = $2 AND pending.expires_at > clock_timestamp() \
+               AND session.id = $2 AND session.generation = $3 AND NOT session.refreshing AND NOT session.revoked \
+               AND session.expires_at > clock_timestamp() RETURNING pending.sealed",
+        )
+        .bind(id.as_slice())
+        .bind(reference.as_bytes())
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let matched = sealed
+            .map(|sealed| self.open::<Vec<u8>>(RECEIPT_PURPOSE, &id, sealed))
+            .transpose()?
+            .is_some_and(|expected| expected == scope);
+        tx.commit().await?;
+        Ok(matched)
     }
 
     /// Renews one generation at most once across all AppView instances.
@@ -484,19 +586,14 @@ impl SessionStore {
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let id = hash(state);
-        let binding = hash(browser_binding);
-        let sealed = self.seal(purpose, &id, pending)?;
-        sqlx::query(
-            "INSERT INTO service.oauth_pending_logins (id, browser_binding, sealed, expires_at) \
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(id.as_slice())
-        .bind(binding.as_slice())
-        .bind(sealed)
-        .bind(expires_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        PendingRow {
+            id,
+            binding: hash(browser_binding),
+            sealed: self.seal(purpose, &id, pending)?,
+            expires_at,
+        }
+        .insert(&self.pool)
+        .await
     }
 
     /// Atomically consumes a live pending login for its original browser.
@@ -837,4 +934,54 @@ fn associated_data(purpose: &[u8; 28], id: &RowId) -> [u8; 60] {
     purpose_slot.copy_from_slice(purpose);
     id_slot.copy_from_slice(id);
     aad
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// A failed proof insert must not commit a new session grant or generation.
+    #[tokio::test]
+    #[ignore = "integration: PostgreSQL"]
+    async fn receipt_consent_rolls_back_if_its_proof_cannot_be_installed() {
+        let pool = motet_testkit::services::database().await;
+        crate::MIGRATOR.run(&pool).await.expect("migrations");
+        let store = SessionStore::new(pool.clone(), [62; 32]);
+        let original = json!({"did":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "scope":"initial grant"});
+        let expires_at = Utc::now() + chrono::Duration::minutes(1);
+        let cookie = store.create_session(&original, expires_at).await.expect("session");
+        let reference = SessionRef::from_cookie(&cookie).expect("session reference");
+        let scope = b"one exact receipt intent";
+        PendingRow {
+            id: receipt_id(&reference, 1, scope),
+            binding: reference.0,
+            sealed: vec![1],
+            expires_at,
+        }
+        .insert(&pool)
+        .await
+        .expect("force proof insert conflict");
+        let candidate = json!({"did":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "scope":"receipt consent"});
+        assert!(
+            store
+                .install_receipt_consent(&reference, 0, &candidate, scope)
+                .await
+                .is_err()
+        );
+        let stored = store
+            .stable_session::<Value>(&reference)
+            .await
+            .expect("read")
+            .expect("preserved session");
+        assert_eq!(stored.generation, 0);
+        assert_eq!(stored.grant, original);
+        assert!(
+            !store
+                .consume_receipt_proof(&reference, 1, scope)
+                .await
+                .expect("unapproved generation")
+        );
+    }
 }
