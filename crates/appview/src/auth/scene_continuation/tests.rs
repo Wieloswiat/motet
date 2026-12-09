@@ -251,7 +251,7 @@ async fn scene_callback_pending_requires_original_session_and_binding() {
         .await
         .expect("second live browser login");
     let other = SessionRef::from_cookie(&other_cookie).expect("second session reference");
-    assert!(other != original);
+    assert_ne!(other, original);
     let payload = json!({"grant":"original pending"});
     let binding = generate_state();
     let state = "scene-callback-unseal";

@@ -243,9 +243,12 @@ fn zeroized_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
     String::deserialize(deserializer).map(Zeroizing::new)
 }
 
-#[expect(
-    clippy::verbose_bit_mask,
-    reason = "The octal mask names the Unix group and other permission bits."
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::verbose_bit_mask,
+        reason = "The octal mask names the Unix group and other permission bits."
+    )
 )]
 fn protected_file(path: &Path) -> anyhow::Result<File> {
     ensure!(

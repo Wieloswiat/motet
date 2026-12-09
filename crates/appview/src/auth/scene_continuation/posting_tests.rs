@@ -240,7 +240,8 @@ async fn setup() -> Fixture {
     std::fs::write(&signing, [1; 32]).expect("fixture signing key");
     std::fs::write(&session, [2; 32]).expect("fixture session key");
     let fetcher = Fetcher::new(Policy::default().allow_private()).expect("fixture network");
-    let resolver = Arc::new(DidResolver::new(fetcher.clone(), "https://plc.example.test"));
+    let resolver: Arc<dyn atproto_identity::traits::IdentityResolver> =
+        Arc::new(DidResolver::new(fetcher.clone(), "https://plc.example.test"));
     let build = || {
         Server::new(
             pool.clone(),
@@ -249,7 +250,7 @@ async fn setup() -> Fixture {
             &signing,
             &session,
             fetcher.clone(),
-            resolver.clone(),
+            Arc::clone(&resolver),
         )
         .expect("real AppView OAuth server")
         .with_private_consent(&provider, "did:web:tenor.example.test")
