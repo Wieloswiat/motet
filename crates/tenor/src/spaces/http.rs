@@ -156,9 +156,14 @@ pub fn authenticate(next: Authenticate, state: Arc<State>) -> Authenticate {
     })
 }
 
-/// Layer this outside the router so even authentication and query refusals
-/// vary on the request's MAC key share.
-pub async fn vary_mac(request: Request, next: Next) -> Response {
+/// Apply private caching and MAC headers outside auth and admission so
+/// refusals carry the same protection as successful credential reads.
+pub async fn credential_read_headers(request: Request, next: Next) -> Response {
+    let private = request.uri().path().strip_prefix("/xrpc/").is_some_and(|nsid| {
+        METHODS
+            .iter()
+            .any(|method| method.nsid == nsid && matches!(method.access, Access::SpaceCredential))
+    });
     let needs_mac = matches!(
         request.uri().path(),
         "/xrpc/com.atproto.space.getRepo"
@@ -167,6 +172,11 @@ pub async fn vary_mac(request: Request, next: Next) -> Response {
             | "/xrpc/com.atproto.space.getRecord"
     );
     let mut response = next.run(request).await;
+    if private {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
     if needs_mac {
         response
             .headers_mut()
@@ -434,7 +444,10 @@ enum ReadKind {
         collection: String,
         rkey: String,
     },
-    Collection(Result<CollectionPage, XrpcError>),
+    Collection {
+        before: RepoState,
+        page: Result<CollectionPage, XrpcError>,
+    },
     Records {
         cursor: Option<String>,
         limit: u32,
@@ -483,8 +496,14 @@ async fn read_repo(state: &State, nsid: &str, input: Input) -> Result<Response, 
                 if let Some(rkey) = cursor {
                     validate_record_key(rkey).map_err(|_| invalid_cursor())?;
                 }
-                ReadKind::Collection(
-                    CollectionPage::prepare(
+                let before = state
+                    .shard
+                    .run(CheckCollection(credential.clone()))
+                    .await
+                    .map_err(internal)??;
+                ReadKind::Collection {
+                    before,
+                    page: CollectionPage::prepare(
                         state.shard.reader(),
                         &repo,
                         &space,
@@ -494,7 +513,7 @@ async fn read_repo(state: &State, nsid: &str, input: Input) -> Result<Response, 
                         exclude_values,
                     )
                     .await,
-                )
+                }
             } else {
                 ReadKind::Records {
                     cursor: cursor.map(str::to_owned),
@@ -535,22 +554,40 @@ async fn read_repo(state: &State, nsid: &str, input: Input) -> Result<Response, 
         .map_err(internal)?
 }
 
+async fn check_repo(txn: &Txn<'_>, credential: &VerifiedCredential) -> Result<(), XrpcError> {
+    credentials::recheck(txn, credential).await.map_err(credential_error)?;
+    if txn
+        .get(&keys::world_info(credential.audience()))
+        .await
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(repo_not_found());
+    }
+    Ok(())
+}
+
+struct CheckCollection(VerifiedCredential);
+
+impl Op for CheckCollection {
+    type Output = RepoState;
+    type Error = XrpcError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<RepoState, XrpcError> {
+        check_repo(txn, &self.0).await?;
+        TxnStorage::new(txn, self.0.audience())
+            .current_state(self.0.space())
+            .await
+            .map_err(protocol_error)
+    }
+}
+
 impl Op for ReadRepo {
     type Output = Response;
     type Error = XrpcError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Response, XrpcError> {
-        credentials::recheck(txn, &self.credential)
-            .await
-            .map_err(credential_error)?;
-        if txn
-            .get(&keys::world_info(&self.repo))
-            .await
-            .map_err(internal)?
-            .is_none()
-        {
-            return Err(repo_not_found());
-        }
+        check_repo(txn, &self.credential).await?;
         let mac = match &self.kind {
             ReadKind::Repo | ReadKind::Commit | ReadKind::Ops { .. } => Some(
                 credentials::response_secret(txn, &self.headers, &self.credential, MacProfile::Commit)
@@ -590,7 +627,7 @@ impl Op for ReadRepo {
                 }
                 Ok(response)
             }
-            ReadKind::Collection(page) => page?.release(&storage, &self.space).await,
+            ReadKind::Collection { before, page } => CollectionPage::release(page, &storage, &self.space, before).await,
             ReadKind::Records {
                 cursor,
                 limit,

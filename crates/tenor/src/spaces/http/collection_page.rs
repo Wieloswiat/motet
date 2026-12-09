@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{decode_record, internal, protocol, protocol_error};
-use crate::spaces::storage::{ReadStorage, TxnStorage};
+use crate::spaces::storage::TxnStorage;
 use crate::store::{ReadError, Reader, keys};
 
 // Stored rows encode DRISL as JSON bytes, at most four bytes per byte of a
@@ -20,10 +20,7 @@ use crate::store::{ReadError, Reader, keys};
 const MAX_STORED_PAGE_BYTES: usize = 9 * 1024 * 1024;
 const MAX_JSON_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
-pub(super) struct CollectionPage {
-    before: RepoState,
-    response: Vec<u8>,
-}
+pub(super) struct CollectionPage(Vec<u8>);
 
 impl CollectionPage {
     pub(super) async fn prepare(
@@ -35,10 +32,6 @@ impl CollectionPage {
         limit: usize,
         exclude_values: bool,
     ) -> Result<Self, XrpcError> {
-        let before = ReadStorage::new(reader, repo)
-            .current_state(space)
-            .await
-            .map_err(protocol_error)?;
         let prefix = keys::space_records(repo, space, Some(collection));
         let after = cursor.map(|rkey| keys::space_record(repo, space, collection, rkey));
         let rows = reader
@@ -80,31 +73,26 @@ impl CollectionPage {
             response.write_json(&last)?;
         }
         response.write_all(b"}").map_err(|_| page_budget())?;
-        Ok(Self {
-            before,
-            response: response.0,
-        })
+        Ok(Self(response.0))
     }
 
-    /// The caller first rechecks the credential in this same shard operation.
-    /// A matching repo head rules out a write between capture and release.
-    pub(super) async fn release(self, storage: &TxnStorage<'_, '_>, space: &SpaceUri) -> Result<Response, XrpcError> {
-        let current = storage.current_state(space).await.map_err(protocol_error)?;
-        if current != self.before {
+    /// Both the captured head and these final checks run in the writer, with
+    /// the materialized scan outside it. Reject even budget errors from a
+    /// different repo head.
+    pub(super) async fn release(
+        page: Result<Self, XrpcError>,
+        storage: &TxnStorage<'_, '_>,
+        space: &SpaceUri,
+        before: RepoState,
+    ) -> Result<Response, XrpcError> {
+        if storage.current_state(space).await.map_err(protocol_error)? != before {
             return Err(protocol(
                 StatusCode::CONFLICT,
                 "Conflict",
                 "the repo changed; request the page again",
             ));
         }
-        Ok((
-            [
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CACHE_CONTROL, "private, no-store"),
-            ],
-            self.response,
-        )
-            .into_response())
+        Ok(([(header::CONTENT_TYPE, "application/json")], page?.0).into_response())
     }
 }
 

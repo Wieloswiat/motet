@@ -641,7 +641,7 @@ fn store_issued(txn: &mut Txn<'_>, key: Vec<u8>, issued: &IssuedCredential) -> R
 
 /// A signature-checked credential bound to one Space and one served account.
 /// Mutation callers must use `recheck` inside their operation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct VerifiedCredential {
     space: SpaceUri,
     audience: Did,

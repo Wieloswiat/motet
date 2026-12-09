@@ -98,6 +98,7 @@ pub fn served_router<R: Records + 'static>(
             limits,
             motet_xrpc::limits::enforce,
         ))
+        .layer(axum::middleware::from_fn(crate::spaces::http::credential_read_headers))
         .layer(axum::middleware::from_fn(receipt::no_store)))
 }
 
@@ -105,7 +106,9 @@ pub fn router<R: Records + 'static>(
     state: Arc<State<R>>,
     authenticate: Authenticate,
 ) -> Result<axum::Router, RouterError> {
-    Ok(routes(state, authenticate)?.layer(axum::middleware::from_fn(receipt::no_store)))
+    Ok(routes(state, authenticate)?
+        .layer(axum::middleware::from_fn(crate::spaces::http::credential_read_headers))
+        .layer(axum::middleware::from_fn(receipt::no_store)))
 }
 
 fn routes<R: Records + 'static>(state: Arc<State<R>>, authenticate: Authenticate) -> Result<axum::Router, RouterError> {
@@ -156,10 +159,7 @@ fn routes<R: Records + 'static>(state: Arc<State<R>>, authenticate: Authenticate
     } else {
         service
     };
-    Ok(service
-        .into_router(state)?
-        .merge(well_known)
-        .layer(axum::middleware::from_fn(crate::spaces::http::vary_mac)))
+    Ok(service.into_router(state)?.merge(well_known))
 }
 
 /// Admits candidate World and Space-notification audiences for signature checks.

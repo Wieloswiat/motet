@@ -317,7 +317,7 @@ impl Fixture {
         let router = http::register(Service::new(http::authenticate(auth, Arc::clone(&state))), &state)
             .into_router(())
             .expect("Space methods registered")
-            .layer(axum::middleware::from_fn(http::vary_mac))
+            .layer(axum::middleware::from_fn(http::credential_read_headers))
             .layer(axum::middleware::from_fn(move |request: Request, next: Next| {
                 let counts = Arc::clone(&middleware_counts);
                 let corruption = Arc::clone(&middleware_corruption);

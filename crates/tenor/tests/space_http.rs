@@ -391,7 +391,7 @@ impl Fixture {
         let router = http::register(Service::new(http::authenticate(auth, Arc::clone(&state))), &state)
             .into_router(())
             .expect("Space method registry is valid")
-            .layer(axum::middleware::from_fn(http::vary_mac));
+            .layer(axum::middleware::from_fn(http::credential_read_headers));
         Self {
             store,
             master,
@@ -2490,6 +2490,7 @@ async fn single_collection_seek_ignores_large_prefix_and_accepts_a_removed_curso
     let credential = f.credential().await;
     let large_page = seek_page(&f, &credential, &selected, "1000", None).await;
     assert_eq!(large_page.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(large_page.headers()["cache-control"], "private, no-store");
     assert!(json_body(large_page).await.get("records").is_none());
 
     let page = seek_page(&f, &credential, &selected, "1", Some("small-255")).await;
@@ -2524,6 +2525,7 @@ async fn single_collection_seek_ignores_large_prefix_and_accepts_a_removed_curso
 
     let other_page = seek_page(&f, &credential, &other, "1", None).await;
     assert!(!other_page.status().is_success());
+    assert_eq!(other_page.headers()["cache-control"], "private, no-store");
     assert!(json_body(other_page).await.get("records").is_none());
 }
 
@@ -2554,6 +2556,25 @@ async fn single_collection_pages_recheck_current_member_and_app_policy() {
     )
     .await;
     let credential = f.credential().await;
+    let uri = space().to_string();
+    let mut invalid = f.headers(&credential, MacProfile::Record);
+    invalid.insert(SIGNATURE_HEADER, HeaderValue::from_static("motet=:aW52YWxpZA==:"));
+    for headers in [HeaderMap::new(), invalid] {
+        let response = f
+            .get(
+                "com.atproto.space.listRecords",
+                &[
+                    ("space", uri.as_str()),
+                    ("repo", WORLD),
+                    ("collection", SEEK_COLLECTION),
+                ],
+                headers,
+            )
+            .await;
+        assert!(response.status().is_client_error());
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        assert!(json_body(response).await.get("records").is_none());
+    }
     let first = seek_page(&f, &credential, &space(), "1", None).await;
     assert_eq!(first.status(), StatusCode::OK);
     let first = json_body(first).await;
@@ -2581,5 +2602,6 @@ async fn single_collection_pages_recheck_current_member_and_app_policy() {
         .expect("membership removed");
     let next_page = seek_page(&f, &credential, &space(), "1", next).await;
     assert!(!next_page.status().is_success());
+    assert_eq!(next_page.headers()["cache-control"], "private, no-store");
     assert!(json_body(next_page).await.get("records").is_none());
 }

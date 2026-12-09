@@ -281,6 +281,19 @@ async fn ordinary_requests_share_one_budget_across_routes() {
         panic!("the other route must reject overload without waiting");
     };
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get("cache-control").is_none());
+    let credential_page = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/xrpc/com.atproto.space.listRecords")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(credential_page.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(credential_page.headers()["cache-control"], "private, no-store");
 
     let deadline = entered_at + DEADLINE;
     let tick = Duration::from_millis(1);
