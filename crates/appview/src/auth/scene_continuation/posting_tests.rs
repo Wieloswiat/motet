@@ -2,15 +2,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::{
     Router,
-    body::Body,
-    http::{Request, StatusCode},
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode},
 };
 use chrono::Utc;
 use motet_net::{Fetcher, Policy, identity::DidResolver};
+use motet_xrpc::Caller;
+use motet_xrpc::server::{Authenticate, Service};
 use serde_json::json;
 use tower::ServiceExt as _;
 
 use super::*;
+use crate::api;
+use crate::private_spaces::{continuation_wire, entry};
 
 const APP: &str = "https://app.example.test";
 const OWNER: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -155,11 +159,12 @@ impl BrowserFixture {
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
 async fn post_callback_on_read_only_replica_refuses_before_exchange() {
-    let (server, provider, attempts, provider_task) = setup().await;
+    let fixture = setup().await;
     for (posting, expected_requests) in [(Posting::Unavailable, 0), (Posting::Mounted, 1)] {
-        let browser = BrowserFixture::new(&server, provider.clone()).await;
-        let (stamp, callback) = browser.start_pending_post(&server).await;
-        let response = server
+        let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
+        let (stamp, callback) = browser.start_pending_post(&fixture.primary).await;
+        let response = fixture
+            .replica
             .router_with_scene_posting(posting)
             .oneshot(callback)
             .await
@@ -168,20 +173,34 @@ async fn post_callback_on_read_only_replica_refuses_before_exchange() {
         assert_eq!(response.headers()[header::LOCATION], "/play/continue?consent=retry");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
-        assert_eq!(attempts.load(Ordering::Relaxed), expected_requests);
-        let slot = server
+        assert_eq!(fixture.attempts.load(Ordering::Relaxed), expected_requests);
+        let slot = fixture
+            .primary
             .store
             .scene_slot(&browser.session)
             .await
             .expect("choice lookup")
             .expect("exact claim remains");
         assert_eq!(slot.stamp, stamp.at(Phase::Retry));
-        browser.assert_original_grant(&server).await;
+        browser.assert_original_grant(&fixture.primary).await;
     }
-    provider_task.abort();
 }
 
-async fn setup() -> (Arc<Server>, String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+struct Fixture {
+    primary: Arc<Server>,
+    replica: Arc<Server>,
+    provider: String,
+    attempts: Arc<AtomicUsize>,
+    provider_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.provider_task.abort();
+    }
+}
+
+async fn setup() -> Fixture {
     let pool = motet_testkit::services::database().await;
     crate::MIGRATOR.run(&pool).await.expect("migrations");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -205,19 +224,162 @@ async fn setup() -> (Arc<Server>, String, Arc<AtomicUsize>, tokio::task::JoinHan
     std::fs::write(&session, [2; 32]).expect("fixture session key");
     let fetcher = Fetcher::new(Policy::default().allow_private()).expect("fixture network");
     let resolver = Arc::new(DidResolver::new(fetcher.clone(), "https://plc.example.test"));
-    let server = Server::new(
-        pool,
-        APP.into(),
-        provider.clone(),
-        &signing,
-        &session,
+    let build = || {
+        Server::new(
+            pool.clone(),
+            APP.into(),
+            provider.clone(),
+            &signing,
+            &session,
+            fetcher.clone(),
+            resolver.clone(),
+        )
+        .expect("real AppView OAuth server")
+        .with_private_consent(&provider, "did:web:tenor.example.test")
+        .expect("fixture consent provider")
+        .with_member_scene_continuation()
+        .expect("controlled callback")
+    };
+    Fixture {
+        primary: build(),
+        replica: build(),
+        provider,
+        attempts,
+        provider_task,
+    }
+}
+
+/// A read-only replica must neither request Post consent nor revoke a grant
+/// merely because another process is still refreshing it.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn read_only_status_and_post_refusals_do_not_change_live_session_or_choice() {
+    let fixture = setup().await;
+    let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
+    let router = read_only_continuation(&fixture.replica);
+    let choice = Choice {
+        owner: OWNER.into(),
+        provider: fixture.provider.clone(),
+        target: Target::Selected {
+            space: SPACE.parse().expect("fixture space"),
+            generation: None,
+            open_attempt: None,
+        },
+    };
+    let store = &fixture.primary.store;
+    let read = Stamp::new(Purpose::Read, Phase::Ready);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    assert!(
+        store
+            .begin_scene_slot(&browser.session, read, &choice, deadline)
+            .await
+            .expect("ready Read selection")
+    );
+    assert_read_only_rpc(&router, &browser, Some(("preparePost", read))).await;
+    assert_eq!(
+        store
+            .scene_slot(&browser.session)
+            .await
+            .expect("read choice")
+            .expect("unchanged ready choice")
+            .stamp,
+        read
+    );
+    let post = Stamp::new(Purpose::Post, Phase::Selected);
+    assert!(
+        store
+            .replace_scene_slot(&browser.session, read, post, &choice, deadline)
+            .await
+            .expect("fixture later Post selection")
+    );
+    assert_read_only_rpc(&router, &browser, Some(("consent", post))).await;
+    assert_eq!(
+        store
+            .scene_slot(&browser.session)
+            .await
+            .expect("post choice")
+            .expect("unchanged selected choice")
+            .stamp,
+        post
+    );
+    browser.assert_original_grant(&fixture.primary).await;
+    assert_eq!(fixture.attempts.load(Ordering::Relaxed), 0);
+
+    let pool = &fixture.primary.pool;
+    sqlx::query("UPDATE service.oauth_sessions SET refreshing = TRUE WHERE id = $1")
+        .bind(browser.session.as_bytes())
+        .execute(pool)
+        .await
+        .expect("refresh marker from other replica");
+    assert_read_only_rpc(&router, &browser, None).await;
+    let flags: (bool, bool, i64) =
+        sqlx::query_as("SELECT refreshing, revoked, generation FROM service.oauth_sessions WHERE id = $1")
+            .bind(browser.session.as_bytes())
+            .fetch_one(pool)
+            .await
+            .expect("original refresh marker");
+    assert_eq!(flags, (true, false, 0));
+    assert_eq!(fixture.attempts.load(Ordering::Relaxed), 0);
+}
+
+fn read_only_continuation(auth: &Arc<Server>) -> Router {
+    let service_auth: Authenticate =
+        Arc::new(|_| panic!("a private play method cannot fall back to bearer authentication"));
+    let fetcher = Fetcher::new(Policy::default()).expect("unused roster client network");
+    let resolver = Arc::new(DidResolver::new(fetcher.clone(), "https://plc.example.test"));
+    let client = crate::writes::client::Client::new(
         fetcher,
         resolver,
+        "https://tenor.example.test",
+        "did:web:tenor.example.test",
     )
-    .expect("real AppView OAuth server")
-    .with_private_consent(&provider, "did:web:tenor.example.test")
-    .expect("fixture consent provider")
-    .with_member_scene_continuation()
-    .expect("controlled callback");
-    (server, provider, attempts, provider_task)
+    .expect("unused roster client");
+    let state = Arc::new(api::State {
+        pool: auth.pool.clone(),
+        auth: Arc::clone(auth),
+        client: Arc::new(client),
+    });
+    continuation_wire::register(Service::new(auth.authenticate(service_auth)), Posting::Unavailable)
+        .into_router(state)
+        .expect("isolated read-only registry")
+        .layer(axum::middleware::from_fn(entry::no_store))
+}
+
+async fn assert_read_only_rpc(router: &Router, browser: &BrowserFixture, choice: Option<(&str, Stamp)>) {
+    let (method, nsid, body, status, code) = if let Some((action, stamp)) = choice {
+        (
+            Method::POST,
+            "memberSceneContinuation",
+            Body::from(
+                json!({"action":action,"id":stamp.id,"purpose":stamp.purpose,"status":stamp.status}).to_string(),
+            ),
+            StatusCode::NOT_IMPLEMENTED,
+            "NotSupported",
+        )
+    } else {
+        (
+            Method::GET,
+            "getMemberSceneContinuation",
+            Body::empty(),
+            StatusCode::UNAUTHORIZED,
+            "AuthRequired",
+        )
+    };
+    let request = Request::builder()
+        .method(method)
+        .uri(format!("/xrpc/at.motet.pilot.{nsid}"))
+        .header(header::ORIGIN, APP)
+        .header(
+            header::COOKIE,
+            format!("{}={}", super::super::SESSION_COOKIE, browser.cookie),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .expect("same-cookie XRPC request");
+    let response = router.clone().oneshot(request).await.expect("live XRPC service");
+    assert_eq!(response.status(), status);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+    let body = to_bytes(response.into_body(), 4096).await.expect("bounded error");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("protocol error");
+    assert_eq!(json["error"], code);
 }

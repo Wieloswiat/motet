@@ -509,6 +509,19 @@ impl Server {
         Ok((owner, &config.provider))
     }
 
+    /// Bind an author journal lookup to a live session, without recovering a pending refresh.
+    pub(crate) async fn private_post_binding(
+        &self,
+        headers: &HeaderMap,
+        did: &str,
+    ) -> Result<(SessionRef, &str), ConsentError> {
+        let (config, session, current) = self.approved_owner_grant(headers, None).await?;
+        if current.grant.did != did {
+            return Err(ConsentError::Session);
+        }
+        Ok((session, &config.provider))
+    }
+
     /// Read the opt-in for this browser account without refreshing or using its grant.
     pub(crate) async fn private_creation_capability(
         &self,

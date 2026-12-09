@@ -209,3 +209,7 @@ pub(crate) fn error(cause: &ContinuationError) -> XrpcError {
         message: cause.to_string(),
     }
 }
+
+pub(crate) fn unavailable() -> XrpcError {
+    error(&ContinuationError::Unavailable)
+}

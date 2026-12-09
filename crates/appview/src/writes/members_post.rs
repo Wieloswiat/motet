@@ -213,19 +213,9 @@ impl<'a> Request<'a> {
         };
         let (session, provider) = state
             .auth
-            .private_creation_binding(headers)
+            .private_post_binding(headers, author)
             .await
             .map_err(|error| consent_error(&error))?;
-        if state
-            .auth
-            .pds()
-            .live_session_did(&session)
-            .await
-            .map_err(|error| pds_error(&error))?
-            != *author
-        {
-            return Err(XrpcError::AuthRequired);
-        }
         Ok(Self {
             state,
             binding: Binding {
@@ -495,7 +485,7 @@ fn conflict() -> XrpcError {
     }
 }
 
-fn unavailable() -> XrpcError {
+pub(crate) fn unavailable() -> XrpcError {
     XrpcError::Protocol {
         status: StatusCode::SERVICE_UNAVAILABLE,
         name: "Unavailable",

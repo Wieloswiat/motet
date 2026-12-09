@@ -27,6 +27,9 @@ use chrono::{DateTime, Duration, Utc};
 use motet_net::Fetcher;
 use motet_xrpc::server::Authenticate;
 use motet_xrpc::{Caller, XrpcError};
+
+use crate::private_spaces::{continuation_wire, entry, read_wire};
+use crate::writes::members_post;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -145,9 +148,13 @@ impl Server {
                         "requests must not combine Cookie and Authorization credentials".into(),
                     ));
                 }
+                let read = read_wire::is_method(context.nsid);
+                let continuation = continuation_wire::is_method(context.nsid);
+                let post = members_post::is_method(context.nsid);
+                let members_play = read || continuation || post;
                 let cookie = unique_cookie(context.headers, SESSION_COOKIE).map_err(|()| XrpcError::AuthRequired)?;
                 let Some(cookie) = cookie else {
-                    if crate::private_spaces::read_wire::is_method(context.nsid) {
+                    if members_play {
                         return Err(XrpcError::AuthRequired);
                     }
                     return service_auth(context).await;
@@ -160,18 +167,20 @@ impl Server {
                     motet_lexicons::at_motet_pilot_getmembersworldcreationcapability::NSID
                         | motet_lexicons::at_motet_pilot_getmembersworldattempt::NSID
                 );
-                let session = if creation_observation {
-                    // Creation queries must not recover or invalidate an interrupted refresh.
+                let session = if creation_observation || members_play {
+                    // Status and intent checks must not recover an interrupted refresh.
                     let reference = SessionRef::from_cookie(cookie).ok_or(XrpcError::AuthRequired)?;
                     store.stable_session::<Grant>(&reference).await
                 } else {
                     store.get_session::<Grant>(cookie).await
                 }
                 .map_err(|_| {
-                    use crate::private_spaces::{entry, read_wire};
-
-                    if read_wire::is_method(context.nsid) {
+                    if read {
                         read_wire::unavailable()
+                    } else if continuation {
+                        continuation_wire::unavailable()
+                    } else if post {
+                        members_post::unavailable()
                     } else if entry::is_method(context.nsid) {
                         entry::unavailable()
                     } else {
