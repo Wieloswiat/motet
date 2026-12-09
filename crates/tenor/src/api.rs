@@ -22,7 +22,7 @@ use motet_xrpc::{Access, Caller, Kind, Method, RegistryError, XrpcError};
 use serde::{Deserialize, Serialize};
 
 use crate::admission::{self, Decision, Records};
-use crate::identity::{self, Hosting, IdentityError, SceneRead};
+use crate::identity::{self, Hosting, IdentityError, SceneRead, receipt};
 use crate::shard::{Handle, Rejected};
 
 /// The service fragment a World's DID document gives its tenor endpoint.
@@ -93,16 +93,22 @@ pub fn served_router<R: Records + 'static>(
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
 ) -> Result<axum::Router, RouterError> {
-    Ok(router(state, authenticate)?.layer(axum::middleware::from_fn_with_state(
-        limits,
-        motet_xrpc::limits::enforce,
-    )))
+    Ok(routes(state, authenticate)?
+        .layer(axum::middleware::from_fn_with_state(
+            limits,
+            motet_xrpc::limits::enforce,
+        ))
+        .layer(axum::middleware::from_fn(receipt::no_store)))
 }
 
 pub fn router<R: Records + 'static>(
     state: Arc<State<R>>,
     authenticate: Authenticate,
 ) -> Result<axum::Router, RouterError> {
+    Ok(routes(state, authenticate)?.layer(axum::middleware::from_fn(receipt::no_store)))
+}
+
+fn routes<R: Records + 'static>(state: Arc<State<R>>, authenticate: Authenticate) -> Result<axum::Router, RouterError> {
     let spaces = Arc::new(crate::spaces::http::State {
         shard: state.shard.clone(),
         resolver: Arc::new(motet_net::identity::DidResolver::new(
@@ -144,7 +150,8 @@ pub fn router<R: Records + 'static>(
             })
             .method(CREATE_MEMBERS_WORLD, |state, caller, input| {
                 create_world::<R>(state, caller, input, SceneRead::MembersOnly)
-            });
+            })
+            .method(receipt::METHOD, get_members_world_creation_receipt::<R>);
         crate::scenes::register_members(service, &state.shard)
     } else {
         service
@@ -338,6 +345,31 @@ async fn create_world<R: Records>(
             no_store(serde_json::json!({ "did": info.did, "handle": info.handle, "sceneRead": created.scene_read }))
         }
     })
+}
+
+async fn get_members_world_creation_receipt<R: Records>(
+    state: Arc<State<R>>,
+    caller: Caller,
+    input: Input,
+) -> Result<Response, XrpcError> {
+    let token = creation_owner(caller, &state.hosting)?;
+    if !input.params.is_empty() {
+        return Err(XrpcError::NotFound);
+    }
+    let input = serde_json::from_slice(&input.body).map_err(|_| XrpcError::NotFound)?;
+    let found = state.shard.run(receipt::Lookup { token, input }).await.map_err(|_| {
+        tracing::error!("World receipt reader is unavailable");
+        XrpcError::Internal
+    })?;
+    let found = match found {
+        Ok(result) => result.ok_or(XrpcError::NotFound)?,
+        Err(IdentityError::Space(crate::spaces::SpaceError::NotAuthorized)) => return Err(XrpcError::AuthRequired),
+        Err(_) => {
+            tracing::error!("World receipt state could not be verified");
+            return Err(XrpcError::Internal);
+        }
+    };
+    Ok(Json(found).into_response())
 }
 
 async fn resolve_handle<R: Records>(

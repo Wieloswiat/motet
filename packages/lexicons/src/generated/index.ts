@@ -39,6 +39,7 @@ export * as at_motet_pilot_stagemembersworld from './at_motet_pilot_stagemembers
 export * as at_motet_pilot_tenor_checkreaderaccess from './at_motet_pilot_tenor_checkreaderaccess.js';
 export * as at_motet_pilot_tenor_createmembersworld from './at_motet_pilot_tenor_createmembersworld.js';
 export * as at_motet_pilot_tenor_createworld from './at_motet_pilot_tenor_createworld.js';
+export * as at_motet_pilot_tenor_getmembersworldcreationreceipt from './at_motet_pilot_tenor_getmembersworldcreationreceipt.js';
 export * as at_motet_pilot_tenor_reservemembersworld from './at_motet_pilot_tenor_reservemembersworld.js';
 export * as at_motet_pilot_tenor_reserveworld from './at_motet_pilot_tenor_reserveworld.js';
 export * as com_atproto_label_defs from './com_atproto_label_defs.js';

@@ -39,6 +39,7 @@ pub mod at_motet_pilot_stagemembersworld;
 pub mod at_motet_pilot_tenor_checkreaderaccess;
 pub mod at_motet_pilot_tenor_createmembersworld;
 pub mod at_motet_pilot_tenor_createworld;
+pub mod at_motet_pilot_tenor_getmembersworldcreationreceipt;
 pub mod at_motet_pilot_tenor_reservemembersworld;
 pub mod at_motet_pilot_tenor_reserveworld;
 pub mod com_atproto_label_defs;
@@ -155,6 +156,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.tenor.checkReaderAccess", include_str!("../../../../lexicons/at/motet/pilot/tenor/checkReaderAccess.json")),
     ("at.motet.pilot.tenor.createMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/createMembersWorld.json")),
     ("at.motet.pilot.tenor.createWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/createWorld.json")),
+    ("at.motet.pilot.tenor.getMembersWorldCreationReceipt", include_str!("../../../../lexicons/at/motet/pilot/tenor/getMembersWorldCreationReceipt.json")),
     ("at.motet.pilot.tenor.reserveMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/reserveMembersWorld.json")),
     ("at.motet.pilot.tenor.reserveWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/reserveWorld.json")),
     ("com.atproto.label.defs", include_str!("../../../../lexicons/com/atproto/label/defs.json")),

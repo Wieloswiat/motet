@@ -27,6 +27,8 @@ use crate::shard::{Handle, Op, SubmitError, Txn, TxnError};
 use crate::store::{ReadError, Reader, keys};
 use crate::world::{self, WorldInfo};
 
+pub(crate) mod receipt;
+
 const RESERVATION_SECONDS: u64 = 24 * 60 * 60;
 
 #[derive(Debug, Error)]
@@ -535,6 +537,13 @@ impl Op for SweepReservations {
     }
 }
 
+fn valid_reservation_id(id: &str) -> bool {
+    id.len() == 43
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 struct BeginCreate {
     token: ServiceToken,
     request: CreateRequest,
@@ -561,7 +570,7 @@ impl Op for BeginCreate {
     async fn run(self, txn: &mut Txn<'_>) -> Result<Prepared, IdentityError> {
         self.token.consume(txn).await?;
         let id = self.request.reservation;
-        if id.len() != 43 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        if !valid_reservation_id(&id) {
             return Err(IdentityError::ReservationNotFound);
         }
         let mut reserved = load(txn, &id).await?;

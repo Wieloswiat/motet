@@ -328,6 +328,7 @@ fn legacy_rpc_method(nsid: &str) -> bool {
                 | "at.motet.pilot.tenor.createWorld"
                 | "at.motet.pilot.tenor.reserveMembersWorld"
                 | "at.motet.pilot.tenor.createMembersWorld"
+                | motet_lexicons::at_motet_pilot_tenor_getmembersworldcreationreceipt::NSID
                 | crate::scenes::OPEN_MEMBERS
         )
 }

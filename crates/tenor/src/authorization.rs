@@ -106,6 +106,10 @@ impl ServiceToken {
     pub(crate) async fn consume(&self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
         consume_token(txn, &self.issuer, self.jti.as_deref(), self.expires_at).await
     }
+
+    pub(crate) async fn check_fresh(&self, txn: &Txn<'_>) -> Result<(), SpaceError> {
+        fresh_time(txn, self.expires_at).await.map(|_| ())
+    }
 }
 
 /// The World is the request target; the actor is the verified token issuer.

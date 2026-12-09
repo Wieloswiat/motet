@@ -59,6 +59,15 @@ an enabled test deployment, stop private requests and preserve the reservation
 state and keys. Resume unfinished private requests with a supporting binary;
 never translate those drafts into public reservations.
 
+If the original login disappears after an attempt may have reached the tenor,
+`getMembersWorldCreationReceipt` accepts only the original owner’s current
+service token and the exact reservation, DID, and signed-operation fingerprint.
+It can report a locally stored signed intent or a completed creation. `submitted`
+does not say that PLC accepted anything; the lookup never contacts the World’s
+PLC entry or resumes creation. A creation receipt does not establish current
+World membership. Receipt recovery depends on the tenor’s own persisted
+reservation and World identity; an owner-key backup alone cannot restore them.
+
 ## Switching an existing World to members-only
 
 Keep the same World and its history. Once Motet confirms the switch, signed-out

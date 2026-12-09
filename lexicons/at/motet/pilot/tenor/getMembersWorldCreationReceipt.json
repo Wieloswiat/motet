@@ -1,0 +1,50 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.tenor.getMembersWorldCreationReceipt",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read a historical members-only World creation receipt. Requires exact service auth from the original reserving owner to the bare tenor DID. Does not publish to PLC, resume creation, or grant access to the World.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["reservation", "did", "signedFingerprint"],
+					"properties": {
+						"reservation": { "type": "string", "minLength": 43, "maxLength": 43 },
+						"did": { "type": "string", "format": "did" },
+						"signedFingerprint": {
+							"type": "string",
+							"minLength": 43,
+							"maxLength": 43,
+							"description": "Unpadded base64url SHA-256 of the full signed PLC genesis encoded as canonical DAG-CBOR. It is not a hash of the JSON text."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["status"],
+					"properties": {
+						"status": {
+							"type": "string",
+							"enum": ["submitted", "created"],
+							"description": "Submitted means the signed intent is stored by this tenor, but PLC acceptance is unknown. A created receipt includes did, handle, and sceneRead."
+						},
+						"did": { "type": "string", "format": "did" },
+						"handle": { "type": "string", "format": "handle" },
+						"sceneRead": { "type": "string", "enum": ["membersOnly"] }
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound",
+					"description": "No historical receipt matches the authenticated owner and exact signed intent."
+				}
+			]
+		}
+	}
+}

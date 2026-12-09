@@ -15,6 +15,9 @@ const PUBLIC_OPEN: &str = "at.motet.pilot.play.openScene";
 const READ: &str = "at.motet.pilot.tenor.checkReaderAccess";
 const SCENE: &str = "at.motet.pilot.scene";
 
+#[path = "members_receipt.rs"]
+mod members_receipt;
+
 fn reservation(f: &Fixture, op: &str, handle: &str, public_meta: bool) -> Value {
     json!({"op": op, "handle": handle, "rotationKey": to_public(&f.rotation).expect("public rotation key").to_string(),
         "tenorRotationKey": false, "visibility": if public_meta {"public"} else {"private"}})
