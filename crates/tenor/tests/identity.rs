@@ -245,11 +245,13 @@ impl Fixture {
     }
 
     async fn reopen(&mut self) {
-        self.shard = running(
-            Shard::open(Arc::clone(&self.store), "identity", Arc::clone(&self.master))
-                .await
-                .expect("reopened shard"),
-        );
+        self.shard = running(self.reopened_shard().await);
+    }
+
+    async fn reopened_shard(&self) -> Shard {
+        Shard::open(Arc::clone(&self.store), "identity", Arc::clone(&self.master))
+            .await
+            .expect("reopened shard")
     }
 }
 

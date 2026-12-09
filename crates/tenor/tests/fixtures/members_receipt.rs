@@ -41,15 +41,11 @@ async fn receipt(f: &Fixture, path: &str, body: Value, token: Option<&str>) -> (
 }
 
 async fn durable_entries(f: &Fixture) -> Vec<(Bytes, Bytes)> {
-    let mut entries = f
-        .shard
+    f.shard
         .reader()
         .scan(b"", None, usize::MAX)
         .await
-        .expect("durable state");
-    // The restarted runner may checkpoint earlier state between reads.
-    entries.retain(|(key, _)| key.as_ref() != keys::RULES_AT);
-    entries
+        .expect("durable state")
 }
 
 /// Receipt reads follow the committed local state, not the PLC response, and do not spend a token or advance an intent.
@@ -70,13 +66,24 @@ async fn receipt_tracks_only_the_durable_signed_attempt() {
         account_call(&f, FINISH, finish.clone()).await.0,
         StatusCode::INTERNAL_SERVER_ERROR
     );
-    f.reopen().await;
+    let mut shard = f.reopened_shard().await;
+    // Establish the checkpoint before measuring state across the read requests.
+    shard.checkpoint().await.expect("checkpoint the signed intent");
+    f.shard = running(shard);
     // The PLC operation may have landed, but the tenor has not reconciled it.
     let mut directory_state = PlcState::new();
     operation.apply_to(&mut directory_state);
     let plc_document = serde_json::to_value(directory_state.to_document(did.as_str())).expect("PLC document");
     f.plc.set_document(did.as_str(), plc_document);
     let before = durable_entries(&f).await;
+    let log = motet_log::Log::new(Arc::clone(&f.store), "identity");
+    let next = log.writer().await.expect("read durable log head").next();
+    let event = f
+        .shard
+        .reader()
+        .get(keys::EVENT_SEQ)
+        .await
+        .expect("read durable firehose position");
     for _ in 0..2 {
         assert_eq!(
             receipt(&f, &path, input.clone(), Some(&token)).await,
@@ -86,6 +93,19 @@ async fn receipt_tracks_only_the_durable_signed_attempt() {
     assert!(
         durable_entries(&f).await == before,
         "receipt reads must not write new shard state"
+    );
+    assert!(
+        log.read_from(next).await.expect("read log suffix").is_empty(),
+        "receipt reads must not append durable log entries"
+    );
+    assert_eq!(
+        f.shard
+            .reader()
+            .get(keys::EVENT_SEQ)
+            .await
+            .expect("read firehose position again"),
+        event,
+        "receipt reads must not emit firehose events"
     );
     assert!(
         world::get(f.shard.reader(), &did)
