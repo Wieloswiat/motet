@@ -479,17 +479,28 @@ fn remove_draft(txn: &mut Txn<'_>, id: &str, reservation: &Reservation) {
 #[derive(Debug)]
 pub struct SweepReservations {
     pub now: SystemTime,
+    /// Maximum records examined per index, so neither kind can starve the other.
     pub limit: usize,
 }
 
+#[derive(Debug, Default)]
+pub struct ReservationSweep {
+    pub removed: usize,
+    pub quarantined_unreadable: usize,
+    pub quarantined_inconsistent: usize,
+    /// At least one index made progress through a full page.
+    pub another_page: bool,
+}
+
 impl Op for SweepReservations {
-    type Output = usize;
+    type Output = ReservationSweep;
     type Error = IdentityError;
 
-    async fn run(self, txn: &mut Txn<'_>) -> Result<usize, IdentityError> {
+    async fn run(self, txn: &mut Txn<'_>) -> Result<ReservationSweep, IdentityError> {
         let now = unix_seconds(self.now)?;
-        let mut removed = 0;
+        let mut result = ReservationSweep::default();
         for prefix in [keys::RESERVATION_EXPIRIES, keys::MEMBERS_RESERVATION_EXPIRIES] {
+            let mut processed = 0;
             for (key, value) in txn.scan(prefix, self.limit).await? {
                 let id = std::str::from_utf8(&value).ok();
                 let reservation = match id {
@@ -506,17 +517,21 @@ impl Op for SweepReservations {
                             break;
                         }
                         remove_draft(txn, id, &reservation);
-                        removed += 1;
+                        result.removed += 1;
+                        processed += 1;
+                        continue;
                     }
-                    _ => {
-                        // Preserve the draft and keys, but stop an unreadable index row blocking expiry.
-                        txn.put(keys::quarantined_reservation_expiry(&key), value);
-                        txn.delete(key.into());
-                    }
+                    Some(_) => result.quarantined_inconsistent += 1,
+                    None => result.quarantined_unreadable += 1,
                 }
+                // Preserve the draft and keys, but stop a bad index row blocking expiry.
+                txn.put(keys::quarantined_reservation_expiry(&key), value);
+                txn.delete(key.into());
+                processed += 1;
             }
+            result.another_page |= self.limit != 0 && processed == self.limit;
         }
-        Ok(removed)
+        Ok(result)
     }
 }
 

@@ -344,24 +344,59 @@ async fn unknown_private_reservation_never_publishes_or_blocks_other_expiry() {
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }
-    let (expired_other, _) = reserve(&f, reservation(&f, "second-draft", "sweep-others.motet.test", false)).await;
-    let removed = f
+    let public = f.reserve("sweep-public.motet.test", false).await;
+    write(
+        &f,
+        keys::reservation_expiry(&public.reservation, 1),
+        public.reservation.clone(),
+    )
+    .await;
+    let now = SystemTime::now() + Duration::from_hours(25);
+    let sweep = f
         .shard
-        .run(SweepReservations {
-            now: SystemTime::now() + Duration::from_hours(25),
-            limit: 10,
-        })
+        .run(SweepReservations { now, limit: 1 })
         .await
         .expect("expiry writer")
-        .expect("unrelated expiry not blocked by unknown private format");
-    assert_eq!(removed, 1);
+        .expect("first page");
+    assert_eq!(sweep.removed, 0);
+    assert_eq!(sweep.quarantined_inconsistent, 1);
+    assert_eq!(sweep.quarantined_unreadable, 1);
+    assert!(sweep.another_page, "bad entries must not delay the next page");
+
+    let (new_private, _) = reserve(&f, reservation(&f, "second-draft", "sweep-members.motet.test", false)).await;
+    let sweep = f
+        .shard
+        .run(SweepReservations { now, limit: 1 })
+        .await
+        .expect("expiry writer")
+        .expect("next page");
+    assert_eq!(sweep.removed, 2, "one bounded window for each index");
+    assert_eq!(sweep.quarantined_inconsistent, 0);
+    assert_eq!(sweep.quarantined_unreadable, 0);
+    for id in [public.reservation, new_private.reservation] {
+        assert!(
+            f.shard
+                .reader()
+                .get(&keys::reservation(&id))
+                .await
+                .expect("expiry lookup")
+                .is_none()
+        );
+    }
+    let sweep = f
+        .shard
+        .run(SweepReservations { now, limit: 1 })
+        .await
+        .expect("expiry writer")
+        .expect("empty page");
+    assert!(!sweep.another_page);
     assert!(
         f.shard
             .reader()
-            .get(&keys::reservation(&expired_other.reservation))
+            .get(&keys::reserved_key(&private.reservation, Purpose::Signing))
             .await
-            .expect("expiry lookup")
-            .is_none()
+            .expect("unknown draft keys are preserved")
+            .is_some()
     );
     assert_eq!(
         f.shard

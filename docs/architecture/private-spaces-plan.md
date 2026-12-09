@@ -34,8 +34,10 @@ still reveal that the World exists. A public profile stays public if selected.
 
 Private reservations use a version marker that older tenor binaries cannot
 interpret as public. Their expiry index is separate so an old binary can keep
-sweeping unrelated public drafts. A current binary sets aside unreadable expiry
-entries without freeing their handles or deleting their keys. Before reverting
+sweeping unrelated public drafts. Each sweep limits work separately for each
+index. It sets aside unreadable or inconsistent entries without freeing their
+handles or deleting their keys, and logs counts without identifying details.
+Before reverting
 an enabled test deployment, stop private requests and preserve the reservation
 state and keys. Resume unfinished private requests with a supporting binary;
 never translate those drafts into public reservations.

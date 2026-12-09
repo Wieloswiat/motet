@@ -141,8 +141,18 @@ async fn maintain(hosting: Arc<identity::Hosting>, handle: shard::Handle) {
                 })
                 .await
             {
-                Ok(Ok(256)) => {}
-                Ok(Ok(_)) => break,
+                Ok(Ok(sweep)) => {
+                    if sweep.quarantined_unreadable != 0 || sweep.quarantined_inconsistent != 0 {
+                        tracing::warn!(
+                            unreadable = sweep.quarantined_unreadable,
+                            inconsistent = sweep.quarantined_inconsistent,
+                            "reservation expiry entries quarantined"
+                        );
+                    }
+                    if !sweep.another_page {
+                        break;
+                    }
+                }
                 Ok(Err(error)) => {
                     tracing::error!(%error, "reservation sweep failed");
                     break;

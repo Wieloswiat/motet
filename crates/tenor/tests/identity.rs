@@ -984,7 +984,8 @@ async fn expired_reservations_cannot_be_created_and_release_their_keys() {
             .run(SweepReservations { now, limit: 10 })
             .await
             .expect("writer")
-            .expect("sweep"),
+            .expect("sweep")
+            .removed,
         1
     );
     for purpose in [Purpose::Signing, Purpose::Kem, Purpose::Rotation] {
@@ -1159,7 +1160,7 @@ async fn pending_creation_keeps_its_keys_across_expiry_and_restart() {
         .await
         .expect("writer")
         .expect("sweep");
-    assert_eq!(removed, 0);
+    assert_eq!(removed.removed, 0);
     let (status, body) = f.create(&reserved, &operation).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let created: CreateWorldOutput = serde_json::from_value(body).expect("creation response");
