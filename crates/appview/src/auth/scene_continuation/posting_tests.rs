@@ -7,7 +7,6 @@ use axum::{
 };
 use chrono::Utc;
 use motet_net::{Fetcher, Policy, identity::DidResolver};
-use motet_xrpc::Caller;
 use motet_xrpc::server::{Authenticate, Service};
 use serde_json::json;
 use tower::ServiceExt as _;
