@@ -12,10 +12,57 @@ const OTHER_KEY: &str = "3k5c5oqqa2223";
 fn config() -> Config {
     Config {
         provider: "https://player.example.com".into(),
-        tenor_audience: "did:web:tenor.example.com#motet_tenor".into(),
-        reserve: format!("rpc:{RESERVE_WORLD}?aud=did:web:tenor.example.com%23motet_tenor"),
-        create: format!("rpc:{CREATE_WORLD}?aud=did:web:tenor.example.com%23motet_tenor"),
+        tenor_audience: CreationAudience::parse("did:web:tenor.example.com").expect("bare host DID"),
+        reserve: format!("rpc:{RESERVE_WORLD}?aud=did:web:tenor.example.com"),
+        create: format!("rpc:{CREATE_WORLD}?aud=did:web:tenor.example.com"),
     }
+}
+
+/// Startup must accept the production default target when private consent is enabled.
+/// Otherwise an opt-in can make the whole AppView fail to start.
+#[tokio::test]
+async fn creation_consent_uses_the_configured_bare_tenor_target() {
+    use motet_net::{Fetcher, Policy, identity::DidResolver};
+
+    let provider = "https://player.example.com";
+    let host = "did:web:tenor.example.com";
+    let fetcher = Fetcher::new(Policy::default()).expect("network policy");
+    let resolver: Arc<dyn atproto_identity::traits::IdentityResolver> =
+        Arc::new(DidResolver::new(fetcher.clone(), "https://plc.directory"));
+    let client = crate::writes::client::Client::new(
+        fetcher.clone(),
+        Arc::clone(&resolver),
+        "https://tenor.example.com",
+        host,
+    )
+    .expect("creation client");
+    let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1/motet").expect("unused pool");
+    let keys = tempfile::tempdir().expect("fixture keys");
+    let signing = keys.path().join("signing");
+    let session = keys.path().join("session");
+    std::fs::write(&signing, [1; 32]).expect("signing key");
+    std::fs::write(&session, [2; 32]).expect("session key");
+    let auth = || {
+        Server::new(
+            pool.clone(),
+            "https://app.example.com".into(),
+            provider.into(),
+            &signing,
+            &session,
+            fetcher.clone(),
+            Arc::clone(&resolver),
+        )
+        .expect("unconfigured auth server")
+    };
+    let enabled = auth()
+        .with_private_consent(provider, client.default_target().audience())
+        .expect("private startup");
+    assert!(enabled.private_consent_enabled());
+    assert!(
+        auth()
+            .with_private_consent(provider, &format!("{host}#motet_tenor"))
+            .is_err()
+    );
 }
 
 /// Refuse responses that grant a different audience, drop baseline login, or

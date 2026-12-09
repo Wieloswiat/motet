@@ -41,11 +41,25 @@ const CREATE_WORLD: &str = "at.motet.pilot.tenor.createMembersWorld";
 const OPEN_SCENE: &str = "at.motet.pilot.play.openMembersScene";
 const CHECK_READER: &str = "at.motet.pilot.tenor.checkReaderAccess";
 
+// World creation addresses the configured host, not a World DID service.
+struct CreationAudience(String);
+
+impl CreationAudience {
+    fn parse(did: &str) -> anyhow::Result<Self> {
+        ensure!(
+            !did.contains('#')
+                && matches!(parse_input(did), Ok(InputType::Plc(parsed) | InputType::Web(parsed)) if parsed == did),
+            "private World creation needs the bare tenor host DID"
+        );
+        Ok(Self(did.to_owned()))
+    }
+}
+
 /// Opt-in to one operator-verified personal PDS with the pinned Spaces support.
 /// Neither a browser parameter nor ordinary account signup sets this allowlist.
 pub(super) struct Config {
     provider: String,
-    tenor_audience: String,
+    tenor_audience: CreationAudience,
     reserve: String,
     create: String,
 }
@@ -296,7 +310,9 @@ impl CreationToken {
 
 impl Server {
     /// Enable the private scope ceiling only for one configured PDS/AS origin.
-    /// Call while constructing the server, before sharing it with request tasks.
+    ///
+    /// Pass the default creation target's bare host DID, not a World service
+    /// audience. Configure before sharing the server with request tasks.
     pub fn with_private_consent(
         mut self: Arc<Self>,
         provider: &str,
@@ -304,17 +320,11 @@ impl Server {
     ) -> anyhow::Result<Arc<Self>> {
         let provider = validate_endpoint(self.pds.private_space_fetcher(), provider)?;
         ensure!(provider.path() == "/", "private consent provider must be an origin");
-        let bare = tenor_audience
-            .strip_suffix("#motet_tenor")
-            .context("invalid private tenor audience")?;
-        ensure!(
-            matches!(parse_input(bare), Ok(InputType::Plc(did) | InputType::Web(did)) if did == bare),
-            "private consent needs a canonical tenor service DID"
-        );
-        let encoded = url::form_urlencoded::byte_serialize(tenor_audience.as_bytes()).collect::<String>();
+        let tenor_audience = CreationAudience::parse(tenor_audience)?;
+        let encoded = url::form_urlencoded::byte_serialize(tenor_audience.0.as_bytes()).collect::<String>();
         let config = Config {
             provider: provider.origin().ascii_serialization(),
-            tenor_audience: tenor_audience.to_owned(),
+            tenor_audience,
             reserve: format!("rpc:{RESERVE_WORLD}?aud={encoded}"),
             create: format!("rpc:{CREATE_WORLD}?aud={encoded}"),
         };
@@ -385,7 +395,7 @@ impl Server {
         };
         let token = self
             .pds
-            .service_token_from_grant(&checked.grant, &config.tenor_audience, method)
+            .service_token_from_grant(&checked.grant, &config.tenor_audience.0, method)
             .await
             .map_err(|_| ConsentError::Unavailable)?;
         let (_, live) = self.bound_owner_grant(headers, intent).await?;
