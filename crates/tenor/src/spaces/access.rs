@@ -326,6 +326,9 @@ fn legacy_rpc_method(nsid: &str) -> bool {
                 | "group.opensocial.deleteSpace"
                 | "at.motet.pilot.tenor.reserveWorld"
                 | "at.motet.pilot.tenor.createWorld"
+                | "at.motet.pilot.tenor.reserveMembersWorld"
+                | "at.motet.pilot.tenor.createMembersWorld"
+                | crate::scenes::OPEN_MEMBERS
         )
 }
 

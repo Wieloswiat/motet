@@ -41,6 +41,9 @@ use tower::ServiceExt as _;
 const OWNER: &str = "did:plc:owner";
 const OTHER: &str = "did:plc:other";
 
+#[path = "fixtures/members_identity.rs"]
+mod members_identity;
+
 struct Fixture {
     store: Arc<dyn ObjectStore>,
     master: Arc<MasterKey>,
@@ -64,6 +67,10 @@ fn running(shard: Shard) -> Handle {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_members_world_writes(false).await
+    }
+
+    async fn with_members_world_writes(enabled: bool) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let master = Arc::new(MasterKey::from_bytes(&[41; 32]));
         let shard = running(
@@ -84,7 +91,8 @@ impl Fixture {
                 fetcher.clone(),
                 Vec::new(),
             )
-            .expect("hosting configuration"),
+            .expect("hosting configuration")
+            .with_members_world_writes(enabled),
         );
         let signing = generate_key(KeyType::K256Private).expect("owner's PDS key");
         let rotation = generate_key(KeyType::P256Private).expect("owner's rotation key");

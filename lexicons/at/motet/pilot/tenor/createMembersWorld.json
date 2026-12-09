@@ -1,0 +1,54 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.tenor.createMembersWorld",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Create a new members-only World from its matching reserveMembersWorld reservation. Requires exact service auth by the owner to this tenor and the unchanged PLC genesis signed by the owner. Cannot complete a legacy reservation. Retry the same signed operation after an uncertain response.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["reservation", "signedOperation"],
+					"properties": {
+						"reservation": {
+							"type": "string"
+						},
+						"signedOperation": {
+							"type": "unknown",
+							"description": "The unchanged reserved plc_operation. Its sig is the owner's ECDSA SHA-256 signature over the decoded signingBytes: compact 64-byte r || s, low-S, encoded as unpadded base64url. The tenor-held recovery key cannot sign genesis."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["did", "handle", "sceneRead"],
+					"properties": {
+						"did": {
+							"type": "string",
+							"format": "did"
+						},
+						"handle": {
+							"type": "string",
+							"format": "handle"
+						},
+						"sceneRead": {
+							"type": "string",
+							"enum": ["membersOnly"],
+							"description": "The committed scene-read policy at birth; not meta visibility."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden",
+					"description": "The authenticated member did not reserve this World."
+				}
+			]
+		}
+	}
+}

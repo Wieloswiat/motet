@@ -90,6 +90,7 @@ pub struct Hosting {
     fetcher: Fetcher,
     relay_urls: Vec<Url>,
     hostname: String,
+    members_world_writes: bool,
 }
 
 impl Hosting {
@@ -130,7 +131,19 @@ impl Hosting {
             fetcher,
             relay_urls,
             hostname,
+            members_world_writes: false,
         })
+    }
+
+    /// Enable the experimental private creation and open procedures explicitly.
+    #[must_use]
+    pub fn with_members_world_writes(mut self, enabled: bool) -> Self {
+        self.members_world_writes = enabled;
+        self
+    }
+
+    pub(crate) fn members_world_writes(&self) -> bool {
+        self.members_world_writes
     }
 
     #[must_use]
@@ -232,10 +245,22 @@ pub struct CreateRequest {
     pub signed_operation: Operation,
 }
 
+const MEMBERS_RESERVATION_V1: &[u8] = b"members-v1:";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SceneRead {
+    #[default]
+    Public,
+    MembersOnly,
+}
+
 /// Drafts expire; submitting intents and completed receipts do not. Keeping
 /// the exact signed operation prevents a retry from deriving a second DID.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Reservation {
+    #[serde(skip)]
+    pub(crate) scene_read: SceneRead,
     pub(crate) owner: Did,
     #[serde(default)]
     pub(crate) request: Option<ReserveRequest>,
@@ -254,6 +279,7 @@ pub(crate) struct Reservation {
 pub(crate) struct AuthorizedReserve {
     pub token: ServiceToken,
     pub request: ReserveRequest,
+    pub scene_read: SceneRead,
     pub hosting: Arc<Hosting>,
     pub now: SystemTime,
 }
@@ -270,7 +296,7 @@ impl Op for AuthorizedReserve {
             hosting: self.hosting,
             now: self.now,
         }
-        .run(txn)
+        .reserve(txn, self.scene_read)
         .await
     }
 }
@@ -290,25 +316,29 @@ impl Op for ReserveWorld {
     type Error = IdentityError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Reserved, IdentityError> {
+        self.reserve(txn, SceneRead::Public).await
+    }
+}
+
+impl ReserveWorld {
+    async fn reserve(self, txn: &mut Txn<'_>, scene_read: SceneRead) -> Result<Reserved, IdentityError> {
+        if scene_read == SceneRead::MembersOnly && self.request.tenor_rotation_key {
+            return Err(IdentityError::InvalidRotationKey);
+        }
         let now = unix_seconds(self.now)?;
         atproto_record::record_key::check_record_key(&self.request.op).map_err(|_| IdentityError::InvalidReserveOp)?;
         let op_key = keys::reservation_op(&self.owner, &self.request.op);
         if let Some(id) = txn.get(&op_key).await? {
             let id = std::str::from_utf8(&id).map_err(|_| IdentityError::Inconsistent)?;
             let reserved = load(txn, id).await?;
+            if reserved.scene_read != scene_read {
+                return Err(IdentityError::InvalidReserveOp);
+            }
             if reserved.signed.is_some() || reserved.expires > now {
                 if reserved.request.as_ref() != Some(&self.request) {
                     return Err(IdentityError::InvalidReserveOp);
                 }
-                let signing_bytes = URL_SAFE_NO_PAD.encode(
-                    atproto_dasl::to_vec(&reserved.operation).map_err(|e| IdentityError::Encoding(e.to_string()))?,
-                );
-                return Ok(Reserved {
-                    reservation: id.to_owned(),
-                    operation: reserved.operation,
-                    signing_bytes,
-                    expires_at: reserved.expires,
-                });
+                return reserved.receipt(id.to_owned());
             }
             remove_draft(txn, id, &reserved);
         }
@@ -338,7 +368,9 @@ impl Op for ReserveWorld {
             let reserved = load(txn, id).await?;
             // A submitted genesis may already exist at PLC, even after a lost
             // response. Only unsigned drafts can safely be superseded.
-            if reserved.signed.is_some() || (reserved.expires > now && reserved.owner != self.owner) {
+            if reserved.signed.is_some()
+                || (reserved.expires > now && (reserved.owner != self.owner || reserved.scene_read != scene_read))
+            {
                 return Err(IdentityError::HandleTaken);
             }
             remove_draft(txn, id, &reserved);
@@ -358,10 +390,9 @@ impl Op for ReserveWorld {
             .transpose()?;
         let operation =
             crate::plc_genesis::prepare(&handle, &self.hosting.endpoint, rotation, signing, kem, tenor_rotation)?;
-        let signing_bytes = URL_SAFE_NO_PAD
-            .encode(atproto_dasl::to_vec(&operation).map_err(|e| IdentityError::Encoding(e.to_string()))?);
         let expires = now.checked_add(RESERVATION_SECONDS).ok_or(IdentityError::Clock)?;
         let reserved = Reservation {
+            scene_read,
             owner: self.owner,
             handle,
             visibility: self.request.visibility,
@@ -372,22 +403,14 @@ impl Op for ReserveWorld {
             signed: None,
             created: false,
         };
-        txn.put(keys::reservation(&id), serde_json::to_vec(&reserved)?.into());
+        reserved.save(txn, &id)?;
         txn.put(op_key, Bytes::copy_from_slice(id.as_bytes()));
         txn.put(
             keys::reserved_handle(&reserved.handle),
             Bytes::copy_from_slice(id.as_bytes()),
         );
-        txn.put(
-            keys::reservation_expiry(&id, expires),
-            Bytes::copy_from_slice(id.as_bytes()),
-        );
-        Ok(Reserved {
-            reservation: id,
-            operation: reserved.operation,
-            signing_bytes,
-            expires_at: expires,
-        })
+        txn.put(reserved.expiry_key(&id), Bytes::copy_from_slice(id.as_bytes()));
+        reserved.receipt(id)
     }
 }
 
@@ -396,13 +419,53 @@ pub(crate) async fn load(txn: &Txn<'_>, id: &str) -> Result<Reservation, Identit
         .get(&keys::reservation(id))
         .await?
         .ok_or(IdentityError::ReservationNotFound)?;
-    Ok(serde_json::from_slice(&raw)?)
+    let (scene_read, json) = raw.strip_prefix(MEMBERS_RESERVATION_V1).map_or_else(
+        || (SceneRead::Public, raw.as_ref()),
+        |json| (SceneRead::MembersOnly, json),
+    );
+    let mut reserved: Reservation = serde_json::from_slice(json)?;
+    reserved.scene_read = scene_read;
+    Ok(reserved)
+}
+
+impl Reservation {
+    fn receipt(self, id: String) -> Result<Reserved, IdentityError> {
+        let signing_bytes = URL_SAFE_NO_PAD
+            .encode(atproto_dasl::to_vec(&self.operation).map_err(|error| IdentityError::Encoding(error.to_string()))?);
+        Ok(Reserved {
+            reservation: id,
+            operation: self.operation,
+            signing_bytes,
+            expires_at: self.expires,
+        })
+    }
+
+    pub(crate) fn save(&self, txn: &mut Txn<'_>, id: &str) -> Result<(), IdentityError> {
+        let value = match self.scene_read {
+            SceneRead::Public => serde_json::to_vec(self)?,
+            SceneRead::MembersOnly => {
+                // Older binaries cannot deserialize a private draft as public.
+                let mut value = MEMBERS_RESERVATION_V1.to_vec();
+                serde_json::to_writer(&mut value, self)?;
+                value
+            }
+        };
+        txn.put(keys::reservation(id), value.into());
+        Ok(())
+    }
+
+    fn expiry_key(&self, id: &str) -> Vec<u8> {
+        match self.scene_read {
+            SceneRead::Public => keys::reservation_expiry(id, self.expires),
+            SceneRead::MembersOnly => keys::members_reservation_expiry(id, self.expires),
+        }
+    }
 }
 
 fn remove_draft(txn: &mut Txn<'_>, id: &str, reservation: &Reservation) {
     txn.delete(keys::reservation(id));
     txn.delete(keys::reserved_handle(&reservation.handle));
-    txn.delete(keys::reservation_expiry(id, reservation.expires));
+    txn.delete(reservation.expiry_key(id));
     if let Some(request) = &reservation.request {
         txn.delete(keys::reservation_op(&reservation.owner, &request.op));
     }
@@ -426,17 +489,32 @@ impl Op for SweepReservations {
     async fn run(self, txn: &mut Txn<'_>) -> Result<usize, IdentityError> {
         let now = unix_seconds(self.now)?;
         let mut removed = 0;
-        for (_, id) in txn.scan(keys::RESERVATION_EXPIRIES, self.limit).await? {
-            let id = std::str::from_utf8(&id).map_err(|_| IdentityError::Inconsistent)?;
-            let reservation = load(txn, id).await?;
-            if reservation.expires > now {
-                break;
+        for prefix in [keys::RESERVATION_EXPIRIES, keys::MEMBERS_RESERVATION_EXPIRIES] {
+            for (key, value) in txn.scan(prefix, self.limit).await? {
+                let id = std::str::from_utf8(&value).ok();
+                let reservation = match id {
+                    Some(id) => match load(txn, id).await {
+                        Ok(reservation) => Some((id, reservation)),
+                        Err(IdentityError::Json(_) | IdentityError::ReservationNotFound) => None,
+                        Err(error) => return Err(error),
+                    },
+                    None => None,
+                };
+                match reservation {
+                    Some((id, reservation)) if reservation.expiry_key(id) == key && reservation.signed.is_none() => {
+                        if reservation.expires > now {
+                            break;
+                        }
+                        remove_draft(txn, id, &reservation);
+                        removed += 1;
+                    }
+                    _ => {
+                        // Preserve the draft and keys, but stop an unreadable index row blocking expiry.
+                        txn.put(keys::quarantined_reservation_expiry(&key), value);
+                        txn.delete(key.into());
+                    }
+                }
             }
-            if reservation.signed.is_some() {
-                return Err(IdentityError::Inconsistent);
-            }
-            remove_draft(txn, id, &reservation);
-            removed += 1;
         }
         Ok(removed)
     }
@@ -445,6 +523,12 @@ impl Op for SweepReservations {
 struct BeginCreate {
     token: ServiceToken,
     request: CreateRequest,
+    scene_read: SceneRead,
+}
+
+pub(crate) struct Created {
+    pub info: WorldInfo,
+    pub scene_read: SceneRead,
 }
 
 struct Prepared {
@@ -452,6 +536,7 @@ struct Prepared {
     did: Did,
     operation: Operation,
     created: bool,
+    scene_read: SceneRead,
 }
 
 impl Op for BeginCreate {
@@ -468,27 +553,37 @@ impl Op for BeginCreate {
         if reserved.owner != self.token.issuer {
             return Err(IdentityError::NotOwner);
         }
+        if reserved.scene_read != self.scene_read {
+            return Err(IdentityError::ReservationNotFound);
+        }
         if reserved.signed.is_none() && reserved.expires <= unix_seconds(SystemTime::now())? {
             return Err(IdentityError::ReservationExpired);
         }
         verify_reserved(&reserved.operation, &self.request.signed_operation)?;
         let did = Did::new(plc::Did::from_genesis(&self.request.signed_operation)?.to_string());
+        if reserved.scene_read == SceneRead::MembersOnly && !reserved.created {
+            world::require_fresh_members_identity(txn, &did, &reserved.handle).await?;
+            if txn.get(&keys::reserved_key(&id, Purpose::Rotation)).await?.is_some() {
+                return Err(IdentityError::Inconsistent);
+            }
+        }
         if let Some(signed) = &reserved.signed {
             if signed != &self.request.signed_operation {
                 return Err(IdentityError::InvalidOperation);
             }
         } else {
             reserved.signed = Some(self.request.signed_operation.clone());
-            txn.put(keys::reservation(&id), serde_json::to_vec(&reserved)?.into());
+            reserved.save(txn, &id)?;
             // From this point PLC may accept the operation even after a lost
             // response. Sweeping its keys would strand an irreversible DID.
-            txn.delete(keys::reservation_expiry(&id, reserved.expires));
+            txn.delete(reserved.expiry_key(&id));
         }
         Ok(Prepared {
             id,
             did,
             operation: self.request.signed_operation,
             created: reserved.created,
+            scene_read: reserved.scene_read,
         })
     }
 }
@@ -536,12 +631,23 @@ pub(crate) async fn create(
     hosting: &Hosting,
     token: ServiceToken,
     request: CreateRequest,
-) -> Result<WorldInfo, IdentityError> {
-    let prepared = shard.run(BeginCreate { token, request }).await??;
+    scene_read: SceneRead,
+) -> Result<Created, IdentityError> {
+    let prepared = shard
+        .run(BeginCreate {
+            token,
+            request,
+            scene_read,
+        })
+        .await??;
     if prepared.created {
-        return world::get(shard.reader(), &prepared.did)
+        let info = world::get(shard.reader(), &prepared.did)
             .await?
-            .ok_or(IdentityError::Inconsistent);
+            .ok_or(IdentityError::Inconsistent)?;
+        return Ok(Created {
+            info,
+            scene_read: prepared.scene_read,
+        });
     }
     let document = publish(hosting, &prepared.did, &prepared.operation).await?;
     let info = shard
@@ -549,6 +655,7 @@ pub(crate) async fn create(
             reservation: prepared.id,
             did: prepared.did,
             document,
+            scene_read: prepared.scene_read,
         })
         .await??;
     hosting.announce().await;

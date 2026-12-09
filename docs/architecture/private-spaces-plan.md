@@ -16,6 +16,30 @@ Each slice owns a testable boundary. Update [testing.md](../testing.md#acceptanc
 only when the named real tests run and pass. Paths below without a prefix live
 under `crates/`.
 
+## Starting a new members-only World
+
+The tenor’s `reserveMembersWorld`, `createMembersWorld` and `openMembersScene`
+methods are available only with `MOTET_TENOR_MEMBERS_WORLD_WRITES=true`. The
+production configuration does not set it. Each method requires its own service
+token; opening a scene also checks the actor’s current signed grant. These
+methods do not enforce Motet’s browser backup or consent steps for callers using
+a different client.
+
+Scene readership is fixed by the reservation and is separate from profile
+visibility. Only the original owner can finish with the unchanged signed PLC
+operation. The owner’s private rotation key stays on their device. The create
+receipt records the initial scene-read policy; the signed roster is available
+to the owner at the known World DID. PLC, DNS and public identity events can
+still reveal that the World exists. A public profile stays public if selected.
+
+Private reservations use a version marker that older tenor binaries cannot
+interpret as public. Their expiry index is separate so an old binary can keep
+sweeping unrelated public drafts. A current binary sets aside unreadable expiry
+entries without freeing their handles or deleting their keys. Before reverting
+an enabled test deployment, stop private requests and preserve the reservation
+state and keys. Resume unfinished private requests with a supporting binary;
+never translate those drafts into public reservations.
+
 ## Switching an existing World to members-only
 
 Keep the same World and its history. Once Motet confirms the switch, signed-out

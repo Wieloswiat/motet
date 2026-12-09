@@ -25,6 +25,10 @@ pub struct Config {
     #[arg(long, env = "MOTET_TENOR_PUBLIC_URL")]
     pub public_url: url::Url,
 
+    /// Opt in to the experimental service-authenticated members-only World writes.
+    #[arg(long, env = "MOTET_TENOR_MEMBERS_WORLD_WRITES")]
+    pub members_world_writes: bool,
+
     /// Handle suffixes, including the leading dot (for example `.motet.test`).
     /// A hosted handle adds one DNS label to a configured suffix.
     #[arg(long, env = "MOTET_TENOR_HANDLE_DOMAINS", value_delimiter = ',')]

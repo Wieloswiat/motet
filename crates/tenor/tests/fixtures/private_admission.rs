@@ -186,7 +186,7 @@ fn submit(pds: &PersonalPds, op: &str) -> Value {
 
 async fn open_space(f: &Fixture) -> SpaceUri {
     let scene = f
-        .open_members(private_input("open"), &f.token(GM, WORLD, OPEN))
+        .open_members(private_input("open"), &f.token(GM, WORLD, OPEN_MEMBERS))
         .await
         .expect("open private scene");
     format!(

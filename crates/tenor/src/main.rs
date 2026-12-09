@@ -73,7 +73,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             fetcher.clone(),
             config.relay_urls,
         )
-        .context("identity configuration")?,
+        .context("identity configuration")?
+        .with_members_world_writes(config.members_world_writes),
     );
     let audience = hosting.audience().to_owned();
     let state = Arc::new(api::State {

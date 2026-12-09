@@ -1,0 +1,87 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.tenor.reserveMembersWorld",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Reserve a new World whose scenes only current members may read. This intent is immutable and independent of meta visibility. Requires exact service auth to this tenor. The same owner, op and fields replay the reservation; use createMembersWorld with the unchanged owner-signed PLC genesis.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["op", "handle", "rotationKey", "tenorRotationKey"],
+					"properties": {
+						"op": {
+							"type": "string",
+							"format": "record-key",
+							"description": "Client-chosen operation ID, unique per owner."
+						},
+						"handle": {
+							"type": "string",
+							"format": "handle"
+						},
+						"rotationKey": {
+							"type": "string",
+							"format": "did",
+							"description": "The owner's public P-256 or K-256 did:key, listed first for PLC recovery priority. Never send the private key."
+						},
+						"tenorRotationKey": {
+							"type": "boolean",
+							"description": "Must be false. The signing private rotation key stays with the owner."
+						},
+						"visibility": {
+							"type": "string",
+							"enum": ["public", "private"],
+							"description": "Initial meta Space visibility. Omit for private. Public Worlds publish a group declaration in their public repo."
+						},
+						"name": {
+							"type": "string",
+							"maxGraphemes": 64,
+							"maxLength": 640,
+							"description": "Initial group profile display name. If omitted, the World handle is used."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["reservation", "operation", "signingBytes", "expiresAt"],
+					"properties": {
+						"reservation": {
+							"type": "string"
+						},
+						"operation": {
+							"type": "unknown",
+							"description": "Unsigned plc_operation genesis with prev explicitly null."
+						},
+						"signingBytes": {
+							"type": "string",
+							"description": "Unpadded base64url of the raw canonical DAG-CBOR unsigned operation. Sign the decoded bytes with ECDSA using rotationKey and SHA-256, not a precomputed digest."
+						},
+						"expiresAt": {
+							"type": "integer",
+							"minimum": 0,
+							"description": "Unix seconds; createWorld must begin before this instant."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "HandleTaken",
+					"description": "The handle is already in use, reserved by another owner, or has a submitted genesis."
+				},
+				{
+					"name": "InvalidRequest",
+					"description": "The operation ID is invalid or was reused with different fields."
+				},
+				{
+					"name": "UpstreamFailure",
+					"description": "The issuer's DID document could not be resolved; retry with a fresh service token."
+				}
+			]
+		}
+	}
+}

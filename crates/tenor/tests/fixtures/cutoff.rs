@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
 
-use super::{ADMIT, CLOSE, Fixture, GM, MEMBER, OPEN, OWNER, PLAYER, SCENE, SET_CAST, WORLD, response};
+use super::{ADMIT, CLOSE, Fixture, GM, MEMBER, OPEN, OPEN_MEMBERS, OWNER, PLAYER, SCENE, SET_CAST, WORLD, response};
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs()
@@ -208,7 +208,7 @@ async fn closing_does_not_replace_a_fresh_members_world_or_survive_a_failed_audi
         Err(SpaceError::Conflict)
     ));
     private
-        .open_members(super::private_input("new"), &private.token(GM, WORLD, OPEN))
+        .open_members(super::private_input("new"), &private.token(GM, WORLD, OPEN_MEMBERS))
         .await
         .expect("fresh members scene opens");
 }
@@ -237,7 +237,7 @@ async fn closing_freezes_public_scene_and_admission_writes_without_activating_pr
     assert_eq!(f.post(ADMIT, admission("new"), PLAYER).await.0, StatusCode::FORBIDDEN);
     reject_new_scene_writes(&f, key, &scene).await;
     assert!(
-        f.open_members(super::private_input("private"), &f.token(GM, WORLD, OPEN))
+        f.open_members(super::private_input("private"), &f.token(GM, WORLD, OPEN_MEMBERS))
             .await
             .is_err()
     );

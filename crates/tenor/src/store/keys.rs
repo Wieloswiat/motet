@@ -42,6 +42,7 @@ pub const EVENTS: &[u8] = b"e/";
 
 /// Unsigned reservations in expiry order; submitting intents never expire.
 pub const RESERVATION_EXPIRIES: &[u8] = b"x/";
+pub(crate) const MEMBERS_RESERVATION_EXPIRIES: &[u8] = b"x-members/";
 
 /// Unpublished admissions and closings, captured with their rules decisions.
 pub const PUBLICATIONS: &[u8] = b"p/queue/";
@@ -302,8 +303,20 @@ pub fn reserved_key(reservation: &str, purpose: Purpose) -> Vec<u8> {
 
 #[must_use]
 pub fn reservation_expiry(reservation: &str, expires: u64) -> Vec<u8> {
+    reservation_expiry_key(RESERVATION_EXPIRIES, reservation, expires)
+}
+
+pub(crate) fn members_reservation_expiry(reservation: &str, expires: u64) -> Vec<u8> {
+    reservation_expiry_key(MEMBERS_RESERVATION_EXPIRIES, reservation, expires)
+}
+
+pub(crate) fn quarantined_reservation_expiry(key: &[u8]) -> Vec<u8> {
+    join(&[b"x-quarantine/", key])
+}
+
+fn reservation_expiry_key(prefix: &[u8], reservation: &str, expires: u64) -> Vec<u8> {
     join(&[
-        RESERVATION_EXPIRIES,
+        prefix,
         format!("{expires:020}").as_bytes(),
         b"/",
         reservation.as_bytes(),

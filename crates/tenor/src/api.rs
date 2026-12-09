@@ -22,7 +22,7 @@ use motet_xrpc::{Access, Caller, Kind, Method, RegistryError, XrpcError};
 use serde::{Deserialize, Serialize};
 
 use crate::admission::{self, Decision, Records};
-use crate::identity::{self, Hosting, IdentityError};
+use crate::identity::{self, Hosting, IdentityError, SceneRead};
 use crate::shard::{Handle, Rejected};
 
 /// The service fragment a World's DID document gives its tenor endpoint.
@@ -47,6 +47,16 @@ pub const CREATE_WORLD: Method = Method {
     kind: Kind::Procedure,
     access: Access::Service,
     max_body: 16 * 1024,
+};
+
+pub const RESERVE_MEMBERS_WORLD: Method = Method {
+    nsid: "at.motet.pilot.tenor.reserveMembersWorld",
+    ..RESERVE_WORLD
+};
+
+pub const CREATE_MEMBERS_WORLD: Method = Method {
+    nsid: "at.motet.pilot.tenor.createMembersWorld",
+    ..CREATE_WORLD
 };
 
 pub const RESOLVE_HANDLE: Method = Method {
@@ -110,8 +120,12 @@ pub fn router<R: Records + 'static>(
         .method(SUBMIT_ADMISSION, move |state, caller, input| {
             submit_admission::<R>(state, caller, input, Arc::clone(&private_pds))
         })
-        .method(RESERVE_WORLD, reserve_world::<R>)
-        .method(CREATE_WORLD, create_world::<R>)
+        .method(RESERVE_WORLD, |state, caller, input| {
+            reserve_world::<R>(state, caller, input, SceneRead::Public)
+        })
+        .method(CREATE_WORLD, |state, caller, input| {
+            create_world::<R>(state, caller, input, SceneRead::Public)
+        })
         .method(RESOLVE_HANDLE, resolve_handle::<R>)
         .method(DESCRIBE_SERVER, describe_server::<R>);
     // The public origin identifies this service and its hosted handles.
@@ -123,6 +137,18 @@ pub fn router<R: Records + 'static>(
     let service = crate::repo_writes::register(service, &state.shard);
     let service = crate::scenes::register(service, &state.shard);
     let service = crate::reader_access::register(service, &state.shard);
+    let service = if state.hosting.members_world_writes() {
+        let service = service
+            .method(RESERVE_MEMBERS_WORLD, |state, caller, input| {
+                reserve_world::<R>(state, caller, input, SceneRead::MembersOnly)
+            })
+            .method(CREATE_MEMBERS_WORLD, |state, caller, input| {
+                create_world::<R>(state, caller, input, SceneRead::MembersOnly)
+            });
+        crate::scenes::register_members(service, &state.shard)
+    } else {
+        service
+    };
     Ok(service
         .into_router(state)?
         .merge(well_known)
@@ -263,7 +289,12 @@ fn creation_owner(caller: Caller, hosting: &Hosting) -> Result<crate::authorizat
     crate::authorization::ServiceToken::from_caller(caller).map_err(|_| XrpcError::AuthRequired)
 }
 
-async fn reserve_world<R: Records>(state: Arc<State<R>>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+async fn reserve_world<R: Records>(
+    state: Arc<State<R>>,
+    caller: Caller,
+    input: Input,
+    scene_read: SceneRead,
+) -> Result<Response, XrpcError> {
     let owner = creation_owner(caller, &state.hosting)?;
     let request = serde_json::from_slice(&input.body).map_err(|e| XrpcError::InvalidRequest(e.to_string()))?;
     let reserved = state
@@ -271,6 +302,7 @@ async fn reserve_world<R: Records>(state: Arc<State<R>>, caller: Caller, input: 
         .run(identity::AuthorizedReserve {
             token: owner,
             request,
+            scene_read,
             hosting: Arc::clone(&state.hosting),
             now: SystemTime::now(),
         })
@@ -278,16 +310,34 @@ async fn reserve_world<R: Records>(state: Arc<State<R>>, caller: Caller, input: 
         .map_err(IdentityError::from)
         .map_err(identity_error)?
         .map_err(identity_error)?;
-    Ok(Json(reserved).into_response())
+    Ok(match scene_read {
+        SceneRead::Public => Json(reserved).into_response(),
+        SceneRead::MembersOnly => no_store(reserved),
+    })
 }
 
-async fn create_world<R: Records>(state: Arc<State<R>>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+pub(crate) fn no_store(body: impl Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
+}
+
+async fn create_world<R: Records>(
+    state: Arc<State<R>>,
+    caller: Caller,
+    input: Input,
+    scene_read: SceneRead,
+) -> Result<Response, XrpcError> {
     let owner = creation_owner(caller, &state.hosting)?;
     let request = serde_json::from_slice(&input.body).map_err(|e| XrpcError::InvalidRequest(e.to_string()))?;
-    let info = identity::create(&state.shard, &state.hosting, owner, request)
+    let created = identity::create(&state.shard, &state.hosting, owner, request, scene_read)
         .await
         .map_err(identity_error)?;
-    Ok(Json(serde_json::json!({ "did": info.did, "handle": info.handle })).into_response())
+    let info = created.info;
+    Ok(match created.scene_read {
+        SceneRead::Public => Json(serde_json::json!({ "did": info.did, "handle": info.handle })).into_response(),
+        SceneRead::MembersOnly => {
+            no_store(serde_json::json!({ "did": info.did, "handle": info.handle, "sceneRead": created.scene_read }))
+        }
+    })
 }
 
 async fn resolve_handle<R: Records>(

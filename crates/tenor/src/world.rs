@@ -67,7 +67,7 @@ fn store_identity(txn: &mut Txn<'_>, info: &WorldInfo) -> Result<(), serde_json:
 /// Start a fresh members-only World with signed membership and empty scene state.
 ///
 /// The identity caller must supply verified World metadata and install its keys first.
-/// This has no XRPC entry point: legacy reservations still use regular bootstrap.
+/// Only the opt-in birth operation uses this policy for a newly reserved World.
 pub async fn bootstrap_members_only(
     txn: &mut Txn<'_>,
     info: &WorldInfo,
@@ -90,22 +90,45 @@ pub async fn bootstrap_members_only(
     spaces::bootstrap(txn, world, &info.owner, profile).await
 }
 
+pub(crate) async fn require_fresh_members_identity(
+    txn: &Txn<'_>,
+    world: &Did,
+    handle: &str,
+) -> Result<(), IdentityError> {
+    if txn.world(world).is_some()
+        || txn.get(&keys::world_info(world)).await?.is_some()
+        || txn.get(&keys::handle(handle)).await?.is_some()
+        || txn.get(&keys::members_only_scenes(world)).await?.is_some()
+        || crate::repo::head_txn(txn, world).await?.is_some()
+    {
+        return Err(IdentityError::Inconsistent);
+    }
+    for purpose in [Purpose::Signing, Purpose::Kem, Purpose::Rotation] {
+        if txn.get(&keys::sealed_key(world, purpose)).await?.is_some() {
+            return Err(IdentityError::Inconsistent);
+        }
+    }
+    Ok(())
+}
+
 /// Only the identity orchestrator constructs this after reconciling PLC.
 #[derive(Debug)]
 pub(crate) struct CreateWorld {
     pub(crate) reservation: String,
     pub(crate) did: Did,
     pub(crate) document: Document,
+    pub(crate) scene_read: identity::SceneRead,
 }
 
 impl Op for CreateWorld {
-    type Output = WorldInfo;
+    type Output = identity::Created;
     type Error = IdentityError;
 
-    async fn run(self, txn: &mut Txn<'_>) -> Result<WorldInfo, IdentityError> {
+    async fn run(self, txn: &mut Txn<'_>) -> Result<identity::Created, IdentityError> {
         let mut reserved = identity::load(txn, &self.reservation).await?;
         let operation = reserved.signed.as_ref().ok_or(IdentityError::Inconsistent)?;
-        if plc::Did::from_genesis(operation)?.to_string() != self.did.as_str()
+        if reserved.scene_read != self.scene_read
+            || plc::Did::from_genesis(operation)?.to_string() != self.did.as_str()
             || self.document.id != self.did.as_str()
             || !self.document.confirms_handle(&reserved.handle)
         {
@@ -116,20 +139,35 @@ impl Op for CreateWorld {
                 .get(&keys::world_info(&self.did))
                 .await?
                 .ok_or(IdentityError::Inconsistent)?;
-            return Ok(serde_json::from_slice(&raw)?);
+            return Ok(identity::Created {
+                info: serde_json::from_slice(&raw)?,
+                scene_read: reserved.scene_read,
+            });
         }
         if txn.get(&keys::world_info(&self.did)).await?.is_some()
             || txn.get(&keys::handle(&reserved.handle)).await?.is_some()
         {
             return Err(IdentityError::Inconsistent);
         }
+        if reserved.scene_read == identity::SceneRead::MembersOnly {
+            require_fresh_members_identity(txn, &self.did, &reserved.handle).await?;
+            if txn
+                .get(&keys::reserved_key(&self.reservation, Purpose::Rotation))
+                .await?
+                .is_some()
+            {
+                return Err(IdentityError::Inconsistent);
+            }
+        }
         for purpose in [Purpose::Signing, Purpose::Kem] {
             if !txn.adopt_reserved_key(&self.reservation, &self.did, purpose).await? {
                 return Err(IdentityError::Inconsistent);
             }
         }
-        txn.adopt_reserved_key(&self.reservation, &self.did, Purpose::Rotation)
-            .await?;
+        if reserved.scene_read == identity::SceneRead::Public {
+            txn.adopt_reserved_key(&self.reservation, &self.did, Purpose::Rotation)
+                .await?;
+        }
         let info = WorldInfo {
             did: self.did,
             handle: reserved.handle.clone(),
@@ -139,27 +177,24 @@ impl Op for CreateWorld {
             created: Datetime::now().to_string(),
             document: self.document,
         };
-        store_identity(txn, &info)?;
+        let profile = crate::spaces::ProfileInput {
+            display_name: Some(reserved.name.clone().unwrap_or_else(|| info.handle.clone())),
+            public: matches!(reserved.visibility, identity::Visibility::Public),
+            ..crate::spaces::ProfileInput::default()
+        };
+        match reserved.scene_read {
+            identity::SceneRead::Public => {
+                store_identity(txn, &info)?;
+                txn.begin_world(info.did.clone(), info.epoch)
+                    .map_err(|_| IdentityError::Inconsistent)?;
+                crate::repo::genesis(txn, &info.did).await?;
+                crate::spaces::bootstrap(txn, &info.did, &info.owner, profile).await?;
+            }
+            identity::SceneRead::MembersOnly => bootstrap_members_only(txn, &info, profile).await?,
+        }
         txn.delete(keys::reserved_handle(&info.handle));
-        txn.begin_world(info.did.clone(), info.epoch)
-            .map_err(|_| IdentityError::Inconsistent)?;
-        crate::repo::genesis(txn, &info.did).await?;
-        crate::spaces::bootstrap(
-            txn,
-            &info.did,
-            &info.owner,
-            crate::spaces::ProfileInput {
-                display_name: Some(reserved.name.clone().unwrap_or_else(|| info.handle.clone())),
-                public: matches!(reserved.visibility, identity::Visibility::Public),
-                ..crate::spaces::ProfileInput::default()
-            },
-        )
-        .await?;
         reserved.created = true;
-        txn.put(
-            keys::reservation(&self.reservation),
-            serde_json::to_vec(&reserved)?.into(),
-        );
+        reserved.save(txn, &self.reservation)?;
         txn.emit(Event::Identity {
             did: info.did.clone(),
             handle: Some(info.handle.clone()),
@@ -171,6 +206,9 @@ impl Op for CreateWorld {
             status: None,
             time: info.created.clone(),
         });
-        Ok(info)
+        Ok(identity::Created {
+            info,
+            scene_read: reserved.scene_read,
+        })
     }
 }

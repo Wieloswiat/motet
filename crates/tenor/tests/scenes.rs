@@ -20,7 +20,7 @@ use motet_rules::{Cid, Did, RecordUri, SceneId, StrongRef};
 use motet_tenor::admission::{FetchError, Fetched, Records};
 use motet_tenor::identity::Hosting;
 use motet_tenor::keys::{MasterKey, Purpose};
-use motet_tenor::scenes::{OpenInput, OpenMembersScene};
+use motet_tenor::scenes::{OPEN_MEMBERS, OpenInput, OpenMembersScene};
 use motet_tenor::shard::{self, Handle, Op, Options, Shard, Txn};
 use motet_tenor::spaces::{self, ProfileInput, SpaceError, SpaceWrite};
 use motet_tenor::store::keys;
@@ -337,7 +337,7 @@ impl Fixture {
     async fn open_members(&self, body: Value, token: &str) -> Result<Value, motet_xrpc::XrpcError> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs();
         let resolver = DidResolver::new(self.fetcher.clone(), self.plc.origin());
-        let caller = motet_xrpc::service_auth::verify(token, &resolver, |aud| aud == WORLD, OPEN, now)
+        let caller = motet_xrpc::service_auth::verify(token, &resolver, |aud| aud == WORLD, OPEN_MEMBERS, now)
             .await
             .expect("signed fixture caller");
         let input: OpenInput = serde_json::from_value(body).expect("writer input has the fixture shape");
@@ -473,11 +473,11 @@ async fn members_scene_stays_out_of_public_repo_and_firehose_across_retry() {
         .expect("public firehose scan");
     assert!(!f.post(OPEN, request.clone(), GM).await.0.is_success());
     assert!(
-        f.open_members(request.clone(), &f.token(MEMBER, WORLD, OPEN))
+        f.open_members(request.clone(), &f.token(MEMBER, WORLD, OPEN_MEMBERS))
             .await
             .is_err()
     );
-    let token = f.token(GM, WORLD, OPEN);
+    let token = f.token(GM, WORLD, OPEN_MEMBERS);
     let created = f
         .open_members(request.clone(), &token)
         .await
@@ -524,13 +524,13 @@ async fn members_scene_stays_out_of_public_repo_and_firehose_across_retry() {
     assert!(f.open_members(request.clone(), &token).await.is_err());
     f.reopen().await;
     let retry = f
-        .open_members(request.clone(), &f.token(GM, WORLD, OPEN))
+        .open_members(request.clone(), &f.token(GM, WORLD, OPEN_MEMBERS))
         .await
         .expect("operation succeeds");
     assert_eq!(retry, created);
     let mut other = request;
     other["title"] = "changed".into();
-    assert!(f.open_members(other, &f.token(GM, WORLD, OPEN)).await.is_err());
+    assert!(f.open_members(other, &f.token(GM, WORLD, OPEN_MEMBERS)).await.is_err());
     assert!(!f.public_scene(scene).await.0.is_success());
     let reader = f.handle().reader();
     assert_eq!(
@@ -637,7 +637,7 @@ async fn reject_public_author_post(f: &Fixture, scene: &str, space: &atproto_spa
 async fn members_scene_reads_follow_signed_current_memberships() {
     let f = Fixture::with_scene_policy(true).await;
     let created = f
-        .open_members(private_input("join"), &f.token(GM, WORLD, OPEN))
+        .open_members(private_input("join"), &f.token(GM, WORLD, OPEN_MEMBERS))
         .await
         .expect("operation succeeds");
     let scene = created["scene"].as_str().expect("scene result has a key");
@@ -774,7 +774,7 @@ async fn members_scene_audit_failure_rolls_back_the_writer() {
         .await
         .expect("public firehose scan");
     let request = private_input("rollback");
-    let token = f.token(GM, WORLD, OPEN);
+    let token = f.token(GM, WORLD, OPEN_MEMBERS);
     for _ in 0..2 {
         let error = f
             .open_members(request.clone(), &token)
@@ -876,7 +876,7 @@ async fn private_profile_does_not_opt_a_legacy_world_into_members_scenes() {
         Err(SpaceError::Conflict)
     ));
     assert!(
-        f.open_members(private_input("legacy"), &f.token(GM, WORLD, OPEN))
+        f.open_members(private_input("legacy"), &f.token(GM, WORLD, OPEN_MEMBERS))
             .await
             .is_err()
     );

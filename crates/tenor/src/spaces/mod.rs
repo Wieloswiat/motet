@@ -479,7 +479,9 @@ pub async fn create(
     if matches!(space.space_type.as_str(), META | MEMBERS | MEMBERS_SCENE) {
         return Err(SpaceError::Invalid("reserved Space".into()));
     }
-    create_space(txn, space, access, indexed).await
+    create_space(txn, space, access, indexed)
+        .await
+        .map(|(_, written)| written)
 }
 
 fn member_read_grant(space: &SpaceUri) -> SpaceGrant {
@@ -501,10 +503,11 @@ fn members_scene_access(space: &SpaceUri) -> AccessRecord {
     }
 }
 
-pub(crate) async fn create_members_scene(txn: &mut Txn<'_>, world: &Did, scene: &Tid) -> Result<SpaceUri, SpaceError> {
+pub(crate) async fn create_members_scene(txn: &mut Txn<'_>, world: &Did, scene: &Tid) -> Result<SpaceInfo, SpaceError> {
     let space: SpaceUri = format!("at:space/{world}/{MEMBERS_SCENE}/{scene}").parse()?;
-    create_space(txn, &space, members_scene_access(&space), true).await?;
-    Ok(space)
+    create_space(txn, &space, members_scene_access(&space), true)
+        .await
+        .map(|(info, _)| info)
 }
 
 async fn create_space(
@@ -512,7 +515,7 @@ async fn create_space(
     space: &SpaceUri,
     access: AccessRecord,
     indexed: bool,
-) -> Result<SpaceCommitted, SpaceError> {
+) -> Result<(SpaceInfo, SpaceCommitted), SpaceError> {
     let info = insert_info(txn, space, indexed).await?;
     let written = write_as_world(
         txn,
@@ -524,7 +527,7 @@ async fn create_space(
         let members = world_space(&Did::new(&space.space_did), MEMBERS)?;
         write_as_world(txn, &members, vec![index_write(&info)?]).await?;
     }
-    Ok(written)
+    Ok((info, written))
 }
 
 /// Delete a modality Space, retaining a permanent tombstone and durable notifications.
@@ -626,7 +629,7 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
             &bootstrap_role("World member", true),
         )?);
     }
-    let permissions = Permissions {
+    let mut permissions = Permissions {
         grants: vec![
             GroupGrant {
                 role: OWNER_ROLE.into(),
@@ -656,6 +659,11 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
         ],
         extra: serde_json::Map::new(),
     };
+    if members_only {
+        for grant in &mut permissions.grants {
+            grant.scopes.push(format!("rpc:{}", crate::scenes::OPEN_MEMBERS));
+        }
+    }
     let membership = Membership {
         created_at: Datetime::now().into_string(),
         member: owner.to_string(),
