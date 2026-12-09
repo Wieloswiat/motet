@@ -171,19 +171,6 @@ impl Intent {
         })
     }
 
-    /// Use the exact Space and generation returned by an authorized tenor open.
-    #[must_use]
-    pub fn from_opened_scene(
-        owner: SessionRef,
-        attempt: Uuid,
-        space: SpaceUri,
-        generation: &str,
-        write: bool,
-    ) -> Option<Self> {
-        let selection = SceneSelection::from_open_receipt(owner, space, generation)?;
-        Self::for_scene_selection(&selection, attempt, write)
-    }
-
     /// Request exact read (and only on explicit post intent, create) for a validated scene.
     #[must_use]
     pub fn for_scene_selection(selection: &SceneSelection, attempt: Uuid, write: bool) -> Option<Self> {

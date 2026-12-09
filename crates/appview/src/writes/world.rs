@@ -18,7 +18,7 @@ use crate::writes::client::{ClientError, Target};
 
 mod creation;
 mod creation_capability;
-mod members_scene;
+pub(crate) mod members_scene;
 
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
 const CREATE_WORLD: &str = "at.motet.pilot.tenor.createWorld";

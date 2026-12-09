@@ -14,11 +14,14 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use super::reader::CheckedReader;
-use super::{Client, MEMBERS_SCENE, MemberCredential, ReaderError, ReaderRequest, RosterError, known_space};
+use super::{
+    Client, MEMBERS_SCENE, MemberCredential, MemberScenes, ReaderError, ReaderRequest, RosterError, known_space,
+};
 use crate::archive::private::PrivateStore;
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::PrivateResponse;
 use crate::projection::private_scene::{self, BodyRef};
+use crate::writes::world::members_scene::ValidatedOpened;
 
 const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAGE_BYTES: usize = 1024 * 1024;
@@ -40,20 +43,14 @@ impl fmt::Debug for SceneSelection {
 }
 
 impl SceneSelection {
-    /// Use the Space and generation from a trusted, validated opener response.
-    /// This must not be constructed from a browser's claim about a receipt.
-    #[must_use]
-    pub fn from_open_receipt(session: SessionRef, space: SpaceUri, generation: &str) -> Option<Self> {
-        let tid = Tid::decode(generation).ok()?;
-        if !is_members_scene(&space) || tid.encode() != generation {
-            return None;
-        }
-        Some(Self {
+    pub(crate) fn from_open_receipt(receipt: &ValidatedOpened) -> Self {
+        let (session, space, generation, selected) = receipt.selection_pin();
+        Self {
             session,
-            space,
-            expected_generation: Some(tid),
-            selected: Instant::now(),
-        })
+            space: space.clone(),
+            expected_generation: Some(generation),
+            selected,
+        }
     }
 
     pub(crate) fn consent_target(&self) -> Option<(SessionRef, &SpaceUri, Option<Tid>)> {
@@ -66,6 +63,16 @@ fn is_members_scene(space: &SpaceUri) -> bool {
     space.space_type.as_str() == MEMBERS_SCENE
         && matches!(parse_input(&space.space_did), Ok(InputType::Plc(did)) if did == space.space_did)
         && matches!(Tid::decode(scene), Ok(tid) if tid.encode() == scene)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SelectionError {
+    #[error(transparent)]
+    Directory(#[from] RosterError),
+    #[error("the scene isn't available from the member directory")]
+    Refused,
+    #[error("the scene wasn't observed in the available member directory window")]
+    Incomplete,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,22 +138,14 @@ impl<'pds> Client<'pds> {
         session: &SessionRef,
         world: &str,
         scene: &str,
-    ) -> Result<SceneSelection, RosterError> {
+    ) -> Result<SceneSelection, SelectionError> {
         let space = known_space(world, &format!("at:space/{world}/{MEMBERS_SCENE}/{scene}"))
-            .map_err(|_| RosterError::Refused)?;
+            .map_err(|_| SelectionError::Refused)?;
         if !is_members_scene(&space) {
-            return Err(RosterError::Refused);
+            return Err(SelectionError::Refused);
         }
         let directory = self.member_scenes(session, world).await?;
-        if !directory.scene_keys.iter().any(|key| key == scene) {
-            return Err(RosterError::Refused);
-        }
-        Ok(SceneSelection {
-            session: *session,
-            space,
-            expected_generation: None,
-            selected: Instant::now(),
-        })
+        select_hint(*session, space, &directory)
     }
 
     /// Stage already admitted material using only the selected reader's exact scene consent.
@@ -192,6 +191,26 @@ impl<'pds> Client<'pds> {
         .await
         .map_err(|_| SceneError::Unavailable)?
     }
+}
+
+fn select_hint(
+    session: SessionRef,
+    space: SpaceUri,
+    directory: &MemberScenes,
+) -> Result<SceneSelection, SelectionError> {
+    if !directory.scene_keys.iter().any(|key| key == space.space_key.as_str()) {
+        return Err(if directory.complete {
+            SelectionError::Refused
+        } else {
+            SelectionError::Incomplete
+        });
+    }
+    Ok(SceneSelection {
+        session,
+        space,
+        expected_generation: None,
+        selected: Instant::now(),
+    })
 }
 
 async fn stage_page<'client, 'pds>(
@@ -299,5 +318,36 @@ impl io::Write for BoundedPage {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bounded roster can omit a scene still in the unread suffix; a positive hint is usable either way.
+    #[test]
+    fn omitted_scene_is_not_a_complete_miss_in_a_partial_roster() {
+        let session = SessionRef::from_db(&[15; 32]).expect("fixture session");
+        let world = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        let key = "3k5c5oqqa2222";
+        let space = known_space(world, &format!("at:space/{world}/{MEMBERS_SCENE}/{key}")).expect("scene");
+        let mut directory = MemberScenes {
+            scene_keys: vec![],
+            complete: false,
+        };
+        assert!(matches!(
+            select_hint(session, space.clone(), &directory),
+            Err(SelectionError::Incomplete)
+        ));
+        directory.complete = true;
+        assert!(matches!(
+            select_hint(session, space.clone(), &directory),
+            Err(SelectionError::Refused)
+        ));
+        directory.complete = false;
+        directory.scene_keys.push(key.into());
+        let selection = select_hint(session, space, &directory).expect("verified positive hint");
+        assert!(matches!(selection.consent_target(), Some((bound, _, None)) if bound == session));
     }
 }

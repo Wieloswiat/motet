@@ -1,6 +1,7 @@
 //! Stage an immutable private open; the tenor decides and owns the receipt.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use atproto_dasl::Cid;
 use atproto_identity::resolve::{InputType, parse_input};
@@ -17,7 +18,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::State;
-use crate::auth::private_consent::ConsentError;
+use crate::auth::{private_consent::ConsentError, store::SessionRef};
+use crate::private_spaces::credential::SceneSelection;
 use crate::writes::client::{ClientError, Target};
 
 use self::store::{Binding, Draft, Journal};
@@ -62,6 +64,27 @@ struct Opened {
     cid: String,
 }
 
+/// A validated reply from the configured tenor for the original live opener.
+/// Its session and parsed target never cross the response's wire boundary.
+pub(crate) struct ValidatedOpened {
+    body: Opened,
+    session: SessionRef,
+    space: SpaceUri,
+    generation: Tid,
+    observed: Instant,
+}
+
+impl ValidatedOpened {
+    pub(crate) fn selection_pin(&self) -> (SessionRef, &SpaceUri, Tid, Instant) {
+        (self.session, &self.space, self.generation, self.observed)
+    }
+
+    pub(crate) fn into_parts(self) -> (impl Serialize, SceneSelection) {
+        let selection = SceneSelection::from_open_receipt(&self);
+        (self.body, selection)
+    }
+}
+
 pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     let mut response = match perform(&state, &caller, &input).await {
         Ok(response) => response,
@@ -74,28 +97,39 @@ pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> R
     Ok(response)
 }
 
-async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Response, XrpcError> {
-    let action: Action =
-        serde_json::from_slice(&input.body).map_err(|_| invalid("invalid members-only scene action"))?;
+async fn session_binding<'a>(
+    state: &'a State,
+    caller: &'a Caller,
+    headers: &HeaderMap,
+) -> Result<Binding<'a>, XrpcError> {
     let Caller::AppviewSession { did, .. } = caller else {
         return Err(XrpcError::AuthRequired);
     };
     let (session, provider) = state
         .auth
-        .private_creation_binding(&input.headers)
+        .private_creation_binding(headers)
         .await
         .map_err(|error| consent_error(&error))?;
-    let binding = Binding {
+    Ok(Binding {
         actor: did,
         session,
         provider,
-    };
-    let journal = Journal {
+    })
+}
+
+fn journal(state: &State) -> Journal<'_> {
+    Journal {
         pool: &state.pool,
         seal: state.auth.members_world_seal(),
-    };
+    }
+}
+
+async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Response, XrpcError> {
+    let action: Action =
+        serde_json::from_slice(&input.body).map_err(|_| invalid("invalid members-only scene action"))?;
     match action {
         Action::Stage { world, title, cast } => {
+            let binding = session_binding(state, caller, &input.headers).await?;
             let draft = validate_draft(Draft { world, title, cast })?;
             let target = controlled_target(state, &draft.world).await?;
             state
@@ -103,15 +137,16 @@ async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Respon
                 .require_hosted_world(&target, &draft.world)
                 .await
                 .map_err(|error| authority_error(&error))?;
-            let attempt = journal
+            let attempt = journal(state)
                 .stage(&binding, draft, target.endpoint().into())
                 .await
                 .map_err(journal_error)?;
             Ok(Json(json!({"attempt":attempt})).into_response())
         }
-        Action::Open { attempt } => dispatch(state, &input.headers, &binding, &journal, attempt)
-            .await
-            .map(|opened| Json(opened).into_response()),
+        Action::Open { attempt } => {
+            let (wire, _selection) = open(state, caller, &input.headers, attempt).await?.into_parts();
+            Ok(Json(wire).into_response())
+        }
     }
 }
 
@@ -151,14 +186,16 @@ async fn controlled_target(state: &State, world: &str) -> Result<Target, XrpcErr
     Ok(target)
 }
 
-async fn dispatch(
+/// Run one staged open under the authenticated caller and the original session.
+pub(crate) async fn open(
     state: &State,
+    caller: &Caller,
     headers: &HeaderMap,
-    binding: &Binding<'_>,
-    journal: &Journal<'_>,
     attempt: Uuid,
-) -> Result<Opened, XrpcError> {
-    let intent = journal.load(binding, attempt).await.map_err(journal_error)?;
+) -> Result<ValidatedOpened, XrpcError> {
+    let binding = session_binding(state, caller, headers).await?;
+    let journal = journal(state);
+    let intent = journal.load(&binding, attempt).await.map_err(journal_error)?;
     let world = &intent.draft.world;
     let target = controlled_target(state, world).await?;
     if target.endpoint() != intent.endpoint {
@@ -187,22 +224,33 @@ async fn dispatch(
         .await
         .map_err(|error| authority_error(&error))?;
     let opened: Opened = serde_json::from_value(response).map_err(|_| upstream())?;
-    opened.validate(world)?;
+    let (space, generation) = opened.validate(world)?;
     // The receipt is private even if the actor logged out during the network call.
-    state
+    let current = state
         .auth
         .private_creation_binding(headers)
         .await
         .map_err(|error| consent_error(&error))?;
-    Ok(opened)
+    if current != (binding.session, binding.provider) {
+        return Err(XrpcError::AuthRequired);
+    }
+    Ok(ValidatedOpened {
+        body: opened,
+        session: binding.session,
+        space,
+        generation,
+        observed: Instant::now(),
+    })
 }
 
 impl Opened {
-    fn validate(&self, world: &str) -> Result<(), XrpcError> {
-        for tid in [&self.scene, &self.generation] {
-            if !Tid::decode(tid).is_ok_and(|parsed| parsed.encode() == *tid) {
-                return Err(upstream());
-            }
+    fn validate(&self, world: &str) -> Result<(SpaceUri, Tid), XrpcError> {
+        if !Tid::decode(&self.scene).is_ok_and(|parsed| parsed.encode() == self.scene) {
+            return Err(upstream());
+        }
+        let generation = Tid::decode(&self.generation).map_err(|_| upstream())?;
+        if generation.encode() != self.generation {
+            return Err(upstream());
         }
         let space: SpaceUri = self.space.parse().map_err(|_| upstream())?;
         let uri = RecordUri::parse(&self.uri).map_err(|_| upstream())?;
@@ -219,7 +267,7 @@ impl Opened {
         {
             return Err(upstream());
         }
-        Ok(())
+        Ok((space, generation))
     }
 }
 

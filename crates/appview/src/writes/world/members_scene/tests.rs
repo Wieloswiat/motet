@@ -4,7 +4,7 @@ use sqlx::PgPool;
 
 use super::store::Error;
 use super::*;
-use crate::auth::store::{SessionRef, SessionStore};
+use crate::auth::store::SessionStore;
 
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const ACTOR: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -195,4 +195,33 @@ fn a_receipt_cannot_substitute_a_public_or_differently_scoped_record() {
     opened.generation = GENERATION.into();
     opened.cid = "wrong".into();
     assert!(opened.validate(WORLD).is_err());
+}
+
+/// The trusted continuation must pin the independently allocated generation and original session
+/// without adding either internal state or a capability to the wire reply.
+#[test]
+fn a_validated_open_yields_only_its_original_scene_selection() {
+    let raw = format!("at:space/{WORLD}/{MEMBERS_SCENE}/{SCENE}");
+    let uri = format!("{raw}/{WORLD}/{SCENE_COLLECTION}/{SCENE}");
+    let cid = atproto_dasl::compute_cid_from_json(&json!({"title": TITLE})).expect("fixture CID");
+    let wire = json!({"scene": SCENE, "space": raw, "generation": GENERATION, "uri": uri, "cid": cid.to_string()});
+    let body: Opened = serde_json::from_value(wire.clone()).expect("receipt payload");
+    let (space, generation) = body
+        .validate(WORLD)
+        .expect("validated reply from the trusted producer fixture");
+    let session = SessionRef::from_db(&[17; 32]).expect("fixture opener session");
+    let receipt = ValidatedOpened {
+        body,
+        session,
+        space,
+        generation,
+        observed: Instant::now(),
+    };
+    let (output, selection) = receipt.into_parts();
+    assert_eq!(serde_json::to_value(output).expect("same wire shape"), wire);
+    let (bound, target, expected_generation) = selection.consent_target().expect("fresh opaque selection");
+    assert_eq!(bound, session);
+    assert_eq!(target.space_did, WORLD);
+    assert_eq!(target.space_key.as_str(), SCENE);
+    assert_eq!(expected_generation.map(|tid| tid.encode()), Some(GENERATION.to_owned()));
 }

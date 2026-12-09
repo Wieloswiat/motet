@@ -34,7 +34,7 @@ mod roster;
 pub use roster::{MemberScenes, RosterError};
 #[path = "scene.rs"]
 mod scene;
-pub use scene::{SceneError, SceneSelection, StagedScene};
+pub use scene::{SceneError, SceneSelection, SelectionError, StagedScene};
 
 const AUTHORIZE: &str = "xrpc/com.atproto.space.authorizeSpaceSync";
 const PDS_SERVICE: &str = "#atproto_pds";
