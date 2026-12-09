@@ -30,11 +30,21 @@ async function findSceneThroughRoster(page: Page, account: Account, world: strin
 	await checkKnownWorld(page, world, 'authorized');
 }
 
-async function viewScene(page: Page, title: string): Promise<void> {
-	await page.getByRole('button', { name: 'View scene', exact: true }).click();
+async function viewScene(page: Page, title: string): Promise<Response> {
+	const [read] = await Promise.all([
+		page.waitForResponse((response) => response.url() === `${app}${readMethod}`, {
+			timeout: interactionTimeout
+		}),
+		page.getByRole('button', { name: 'View scene', exact: true }).click()
+	]);
+
+	expect(read.status(), 'the reader must receive the authorized scene page').toBe(200);
+	expect(read.headers()['cache-control']).toBe('private, no-store');
 	await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible({
 		timeout: interactionTimeout
 	});
+
+	return read;
 }
 
 function waitForPost(page: Page, action: 'send' | 'status'): Promise<Response> {
@@ -148,15 +158,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		memberPlayStage(info, 'Read the exact admitted place with the separate account');
 		await alice.getByRole('button', { name: 'Back to scenes' }).click();
 
-		const released = alice.waitForResponse((read) => read.url() === `${app}${readMethod}`, {
-			timeout: interactionTimeout
-		});
-
-		await viewScene(alice, title);
-		const readable = await released;
-
-		expect(readable.status()).toBe(200);
-		expect(readable.headers()['cache-control']).toBe('private, no-store');
+		const readable = await viewScene(alice, title);
 
 		const page: {
 			places: {
