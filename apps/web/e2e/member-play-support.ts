@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { expect, type Page } from '@playwright/test';
-import { interactionTimeout, pds, uniqueLabel, type Account } from './journey-support.js';
+import { expect, type Page, type TestInfo } from '@playwright/test';
+import { app, interactionTimeout, pds, uniqueLabel, type Account } from './journey-support.js';
 import { consent, toBackup, toDetails } from './members-world-support.js';
 
 const putSpaceRecord = 'com.atproto.space.putRecord';
@@ -103,4 +103,114 @@ export async function approveSceneRead(page: Page, account: Account): Promise<vo
 	await expect(page.getByRole('button', { name: 'Allow scene reading' })).toBeVisible();
 	await page.getByRole('button', { name: 'Allow scene reading' }).click();
 	await consent(page, account, true, '/play/continue', false);
+}
+
+const statusPath = '/xrpc/at.motet.pilot.getMemberSceneContinuation';
+
+const memberMethods = new Set([
+	'at.motet.pilot.memberSceneContinuation',
+	'at.motet.pilot.openAndSelectMemberScene',
+	'at.motet.pilot.readMemberScene',
+	'at.motet.pilot.startMemberSceneConsent',
+	'at.motet.pilot.submitMembersPost'
+]);
+
+const codes = new Set([
+	'AuthRequired',
+	'ConsentRequired',
+	'ContinuationInUse',
+	'InvalidRequest',
+	'MethodNotImplemented',
+	'NotFound',
+	'NotSupported',
+	'PrivatePostConflict',
+	'PrivatePostInUse',
+	'PrivatePostAttemptLimit',
+	'Unavailable'
+]);
+
+const directories = new Set(['empty', 'sole', 'multiple', 'incomplete']);
+const phases = new Set(['opening', 'selected', 'authorizing', 'ready', 'denied', 'retry']);
+
+const actions = new Set([
+	'selectRoster',
+	'consent',
+	'cancel',
+	'preparePost',
+	'send',
+	'status',
+	'retry'
+]);
+
+export async function assertMemberPlayAvailable(
+	page: Page,
+	info: TestInfo,
+	posting: boolean
+): Promise<void> {
+	const response = await page.request.get(`${app}${statusPath}`, {
+		headers: { origin: app },
+		maxRedirects: 0,
+		timeout: interactionTimeout
+	});
+
+	const value: { error?: string; pending?: unknown; postingAvailable?: boolean } | null =
+		await response.json().catch(() => null);
+
+	const code = value?.error && codes.has(value.error) ? ` ${value.error}` : '';
+
+	info.annotations.push({
+		type: 'members-wire',
+		description: `Authenticated capability: HTTP ${response.status()}${code}${posting && value?.postingAvailable !== true ? ' (posting not available)' : ''}`
+	});
+
+	if (
+		!response.ok() ||
+		response.headers()['cache-control'] !== 'private, no-store' ||
+		value?.pending !== null ||
+		(posting && value.postingAvailable !== true)
+	) {
+		throw new Error(
+			'The local authenticated AppView does not expose the requested members-play capability.'
+		);
+	}
+}
+
+export function memberPlayStage(info: TestInfo, description: string): void {
+	info.annotations.push({ type: 'members-stage', description });
+}
+
+export function observeMemberPlay(page: Page, info: TestInfo): void {
+	page.on('response', async (response) => {
+		const url = new URL(response.url());
+		const method = url.pathname.replace(/^\/xrpc\//, '');
+
+		if (url.origin !== app || !memberMethods.has(method)) return;
+
+		const body: { action?: string } | null = response.request().postDataJSON();
+		const action = body?.action && actions.has(body.action) ? ` ${body.action}` : '';
+
+		const value: {
+			error?: string;
+			directory?: string;
+			pending?: { status?: string } | null;
+		} | null =
+			!response.ok() || method === 'at.motet.pilot.memberSceneContinuation'
+				? await response.json().catch(() => null)
+				: null;
+
+		const code = value?.error && codes.has(value.error) ? ` ${value.error}` : '';
+
+		const directory =
+			value?.directory && directories.has(value.directory) ? ` directory=${value.directory}` : '';
+
+		const phase =
+			value?.pending?.status && phases.has(value.pending.status)
+				? ` phase=${value.pending.status}`
+				: '';
+
+		info.annotations.push({
+			type: 'members-wire',
+			description: `${method}${action}: HTTP ${response.status()}${code}${directory}${phase}`
+		});
+	});
 }

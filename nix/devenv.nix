@@ -517,6 +517,22 @@ in
       '';
     };
 
+    tests-members-play = {
+      description = "Run the enabled members-only read and author browser journeys against a validated isolated stack";
+      exec = ''
+        set -euo pipefail
+        node apps/web/e2e/member-play-preflight.mts ${lib.getExe pkgs.curl}
+        umask 077
+        output=$(mktemp -d)
+        trap 'rm -rf -- "$output"' EXIT
+        MOTET_WEB_MEMBERS_WORLD_CREATION=true MOTET_WEB_MEMBERS_PLAY=true \
+          MOTET_E2E_MEMBERS_PLAY=enabled MOTET_E2E_MEMBERS_POST=enabled \
+          pnpm --filter @motet/web exec playwright test e2e/member-play.e2e.ts e2e/member-post.e2e.ts \
+          --grep-invert 'member play off' --workers=1 --retries=0 --output="$output" \
+          --reporter=./e2e/member-play-reporter.ts
+      '';
+    };
+
     # Design.
     theme-creator = {
       description = "Serve the Theme Creator, an editor for World themes (exported; saves only in the browser)";

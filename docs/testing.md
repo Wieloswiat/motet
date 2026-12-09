@@ -191,6 +191,61 @@ nextest runs every Rust suite, in `tests`, `tests-integration`, `soak`,
 `mutants`, `coverage` and `nix flake check`. Its profiles are in
 `.config/nextest.toml`.
 
+### Isolated members play in Chromium
+
+`tests-integration` leaves members play off. `tests-members-world` covers
+creation only. For the enabled reader and author journeys, use the same local
+`.test` HTTPS origins as the [local network](local-network.md) in a disposable,
+network-isolated stack with fresh state. Do not aim this command at a live
+service. Stop any web preview on port 4174; Playwright starts its own.
+
+- Start the matching AppView and tenor on loopback with
+  `MOTET_MEMBERS_PLAY=true`. Apply the AppView migrations and set
+  `MOTET_APPVIEW_PRIVATE_CONSENT_PDS=https://pds.motet.test` and
+  `MOTET_APPVIEW_REQUEST_TIMEOUT_SECS=70`. Set
+  `MOTET_TENOR_MEMBERS_WORLD_WRITES=true` on tenor for fixture creation.
+- Give AppView a separate, restricted S3 bucket and an archive configuration
+  file. The stock `devenv` SeaweedFS principal has access to every bucket on
+  that instance. Use a separate loopback S3 instance, or replace its policy
+  in the isolated stack with bucket-specific public archive, tenor and
+  protected archive principals. For SeaweedFS, provision the buckets via its
+  local admin shell and scope the three identities with `Read:<bucket>`,
+  `List:<bucket>` and `Write:<bucket>`; do not retain the default `Admin`
+  identity on the restricted store. Verify separate principals cannot read
+  or write the protected bucket.
+- Use an absolute path for `MOTET_APPVIEW_PRIVATE_ARCHIVE_CONFIG` in both
+  AppView and the test shell. The JSON names `endpoint` (pathless loopback),
+  `bucket`, `accessKeyId`, `secretAccessKey`, `region`, `masterKeyFile` and
+  `namespaceFile`. Set `allowHttp: true` only for local HTTP. Use two
+  independently generated 32-byte raw keys; keep them and the JSON at mode
+  `0600`, outside Git. Give the test shell the same `MOTET_APPVIEW_S3_ACCESS_KEY`,
+  `MOTET_APPVIEW_S3_SECRET_KEY`, `MOTET_TENOR_S3_ACCESS_KEY` and
+  `MOTET_TENOR_S3_SECRET_KEY` as the services. The launcher checks local DNS,
+  a signed S3 listing as the protected principal, and a 403 for the public
+  and tenor principals.
+
+With those services running:
+
+```sh
+export MOTET_APPVIEW_PRIVATE_ARCHIVE_CONFIG=/absolute/path/to/local-archive.json
+devenv shell -- tests-members-play
+```
+
+The command enables both browser cases, runs them serially, and checks the
+actual authenticated AppView status before seeding, including writer
+availability. Each case signs up two disposable users at the local PDS. The
+owner creates the World and checks the real backup; their PDS issues the
+service token that writes the second user's membership on tenor. The other
+user starts with only the World DID and uses real OAuth approval. No test
+API or seed keys are required. The exact private read and admitted post
+exercise protected storage, not a mock. Fault-injection checks run separately.
+
+On failure the launcher prints the test stage and whitelisted HTTP status,
+code and directory state, not URLs, IDs or prose. Raw Playwright output is
+private scratch and removed on exit; do not publish service logs or OAuth
+state. Running the cases with an ordinary verbose reporter bypasses this
+redaction.
+
 ## Flaky tests
 
 The `ci` profile retries a failed test once. The retry shows whether the

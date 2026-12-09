@@ -6,7 +6,10 @@ import {
 	checkKnownWorld,
 	createMembersWorld,
 	reviewScene,
-	addMemberToRoster
+	addMemberToRoster,
+	assertMemberPlayAvailable,
+	memberPlayStage,
+	observeMemberPlay
 } from './member-play-support.js';
 
 const enabled = process.env.MOTET_E2E_MEMBERS_POST === 'enabled';
@@ -54,11 +57,16 @@ function waitForPost(page: Page, action: 'send' | 'status'): Promise<Response> {
 test('a cast member explicitly posts and a different member reads the exact admitted place', async ({
 	page: alice,
 	browser
-}) => {
+}, info) => {
 	test.skip(!enabled, 'Needs the real controlled runtime with the author procedure mounted.');
 	test.setTimeout(360_000);
 
+	memberPlayStage(info, 'Sign in owner and verify the controlled AppView');
+	observeMemberPlay(alice, info);
 	const aliceAccount = await signUp(alice);
+
+	await assertMemberPlayAvailable(alice, info, true);
+	memberPlayStage(info, 'Create a World with approved member access');
 	const world = await createMembersWorld(alice, aliceAccount);
 
 	const bobContext = await browser.newContext({
@@ -68,7 +76,11 @@ test('a cast member explicitly posts and a different member reads the exact admi
 
 	try {
 		const bob = await bobContext.newPage();
+		memberPlayStage(info, 'Sign in a separate member and verify the controlled AppView');
+		observeMemberPlay(bob, info);
+
 		const bobAccount = await signUp(bob);
+		await assertMemberPlayAvailable(bob, info, true);
 		const title = `A scene for author approval ${uniqueLabel('s')}`;
 		const text = `A private post ${uniqueLabel('p')}`;
 		const actions: string[] = [];
@@ -80,6 +92,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 			if (request.url() === `${app}${postMethod}`) actions.push(request.postDataJSON().action);
 		});
 
+		memberPlayStage(info, 'Write signed membership and open the exact scene');
 		await addMemberToRoster(alice, aliceAccount, world, bobAccount.did);
 		await alice.getByRole('button', { name: 'Open World', exact: true }).click();
 		await reviewScene(alice, title, bobAccount.did);
@@ -92,10 +105,12 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		const alicePosts = alice.getByRole('region', { name: 'Admitted posts' });
 
 		await expect(alicePosts.getByRole('article')).toHaveCount(0);
+		memberPlayStage(info, 'Discover the scene from the known World and approve reading');
 		await findSceneThroughRoster(bob, bobAccount, world);
 		await approveSceneRead(bob, bobAccount);
 		await viewScene(bob, title);
 		await expect(bob.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
+		memberPlayStage(info, 'Approve posting without sending or restoring draft text');
 		await bob.getByRole('button', { name: 'Enable posting' }).click();
 		await bob.getByRole('button', { name: 'Allow reading and posting' }).click();
 		await consent(bob, bobAccount, true, '/play/continue', false);
@@ -110,6 +125,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		expect(actions).toEqual([]);
 		await bob.getByLabel('Posting as').selectOption('out-of-character');
 		await editor.fill(text);
+		memberPlayStage(info, 'Send once and require an exact admission receipt');
 		const submitted = waitForPost(bob, 'send');
 
 		await bob.getByRole('button', { name: 'Post', exact: true }).click();
@@ -129,6 +145,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		).toHaveCount(0);
 		expect(actions).toEqual(['send']);
 
+		memberPlayStage(info, 'Read the exact admitted place with the separate account');
 		await alice.getByRole('button', { name: 'Back to scenes' }).click();
 
 		const released = alice.waitForResponse((read) => read.url() === `${app}${readMethod}`, {
@@ -161,6 +178,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		await expect(alicePosts.getByRole('article')).toHaveCount(1);
 		await expect(alicePosts.getByText(text, { exact: true })).toBeVisible();
 
+		memberPlayStage(info, 'Reload and check the same attempt explicitly');
 		await bob.reload();
 		await expect(bob).toHaveURL(play);
 		await expect(editor).toHaveCount(0);

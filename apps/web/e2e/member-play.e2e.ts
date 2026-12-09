@@ -6,7 +6,10 @@ import {
 	checkKnownWorld,
 	createMembersWorld,
 	reviewScene,
-	addMemberToRoster
+	addMemberToRoster,
+	assertMemberPlayAvailable,
+	memberPlayStage,
+	observeMemberPlay
 } from './member-play-support.js';
 
 const enabled = process.env.MOTET_E2E_MEMBERS_PLAY === 'enabled';
@@ -61,12 +64,17 @@ test('member play off keeps the regular World lookup and rejects private entry',
 test('an owner opens a scene and a different member can find and explicitly read it', async ({
 	page: alice,
 	browser
-}) => {
+}, info) => {
 	test.skip(!enabled, 'Needs the real controlled member play runtime.');
 	test.setTimeout(360_000);
 
 	const aliceRequests = watch(alice);
+	memberPlayStage(info, 'Sign in owner and verify the controlled AppView');
+	observeMemberPlay(alice, info);
 	const aliceAccount = await signUp(alice);
+
+	await assertMemberPlayAvailable(alice, info, process.env.MOTET_E2E_MEMBERS_POST === 'enabled');
+	memberPlayStage(info, 'Create a World with approved member access');
 	const world = await createMembersWorld(alice, aliceAccount);
 
 	const bobContext = await browser.newContext({
@@ -77,9 +85,14 @@ test('an owner opens a scene and a different member can find and explicitly read
 	try {
 		const bob = await bobContext.newPage();
 		const bobRequests = watch(bob);
+		memberPlayStage(info, 'Sign in a separate member and verify the controlled AppView');
+		observeMemberPlay(bob, info);
+
 		const bobAccount = await signUp(bob);
+		await assertMemberPlayAvailable(bob, info, process.env.MOTET_E2E_MEMBERS_POST === 'enabled');
 		const title = `A scene for members ${uniqueLabel('s')}`;
 
+		memberPlayStage(info, 'Write signed membership and open the exact scene');
 		await addMemberToRoster(alice, aliceAccount, world, bobAccount.did);
 		await alice.getByRole('button', { name: 'Open World', exact: true }).click();
 		await reviewScene(alice, title, bobAccount.did);
@@ -100,6 +113,7 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await alice.getByRole('button', { name: 'Cancel request' }).click();
 		await expect(alice.getByLabel('World DID')).toBeVisible();
 
+		memberPlayStage(info, 'Check roster from a known World and exercise denial then approval');
 		await bob.goto('/');
 		await bob.getByRole('button', { name: 'Find a World' }).click();
 		await bob.getByRole('link', { name: 'Open with member access' }).click();
@@ -123,6 +137,7 @@ test('an owner opens a scene and a different member can find and explicitly read
 
 		await staleTab.goto(play);
 		await expect(staleTab.getByRole('button', { name: 'Cancel request' })).toBeVisible();
+		memberPlayStage(info, 'Approve the exact scene and reject a stale choice');
 		await approveSceneRead(bob, bobAccount);
 
 		const staleCancel = staleTab.waitForResponse(
@@ -135,6 +150,8 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await bob.reload();
 		await expect(bob.getByRole('button', { name: 'View scene', exact: true })).toBeVisible();
 		expect(bobRequests.count(read)).toBe(0);
+
+		memberPlayStage(info, 'Read through protected storage and refuse a different session');
 
 		const released = bob.waitForResponse((response) => response.url() === `${app}${read}`, {
 			timeout: interactionTimeout
@@ -187,6 +204,7 @@ test('an owner opens a scene and a different member can find and explicitly read
 			)
 		).toBe(false);
 		// A second Scene prevents an unnamed single choice, not World entry.
+		memberPlayStage(info, 'Open the second scene');
 		await alice.goto('/new-world');
 		await alice.getByRole('button', { name: 'Open World', exact: true }).click();
 		await reviewScene(alice, `A second scene ${uniqueLabel('s')}`, bobAccount.did);
@@ -197,11 +215,13 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await alice.getByRole('link', { name: 'Continue to scene' }).click();
 		await expect(alice.getByRole('button', { name: 'View scene', exact: true })).toBeVisible();
 
+		memberPlayStage(info, 'Cancel the old choice and reapprove roster access');
 		await bob.getByRole('button', { name: 'Back to scenes' }).click();
 		await bob.getByRole('button', { name: 'Cancel request' }).click();
 		await checkKnownWorld(bob, world);
 		await bob.getByRole('button', { name: 'Allow member access check' }).click();
 		await consent(bob, bobAccount, true, '/play/continue');
+		memberPlayStage(info, 'Check the World again with more than one scene');
 		await checkKnownWorld(bob, world);
 		await expect(bob.getByText('Member access confirmed.', { exact: true })).toBeVisible({
 			timeout: interactionTimeout
