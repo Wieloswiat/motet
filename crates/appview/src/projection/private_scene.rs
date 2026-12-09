@@ -13,7 +13,7 @@ use sqlx::{PgConnection, PgPool, types::Json};
 
 use crate::archive::private::evidence::WorldDecision;
 use crate::archive::private::selective::Admission as AdmissionPin;
-use crate::archive::private::{Locator, RecordAddress, RecordPin, RepoScope};
+use crate::archive::private::{Locator, RecordAddress, RecordPin, RepoScope, SnapshotHead};
 use crate::private_spaces::access::SpaceGeneration;
 
 // A ceiling on World decision history examined, not just on replies returned.
@@ -73,6 +73,57 @@ pub(crate) async fn watermark(conn: &mut PgConnection) -> Result<Option<i64>, Er
         .fetch_one(conn)
         .await
         .map_err(db)
+}
+
+/// Accept only the scoped World head just authenticated by the coordinator.
+/// A historical decision means the empty-only reader cannot interpret this scene.
+pub(crate) async fn plan_empty(
+    pool: &PgPool,
+    audience: &SpaceGeneration,
+    expected: &SnapshotHead,
+) -> Result<Option<BodyRef>, Error> {
+    let (cid, locator, decisions): (String, Option<Vec<u8>>, bool) = sqlx::query_as(
+        "SELECT c.cid, v.payload, EXISTS (
+            SELECT 1 FROM projection.private_versions d
+            WHERE (d.space,d.generation,d.repo)=(h.space,h.generation,h.repo)
+              AND d.collection IN ($8,$9)
+         )
+         FROM projection.private_heads h
+         JOIN projection.private_current c USING (space,generation,repo)
+         JOIN projection.private_versions v USING (space,generation,repo,collection,rkey,cid)
+         WHERE (h.space,h.generation,h.repo)=($1,$2,$3)
+           AND (c.collection,c.rkey)=($4,$5) AND (h.rev,h.digest)=($6,$7)
+           AND NOT EXISTS (
+              SELECT 1 FROM projection.private_removals r
+              WHERE (r.space,r.generation,r.repo,r.collection,r.rkey)=
+                    (c.space,c.generation,c.repo,c.collection,c.rkey)
+           )",
+    )
+    .bind(audience.space.space_ref())
+    .bind(audience.generation.to_string())
+    .bind(&audience.space.authority)
+    .bind(Scene::NSID)
+    .bind(&audience.space.key)
+    .bind(&expected.rev)
+    .bind(expected.digest.as_slice())
+    .bind(Admission::NSID)
+    .bind(Closing::NSID)
+    .fetch_optional(pool)
+    .await
+    .map_err(db)?
+    .ok_or(Error::Unavailable)?;
+    if decisions {
+        return Ok(None);
+    }
+    BodyRef::new(
+        audience,
+        &audience.space.authority,
+        Scene::NSID,
+        audience.space.key.clone(),
+        cid,
+        &locator.ok_or(Error::Unavailable)?,
+    )
+    .map(Some)
 }
 
 struct Candidate {

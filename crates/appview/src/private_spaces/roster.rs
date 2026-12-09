@@ -118,7 +118,7 @@ impl Client<'_> {
             .bound_authority(session, space, credential)
             .await
             .map_err(|error| credential_error(&error))?;
-        let keys = RosterKey {
+        let keys = PinnedWorldKey {
             world: &space.space_did,
             key: kem_key(&document).ok_or_else(|| RosterError::invalid("roster_key"))?,
         };
@@ -311,15 +311,15 @@ fn read_error(stage: &'static str, error: &SpaceClientError) -> RosterError {
     }
 }
 
-struct RosterKey<'a> {
-    world: &'a str,
-    key: KeyData,
+pub(super) struct PinnedWorldKey<'a> {
+    pub(super) world: &'a str,
+    pub(super) key: KeyData,
 }
 
 #[async_trait::async_trait]
-impl KemKeySource for RosterKey<'_> {
+impl KemKeySource for PinnedWorldKey<'_> {
     async fn kem_key(&self, did: &str, refresh: bool) -> anyhow::Result<KeyData> {
-        anyhow::ensure!(!refresh && did == self.world, "not the pinned roster repo key");
+        anyhow::ensure!(!refresh && did == self.world, "not the pinned World repo key");
         Ok(self.key.clone())
     }
 }

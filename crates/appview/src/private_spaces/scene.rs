@@ -157,18 +157,25 @@ impl<'pds> Client<'pds> {
         selection: &SceneSelection,
         after: Option<Place>,
     ) -> Result<StagedScene<'_, 'pds>, SceneError> {
-        let (owner, space, expected_generation) = selection.consent_target().ok_or(ReaderError::Stale)?;
-        if owner != *session {
-            return Err(ReaderError::Session.into());
-        }
         tokio::time::timeout(STAGE_TIMEOUT, async {
-            let reader = self
-                .begin_scene_reader(session, space.clone(), expected_generation.map(|tid| tid.as_u64()))
-                .await?;
+            let reader = self.begin_selected_reader(session, selection).await?;
             stage_page(reader, pool, store, after).await
         })
         .await
         .map_err(|_| SceneError::Unavailable)?
+    }
+
+    pub(super) async fn begin_selected_reader(
+        &self,
+        session: &SessionRef,
+        selection: &SceneSelection,
+    ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
+        let (owner, space, expected_generation) = selection.consent_target().ok_or(ReaderError::Stale)?;
+        if owner != *session {
+            return Err(ReaderError::Session);
+        }
+        self.begin_scene_reader(session, space.clone(), expected_generation.map(|tid| tid.as_u64()))
+            .await
     }
 
     /// Read one members-scene page for the live session, then stage it for a
@@ -223,10 +230,25 @@ async fn stage_page<'client, 'pds>(
     let plan = private_scene::plan(pool, audience, after)
         .await?
         .ok_or(ReaderError::NotFound)?;
+    let response = stage_parsed_page(reader, store, plan.scene, plan.places, plan.next).await?;
+    Ok(StagedScene {
+        reader: response,
+        pool: pool.clone(),
+        watermark: plan.watermark,
+    })
+}
+
+pub(super) async fn stage_parsed_page<'client, 'pds>(
+    reader: CheckedReader<'client, 'pds>,
+    store: &PrivateStore,
+    scene: BodyRef,
+    body_refs: Vec<(Place, Option<BodyRef>)>,
+    next: Option<Place>,
+) -> Result<ReaderRequest<'client, 'pds>, SceneError> {
     let mut remaining = PAGE_BYTES;
-    let scene = materialize(store, plan.scene, &mut remaining).await?;
-    let mut places = Vec::with_capacity(plan.places.len());
-    for (place, body) in plan.places {
+    let scene = materialize(store, scene, &mut remaining).await?;
+    let mut places = Vec::with_capacity(body_refs.len());
+    for (place, body) in body_refs {
         let post = match body {
             Some(body) => Some(materialize(store, body, &mut remaining).await?),
             None => None,
@@ -234,28 +256,15 @@ async fn stage_page<'client, 'pds>(
         places.push(PlacedPost { place, post });
     }
     let mut output = BoundedPage(Vec::new());
-    serde_json::to_writer(
-        &mut output,
-        &Page {
-            scene,
-            places,
-            next: plan.next,
-        },
-    )
-    .map_err(|error| {
+    serde_json::to_writer(&mut output, &Page { scene, places, next }).map_err(|error| {
         if error.is_io() {
             SceneError::ByteBudget
         } else {
             SceneError::Unavailable
         }
     })?;
-    let response = PrivateResponse::new(audience.clone(), output.0);
-    let reader = reader.stage(response)?;
-    Ok(StagedScene {
-        reader,
-        pool: pool.clone(),
-        watermark: plan.watermark,
-    })
+    let response = PrivateResponse::new(reader.audience().clone(), output.0);
+    reader.stage(response).map_err(SceneError::Reader)
 }
 
 #[derive(Serialize)]

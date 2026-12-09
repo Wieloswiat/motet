@@ -1,11 +1,12 @@
 //! One-shot private output, gated by the reader independently of the sync sponsor.
 
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use atproto_client::client::{Auth, CallLimits, DpopBody, xrpc_call_with_limits};
 use atproto_record::tid::Tid;
-use atproto_space::SpaceUri;
+use atproto_space::{SpaceUri, commit::Commit};
+use atproto_space_client::{SpaceAccess, get_latest_commit};
 use motet_spaces::SpaceId;
 use motet_spaces::serving::{DEFAULT_BOUND_MILLIS, Decision};
 use reqwest::header::{self, HeaderMap, HeaderValue};
@@ -17,9 +18,11 @@ use thiserror::Error;
 use crate::auth::pds::PdsError;
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::{PrivateResponse, ReaderLease, SpaceGeneration, VerificationResult};
+use crate::private_spaces::snapshot::VerifiedSceneRepo;
 
 use super::{
-    Client, Error as CredentialError, MemberCredential, ReadConsent, TENOR_SERVICE, authority_denied, known_space,
+    Client, Error as CredentialError, MemberCredential, ReadConsent, TENOR_SERVICE, authority_denied, kem_key,
+    known_space, roster::PinnedWorldKey,
 };
 use motet_lexicons::at_motet_pilot_tenor_checkmembersscenereader::NSID as CHECK_MEMBERS_SCENE_READER;
 
@@ -64,6 +67,11 @@ pub(super) struct CheckedReader<'client, 'pds> {
 enum ReaderProof {
     ServiceToken,
     SceneCredential(Box<MemberCredential>),
+}
+
+enum ReleaseCheck<'a> {
+    Sponsor(&'a MemberCredential),
+    WorldHead(&'a Commit),
 }
 
 /// One staged response and its request-local reader lease. It cannot be reused
@@ -324,6 +332,55 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
         &self.audience
     }
 
+    fn scene_holder(&self) -> Result<&MemberCredential, ReaderError> {
+        match &self.proof {
+            ReaderProof::SceneCredential(credential) => Ok(credential),
+            ReaderProof::ServiceToken => Err(ReaderError::Sponsor),
+        }
+    }
+
+    pub(super) async fn world_snapshot(&self) -> Result<VerifiedSceneRepo, ReaderError> {
+        self.client
+            .snapshot(
+                &self.session,
+                self.scene_holder()?,
+                &self.audience,
+                &self.space.space_did,
+            )
+            .await
+            .map_err(|_| ReaderError::Unavailable)
+    }
+
+    async fn match_world_head(&self, expected: &Commit) -> Result<(), ReaderError> {
+        let credential = self.scene_holder()?;
+        let (authority, document) = self
+            .client
+            .bound_authority(&self.session, &self.space, credential)
+            .await
+            .map_err(acquisition_error)?;
+        let keys = PinnedWorldKey {
+            world: &self.space.space_did,
+            key: kem_key(&document).ok_or(ReaderError::Authority)?,
+        };
+        let mut access = SpaceAccess::credential(
+            self.client.fetcher().client(),
+            authority.origin.as_str(),
+            &credential.grant,
+        )
+        .with_kem_keys(&keys);
+        access.limits.timeout = Duration::from_secs(5);
+        access.limits.max_response_bytes = MAX_VERDICT_BYTES;
+        let current = get_latest_commit(access, &self.space, &self.space.space_did)
+            .await
+            .map_err(|_| ReaderError::Unavailable)?;
+        if &current != expected {
+            return Err(ReaderError::Stale);
+        }
+        self.client
+            .require_live_scene_grant(&self.session, &self.reader, &self.space, credential.grant_generation)
+            .await
+    }
+
     pub(super) fn stage(self, response: PrivateResponse) -> Result<ReaderRequest<'client, 'pds>, ReaderError> {
         if response.audience() != self.audience() {
             return Err(ReaderError::Audience);
@@ -341,15 +398,30 @@ impl ReaderRequest<'_, '_> {
     /// request's lifetime. This is not a shared invalidation mechanism: changes
     /// after the final authority observation can still race output.
     pub async fn release(self, sponsor: &MemberCredential) -> Result<Vec<u8>, ReaderError> {
+        self.release_checked(ReleaseCheck::Sponsor(sponsor)).await
+    }
+
+    pub(super) async fn release_world_snapshot(self, world_head: &Commit) -> Result<Vec<u8>, ReaderError> {
+        self.release_checked(ReleaseCheck::WorldHead(world_head)).await
+    }
+
+    async fn release_checked(self, check: ReleaseCheck<'_>) -> Result<Vec<u8>, ReaderError> {
         let Self { checked, response } = self;
         if checked.lease.decision(elapsed_millis(checked.started)) != Decision::Serve {
             return Err(ReaderError::Stale);
         }
+        let sponsor = match check {
+            ReleaseCheck::Sponsor(credential) => credential,
+            ReleaseCheck::WorldHead(_) => checked.scene_holder()?,
+        };
         checked
             .client
             .list_writers(&sponsor.session, &checked.space, sponsor, None, Some(1))
             .await
             .map_err(|_| ReaderError::Sponsor)?;
+        if let ReleaseCheck::WorldHead(expected) = check {
+            checked.match_world_head(expected).await?;
+        }
         let generation = match &checked.proof {
             ReaderProof::ServiceToken => {
                 checked
