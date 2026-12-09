@@ -87,19 +87,24 @@ reservation and World identity; an owner-key backup alone cannot restore them.
 
 ## Switching an existing World to members-only
 
-Keep the same World and its history. Once Motet confirms the switch, signed-out
-readers and nonmembers must not see formerly public scenes or their posts on
-Motet, even through an old link, search result, or cached server response.
-Members keep access to the scenes they are entitled to read; the switch does
-not widen a scene’s audience. Warn the owner before confirmation that Motet
-cannot recall copies already published to public repositories or saved elsewhere.
+Keep the same World and its history. Once Motet confirms the switch, its player
+pages and AppView APIs must hide formerly public scenes and posts from
+signed-out readers and nonmembers, including in search, cached responses and
+exact-version lookups. Members keep access only to scenes they may read.
 
-Test the switch with an existing public scene and a reader who bookmarked it.
-After confirmation, the old link and scene listing must reveal neither title
-nor posts to that reader, while an authorized member can still read the old
-posts. Repeat after rebuilding from the same public records: replay must not
-make the scene public on Motet again. New members-only posts must never be
-written to a public repository.
+The switch does **not** make old ATProto records private. Before the owner
+confirms, tell them that anyone can still download previously published records
+from public ATProto endpoints, including those Motet operates. Copies already
+held elsewhere cannot be recalled. Do not rewrite signed history or filter blocks
+out of public repo exports to simulate a takedown.
+
+Test both sides with the same previously public scene. After confirmation,
+its bookmark, listing and AppView URI/CID lookup must reveal neither title nor
+posts to a nonmember, while an authorized member can still read its history.
+The old public record must remain downloadable through a Motet-operated
+protocol endpoint. Repeat after rebuilding the AppView: replay must not restore
+public player access. New members-only posts must never reach a public repo
+or firehose.
 
 The tenor’s internal start operation freezes new scene changes and admission
 decisions, including deletion decisions that would create a new public closing.
