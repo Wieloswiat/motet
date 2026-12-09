@@ -12,6 +12,7 @@ export const load: PageServerLoad = async ({ parent, request, setHeaders }) => {
 
 	return {
 		memberPlay: status.kind,
-		pending: status.kind === 'available' ? status.status.pending : null
+		pending: status.kind === 'available' ? status.status.pending : null,
+		postingAvailable: status.kind === 'available' && status.status.postingAvailable === true
 	};
 };

@@ -1,0 +1,208 @@
+import { expect, test, type Page, type Response } from '@playwright/test';
+import { app, interactionTimeout, signUp, uniqueLabel, type Account } from './journey-support.js';
+import { consent } from './members-world-support.js';
+import {
+	approveSceneRead,
+	checkKnownWorld,
+	createMembersWorld,
+	reviewScene,
+	addMemberToRoster
+} from './member-play-support.js';
+
+const enabled = process.env.MOTET_E2E_MEMBERS_POST === 'enabled';
+const play = `${app}/play/continue`;
+const postMethod = '/xrpc/at.motet.pilot.submitMembersPost';
+const readMethod = '/xrpc/at.motet.pilot.readMemberScene';
+const postAttemptStorage = 'motet.membersPostAttempt.v1';
+
+test.use({ trace: 'off', screenshot: 'off', video: 'off' });
+
+async function findSceneThroughRoster(page: Page, account: Account, world: string): Promise<void> {
+	await page.goto('/');
+	await page.getByRole('button', { name: 'Find a World' }).click();
+	await page.getByRole('link', { name: 'Open with member access' }).click();
+	await checkKnownWorld(page, world);
+	await page.getByRole('button', { name: 'Allow member access check' }).click();
+	await consent(page, account, true, '/play/continue');
+	await checkKnownWorld(page, world);
+}
+
+async function viewScene(page: Page, title: string): Promise<void> {
+	await page.getByRole('button', { name: 'View scene', exact: true }).click();
+	await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible({
+		timeout: interactionTimeout
+	});
+}
+
+function waitForPost(page: Page, action: 'send' | 'status'): Promise<Response> {
+	return page.waitForResponse(
+		(response) => {
+			const request = response.request();
+
+			return (
+				response.url() === `${app}${postMethod}` &&
+				request.method() === 'POST' &&
+				request.postDataJSON().action === action
+			);
+		},
+		{ timeout: interactionTimeout }
+	);
+}
+
+// A PDS send, reload, or grant callback must not create a visible post by itself.
+// Compare the exact tenor receipt to the independent member's released archive place.
+test('a cast member explicitly posts and a different member reads the exact admitted place', async ({
+	page: alice,
+	browser
+}) => {
+	test.skip(!enabled, 'Needs the real controlled runtime with the author procedure mounted.');
+	test.setTimeout(360_000);
+
+	const aliceAccount = await signUp(alice);
+	const world = await createMembersWorld(alice, aliceAccount);
+
+	const bobContext = await browser.newContext({
+		baseURL: app,
+		viewport: { width: 390, height: 844 }
+	});
+
+	try {
+		const bob = await bobContext.newPage();
+		const bobAccount = await signUp(bob);
+		const title = `A scene for author approval ${uniqueLabel('s')}`;
+		const text = `A private post ${uniqueLabel('p')}`;
+		const actions: string[] = [];
+		const navigation: string[] = [];
+
+		bob.on('request', (request) => {
+			navigation.push(request.url());
+
+			if (request.url() === `${app}${postMethod}`) actions.push(request.postDataJSON().action);
+		});
+
+		await addMemberToRoster(alice, aliceAccount, world, bobAccount.did);
+		await alice.getByRole('button', { name: 'Open World', exact: true }).click();
+		await reviewScene(alice, title, bobAccount.did);
+		await alice.getByRole('button', { name: 'Open scene', exact: true }).click();
+		await alice
+			.getByRole('link', { name: 'Continue to scene' })
+			.click({ timeout: interactionTimeout });
+		await approveSceneRead(alice, aliceAccount);
+		await viewScene(alice, title);
+		const alicePosts = alice.getByRole('region', { name: 'Admitted posts' });
+
+		await expect(alicePosts.getByRole('article')).toHaveCount(0);
+		await findSceneThroughRoster(bob, bobAccount, world);
+		await approveSceneRead(bob, bobAccount);
+		await viewScene(bob, title);
+		await expect(bob.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
+		await bob.getByRole('button', { name: 'Enable posting' }).click();
+		await bob.getByRole('button', { name: 'Allow reading and posting' }).click();
+		await consent(bob, bobAccount, true, '/play/continue', false);
+		await expect(bob.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
+		await viewScene(bob, title);
+		const editor = bob.getByRole('textbox', { name: 'Write a post' });
+
+		await editor.fill('A draft that must disappear on reload');
+		await bob.reload();
+		await viewScene(bob, title);
+		await expect(editor).toHaveValue('');
+		expect(actions).toEqual([]);
+		await bob.getByLabel('Posting as').selectOption('out-of-character');
+		await editor.fill(text);
+		const submitted = waitForPost(bob, 'send');
+
+		await bob.getByRole('button', { name: 'Post', exact: true }).click();
+		const response = await submitted;
+
+		expect(response.status()).toBe(200);
+		expect(response.headers()['cache-control']).toBe('private, no-store');
+		const receipt: { status: string; epoch: number; seq: number } = await response.json();
+		const attempt: string = response.request().postDataJSON().attempt;
+
+		expect(receipt.status).toBe('admitted');
+		await expect(
+			bob.getByRole('region', { name: 'Write a post' }).getByRole('status')
+		).toContainText('Admitted.');
+		await expect(
+			bob.getByRole('region', { name: 'Admitted posts' }).getByText(text, { exact: true })
+		).toHaveCount(0);
+		expect(actions).toEqual(['send']);
+
+		await alice.getByRole('button', { name: 'Back to scenes' }).click();
+
+		const released = alice.waitForResponse((read) => read.url() === `${app}${readMethod}`, {
+			timeout: interactionTimeout
+		});
+
+		await viewScene(alice, title);
+		const readable = await released;
+
+		expect(readable.status()).toBe(200);
+		expect(readable.headers()['cache-control']).toBe('private, no-store');
+
+		const page: {
+			places: {
+				kind: string;
+				place: { epoch: number; seq: number };
+				body?: string;
+				register?: string;
+			}[];
+		} = await readable.json();
+
+		expect(page.places).toEqual([
+			{
+				kind: 'post',
+				place: { epoch: receipt.epoch, seq: receipt.seq },
+				body: text,
+				register: 'out-of-character'
+			}
+		]);
+		await expect(alicePosts.getByRole('article')).toHaveCount(1);
+		await expect(alicePosts.getByText(text, { exact: true })).toBeVisible();
+
+		await bob.reload();
+		await expect(bob).toHaveURL(play);
+		await expect(editor).toHaveCount(0);
+		await expect(bob.getByRole('button', { name: 'Check post status' })).toBeVisible();
+		expect(actions).toEqual(['send']);
+		const status = waitForPost(bob, 'status');
+
+		await bob.getByRole('button', { name: 'Check post status' }).click();
+		const checked = await status;
+
+		expect(checked.request().postDataJSON()).toEqual({ action: 'status', attempt });
+		expect(await checked.json()).toEqual(receipt);
+		expect(actions).toEqual(['send', 'status']);
+		await expect(
+			bob.getByRole('region', { name: 'Your last post' }).getByRole('status')
+		).toContainText('Admitted.');
+		await expect(bob.getByText(text, { exact: true })).toHaveCount(0);
+
+		const saved = await bob.evaluate(() => ({
+			local: Object.entries(localStorage),
+			tab: Object.entries(sessionStorage)
+		}));
+
+		expect(saved.tab.filter(([key]) => key.startsWith('motet.members'))).toEqual([
+			[postAttemptStorage, attempt]
+		]);
+
+		for (const value of [text, title, world]) {
+			expect(JSON.stringify(saved).includes(value)).toBe(false);
+			expect(
+				navigation.some((url) => url.includes(value) || url.includes(encodeURIComponent(value)))
+			).toBe(false);
+		}
+
+		expect(
+			navigation.some((url) =>
+				/\/w\/|\/xrpc\/at\.motet\.pilot\.(getWorld|listScenes|getScene|createPost)$/.test(
+					new URL(url).pathname
+				)
+			)
+		).toBe(false);
+	} finally {
+		await bobContext.close();
+	}
+});

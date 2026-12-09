@@ -15,6 +15,7 @@
 		type MemberScenePage,
 		type Place
 	} from '#lib/member-play/api.js';
+	import MemberPostControls from '#lib/member-play/MemberPostControls.svelte';
 	import MemberSceneThread from '#lib/member-play/MemberSceneThread.svelte';
 	import { world } from '#lib/motet/world.js';
 	import type { PageProps } from './$types';
@@ -171,6 +172,27 @@
 		focusHeading();
 	}
 
+	async function preparePosting(selected: MemberSceneChoice): Promise<void> {
+		const reply = await changeMemberChoice('preparePost', selected);
+
+		if (!active || choice !== selected) return;
+
+		const pending = decodeMemberSceneStatus(reply)?.pending;
+
+		if (
+			!pending ||
+			pending.purpose !== 'post' ||
+			pending.status !== 'selected' ||
+			pending.id === selected.id
+		)
+			throw new Error('Unconfirmed posting choice');
+
+		forgetScene();
+		choice = pending;
+		sceneApproval = true;
+		focusHeading();
+	}
+
 	async function cancelChoice(selected: MemberSceneChoice): Promise<void> {
 		try {
 			await changeMemberChoice('cancel', selected);
@@ -258,6 +280,14 @@
 				}}
 				onpage={(after) => run(() => viewScene(selected, after))}
 			/>
+			{#if data.postingAvailable && selected.purpose === 'read' && selected.status === 'ready'}
+				<button
+					class="m-button m-button--variant_outline"
+					type="button"
+					onclick={() => run(() => preparePosting(selected))}
+					disabled={busy}>Enable posting</button
+				>
+			{/if}
 		{:else}
 			<header class="m-world__sceneHeader">
 				<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>
@@ -282,12 +312,19 @@
 				{@const selected = choice}
 				{#if directory !== null}<p>Member access confirmed.</p>{/if}
 				{#if sceneApproval && selected.status === 'selected'}
-					<p>Allow Motet to read this scene with your account provider.</p>
+					<p>
+						{selected.purpose === 'post'
+							? 'Allow Motet to read and post to this scene with your account provider.'
+							: 'Allow Motet to read this scene with your account provider.'}
+					</p>
 					<button
 						class="m-button m-button--variant_filled"
 						type="button"
 						onclick={() => run(() => approveScene(selected))}
-						disabled={busy}>Allow scene reading</button
+						disabled={busy}
+						>{selected.purpose === 'post'
+							? 'Allow reading and posting'
+							: 'Allow scene reading'}</button
 					>
 				{:else if selected.status === 'selected' || selected.status === 'ready'}
 					<button
@@ -380,6 +417,16 @@
 					>
 				</form>
 			{/if}
+		{/if}
+		{#if data.postingAvailable && data.session}
+			{@const selected =
+				scene && choice?.purpose === 'post' && choice.status === 'ready' ? choice : null}
+			{#key data.session.did}
+				<MemberPostControls
+					selection={selected?.id ?? null}
+					onrefresh={selected ? () => run(() => viewScene(selected)) : undefined}
+				/>
+			{/key}
 		{/if}
 		{#if notice}<p role="status">{notice}</p>{/if}
 		{#if issue}<p role="alert" class="issue">{issue}</p>{/if}

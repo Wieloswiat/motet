@@ -10,6 +10,11 @@ const openMethod = 'at.motet.pilot.openAndSelectMemberScene';
 const readMethod = 'at.motet.pilot.readMemberScene';
 
 const phases = ['opening', 'selected', 'authorizing', 'ready', 'denied', 'retry'] as const;
+const opaqueId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+export function isOpaqueMemberId(id: string): boolean {
+	return opaqueId.test(id);
+}
 
 export type MemberSceneChoice = {
 	id: string;
@@ -17,7 +22,7 @@ export type MemberSceneChoice = {
 	status: (typeof phases)[number];
 };
 
-export type MemberSceneStatus = { pending: MemberSceneChoice | null };
+export type MemberSceneStatus = { pending: MemberSceneChoice | null; postingAvailable?: boolean };
 
 export type MemberDirectory = 'empty' | 'sole' | 'multiple' | 'incomplete';
 
@@ -30,21 +35,26 @@ export type MemberPlace = { place: Place } & (
 
 export type MemberScenePage = { title: string; places: MemberPlace[]; next?: Place };
 
-export function decodeMemberSceneStatus({ pending }: MemberSceneStatus): MemberSceneStatus | null {
-	if (pending === null) return { pending };
+export function decodeMemberSceneStatus({
+	pending,
+	postingAvailable
+}: MemberSceneStatus): MemberSceneStatus | null {
+	const available = postingAvailable === true;
+
+	if (pending === null) return { pending, postingAvailable: available };
 
 	if (!pending) return null;
 
 	const { id, purpose, status } = pending;
 
 	if (
-		!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) ||
+		!isOpaqueMemberId(id) ||
 		(purpose !== 'read' && purpose !== 'post') ||
 		!phases.includes(status)
 	)
 		return null;
 
-	return { pending: { id, purpose, status } };
+	return { pending: { id, purpose, status }, postingAvailable: available };
 }
 
 export function selectMemberRoster(world: string) {
