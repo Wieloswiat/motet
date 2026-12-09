@@ -1,8 +1,7 @@
 //! New members-only Worlds. Staging never submits a signed genesis.
 //!
-//! An uncertain finish can be reconciled with the original live browser
-//! session. Recovery after losing that session is still an activation blocker:
-//! the encrypted journal survives, but a new session cannot inherit consent.
+//! The original session can retry an uncertain finish. A replacement session
+//! can recover only an already completed receipt, not resume a submitted intent.
 //! Draft cleanup is bounded and triggered by fresh prepare requests, so it does
 //! not promise erasure at an exact elapsed time without new creation traffic.
 
@@ -28,9 +27,10 @@ use crate::api::State;
 use crate::auth::{self, private_consent::Intent, store::SessionRef};
 use crate::writes::client::ClientError;
 
-use self::store::{Attempt, Created, Current, Draft, Phase, Store};
+use self::store::{Attempt, Created, Current, Draft, Phase, Signed, Store};
 
 mod genesis;
+mod recovery;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -67,6 +67,7 @@ pub(super) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
         .method(STATUS, status)
         .method(FINISH, finish)
         .method(REENTER, reenter)
+        .method(recovery::RECOVER, recovery::recover)
 }
 
 #[derive(Deserialize)]
@@ -370,16 +371,20 @@ async fn finish_world(state: &State, caller: &Caller, input: &Input) -> Result<R
         .await
         .map_err(|error| tenor_error(&error))?;
     let reply: create::CreateMembersWorldOutput = serde_json::from_value(reply).map_err(|_| super::upstream())?;
-    if reply.did != signed.did || reply.handle != signed.handle || reply.scene_read != "membersOnly" {
-        return Err(super::upstream());
-    }
-    let created = Created {
-        world: reply.did,
-        handle: reply.handle,
+    let created = checked_created(signed, reply.did, reply.handle, &reply.scene_read).ok_or_else(super::upstream)?;
+    commit_created(&browser.store(), row, created).await
+}
+
+fn checked_created(signed: &Signed, did: String, handle: String, scene_read: &str) -> Option<Created> {
+    (did == signed.did && handle == signed.handle && scene_read == "membersOnly").then_some(Created {
+        world: did,
+        handle,
         fingerprint: signed.fingerprint,
-    };
-    let done = browser
-        .store()
+    })
+}
+
+async fn commit_created(store: &Store<'_>, row: Attempt, created: Created) -> Result<Response, XrpcError> {
+    let done = store
         .advance(row, Phase::Created { created })
         .await
         .map_err(journal_error)?;

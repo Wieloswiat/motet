@@ -14,6 +14,7 @@ use url::Url;
 
 const TENOR_FRAGMENT: &str = "motet_tenor";
 const SCENE_COLLECTION: &str = "at.motet.pilot.scene";
+const MEMBERS_CREATION_RECEIPT: &str = "at.motet.pilot.tenor.getMembersWorldCreationReceipt";
 
 /// A resolved destination and the service-auth audience it represents.
 /// Only this module can construct one, after checking its endpoint.
@@ -223,20 +224,55 @@ impl Client {
     /// Submit to a previously checked target. The token must name that target
     /// and the exact method; its issuer and permissions are checked by the tenor.
     pub async fn post(&self, target: &Target, bearer: &str, method: &str, body: &Value) -> Result<Value, ClientError> {
+        let response = self.send_post(target, bearer, method, body).await?;
+        self.response(response).await
+    }
+
+    /// Look up the exact reserved intent at the configured creation authority.
+    /// A proxy's 404 or a disabled method is not a verified receipt miss.
+    pub(super) async fn members_creation_receipt(
+        &self,
+        bearer: &str,
+        body: &Value,
+    ) -> Result<Option<Value>, ClientError> {
+        let response = self
+            .send_post(&self.default, bearer, MEMBERS_CREATION_RECEIPT, body)
+            .await?;
+        let (status, value) = self.response_parts(response).await?;
+        if status == StatusCode::NOT_FOUND
+            && value
+                .as_ref()
+                .and_then(|value| value.get("error"))
+                .and_then(Value::as_str)
+                == Some("NotFound")
+        {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(ClientError::Upstream);
+        }
+        value.map(Some).ok_or(ClientError::Upstream)
+    }
+
+    async fn send_post(
+        &self,
+        target: &Target,
+        bearer: &str,
+        method: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, ClientError> {
         let url = method_url(target, method)?;
         self.fetcher
             .check_destination(&url)
             .map_err(|_| ClientError::Upstream)?;
-        let response = self
-            .fetcher
+        self.fetcher
             .client()
             .post(url)
             .bearer_auth(bearer)
             .json(body)
             .send()
             .await
-            .map_err(|_| ClientError::Upstream)?;
-        self.response(response).await
+            .map_err(|_| ClientError::Upstream)
     }
 
     /// Query a checked tenor target with method-bound member service auth.
@@ -263,7 +299,18 @@ impl Client {
         self.response(response).await
     }
 
-    async fn response(&self, mut response: reqwest::Response) -> Result<Value, ClientError> {
+    async fn response(&self, response: reqwest::Response) -> Result<Value, ClientError> {
+        let (status, value) = self.response_parts(response).await?;
+        if !status.is_success() {
+            return Err(response_error(status, value.as_ref()));
+        }
+        value.ok_or(ClientError::Upstream)
+    }
+
+    async fn response_parts(
+        &self,
+        mut response: reqwest::Response,
+    ) -> Result<(StatusCode, Option<Value>), ClientError> {
         let status = response.status();
         let limit = self.fetcher.max_response_bytes();
         if response.content_length().is_some_and(|length| length > limit) {
@@ -280,11 +327,7 @@ impl Client {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let value = serde_json::from_slice::<Value>(&bytes).ok();
-        if !status.is_success() {
-            return Err(response_error(status, value.as_ref()));
-        }
-        value.ok_or(ClientError::Upstream)
+        Ok((status, serde_json::from_slice(&bytes).ok()))
     }
 }
 
@@ -350,5 +393,74 @@ fn response_error(status: StatusCode, body: Option<&Value>) -> ClientError {
             }
         }
         _ => ClientError::Upstream,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use axum::extract::State;
+    use axum::response::{IntoResponse as _, Response};
+    use motet_net::Policy;
+    use motet_net::identity::DidResolver;
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_explicit_authority_miss_is_classified_as_absent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fixture authority");
+        let endpoint = format!("http://{}", listener.local_addr().expect("fixture authority address"));
+        let replies = VecDeque::from([
+            StatusCode::NOT_FOUND.into_response(),
+            (
+                StatusCode::NOT_IMPLEMENTED,
+                axum::Json(serde_json::json!({"error":"MethodNotImplemented"})),
+            )
+                .into_response(),
+            (StatusCode::OK, "not an XRPC response").into_response(),
+            (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({"error":"NotFound"})),
+            )
+                .into_response(),
+        ]);
+        let router = axum::Router::new()
+            .route(
+                &format!("/xrpc/{MEMBERS_CREATION_RECEIPT}"),
+                axum::routing::post(next_reply),
+            )
+            .with_state(Arc::new(Mutex::new(replies)));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve fixture authority");
+        });
+        let fetcher = Fetcher::new(Policy::default().allow_private()).expect("loopback fixture policy");
+        let resolver = Arc::new(DidResolver::new(fetcher.clone(), &endpoint));
+        let client = Client::new(fetcher, resolver, &endpoint, "did:web:tenor.example").expect("fixture authority");
+        let body = serde_json::json!({"reservation":"fixture"});
+        for _ in 0..3 {
+            assert!(matches!(
+                client.members_creation_receipt("fixture-token", &body).await,
+                Err(ClientError::Upstream)
+            ));
+        }
+        assert!(
+            client
+                .members_creation_receipt("fixture-token", &body)
+                .await
+                .expect("typed miss")
+                .is_none()
+        );
+        server.abort();
+    }
+
+    async fn next_reply(State(replies): State<Arc<Mutex<VecDeque<Response>>>>) -> Response {
+        replies
+            .lock()
+            .await
+            .pop_front()
+            .expect("one fixture response per request")
     }
 }

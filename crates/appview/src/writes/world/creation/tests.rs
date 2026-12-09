@@ -257,3 +257,87 @@ async fn expiry_cannot_discard_an_uncertain_finish_or_reopen_a_draft() {
         Err(Error::NotFound)
     ));
 }
+
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn recovery_can_complete_only_an_exact_finishing_attempt_without_rebinding() {
+    let pool = motet_testkit::services::database().await;
+    crate::MIGRATOR.run(&pool).await.expect("migrations");
+    let vault = SessionStore::new(pool.clone(), [9; 32]);
+    let store = Store {
+        pool: &pool,
+        seal: &vault,
+    };
+    let original = SessionRef::from_db(&[1; 32]).expect("original session");
+    let replacement = SessionRef::from_db(&[2; 32]).expect("replacement session");
+    let id = Uuid::now_v7();
+    let (draft, signed) = stage(&store, id, &current(original)).await;
+    assert!(
+        matches!(
+            store.load_for_recovery(id, &current(replacement)).await,
+            Err(Error::NotFound)
+        ),
+        "an unsent draft cannot be recovered into the writer"
+    );
+    store
+        .advance(draft, Phase::Finishing { signed: signed.clone() })
+        .await
+        .expect("durable original finish");
+    for wrong in [
+        current(original),
+        Current {
+            owner: "did:web:outsider.example",
+            ..current(replacement)
+        },
+        Current {
+            provider: "https://different-provider.example",
+            ..current(replacement)
+        },
+        Current {
+            tenor: "did:web:different-tenor.example",
+            ..current(replacement)
+        },
+        Current {
+            endpoint: "https://different-tenor.example",
+            ..current(replacement)
+        },
+    ] {
+        assert!(matches!(
+            store.load_for_recovery(id, &wrong).await,
+            Err(Error::NotFound)
+        ));
+    }
+    let found = store
+        .load_for_recovery(id, &current(replacement))
+        .await
+        .expect("eligible same-owner attempt");
+    assert!(matches!(found.phase(), Phase::Finishing { signed: saved } if saved.genesis == signed.genesis));
+    assert!(
+        matches!(store.load(id, OWNER, replacement).await, Err(Error::NotFound)),
+        "eligibility does not give the new cookie normal finish access"
+    );
+    let receipt = super::checked_created(&signed, signed.did.clone(), signed.handle.clone(), "membersOnly")
+        .expect("matching complete receipt");
+    store
+        .advance(found, Phase::Created { created: receipt })
+        .await
+        .expect("record the exact completed receipt");
+    assert!(
+        matches!(
+            store.load_for_recovery(id, &current(replacement)).await,
+            Err(Error::NotFound)
+        ),
+        "an already observed receipt is not a new recovery intent"
+    );
+    assert!(
+        matches!(store.load(id, OWNER, replacement).await, Err(Error::NotFound)),
+        "the finished row must still not be rebound"
+    );
+    let original_row = store.load(id, OWNER, original).await.expect("original binding remains");
+    assert!(matches!(original_row.phase(), Phase::Created { created }
+        if created.world == signed.did && created.fingerprint == signed.fingerprint));
+    assert!(
+        store.created(OWNER, &signed.did).await.is_ok(),
+        "known-DID reentry can retrieve the saved owner receipt"
+    );
+}

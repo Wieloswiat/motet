@@ -196,6 +196,28 @@ impl Store<'_> {
         self.open(row)
     }
 
+    // A replacement session may inspect this one exact phase. It cannot
+    // inherit the original attempt's right to stage, finish, or cancel.
+    pub(super) async fn load_for_recovery(&self, id: Uuid, current: &Current<'_>) -> Result<Attempt, Error> {
+        let row: Row = sqlx::query_as(
+            "SELECT id, owner, session_id, phase, revision, expires_at, false AS expired, sealed \
+             FROM service.members_world_attempts \
+             WHERE id = $1 AND owner = $2 AND session_id <> $3 AND phase = 'finishing'",
+        )
+        .bind(id)
+        .bind(current.owner)
+        .bind(current.session.as_bytes())
+        .fetch_optional(self.pool)
+        .await
+        .map_err(|_| Error::Store)?
+        .ok_or(Error::NotFound)?;
+        let attempt = self.open(row)?;
+        if !attempt.matches_owner(current) {
+            return Err(Error::NotFound);
+        }
+        Ok(attempt)
+    }
+
     pub(super) async fn created(&self, owner: &str, world: &str) -> Result<Attempt, Error> {
         let lookup = world_lookup(world);
         let row: Row = sqlx::query_as(
