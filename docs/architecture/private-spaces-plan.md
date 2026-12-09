@@ -356,7 +356,11 @@ the tenor for the same admission. It cannot create a record without the original
 text. A miss does not prove a disconnected PDS request cannot still commit. An
 explicit resend must use the same text and create-only key on the original PDS.
 The adapter limits each session to 128 accepted attempts and keeps their IDs until
-that session expires, so a replay cannot silently become a new post.
+that session expires, so a replay cannot silently become a new post. A saved admission gives the author a place, not proof
+that its signed record was published. An explicit retry uses the same operation
+and exact post reference, without retrieving or submitting the draft again.
+Only affirmative publication for the same place adds `published: true`.
+Reading the post still needs a current reader grant and matching archive data.
 
 Checking that a scene is open and that the author is in its cast does not reserve
 permission across an external PDS request. A permission change can leave the

@@ -20,6 +20,8 @@ export interface SubmitMembersPostInput {
 export interface SubmitMembersPostOutput {
   /** World place, present only for admitted. */
   epoch?: number;
+  /** Present only as true when the World confirms durable publication of the exact signed private admission at this place. Omission does not confirm publication or establish reader visibility. */
+  published?: boolean;
   /** Present only for a durable refusal from the World; transport or authorization errors are not an admission receipt. */
   reason?: string;
   /** Exact JavaScript-safe place sequence, present only for admitted. Admission does not imply reader visibility yet. */

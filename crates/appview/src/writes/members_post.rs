@@ -117,13 +117,20 @@ pub enum Progress {
     WriteUnconfirmed,
     AwaitingAdmission,
     AdmissionUnconfirmed,
-    Admitted { epoch: u32, seq: u64 },
-    Refused { reason: Refusal },
+    Admitted {
+        epoch: u32,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        published: bool,
+    },
+    Refused {
+        reason: Refusal,
+    },
 }
 
 impl Progress {
     const fn final_result(&self) -> bool {
-        matches!(self, Self::Admitted { .. } | Self::Refused { .. })
+        matches!(self, Self::Admitted { published: true, .. } | Self::Refused { .. })
     }
 }
 
@@ -143,8 +150,26 @@ pub enum Refusal {
 #[serde(tag = "status", rename_all = "lowercase")]
 enum Decision {
     Pending,
-    Admitted { epoch: u32, seq: u64 },
-    Refused { reason: Refusal },
+    Admitted {
+        epoch: u32,
+        seq: u64,
+        #[serde(default)]
+        published: bool,
+    },
+    Refused {
+        reason: Refusal,
+    },
+}
+
+impl Decision {
+    fn decode(reply: Value) -> Result<Self, XrpcError> {
+        let has_marker = reply.get("published").is_some();
+        let decision = serde_json::from_value(reply).map_err(|_| unavailable())?;
+        if has_marker && !matches!(decision, Self::Admitted { .. }) {
+            return Err(unavailable());
+        }
+        Ok(decision)
+    }
 }
 
 struct Binding<'a> {
@@ -275,7 +300,7 @@ impl<'a> Request<'a> {
             return Err(conflict());
         }
         let record = accepted.pin.record(space, draft)?;
-        if accepted.progress.final_result() {
+        if matches!(accepted.progress, Progress::Admitted { .. } | Progress::Refused { .. }) {
             return Ok(accepted.progress);
         }
         self.run(Some(&record)).await
@@ -297,7 +322,10 @@ impl<'a> Request<'a> {
 
     async fn advance(&self, claim: &Claim, record: Option<&Value>) -> Result<Progress, XrpcError> {
         let Attempt { pin, progress } = &claim.attempt;
-        if progress.final_result() || matches!(progress, Progress::Prepared) && record.is_none() {
+        if progress.final_result()
+            || matches!(progress, Progress::Prepared) && record.is_none()
+            || matches!(progress, Progress::Admitted { .. }) && record.is_some()
+        {
             return Ok(progress.clone());
         }
         let space: SpaceUri = pin.space.parse().map_err(|_| unavailable())?;
@@ -348,7 +376,7 @@ impl<'a> Request<'a> {
                 .await
                 .map_err(|error| pds_error(&error))?
         {
-            self.progress(claim, &Progress::AwaitingAdmission).await?;
+            self.progress(claim, Progress::AwaitingAdmission).await?;
             return Ok(true);
         }
         let Some(record) = record else { return Ok(false) };
@@ -363,12 +391,12 @@ impl<'a> Request<'a> {
             .map_err(|error| reader_error(&error))?;
         // If this marks an earlier miss, that request could still land. This
         // call can only create the identical value at the identical key.
-        self.progress(claim, &Progress::WriteUnconfirmed).await?;
+        self.progress(claim, Progress::WriteUnconfirmed).await?;
         grant
             .publish(&pin.rkey, *cid, record)
             .await
             .map_err(|error| pds_error(&error))?;
-        self.progress(claim, &Progress::AwaitingAdmission).await?;
+        self.progress(claim, Progress::AwaitingAdmission).await?;
         Ok(true)
     }
 
@@ -381,7 +409,10 @@ impl<'a> Request<'a> {
     ) -> Result<Progress, XrpcError> {
         let pin = &claim.attempt.pin;
         let token = grant.admission_token().await.map_err(|error| pds_error(&error))?;
-        self.progress(claim, &Progress::AdmissionUnconfirmed).await?;
+        // The known decision remains visible even if confirmation fails after dispatch.
+        if !matches!(claim.attempt.progress, Progress::Admitted { .. }) {
+            self.progress(claim, Progress::AdmissionUnconfirmed).await?;
+        }
         let uri = RecordUri::new(space.clone(), self.binding.author.into(), POST.into(), pin.rkey.clone());
         let request = json!({"op":pin.op,"world":space.space_did,"post":{"uri":uri.to_string(),"cid":pin.cid}});
         let reply = self
@@ -390,19 +421,18 @@ impl<'a> Request<'a> {
             .post(target, &token, SUBMIT, &request)
             .await
             .map_err(|_| unavailable())?;
-        let progress = match serde_json::from_value(reply).map_err(|_| unavailable())? {
+        let progress = match Decision::decode(reply)? {
             Decision::Pending if matches!(claim.attempt.progress, Progress::AdmissionUnconfirmed) => {
                 Progress::AdmissionUnconfirmed
             }
             Decision::Pending => Progress::AwaitingAdmission,
-            Decision::Admitted { epoch, seq } => Progress::Admitted { epoch, seq },
+            Decision::Admitted { epoch, seq, published } => Progress::Admitted { epoch, seq, published },
             Decision::Refused { reason } => Progress::Refused { reason },
         };
-        self.progress(claim, &progress).await?;
-        Ok(progress)
+        self.progress(claim, progress).await
     }
 
-    async fn progress(&self, claim: &Claim, progress: &Progress) -> Result<(), XrpcError> {
+    async fn progress(&self, claim: &Claim, progress: Progress) -> Result<Progress, XrpcError> {
         self.journal
             .advance(&self.binding, self.id, claim, progress)
             .await
@@ -440,6 +470,10 @@ fn journal_error(error: &store::Error) -> XrpcError {
             name: "PrivatePostAttemptLimit",
             message: "This browser session has reached its private post attempt limit.".into(),
         },
+        store::Error::Contradiction => {
+            tracing::warn!("private publication reply disagrees with a saved admission");
+            unavailable()
+        }
         store::Error::Unavailable => unavailable(),
     }
 }

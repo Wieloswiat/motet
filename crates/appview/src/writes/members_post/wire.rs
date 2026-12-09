@@ -204,14 +204,16 @@ mod tests {
         assert!(
             output(Progress::Admitted {
                 epoch: u32::MAX,
-                seq: MAX_SAFE_INTEGER
+                seq: MAX_SAFE_INTEGER,
+                published: true,
             })
             .is_ok()
         );
         assert!(
             output(Progress::Admitted {
                 epoch: 1,
-                seq: MAX_SAFE_INTEGER + 2
+                seq: MAX_SAFE_INTEGER + 2,
+                published: false,
             })
             .is_err()
         );

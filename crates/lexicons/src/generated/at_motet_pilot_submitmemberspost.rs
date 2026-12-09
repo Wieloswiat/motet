@@ -33,6 +33,9 @@ pub struct SubmitMembersPostOutput {
     /// World place, present only for admitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<i64>,
+    /// Present only as true when the World confirms durable publication of the exact signed private admission at this place. Omission does not confirm publication or establish reader visibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<bool>,
     /// Present only for a durable refusal from the World; transport or authorization errors are not an admission receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

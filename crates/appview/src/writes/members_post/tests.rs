@@ -145,7 +145,7 @@ async fn a_stale_replica_cannot_replace_the_recovery_phase_after_losing_its_clai
     .await
     .expect("stage immutable metadata");
     let stale = left.claim(&browser, id).await.expect("first claim");
-    left.advance(&browser, id, &stale, &Progress::WriteUnconfirmed)
+    left.advance(&browser, id, &stale, Progress::WriteUnconfirmed)
         .await
         .expect("mark possibly sent");
     assert!(matches!(right.claim(&browser, id).await, Err(Error::Busy)));
@@ -157,11 +157,11 @@ async fn a_stale_replica_cannot_replace_the_recovery_phase_after_losing_its_clai
     let live = right.claim(&browser, id).await.expect("a second replica takes over");
     assert!(matches!(live.attempt.progress, Progress::WriteUnconfirmed));
     right
-        .advance(&browser, id, &live, &Progress::AdmissionUnconfirmed)
+        .advance(&browser, id, &live, Progress::AdmissionUnconfirmed)
         .await
         .expect("body already confirmed");
     assert!(matches!(
-        left.advance(&browser, id, &stale, &Progress::AwaitingAdmission).await,
+        left.advance(&browser, id, &stale, Progress::AwaitingAdmission).await,
         Err(Error::Busy)
     ));
     left.release(&browser, id, stale)
@@ -169,7 +169,16 @@ async fn a_stale_replica_cannot_replace_the_recovery_phase_after_losing_its_clai
         .expect("stale release is harmless");
     assert!(matches!(left.claim(&browser, id).await, Err(Error::Busy)));
     right
-        .advance(&browser, id, &live, &Progress::Admitted { epoch: 2, seq: 3 })
+        .advance(
+            &browser,
+            id,
+            &live,
+            Progress::Admitted {
+                epoch: 2,
+                seq: 3,
+                published: true,
+            },
+        )
         .await
         .expect("exact final receipt");
     right.release(&browser, id, live).await.expect("recovery complete");
@@ -179,6 +188,155 @@ async fn a_stale_replica_cannot_replace_the_recovery_phase_after_losing_its_clai
             .expect("status")
             .expect("retained")
             .progress,
-        Progress::Admitted { epoch: 2, seq: 3 }
+        Progress::Admitted {
+            epoch: 2,
+            seq: 3,
+            published: true
+        }
     ));
+}
+
+/// Old store rows and old authority replies say where a decision landed, not
+/// that its signed record became durable. Explicit non-booleans fail closed.
+#[test]
+fn only_an_affirmative_admitted_marker_is_publication_evidence() {
+    let legacy = json!({"status":"admitted","epoch":2,"seq":3});
+    let progress: Progress = serde_json::from_value(legacy.clone()).expect("legacy journal row");
+    assert!(!progress.final_result());
+    assert_eq!(serde_json::to_value(progress).expect("legacy wire"), legacy);
+    assert!(matches!(
+        Decision::decode(legacy),
+        Ok(Decision::Admitted {
+            epoch: 2,
+            seq: 3,
+            published: false
+        })
+    ));
+    for affirmed in [false, true] {
+        let reply = json!({"status":"admitted","epoch":2,"seq":3,"published":affirmed});
+        let stored: Progress = serde_json::from_value(reply.clone()).expect("stored progress");
+        assert_eq!(stored.final_result(), affirmed);
+        assert!(matches!(Decision::decode(reply), Ok(Decision::Admitted { published, .. }) if published == affirmed));
+    }
+    for invalid in [Value::Null, json!("true"), json!(1), json!({})] {
+        let reply = json!({"status":"admitted","epoch":2,"seq":3,"published":invalid});
+        assert!(serde_json::from_value::<Progress>(reply.clone()).is_err());
+        assert!(Decision::decode(reply).is_err());
+    }
+    assert!(Decision::decode(json!({"status":"pending","published":true})).is_err());
+}
+
+/// The journal reads the committed place under the owned claim. A stale place
+/// or contradictory answer cannot replace it, and an omission cannot unpublish it.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_legacy_admission_can_only_gain_publication_at_its_original_place() {
+    let pool = motet_testkit::services::database().await;
+    crate::MIGRATOR.run(&pool).await.expect("migrations");
+    let replica = peer(&pool).await;
+    let vault = SessionStore::new(pool.clone(), [47; 32]);
+    let mirror = SessionStore::new(replica.clone(), [47; 32]);
+    let left = Journal {
+        pool: &pool,
+        seal: &vault,
+    };
+    let right = Journal {
+        pool: &replica,
+        seal: &mirror,
+    };
+    let browser = session(&vault).await;
+    let id = Uuid::now_v7();
+    left.accept(
+        &browser,
+        id,
+        pin(&draft(PRIVATE_MARKER), "2026-12-01T00:00:00Z", "3k5c5oqqa2223"),
+    )
+    .await
+    .expect("accepted immutable pin");
+    let legacy = json!({"status":"admitted","epoch":2,"seq":3});
+    sqlx::query("UPDATE service.members_post_attempts SET outcome = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&legacy)
+        .execute(&pool)
+        .await
+        .expect("historical persisted decision");
+    let claim = right.claim(&browser, id).await.expect("new AppView opens old journal");
+    assert!(!claim.attempt.progress.final_result());
+    for wrong in [
+        Progress::AwaitingAdmission,
+        Progress::Refused {
+            reason: Refusal::SceneClosed,
+        },
+        Progress::Admitted {
+            epoch: 2,
+            seq: 4,
+            published: true,
+        },
+    ] {
+        assert!(matches!(
+            right.advance(&browser, id, &claim, wrong).await,
+            Err(Error::Contradiction)
+        ));
+    }
+    let view = || async {
+        let loaded = left
+            .load(&browser, id)
+            .await
+            .expect("read outcome")
+            .expect("saved decision");
+        serde_json::to_value(loaded.progress).expect("wire")
+    };
+    assert_eq!(view().await, legacy);
+    let omitted = Progress::Admitted {
+        epoch: 2,
+        seq: 3,
+        published: false,
+    };
+    assert!(
+        !right
+            .advance(&browser, id, &claim, omitted)
+            .await
+            .expect("supported legacy outcome")
+            .final_result()
+    );
+    let confirmed = Progress::Admitted {
+        epoch: 2,
+        seq: 3,
+        published: true,
+    };
+    assert!(
+        right
+            .advance(&browser, id, &claim, confirmed)
+            .await
+            .expect("affirmed same place")
+            .final_result()
+    );
+    assert!(
+        right
+            .advance(
+                &browser,
+                id,
+                &claim,
+                Progress::Admitted {
+                    epoch: 2,
+                    seq: 3,
+                    published: false
+                }
+            )
+            .await
+            .expect("same old claim sees persisted evidence")
+            .final_result()
+    );
+    right.release(&browser, id, claim).await.expect("release claim");
+    assert_eq!(
+        view().await,
+        json!({"status":"admitted","epoch":2,"seq":3,"published":true})
+    );
+    sqlx::query("UPDATE service.members_post_attempts SET outcome = $2 WHERE id = $1")
+        .bind(id)
+        .bind(json!({"status":"admitted","epoch":2,"seq":3,"published":null}))
+        .execute(&pool)
+        .await
+        .expect("malformed historical payload");
+    assert!(matches!(left.load(&browser, id).await, Err(Error::Unavailable)));
 }

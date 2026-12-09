@@ -38,6 +38,8 @@ pub(super) enum Error {
     Busy,
     #[error("session reached its private post attempt limit")]
     Quota,
+    #[error("the reply contradicts the saved admission")]
+    Contradiction,
     #[error("private post journal unavailable")]
     Unavailable,
 }
@@ -164,27 +166,40 @@ impl Journal<'_> {
         binding: &Binding<'_>,
         id: Uuid,
         claim: &Claim,
-        progress: &Progress,
-    ) -> Result<(), Error> {
-        let changed = sqlx::query(
-            "WITH locked AS MATERIALIZED (SELECT session_id, id, expires_at, claim_until, claim \
+        progress: Progress,
+    ) -> Result<Progress, Error> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let saved: Option<Json<Progress>> = sqlx::query_scalar(
+            "WITH locked AS MATERIALIZED (SELECT outcome, expires_at, claim_until, claim \
                FROM service.members_post_attempts WHERE session_id = $1 AND id = $2 FOR UPDATE) \
-             UPDATE service.members_post_attempts AS attempt SET outcome = $4 FROM locked \
-             WHERE (attempt.session_id, attempt.id) = (locked.session_id, locked.id) \
-               AND locked.expires_at > clock_timestamp() AND locked.claim_until > clock_timestamp() \
-               AND locked.claim = $3",
+             SELECT outcome FROM locked WHERE expires_at > clock_timestamp() \
+               AND claim_until > clock_timestamp() AND claim = $3",
         )
         .bind(binding.session.as_bytes())
         .bind(id)
         .bind(claim.owner)
-        .bind(Json(progress))
-        .execute(self.pool)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let Json(saved) = saved.ok_or(Error::Busy)?;
+        let progress = preserve_admission(&saved, progress)?;
+        let changed = sqlx::query(
+            "UPDATE service.members_post_attempts SET outcome = $4 \
+             WHERE session_id = $1 AND id = $2 AND claim = $3 \
+             AND expires_at > clock_timestamp() AND claim_until > clock_timestamp()",
+        )
+        .bind(binding.session.as_bytes())
+        .bind(id)
+        .bind(claim.owner)
+        .bind(Json(&progress))
+        .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
         if changed.rows_affected() == 0 {
             return Err(Error::Busy);
         }
-        Ok(())
+        tx.commit().await.map_err(unavailable)?;
+        Ok(progress)
     }
 
     pub(super) async fn release(&self, binding: &Binding<'_>, id: Uuid, claim: Claim) -> Result<(), Error> {
@@ -225,6 +240,24 @@ impl Journal<'_> {
         .await
         .map_err(unavailable)?;
         Ok(())
+    }
+}
+
+fn preserve_admission(saved: &Progress, next: Progress) -> Result<Progress, Error> {
+    let Progress::Admitted { epoch, seq, published } = *saved else {
+        return Ok(next);
+    };
+    match next {
+        Progress::Admitted {
+            epoch: received_epoch,
+            seq: received_seq,
+            published: affirmed,
+        } if epoch == received_epoch && seq == received_seq => Ok(Progress::Admitted {
+            epoch,
+            seq,
+            published: published || affirmed,
+        }),
+        _ => Err(Error::Contradiction),
     }
 }
 
