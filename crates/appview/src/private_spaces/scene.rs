@@ -573,6 +573,21 @@ mod tests {
         );
     }
 
+    /// An admitted body without a recognized register is not a valid preview or a withheld place.
+    #[test]
+    fn play_presentation_rejects_malformed_admitted_post() {
+        let post = PinnedRecord {
+            uri: "internal-uri".into(),
+            cid: "internal-cid".into(),
+            value: serde_json::json!({"body":"admitted source","register":"unexpected"}),
+        };
+        let placed = PlacedPost {
+            place: Place { epoch: 0, seq: 1 },
+            post: Some(post),
+        };
+        assert!(matches!(PlayPlace::from_placed(placed), Err(SceneError::Unavailable)));
+    }
+
     /// A bounded roster can omit a scene still in the unread suffix; a positive hint is usable either way.
     #[test]
     fn omitted_scene_is_not_a_complete_miss_in_a_partial_roster() {

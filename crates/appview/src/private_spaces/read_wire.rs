@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
+use motet_lexicons::at_motet_pilot_readmemberscene;
 use motet_rules::world::Place;
 use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
@@ -16,7 +17,7 @@ use crate::api::State;
 use crate::auth::{scene_continuation::SceneUse, session_cookie, store::SessionRef};
 
 const READ: Method = Method {
-    nsid: "at.motet.pilot.readMemberScene",
+    nsid: at_motet_pilot_readmemberscene::NSID,
     kind: Kind::Procedure,
     access: Access::AppviewSession,
     max_body: 256,

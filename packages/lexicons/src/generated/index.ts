@@ -33,6 +33,7 @@ export * as at_motet_pilot_play_submitadmission from './at_motet_pilot_play_subm
 export * as at_motet_pilot_post from './at_motet_pilot_post.js';
 export * as at_motet_pilot_profile from './at_motet_pilot_profile.js';
 export * as at_motet_pilot_querydefs from './at_motet_pilot_querydefs.js';
+export * as at_motet_pilot_readmemberscene from './at_motet_pilot_readmemberscene.js';
 export * as at_motet_pilot_reentermembersworld from './at_motet_pilot_reentermembersworld.js';
 export * as at_motet_pilot_roll_request from './at_motet_pilot_roll_request.js';
 export * as at_motet_pilot_roll_result from './at_motet_pilot_roll_result.js';

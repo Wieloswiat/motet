@@ -33,6 +33,7 @@ pub mod at_motet_pilot_play_submitadmission;
 pub mod at_motet_pilot_post;
 pub mod at_motet_pilot_profile;
 pub mod at_motet_pilot_querydefs;
+pub mod at_motet_pilot_readmemberscene;
 pub mod at_motet_pilot_reentermembersworld;
 pub mod at_motet_pilot_roll_request;
 pub mod at_motet_pilot_roll_result;
@@ -158,6 +159,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.post", include_str!("../../../../lexicons/at/motet/pilot/post.json")),
     ("at.motet.pilot.profile", include_str!("../../../../lexicons/at/motet/pilot/profile.json")),
     ("at.motet.pilot.queryDefs", include_str!("../../../../lexicons/at/motet/pilot/queryDefs.json")),
+    ("at.motet.pilot.readMemberScene", include_str!("../../../../lexicons/at/motet/pilot/readMemberScene.json")),
     ("at.motet.pilot.reenterMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/reenterMembersWorld.json")),
     ("at.motet.pilot.roll.request", include_str!("../../../../lexicons/at/motet/pilot/roll/request.json")),
     ("at.motet.pilot.roll.result", include_str!("../../../../lexicons/at/motet/pilot/roll/result.json")),

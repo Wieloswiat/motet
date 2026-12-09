@@ -1,0 +1,107 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.readMemberScene",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read one page of a members-only scene explicitly with the original same-origin AppView session cookie and a server-issued read choice. The choice and cursor are not grants. The server verifies current access before releasing the page. All responses are private and no-store.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["id"],
+					"properties": {
+						"id": {
+							"type": "string",
+							"description": "Opaque UUID of a ready scene choice for the original signed-in session. No World or scene address is accepted."
+						},
+						"after": {
+							"type": "ref",
+							"ref": "#place",
+							"description": "Echo a previous page’s next position for this same choice. Omit for the first page; null is not accepted."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["title", "places"],
+					"properties": {
+						"title": {
+							"type": "string",
+							"description": "Title from the authorized scene record."
+						},
+						"places": {
+							"type": "array",
+							"maxLength": 16,
+							"description": "Ordered by numeric epoch and sequence, without author identifiers, record paths, record versions, or totals. Equal text at two places is still two entries.",
+							"items": {
+								"type": "unknown",
+								"description": "Exactly one of {kind: \"post\", place: #place, body: string, register: \"in-character\" | \"out-of-character\"} and {kind: \"withheld\", place: #place}. A withheld place has no body or register. This presentation uses kind, not $type; Lexicon unions require $type, so the two variants are checked by application code."
+							}
+						},
+						"next": {
+							"type": "ref",
+							"ref": "#place",
+							"description": "Position to send as after on the same read choice. Omitted when this page has no continuation; never null."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest",
+					"description": "400: Invalid request body, cursor, method, or query parameters."
+				},
+				{
+					"name": "AuthRequired",
+					"description": "401: A live original AppView session cookie and matching Origin are required. Bearer credentials do not authorize this procedure."
+				},
+				{
+					"name": "ConsentRequired",
+					"description": "403: The current session needs exact read consent for the selected scene."
+				},
+				{
+					"name": "NotFound",
+					"description": "404: The continuation or reader is not eligible. The response does not distinguish an absent scene from a denied reader."
+				},
+				{
+					"name": "PayloadTooLarge",
+					"description": "413: The request body exceeded 256 bytes."
+				},
+				{
+					"name": "NotSupported",
+					"description": "501: The controlled continuation is not available for this account."
+				},
+				{
+					"name": "MethodNotImplemented",
+					"description": "501: The controlled read procedure is not enabled on this AppView."
+				},
+				{
+					"name": "Unavailable",
+					"description": "503: A current bounded page could not be verified and released. No content or partial page is returned."
+				}
+			]
+		},
+		"place": {
+			"type": "object",
+			"required": ["epoch", "seq"],
+			"description": "A numeric place in a single scene’s ordered stream, not a document identifier.",
+			"properties": {
+				"epoch": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 4294967295
+				},
+				"seq": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 9007199254740991,
+					"description": "An unsigned sequence representable exactly by JavaScript."
+				}
+			}
+		}
+	}
+}
