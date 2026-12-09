@@ -17,6 +17,7 @@ use crate::auth::{pds::PdsError, store::SessionRef};
 use crate::writes::client::{ClientError, Target};
 
 mod creation;
+mod creation_capability;
 
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
 const CREATE_WORLD: &str = "at.motet.pilot.tenor.createWorld";
@@ -72,7 +73,7 @@ pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service
     } else {
         service
     };
-    service
+    creation_capability::register(service)
         .method(BEGIN, begin_world)
         .method(FINISH, finish_world)
         .method(OPEN, open_scene)

@@ -25,6 +25,23 @@ token; opening a scene also checks the actor’s current signed grant. These
 methods do not enforce Motet’s browser backup or consent steps for callers using
 a different client.
 
+In a controlled browser deployment, explicitly enable both the tenor setting
+above and the AppView’s `MOTET_APPVIEW_PRIVATE_CONSENT_PDS` for the approved
+personal PDS and authorization-server origin. The signed-in web flow also
+requires its own server-side opt-in. `getMembersWorldCreationCapability` reads
+only the current AppView browser session: it does not refresh the account,
+start consent, issue a token, or test whether the tenor is reachable. Disabled
+or unsupported accounts receive `available: false`; a session or service
+failure is not a feature decision. An older AppView without the method does
+not enable the browser control.
+
+The controlled browser uses `stageMembersWorld`, `getMembersWorldAttempt`,
+`finishMembersWorld`, and `reenterMembersWorld`. If consent needs a redirect,
+the reply contains `authorizeUrl`; otherwise that field is absent. Only a
+created receipt followed by successful owner reentry with a current member
+grant returns a member receipt. Neither receipt grants management rights or
+makes the World discoverable via the public World page.
+
 Scene readership is fixed by the reservation and is separate from profile
 visibility. Only the original owner can finish with the unchanged signed PLC
 operation. The owner’s private rotation key stays on their device. The create

@@ -1,0 +1,71 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.finishMembersWorld",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Submit or reconcile the already staged signed genesis in the original browser session, after consent for the exact World.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["attempt"],
+					"properties": {
+						"attempt": {
+							"type": "string",
+							"description": "Browser-chosen UUID for this attempt; send its canonical hyphenated form."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["attempt", "phase", "expiresAt", "world"],
+					"properties": {
+						"attempt": {
+							"type": "string",
+							"description": "Browser-chosen UUID for this attempt; send its canonical hyphenated form."
+						},
+						"phase": {
+							"type": "string",
+							"enum": ["created"]
+						},
+						"expiresAt": {
+							"type": "integer",
+							"minimum": 0,
+							"description": "Expiry in Unix seconds."
+						},
+						"world": {
+							"type": "ref",
+							"ref": "at.motet.pilot.getMembersWorldAttempt#createdWorld"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest",
+					"description": "Malformed request or an invalid creation action."
+				},
+				{
+					"name": "WorldAttemptChanged",
+					"description": "Reload the attempt before continuing."
+				},
+				{
+					"name": "WorldDraftExpired",
+					"description": "This draft expired or was abandoned."
+				},
+				{
+					"name": "WorldConsentRequired",
+					"description": "The owner must first approve the exact request with their account provider."
+				},
+				{
+					"name": "UpstreamFailure",
+					"description": "The configured service could not complete the request."
+				}
+			]
+		}
+	}
+}

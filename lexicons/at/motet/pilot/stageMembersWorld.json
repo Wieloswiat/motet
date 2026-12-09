@@ -1,0 +1,134 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.stageMembersWorld",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Stage one action for a new members-only World in the current owner’s AppView browser session. Staging never submits a signed genesis.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["action", "attempt"],
+					"properties": {
+						"action": {
+							"type": "string",
+							"enum": ["prepare", "reserve", "manage", "cancel"]
+						},
+						"attempt": {
+							"type": "string",
+							"description": "Browser-chosen UUID for this attempt; send its canonical hyphenated form."
+						},
+						"draft": {
+							"type": "ref",
+							"ref": "#draft",
+							"description": "Required only for reserve."
+						},
+						"signedOperation": {
+							"type": "unknown",
+							"description": "Owner-signed PLC genesis for manage. It must match the pinned reservation. A retry of an already staged signature may omit it."
+						}
+					},
+					"nullable": ["signedOperation"]
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"authorizeUrl": {
+							"type": "string",
+							"format": "uri",
+							"description": "If present, continue at the approved provider. An absent URL only means this reply did not request a redirect."
+						},
+						"attempt": {
+							"type": "string",
+							"description": "Browser-chosen UUID for this attempt; send its canonical hyphenated form."
+						},
+						"phase": {
+							"type": "string",
+							"enum": [
+								"preparing",
+								"reserving",
+								"reserved",
+								"staged",
+								"finishing",
+								"created",
+								"abandoned"
+							]
+						},
+						"expiresAt": {
+							"type": "integer",
+							"minimum": 0,
+							"description": "Expiry in Unix seconds."
+						},
+						"world": {
+							"type": "ref",
+							"ref": "at.motet.pilot.getMembersWorldAttempt#createdWorld"
+						},
+						"tenorUrl": {
+							"type": "string",
+							"format": "uri",
+							"description": "Configured tenor origin; provided only with the reservation."
+						},
+						"reservation": {
+							"type": "string",
+							"description": "Opaque reservation handle."
+						},
+						"operation": {
+							"type": "unknown",
+							"description": "Unsigned PLC genesis pinned to the reservation."
+						},
+						"signingBytes": {
+							"type": "string",
+							"description": "Unpadded base64url of the canonical unsigned operation bytes."
+						}
+					},
+					"description": "A consent continuation (possibly empty when no redirect is needed), an attempt summary, an abandoned phase, or a reservation. The reserved phase alone does not imply the signing fields are present."
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest",
+					"description": "Malformed request or an invalid creation action."
+				},
+				{
+					"name": "WorldAttemptChanged",
+					"description": "Reload the attempt before continuing."
+				},
+				{
+					"name": "WorldDraftExpired",
+					"description": "This draft expired or was abandoned."
+				},
+				{
+					"name": "WorldConsentRequired",
+					"description": "The owner must first approve the exact request with their account provider."
+				},
+				{
+					"name": "UpstreamFailure",
+					"description": "The configured service could not complete the request."
+				}
+			]
+		},
+		"draft": {
+			"type": "object",
+			"required": ["handle", "name", "rotationKey"],
+			"properties": {
+				"handle": {
+					"type": "string",
+					"format": "handle"
+				},
+				"name": {
+					"type": "string",
+					"description": "Initial World name."
+				},
+				"rotationKey": {
+					"type": "string",
+					"format": "did",
+					"description": "Owner’s public rotation did:key. Never send the private key."
+				}
+			}
+		}
+	}
+}

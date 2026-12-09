@@ -1,0 +1,29 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getMembersWorldCreationCapability",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Can this signed-in browser account use this AppView’s explicitly configured local members-only World creation and owner reentry flow? Does not start consent, check remote readiness, or accept a target account.",
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["available"],
+					"properties": {
+						"available": {
+							"type": "boolean",
+							"description": "False only for a disabled flow or an unsupported account provider. True does not confer any World role, authorize a write, or imply the configured tenor is reachable."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest",
+					"description": "Malformed request or an invalid creation action."
+				}
+			]
+		}
+	}
+}

@@ -1,0 +1,68 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.reenterMembersWorld",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Recheck current member access to a World from this owner’s creation receipt. No handle or World discovery is performed.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did",
+							"description": "World DID from the owner’s creation receipt."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"authorizeUrl": {
+							"type": "string",
+							"format": "uri",
+							"description": "If present, continue at the approved provider. An absent URL only means this reply did not request a redirect."
+						},
+						"did": {
+							"type": "string",
+							"format": "did"
+						},
+						"handle": {
+							"type": "string",
+							"format": "handle"
+						},
+						"sceneRead": {
+							"type": "string",
+							"enum": ["membersOnly"]
+						},
+						"access": {
+							"type": "string",
+							"enum": ["member"]
+						}
+					},
+					"description": "An optional consent redirect or a verified member receipt. Receipt fields appear together; an empty response is not entry. Receipt access does not prove a management role."
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest",
+					"description": "Malformed request or an invalid creation action."
+				},
+				{
+					"name": "WorldDraftExpired",
+					"description": "This draft expired or was abandoned."
+				},
+				{
+					"name": "UpstreamFailure",
+					"description": "The configured service could not complete the request."
+				}
+			]
+		}
+	}
+}

@@ -334,14 +334,14 @@ impl Server {
         Ok(self)
     }
 
-    /// Start a real permission request, or return `authorizeUrl: null` if the
-    /// same live owner grant already covers the trusted continuation.
+    /// Start a real permission request, or omit `authorizeUrl` if the same
+    /// live owner grant already covers the trusted continuation.
     /// Does not finish a World or perform any scene operation.
     pub async fn start_private_consent(&self, headers: &HeaderMap, intent: Intent) -> Result<Response, ConsentError> {
         let (config, current) = self.bound_owner_grant(headers, &intent).await?;
         let requested = intent.target.scope(config);
         if covers(&current.grant, &requested) {
-            return Ok(no_store(Json(json!({"authorizeUrl": null})).into_response()));
+            return Ok(no_store(Json(json!({})).into_response()));
         }
         let grant = current.grant;
         let started = self
@@ -433,6 +433,25 @@ impl Server {
         Ok((owner, &config.provider))
     }
 
+    /// Read the opt-in for this browser account without refreshing or using its grant.
+    pub(crate) async fn private_creation_capability(
+        &self,
+        headers: &HeaderMap,
+        did: &str,
+    ) -> Result<bool, ConsentError> {
+        if !self.members_world_read_is_same_origin(headers) {
+            return Err(ConsentError::Session);
+        }
+        let (_, current) = self.stable_owner_grant(headers, None).await?;
+        if current.grant.did != did {
+            return Err(ConsentError::Session);
+        }
+        Ok(self
+            .private_consent
+            .as_ref()
+            .is_some_and(|config| config.accepts(&current.grant)))
+    }
+
     async fn bound_owner_grant(
         &self,
         headers: &HeaderMap,
@@ -448,7 +467,22 @@ impl Server {
         expected: Option<SessionRef>,
     ) -> Result<(&Config, SessionRef, super::store::Session<Grant>), ConsentError> {
         let config = self.private_consent.as_ref().ok_or(ConsentError::Unsupported)?;
-        if !trusted_origin(headers, &self.origin) || headers.contains_key(header::AUTHORIZATION) {
+        if !trusted_origin(headers, &self.origin) {
+            return Err(ConsentError::Session);
+        }
+        let (owner, current) = self.stable_owner_grant(headers, expected).await?;
+        if !config.accepts(&current.grant) {
+            return Err(ConsentError::Unsupported);
+        }
+        Ok((config, owner, current))
+    }
+
+    async fn stable_owner_grant(
+        &self,
+        headers: &HeaderMap,
+        expected: Option<SessionRef>,
+    ) -> Result<(SessionRef, super::store::Session<Grant>), ConsentError> {
+        if headers.contains_key(header::AUTHORIZATION) {
             return Err(ConsentError::Session);
         }
         let owner = session_cookie(headers)
@@ -464,10 +498,7 @@ impl Server {
             .await
             .map_err(|_| ConsentError::Unavailable)?
             .ok_or(ConsentError::Session)?;
-        if !config.accepts(&current.grant) {
-            return Err(ConsentError::Unsupported);
-        }
-        Ok((config, owner, current))
+        Ok((owner, current))
     }
 
     async fn finish_private_consent(

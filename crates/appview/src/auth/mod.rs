@@ -149,11 +149,20 @@ impl Server {
                 if *context.method != axum::http::Method::GET && !trusted_origin(context.headers, &origin) {
                     return Err(XrpcError::AuthRequired);
                 }
-                let session = store
-                    .get_session::<Grant>(cookie)
-                    .await
-                    .map_err(|_| XrpcError::Internal)?
-                    .ok_or(XrpcError::AuthRequired)?;
+                let creation_observation = matches!(
+                    context.nsid,
+                    motet_lexicons::at_motet_pilot_getmembersworldcreationcapability::NSID
+                        | motet_lexicons::at_motet_pilot_getmembersworldattempt::NSID
+                );
+                let session = if creation_observation {
+                    // Creation queries must not recover or invalidate an interrupted refresh.
+                    let reference = SessionRef::from_cookie(cookie).ok_or(XrpcError::AuthRequired)?;
+                    store.stable_session::<Grant>(&reference).await
+                } else {
+                    store.get_session::<Grant>(cookie).await
+                }
+                .map_err(|_| XrpcError::Internal)?
+                .ok_or(XrpcError::AuthRequired)?;
                 Ok(Caller::AppviewSession {
                     did: session.grant.did,
                     handle: session.grant.handle,

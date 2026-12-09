@@ -1,0 +1,75 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getMembersWorldAttempt",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Read one creation attempt in its original browser session. This does not read a World or expose a reservation or signing material.",
+			"parameters": {
+				"type": "params",
+				"required": ["attempt"],
+				"properties": {
+					"attempt": {
+						"type": "string",
+						"description": "Browser-chosen UUID for this attempt; send its canonical hyphenated form."
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["attempt", "phase", "expiresAt"],
+					"properties": {
+						"attempt": {
+							"type": "string",
+							"description": "Browser-chosen UUID for this attempt; send its canonical hyphenated form."
+						},
+						"phase": {
+							"type": "string",
+							"enum": ["preparing", "reserving", "reserved", "staged", "finishing", "created"]
+						},
+						"expiresAt": {
+							"type": "integer",
+							"minimum": 0,
+							"description": "Expiry in Unix seconds."
+						},
+						"world": {
+							"type": "ref",
+							"ref": "at.motet.pilot.getMembersWorldAttempt#createdWorld"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest",
+					"description": "Malformed request or an invalid creation action."
+				},
+				{
+					"name": "WorldDraftExpired",
+					"description": "This draft expired or was abandoned."
+				}
+			]
+		},
+		"createdWorld": {
+			"type": "object",
+			"required": ["did", "handle", "sceneRead"],
+			"properties": {
+				"did": {
+					"type": "string",
+					"format": "did"
+				},
+				"handle": {
+					"type": "string",
+					"format": "handle"
+				},
+				"sceneRead": {
+					"type": "string",
+					"enum": ["membersOnly"]
+				}
+			},
+			"description": "An authenticated creation receipt, not a current authorization to read or manage the World."
+		}
+	}
+}

@@ -163,3 +163,234 @@ async fn legacy_pending_login_reader_cannot_open_private_consent() {
         Some(ordinary_envelope)
     );
 }
+
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn creation_capability_reads_only_the_current_browser_grant() {
+    use axum::http::{StatusCode, header};
+    use motet_lexicons::at_motet_pilot_getmembersworldcreationcapability as capability;
+
+    let fixture = CreationFixture::new().await;
+    let path = capability::NSID;
+    let method = "GET";
+    let enabled = fixture.call(true, method, path, Some(&fixture.owner), None, None).await;
+    assert_eq!(enabled.0, StatusCode::OK);
+    assert_eq!(enabled.1[header::CACHE_CONTROL], "private, no-store");
+    assert!(!enabled.1.contains_key(header::SET_COOKIE));
+    let available: capability::GetMembersWorldCreationCapabilityOutput = serde_json::from_value(enabled.2).unwrap();
+    assert!(available.available);
+    assert!(available.extra.is_empty());
+
+    for (enabled, cookie) in [(false, &fixture.owner), (true, &fixture.unsupported)] {
+        let response = fixture.call(enabled, method, path, Some(cookie), None, None).await;
+        assert_eq!(response.0, StatusCode::OK);
+        assert_eq!(response.2, json!({"available": false}));
+    }
+    let no_cookie = fixture.call(true, method, path, None, None, None).await;
+    assert_eq!(no_cookie.0, StatusCode::UNAUTHORIZED);
+    let cross_origin = fixture
+        .call(
+            true,
+            method,
+            path,
+            Some(&fixture.owner),
+            Some("https://other.example.com"),
+            None,
+        )
+        .await;
+    assert_eq!(cross_origin.0, StatusCode::UNAUTHORIZED);
+
+    let tables: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM service.members_world_attempts), (SELECT COUNT(*) FROM service.oauth_pending_logins)",
+    ).fetch_one(&fixture.pool).await.unwrap();
+    assert_eq!(tables, (0, 0), "discovery must not make an attempt or start consent");
+    fixture.assert_interrupted_refresh_untouched(path).await;
+    fixture.assert_private_ready_wire().await;
+
+    fixture.pool.close().await;
+    let unavailable = fixture.call(true, method, path, Some(&fixture.owner), None, None).await;
+    assert!(
+        unavailable.0.is_server_error(),
+        "a session database failure is not a disabled feature"
+    );
+    assert_ne!(unavailable.2, json!({"available": false}));
+}
+
+const CAP_ORIGIN: &str = "https://app.example.com";
+const CAP_PROVIDER: &str = "https://player.example.com";
+
+struct CreationFixture {
+    pool: sqlx::PgPool,
+    off: axum::Router,
+    on: axum::Router,
+    owner: String,
+    unsupported: String,
+}
+
+impl CreationFixture {
+    async fn new() -> Self {
+        use motet_net::{Fetcher, Policy, identity::DidResolver};
+        use motet_xrpc::Caller;
+        use motet_xrpc::server::Authenticate;
+
+        let pool = motet_testkit::services::database().await;
+        MIGRATOR.run(&pool).await.unwrap();
+        let fetcher = Fetcher::new(Policy::default()).unwrap();
+        let resolver: Arc<dyn atproto_identity::traits::IdentityResolver> =
+            Arc::new(DidResolver::new(fetcher.clone(), "https://plc.example.com"));
+        let client = Arc::new(
+            crate::writes::client::Client::new(
+                fetcher.clone(),
+                Arc::clone(&resolver),
+                "https://tenor.example.com",
+                "did:web:tenor.example.com",
+            )
+            .unwrap(),
+        );
+        let keys = tempfile::tempdir().unwrap();
+        let signing = keys.path().join("signing");
+        let seal = keys.path().join("seal");
+        std::fs::write(&signing, [1; 32]).unwrap();
+        std::fs::write(&seal, [2; 32]).unwrap();
+        let auth = || {
+            Server::new(
+                pool.clone(),
+                CAP_ORIGIN.into(),
+                CAP_PROVIDER.into(),
+                &signing,
+                &seal,
+                fetcher.clone(),
+                Arc::clone(&resolver),
+            )
+            .unwrap()
+        };
+        let server = auth()
+            .with_private_consent(CAP_PROVIDER, client.default_target().audience())
+            .unwrap();
+        let config = server.private_consent.as_ref().unwrap();
+        let owner = Self::session(&server, WORLD, CAP_PROVIDER, &Target::Prepare.scope(config)).await;
+        let unsupported = Self::session(
+            &server,
+            "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+            "https://other.example.com",
+            SCOPE,
+        )
+        .await;
+        let router = |auth: Arc<Server>| {
+            let service: Authenticate = Arc::new(|_| Box::pin(async { Ok(Caller::Anonymous) }));
+            let authenticate = auth.authenticate(service);
+            let state = Arc::new(crate::api::State {
+                pool: pool.clone(),
+                auth,
+                client: Arc::clone(&client),
+            });
+            crate::api::router(state, authenticate).unwrap()
+        };
+        let off = router(auth());
+        let on = router(server);
+        Self {
+            pool,
+            off,
+            on,
+            owner,
+            unsupported,
+        }
+    }
+
+    async fn session(server: &Server, did: &str, issuer: &str, scope: &str) -> String {
+        let grant = Grant {
+            did: did.into(),
+            handle: "player.example.com".into(),
+            pds: CAP_PROVIDER.into(),
+            issuer: issuer.into(),
+            token_endpoint: format!("{issuer}/oauth/token"),
+            revocation_endpoint: None,
+            access_token: "not used by this test".into(),
+            refresh_token: "not used by this test".into(),
+            expires_at: (Utc::now() + Duration::minutes(10)).timestamp(),
+            scope: scope.into(),
+            dpop_private_key: vec![1; 32],
+        };
+        server
+            .store
+            .create_session(&grant, Utc::now() + Duration::minutes(10))
+            .await
+            .unwrap()
+    }
+
+    async fn call(
+        &self,
+        enabled: bool,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+        body: Option<Value>,
+    ) -> (axum::http::StatusCode, HeaderMap, Value) {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt as _;
+
+        let router = if enabled { &self.on } else { &self.off };
+        let mut req = Request::builder().method(method).uri(format!("/xrpc/{path}"));
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, format!("{}={cookie}", super::super::SESSION_COOKIE));
+        }
+        if let Some(origin) = origin {
+            req = req.header(header::ORIGIN, origin);
+        }
+        let body = body.map_or_else(Body::empty, |json| Body::from(json.to_string()));
+        let response = router.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 16 * 1024).await.unwrap();
+        (parts.status, parts.headers, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn assert_interrupted_refresh_untouched(&self, path: &str) {
+        use motet_lexicons::at_motet_pilot_getmembersworldattempt as status;
+
+        let id = SessionRef::from_cookie(&self.owner).unwrap();
+        sqlx::query("UPDATE service.oauth_sessions SET refreshing = true WHERE id = $1")
+            .bind(id.as_bytes())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        for query in [path, &format!("{}?attempt={}", status::NSID, Uuid::new_v4())] {
+            let response = self.call(true, "GET", query, Some(&self.owner), None, None).await;
+            assert_eq!(response.0, axum::http::StatusCode::UNAUTHORIZED);
+        }
+        let state: (bool, bool) =
+            sqlx::query_as("SELECT refreshing, revoked FROM service.oauth_sessions WHERE id = $1")
+                .bind(id.as_bytes())
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, (true, false), "a read must not recover or revoke this session");
+        sqlx::query("UPDATE service.oauth_sessions SET refreshing = false WHERE id = $1")
+            .bind(id.as_bytes())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn assert_private_ready_wire(&self) {
+        use motet_lexicons::at_motet_pilot_stagemembersworld as stage;
+        let reply = self
+            .call(
+                true,
+                "POST",
+                stage::NSID,
+                Some(&self.owner),
+                Some(CAP_ORIGIN),
+                Some(json!({"action":"prepare", "attempt":Uuid::new_v4()})),
+            )
+            .await;
+        assert_eq!(reply.0, axum::http::StatusCode::OK);
+        assert_eq!(reply.2, json!({}), "ready omits authorizeUrl instead of returning null");
+        let wire: stage::StageMembersWorldOutput = serde_json::from_value(reply.2).unwrap();
+        assert!(wire.authorize_url.is_none());
+        assert!(wire.world.is_none(), "a ready consent is not a World or member receipt");
+    }
+}

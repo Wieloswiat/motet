@@ -14,6 +14,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use motet_lexicons::at_motet_pilot_tenor_createmembersworld as create;
 use motet_lexicons::at_motet_pilot_tenor_reservemembersworld as reserve;
+use motet_lexicons::{
+    at_motet_pilot_finishmembersworld, at_motet_pilot_getmembersworldattempt, at_motet_pilot_reentermembersworld,
+    at_motet_pilot_stagemembersworld,
+};
 use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
@@ -32,25 +36,25 @@ mod store;
 mod tests;
 
 const STAGE: Method = Method {
-    nsid: "at.motet.pilot.stageMembersWorld",
+    nsid: at_motet_pilot_stagemembersworld::NSID,
     kind: Kind::Procedure,
     access: Access::AppviewSession,
     max_body: 32 * 1024,
 };
 const STATUS: Method = Method {
-    nsid: "at.motet.pilot.getMembersWorldAttempt",
+    nsid: at_motet_pilot_getmembersworldattempt::NSID,
     kind: Kind::Query,
     access: Access::AppviewSession,
     max_body: 0,
 };
 const FINISH: Method = Method {
-    nsid: "at.motet.pilot.finishMembersWorld",
+    nsid: at_motet_pilot_finishmembersworld::NSID,
     kind: Kind::Procedure,
     access: Access::AppviewSession,
     max_body: 1024,
 };
 const REENTER: Method = Method {
-    nsid: "at.motet.pilot.reenterMembersWorld",
+    nsid: at_motet_pilot_reentermembersworld::NSID,
     kind: Kind::Procedure,
     access: Access::AppviewSession,
     max_body: 1024,
@@ -520,7 +524,7 @@ fn summary(row: &Attempt) -> AttemptSummary<'_> {
     }
 }
 
-fn no_store(result: Result<Response, XrpcError>) -> Response {
+pub(super) fn no_store(result: Result<Response, XrpcError>) -> Response {
     let mut response = match result {
         Ok(response) => response,
         Err(error) => error.into_response(),
