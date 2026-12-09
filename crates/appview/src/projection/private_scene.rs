@@ -9,7 +9,7 @@ use motet_lexicons::{
     at_motet_pilot_scene::Scene,
 };
 use motet_rules::world::Place;
-use sqlx::{PgConnection, PgPool, types::Json};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction, types::Json};
 
 use crate::archive::private::evidence::WorldDecision;
 use crate::archive::private::selective::Admission as AdmissionPin;
@@ -32,6 +32,7 @@ fn db(_: sqlx::Error) -> Error {
     Error::Unavailable
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct BodyRef {
     pub(crate) scope: RepoScope,
     pub(crate) pin: RecordPin,
@@ -75,37 +76,218 @@ pub(crate) async fn watermark(conn: &mut PgConnection) -> Result<Option<i64>, Er
         .map_err(db)
 }
 
-pub(crate) enum EmptyPlan {
-    Current(BodyRef),
-    Nonempty,
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RefreshError {
+    #[error("the prepared private scene changed")]
     Stale,
+    #[error("private scene decision history exceeded the read budget")]
+    Budget,
+    #[error("the prepared private scene is unavailable")]
+    Unavailable,
 }
 
-/// Accept only the scoped World head just authenticated by the coordinator.
-/// A historical decision means the empty-only reader cannot interpret this scene.
-pub(crate) async fn plan_empty(
+impl From<Error> for RefreshError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Unavailable => Self::Unavailable,
+            Error::Budget => Self::Budget,
+        }
+    }
+}
+
+pub(crate) struct RefreshPlan {
+    audience: SpaceGeneration,
+    world_seq: u64,
+    world_head: SnapshotHead,
+    scene: BodyRef,
+    // Includes at most one continuation candidate, which is not hydrated.
+    candidates: Vec<Candidate>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct RefreshView {
+    pub(crate) scene: BodyRef,
+    pub(crate) places: Vec<RefreshPlace>,
+    pub(crate) next: Option<Place>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct RefreshPlace {
+    pub(crate) place: Place,
+    pub(crate) state: RefreshState,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum RefreshState {
+    Tombstone,
+    NeedsSnapshot(ExactPost),
+    NeedsRetention(ExactPost),
+    Retained {
+        body: BodyRef,
+        author: AuthorCheckpoint,
+        retained_seq: u64,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ExactPost {
+    pub(crate) author: String,
+    pub(crate) rkey: String,
+    pub(crate) cid: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AuthorCheckpoint {
+    pub(crate) seq: u64,
+    pub(crate) head: SnapshotHead,
+}
+
+/// Pin one prefix of the current World decisions. The writer may enrich its
+/// author state, but it may not swap the prepared World or skip earlier places.
+pub(crate) async fn plan_refresh(
     pool: &PgPool,
     audience: &SpaceGeneration,
-    expected: &SnapshotHead,
-) -> Result<EmptyPlan, Error> {
-    let (current, cid, locator, decisions): (bool, Option<String>, Option<Vec<u8>>, bool) = sqlx::query_as(
-        "SELECT (h.rev,h.digest)=($6,$7), c.cid, v.payload, EXISTS (
-            SELECT 1 FROM projection.private_versions d
-            WHERE (d.space,d.generation,d.repo)=(h.space,h.generation,h.repo)
-              AND d.collection IN ($8,$9)
-         )
+    world_seq: u64,
+    world_head: &SnapshotHead,
+    after: Option<Place>,
+) -> Result<(RefreshPlan, RefreshView), RefreshError> {
+    let mut tx = read_snapshot(pool).await?;
+    let scene = projected_world(&mut *tx, audience, world_seq, world_head).await?;
+    let space_ref = audience.space.space_ref();
+    let space = space_ref.parse().map_err(|_| RefreshError::Unavailable)?;
+    let generation = audience.generation.to_string();
+    let candidates = decisions(&mut tx, &space, &space_ref, &generation, after).await?;
+    let observations = observe_posts(&mut tx, &space_ref, &generation, &candidates).await?;
+    let mut selected = Vec::new();
+    let mut places = Vec::new();
+    for (candidate, observation) in candidates.into_iter().zip(observations) {
+        let Some(place) = observation.place(audience, &candidate)? else {
+            continue;
+        };
+        selected.push(candidate);
+        places.push(place);
+        if places.len() > PAGE_SIZE {
+            break;
+        }
+    }
+    tx.commit().await.map_err(db)?;
+    let view = refresh_view(scene.clone(), places);
+    Ok((
+        RefreshPlan {
+            audience: audience.clone(),
+            world_seq,
+            world_head: world_head.clone(),
+            scene,
+            candidates: selected,
+        },
+        view,
+    ))
+}
+
+/// Check the pinned World under the single writer before an author append.
+/// Neither World decision history nor author state is queried here.
+pub(crate) async fn check_refresh_world(pool: &PgPool, plan: &RefreshPlan) -> Result<(), RefreshError> {
+    let scene = projected_world(pool, &plan.audience, plan.world_seq, &plan.world_head).await?;
+    same_scene(plan, &scene)
+}
+
+/// Check an author checkpoint even when a retained body no longer appears in
+/// the prepared view. Limit the check to authors in its selected page.
+pub(crate) async fn check_refresh_author(
+    pool: &PgPool,
+    plan: &RefreshPlan,
+    author: &str,
+    expected: &AuthorCheckpoint,
+) -> Result<(), RefreshError> {
+    if !plan
+        .candidates
+        .iter()
+        .take(PAGE_SIZE)
+        .any(|candidate| candidate.post.author_did == author)
+    {
+        return Err(RefreshError::Unavailable);
+    }
+    let position = i64::try_from(expected.seq).map_err(|_| RefreshError::Unavailable)?;
+    let current: Option<bool> = sqlx::query_scalar(
+        "SELECT (archive_seq,rev,digest)=($4,$5,$6) FROM projection.private_heads
+         WHERE (space,generation,repo)=($1,$2,$3)",
+    )
+    .bind(plan.audience.space.space_ref())
+    .bind(plan.audience.generation.to_string())
+    .bind(author)
+    .bind(position)
+    .bind(&expected.head.rev)
+    .bind(expected.head.digest.as_slice())
+    .fetch_optional(pool)
+    .await
+    .map_err(db)?;
+    match current {
+        Some(true) => Ok(()),
+        Some(false) => Err(RefreshError::Stale),
+        None => Err(RefreshError::Unavailable),
+    }
+}
+
+/// Re-observe exactly the selected prefix in one consistent projection view.
+/// Retaining a body does not advance its author head; compare the resulting
+/// retention positions and locators, not just the head, before release.
+pub(crate) async fn resolve_refresh(pool: &PgPool, plan: &RefreshPlan) -> Result<RefreshView, RefreshError> {
+    let mut tx = read_snapshot(pool).await?;
+    let scene = projected_world(&mut *tx, &plan.audience, plan.world_seq, &plan.world_head).await?;
+    same_scene(plan, &scene)?;
+    let observations = observe_posts(
+        &mut tx,
+        &plan.audience.space.space_ref(),
+        &plan.audience.generation.to_string(),
+        &plan.candidates,
+    )
+    .await?;
+    let places = plan
+        .candidates
+        .iter()
+        .zip(observations)
+        .map(|(candidate, observation)| observation.place(&plan.audience, candidate)?.ok_or(RefreshError::Stale))
+        .collect::<Result<Vec<_>, _>>()?;
+    tx.commit().await.map_err(db)?;
+    Ok(refresh_view(scene, places))
+}
+
+fn refresh_view(scene: BodyRef, mut places: Vec<RefreshPlace>) -> RefreshView {
+    let next = if places.len() > PAGE_SIZE {
+        places.truncate(PAGE_SIZE);
+        places.last().map(|place| place.place)
+    } else {
+        None
+    };
+    RefreshView { scene, places, next }
+}
+
+fn same_scene(plan: &RefreshPlan, scene: &BodyRef) -> Result<(), RefreshError> {
+    if &plan.scene == scene {
+        Ok(())
+    } else {
+        Err(RefreshError::Stale)
+    }
+}
+
+async fn projected_world<'a>(
+    conn: impl PgExecutor<'a>,
+    audience: &SpaceGeneration,
+    world_seq: u64,
+    world_head: &SnapshotHead,
+) -> Result<BodyRef, RefreshError> {
+    let position = i64::try_from(world_seq).map_err(|_| RefreshError::Unavailable)?;
+    let row: Option<(bool, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT (h.archive_seq,h.rev,h.digest)=($6,$7,$8), c.cid, v.payload
          FROM projection.private_heads h
-         LEFT JOIN projection.private_current c
-           ON (c.space,c.generation,c.repo)=(h.space,h.generation,h.repo)
+         LEFT JOIN projection.private_current c ON (c.space,c.generation,c.repo)=(h.space,h.generation,h.repo)
            AND (c.collection,c.rkey)=($4,$5)
            AND NOT EXISTS (
-              SELECT 1 FROM projection.private_removals r
-              WHERE (r.space,r.generation,r.repo,r.collection,r.rkey)=
-                    (c.space,c.generation,c.repo,c.collection,c.rkey)
+               SELECT 1 FROM projection.private_removals r
+               WHERE (r.space,r.generation,r.repo,r.collection,r.rkey)=(c.space,c.generation,c.repo,c.collection,c.rkey)
            )
-         LEFT JOIN projection.private_versions v
-           ON (v.space,v.generation,v.repo,v.collection,v.rkey,v.cid)=
-              (c.space,c.generation,c.repo,c.collection,c.rkey,c.cid)
+         LEFT JOIN projection.private_versions v ON (v.space,v.generation,v.repo,v.collection,v.rkey,v.cid)=
+               (c.space,c.generation,c.repo,c.collection,c.rkey,c.cid)
          WHERE (h.space,h.generation,h.repo)=($1,$2,$3)",
     )
     .bind(audience.space.space_ref())
@@ -113,29 +295,36 @@ pub(crate) async fn plan_empty(
     .bind(&audience.space.authority)
     .bind(Scene::NSID)
     .bind(&audience.space.key)
-    .bind(&expected.rev)
-    .bind(expected.digest.as_slice())
-    .bind(Admission::NSID)
-    .bind(Closing::NSID)
-    .fetch_optional(pool)
+    .bind(position)
+    .bind(&world_head.rev)
+    .bind(world_head.digest.as_slice())
+    .fetch_optional(conn)
     .await
-    .map_err(db)?
-    .ok_or(Error::Unavailable)?;
-    if !current {
-        return Ok(EmptyPlan::Stale);
+    .map_err(db)?;
+    let (matches, cid, locator) = row.ok_or(RefreshError::Unavailable)?;
+    if !matches {
+        return Err(RefreshError::Stale);
     }
-    let scene = BodyRef::new(
+    Ok(BodyRef::new(
         audience,
         &audience.space.authority,
         Scene::NSID,
         audience.space.key.clone(),
-        cid.ok_or(Error::Unavailable)?,
-        &locator.ok_or(Error::Unavailable)?,
-    )?;
-    if decisions {
-        return Ok(EmptyPlan::Nonempty);
-    }
-    Ok(EmptyPlan::Current(scene))
+        cid.ok_or(RefreshError::Unavailable)?,
+        &locator.ok_or(RefreshError::Unavailable)?,
+    )?)
+}
+
+async fn read_snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, Error> {
+    let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::raw_sql(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+                   SET LOCAL statement_timeout = '2s'; SET LOCAL search_path TO projection",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    Ok(tx)
 }
 
 struct Candidate {
@@ -154,14 +343,7 @@ pub(crate) async fn plan(
     let space: SpaceUri = space_ref.parse().map_err(|_| Error::Unavailable)?;
     let world = space.space_did.as_str();
     let generation = audience.generation.to_string();
-    let mut tx = pool.begin().await.map_err(db)?;
-    sqlx::raw_sql(
-        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
-         SET LOCAL statement_timeout = '2s'; SET LOCAL search_path TO projection",
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(db)?;
+    let mut tx = read_snapshot(pool).await?;
     let scene: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT c.cid, v.payload FROM projection.private_current c
          LEFT JOIN projection.private_versions v USING (space,generation,repo,collection,rkey,cid)
@@ -273,9 +455,6 @@ async fn decisions(
     // Repo/archive positions cannot order independent repos.
     let mut out = Vec::new();
     for (place, entry) in admissions {
-        if after.is_some_and(|after| place <= after) {
-            continue;
-        }
         let Some((true, uri, cid, admission)) = entry else {
             continue;
         };
@@ -303,7 +482,39 @@ async fn decisions(
             closed,
         });
     }
-    Ok(out)
+    Ok(unique_placements(out, after))
+}
+
+// A second definite placement invalidates the exact pin even when the first is
+// before the cursor. An independently authenticated closing can still show a tombstone.
+fn unique_placements(candidates: Vec<Candidate>, after: Option<Place>) -> Vec<Candidate> {
+    let mut duplicates = vec![false; candidates.len()];
+    let mut first = BTreeMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let exact_pin = (
+            candidate.post.author_did.as_str(),
+            candidate.post.rkey.as_str(),
+            candidate.cid.as_str(),
+        );
+        let previous = first.entry(exact_pin).or_insert(index);
+        if *previous != index {
+            if let Some(flag) = duplicates.get_mut(*previous) {
+                *flag = true;
+            }
+            if let Some(flag) = duplicates.get_mut(index) {
+                *flag = true;
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .zip(duplicates)
+        .filter_map(|(candidate, duplicate)| {
+            let visible =
+                (candidate.closed || !duplicate) && after.is_none_or(|cursor| candidate.admission.place > cursor);
+            visible.then_some(candidate)
+        })
+        .collect()
 }
 
 /// Used by live planning and replay in the caller's projection transaction.
@@ -315,16 +526,16 @@ pub(super) async fn retention_admission(
     pin: &RecordPin,
 ) -> Result<Option<AdmissionPin>, Error> {
     let space = space_ref.parse().map_err(|_| Error::Unavailable)?;
-    let mut matched = None;
-    for candidate in decisions(conn, &space, space_ref, generation, None).await? {
-        if candidate.post.author_did == author && candidate.post.rkey == pin.address.rkey && candidate.cid == pin.cid {
-            if candidate.closed || matched.is_some() {
-                return Ok(None);
-            }
-            matched = Some(candidate.admission);
-        }
-    }
-    Ok(matched)
+    Ok(decisions(conn, &space, space_ref, generation, None)
+        .await?
+        .into_iter()
+        .find(|candidate| {
+            !candidate.closed
+                && candidate.post.author_did == author
+                && candidate.post.rkey == pin.address.rkey
+                && candidate.cid == pin.cid
+        })
+        .map(|candidate| candidate.admission))
 }
 
 fn place(epoch: u64, seq: u64) -> Result<Place, Error> {
@@ -334,35 +545,119 @@ fn place(epoch: u64, seq: u64) -> Result<Place, Error> {
     })
 }
 
-type PostRow = (bool, bool, bool, Option<Vec<u8>>);
+#[derive(sqlx::FromRow)]
+struct PostObservation {
+    removed: bool,
+    is_current: bool,
+    ambiguous: bool,
+    retention: Option<String>,
+    locator: Option<Vec<u8>>,
+    retained_seq: Option<i64>,
+    author_seq: Option<i64>,
+    author_rev: Option<String>,
+    author_digest: Option<Vec<u8>>,
+}
 
-// Resolve the bounded candidate set in one query. Address-scoped existence of
-// another CID stops on the first hit; no history counts or record body reads.
-async fn post_bodies(
+impl PostObservation {
+    fn place(self, audience: &SpaceGeneration, candidate: &Candidate) -> Result<Option<RefreshPlace>, RefreshError> {
+        let place = candidate.admission.place;
+        if candidate.closed || self.removed {
+            return Ok(Some(RefreshPlace {
+                place,
+                state: RefreshState::Tombstone,
+            }));
+        }
+        if self.ambiguous {
+            return Ok(None);
+        }
+        let state = if !self.is_current {
+            // An author snapshot may predate the admission; no exact pin is
+            // not a verified removal and cannot justify skipping this place.
+            RefreshState::NeedsSnapshot(candidate.exact_post())
+        } else {
+            self.current_state(audience, candidate)?
+        };
+        Ok(Some(RefreshPlace { place, state }))
+    }
+
+    fn current_state(self, audience: &SpaceGeneration, candidate: &Candidate) -> Result<RefreshState, RefreshError> {
+        let author = AuthorCheckpoint {
+            seq: checked_seq(self.author_seq)?,
+            head: SnapshotHead {
+                rev: self.author_rev.ok_or(RefreshError::Unavailable)?,
+                digest: self
+                    .author_digest
+                    .ok_or(RefreshError::Unavailable)?
+                    .try_into()
+                    .map_err(|_| RefreshError::Unavailable)?,
+            },
+        };
+        match (self.retention.as_deref(), self.locator, self.retained_seq) {
+            (Some("never"), None, None) => Ok(RefreshState::NeedsRetention(candidate.exact_post())),
+            (Some("retained"), Some(locator), Some(retained_seq)) => Ok(RefreshState::Retained {
+                body: BodyRef::new(
+                    audience,
+                    &candidate.post.author_did,
+                    Post::NSID,
+                    candidate.post.rkey.clone(),
+                    candidate.cid.clone(),
+                    &locator,
+                )?,
+                author,
+                retained_seq: checked_seq(Some(retained_seq))?,
+            }),
+            // Legacy evidence cannot authorize serving or rehydrating a body.
+            _ => Err(RefreshError::Unavailable),
+        }
+    }
+}
+
+impl Candidate {
+    fn exact_post(&self) -> ExactPost {
+        ExactPost {
+            author: self.post.author_did.clone(),
+            rkey: self.post.rkey.clone(),
+            cid: self.cid.clone(),
+        }
+    }
+}
+
+fn checked_seq(value: Option<i64>) -> Result<u64, RefreshError> {
+    value
+        .and_then(|seq| seq.try_into().ok())
+        .ok_or(RefreshError::Unavailable)
+}
+
+// A lookup per exact scoped pin, using indexed existence tests for history.
+// Return metadata only. Never fetch an author's body to classify a place.
+async fn observe_posts(
     conn: &mut PgConnection,
-    audience: &SpaceGeneration,
     space: &str,
     generation: &str,
-    candidates: Vec<Candidate>,
-) -> Result<Vec<(Place, Option<BodyRef>)>, Error> {
+    candidates: &[Candidate],
+) -> Result<Vec<PostObservation>, Error> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
     let repos: Vec<_> = candidates.iter().map(|p| p.post.author_did.as_str()).collect();
     let rkeys: Vec<_> = candidates.iter().map(|p| p.post.rkey.as_str()).collect();
     let cids: Vec<_> = candidates.iter().map(|p| p.cid.as_str()).collect();
-    let rows: Vec<PostRow> = sqlx::query_as(
+    let rows = sqlx::query_as(
         "SELECT EXISTS (
             SELECT 1 FROM projection.private_removals r WHERE r.space=$1 AND r.generation=$2
               AND r.collection=$3 AND (r.repo,r.rkey)=(w.repo,w.rkey)
-         ), EXISTS (
+         ) AS removed, EXISTS (
             SELECT 1 FROM projection.private_current c WHERE c.space=$1 AND c.generation=$2
               AND c.collection=$3 AND (c.repo,c.rkey,c.cid)=(w.repo,w.rkey,w.cid)
-         ), EXISTS (
-            SELECT 1 FROM projection.private_versions h WHERE h.space=$1 AND h.generation=$2
-              AND h.collection=$3 AND (h.repo,h.rkey)=(w.repo,w.rkey) AND h.cid<>w.cid
-         ), (
-            SELECT v.payload FROM projection.private_versions v WHERE v.space=$1 AND v.generation=$2
-              AND v.collection=$3 AND (v.repo,v.rkey,v.cid)=(w.repo,w.rkey,w.cid)
-              AND v.retention='retained'
-         ) FROM unnest($4::text[],$5::text[],$6::text[]) WITH ORDINALITY AS w(repo,rkey,cid,ordinal)
+         ) AS is_current, EXISTS (
+            SELECT 1 FROM projection.private_versions history WHERE history.space=$1 AND history.generation=$2
+              AND history.collection=$3 AND (history.repo,history.rkey)=(w.repo,w.rkey) AND history.cid<>w.cid
+         ) AS ambiguous, v.retention, v.payload AS locator, v.retained_seq,
+             h.archive_seq AS author_seq, h.rev AS author_rev, h.digest AS author_digest
+         FROM unnest($4::text[],$5::text[],$6::text[]) WITH ORDINALITY AS w(repo,rkey,cid,ordinal)
+         LEFT JOIN projection.private_versions v ON v.space=$1 AND v.generation=$2 AND v.collection=$3
+             AND (v.repo,v.rkey,v.cid)=(w.repo,w.rkey,w.cid)
+         LEFT JOIN projection.private_heads h ON h.space=$1 AND h.generation=$2 AND h.repo=w.repo
          ORDER BY w.ordinal",
     )
     .bind(space)
@@ -377,34 +672,32 @@ async fn post_bodies(
     if rows.len() != candidates.len() {
         return Err(Error::Unavailable);
     }
+    Ok(rows)
+}
+
+async fn post_bodies(
+    conn: &mut PgConnection,
+    audience: &SpaceGeneration,
+    space: &str,
+    generation: &str,
+    candidates: Vec<Candidate>,
+) -> Result<Vec<(Place, Option<BodyRef>)>, Error> {
+    let observations = observe_posts(conn, space, generation, &candidates).await?;
     candidates
-        .into_iter()
-        .zip(rows)
-        .filter_map(|(candidate, (removed, current, ambiguous, locator))| {
-            if candidate.closed || removed {
-                return Some(Ok((candidate.admission.place, None)));
-            }
-            // An observed alternate version disqualifies this create-only address.
-            if ambiguous {
-                return None;
-            }
-            // An author snapshot may predate the admission. A missing pin is
-            // not a verified removal and must not make a page look empty.
-            if !current {
-                return Some(Err(Error::Unavailable));
-            }
-            let body = locator.ok_or(Error::Unavailable).and_then(|locator| {
-                BodyRef::new(
-                    audience,
-                    &candidate.post.author_did,
-                    Post::NSID,
-                    candidate.post.rkey,
-                    candidate.cid,
-                    &locator,
-                )
-            });
-            Some(body.map(|body| (candidate.admission.place, Some(body))))
-        })
+        .iter()
+        .zip(observations)
+        .filter_map(|(candidate, observation)| observation.place(audience, candidate).transpose())
         .take(PAGE_SIZE + 1)
+        .map(|place| {
+            let RefreshPlace { place, state } = place.map_err(|_| Error::Unavailable)?;
+            match state {
+                RefreshState::Tombstone => Ok((place, None)),
+                RefreshState::Retained { body, .. } => Ok((place, Some(body))),
+                RefreshState::NeedsSnapshot(_) | RefreshState::NeedsRetention(_) => Err(Error::Unavailable),
+            }
+        })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

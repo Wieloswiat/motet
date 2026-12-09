@@ -228,10 +228,16 @@ and have one definite, unclosed World admission in the same scene generation.
 That entry records both observed repo heads. It does not advance the author’s
 revision. Replay checks these facts in archive order and never fetches a body.
 
-Each coordinated refresh has a budget of 16 retention attempts. An attempt
-looks up one author pin without scanning the author’s repo. Planning and apply
-each check at most 512 World decision rows plus one lookahead. A retry of a retained pin does not
-write new bytes. A missing or damaged body or wrapped key means unavailable,
+A controlled read plans one page from at most 512 distinct World decisions,
+with one extra row to detect overflow. It returns at most 16 places, checks at
+most four authors and does not fetch the continuation place or retry upstream.
+One 40-second deadline covers the request. Rechecks use the pinned page and
+scoped repo heads, not a second decision search. The 16-attempt retention
+budget is separate: V3 planning and apply can each reread up to 513 decision
+rows for each retain, in addition to the initial page plan and the bounded
+checkpoint and pin checks. These are not limits on total physical reads.
+A retained pin reads its existing body; a missing or damaged body or wrapped
+key means unavailable,
 not erased. An observed removal permanently suppresses that scoped address,
 even if identical bytes return. Intentional erasure would need its own durable
 record and recovery policy; this archive format does not implement it.

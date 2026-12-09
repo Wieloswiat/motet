@@ -15,14 +15,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::archive::private::SnapshotHead;
 use crate::auth::pds::PdsError;
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::{PrivateResponse, ReaderLease, SpaceGeneration, VerificationResult};
-use crate::private_spaces::snapshot::VerifiedSceneRepo;
+use crate::private_spaces::snapshot::{self, RepoHost, VerifiedSceneRepo};
 
 use super::{
-    Client, Error as CredentialError, MemberCredential, ReadConsent, TENOR_SERVICE, authority_denied, kem_key,
-    known_space, roster::PinnedWorldKey,
+    Client, Error as CredentialError, MemberCredential, ReadConsent, TENOR_SERVICE, authority_denied, known_space,
+    roster::PinnedRepoKey,
 };
 use motet_lexicons::at_motet_pilot_tenor_checkmembersscenereader::NSID as CHECK_MEMBERS_SCENE_READER;
 
@@ -351,38 +352,88 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
             .map_err(|_| ReaderError::Unavailable)
     }
 
-    async fn match_world_head(&self, expected: &Commit) -> Result<(), ReaderError> {
-        let credential = self.scene_holder()?;
-        let (authority, document) = self
-            .client
-            .bound_authority(&self.session, &self.space, credential)
+    pub(super) async fn author_snapshot(&self, author: &str) -> Result<(VerifiedSceneRepo, RepoHost), ReaderError> {
+        if author == self.space.space_did {
+            return Err(ReaderError::Audience);
+        }
+        self.client
+            .snapshot_with_source(&self.session, self.scene_holder()?, &self.audience, author)
             .await
-            .map_err(acquisition_error)?;
-        let keys = PinnedWorldKey {
-            world: &self.space.space_did,
-            key: kem_key(&document).ok_or(ReaderError::Authority)?,
+            .map_err(snapshot_error)
+    }
+
+    async fn author_source(&self, author: &str) -> Result<RepoHost, ReaderError> {
+        if author == self.space.space_did {
+            return Err(ReaderError::Audience);
+        }
+        self.current_repo_host(author).await
+    }
+
+    async fn current_repo_host(&self, repo: &str) -> Result<RepoHost, ReaderError> {
+        self.client
+            .repo_host(&self.session, self.scene_holder()?, &self.space, repo)
+            .await
+            .map_err(snapshot_error)
+    }
+
+    async fn latest_commit(&self, host: &RepoHost) -> Result<Commit, ReaderError> {
+        let credential = self.scene_holder()?;
+        let keys = PinnedRepoKey {
+            repo: &host.repo,
+            key: host.kem.clone(),
         };
         let mut access = SpaceAccess::credential(
             self.client.fetcher().client(),
-            authority.origin.as_str(),
+            host.endpoint.as_str(),
             &credential.grant,
         )
         .with_kem_keys(&keys);
         access.limits.timeout = Duration::from_secs(5);
         access.limits.max_response_bytes = MAX_VERDICT_BYTES;
-        let current = get_latest_commit(access, &self.space, &self.space.space_did)
+        let commit = get_latest_commit(access, &self.space, &host.repo)
             .await
             .map_err(|_| ReaderError::Unavailable)?;
-        if &current != expected {
-            return Err(ReaderError::Stale);
-        }
         self.client
             .require_live_scene_grant(&self.session, &self.reader, &self.space, credential.grant_generation)
-            .await
+            .await?;
+        Ok(commit)
+    }
+
+    pub(super) async fn observe_author_head(
+        &self,
+        author: &str,
+        expected: &SnapshotHead,
+    ) -> Result<RepoHost, ReaderError> {
+        let source = self.author_source(author).await?;
+        self.match_author_head(&source, expected).await?;
+        Ok(source)
+    }
+
+    pub(super) async fn check_author_head(
+        &self,
+        source: &RepoHost,
+        expected: &SnapshotHead,
+    ) -> Result<(), ReaderError> {
+        let current = self.author_source(&source.repo).await?;
+        if !current.same_source(source) {
+            return Err(ReaderError::Stale);
+        }
+        self.match_author_head(&current, expected).await
+    }
+
+    async fn match_author_head(&self, source: &RepoHost, expected: &SnapshotHead) -> Result<(), ReaderError> {
+        let commit = self.latest_commit(source).await?;
+        if commit.rev != expected.rev || commit.data.as_slice() != expected.digest.as_slice() {
+            return Err(ReaderError::Stale);
+        }
+        Ok(())
     }
 
     pub(super) async fn recheck_world_snapshot(&self, expected: &Commit) -> Result<(), ReaderError> {
-        self.match_world_head(expected).await?;
+        let host = self.current_repo_host(&self.space.space_did).await?;
+        if &self.latest_commit(&host).await? != expected {
+            return Err(ReaderError::Stale);
+        }
         self.recheck_reader().await
     }
 
@@ -426,6 +477,14 @@ impl ReaderRequest<'_, '_> {
     /// after the final authority observation can still race output.
     pub async fn release(self, sponsor: &MemberCredential) -> Result<Vec<u8>, ReaderError> {
         self.release_checked(ReleaseCheck::Sponsor(sponsor)).await
+    }
+
+    pub(super) async fn check_author_head(
+        &self,
+        source: &RepoHost,
+        expected: &SnapshotHead,
+    ) -> Result<(), ReaderError> {
+        self.checked.check_author_head(source, expected).await
     }
 
     pub(super) async fn release_world_snapshot(self, world_head: &Commit) -> Result<Vec<u8>, ReaderError> {
@@ -484,6 +543,13 @@ impl From<PdsError> for ReaderError {
             PdsError::SpaceReadConsent => Self::ConsentRequired,
             _ => Self::Unavailable,
         }
+    }
+}
+
+fn snapshot_error(error: snapshot::Error) -> ReaderError {
+    match error {
+        snapshot::Error::Credential(error) => acquisition_error(error),
+        _ => ReaderError::Unavailable,
     }
 }
 

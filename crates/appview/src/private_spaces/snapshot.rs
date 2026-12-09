@@ -136,18 +136,28 @@ impl fmt::Debug for SnapshotRecord {
 
 /// The endpoint and KEM key came from the same authorized target document.
 pub(super) struct RepoHost {
+    pub(super) repo: String,
     pub(super) endpoint: Url,
     pub(super) kem: KeyData,
 }
 
+impl RepoHost {
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        self.repo == other.repo
+            && self.endpoint == other.endpoint
+            && self.kem.key_type() == other.kem.key_type()
+            && self.kem.bytes() == other.kem.bytes()
+    }
+}
+
 pub(super) async fn fetch(
     fetcher: &Fetcher,
-    host: RepoHost,
+    host: &RepoHost,
     space: &SpaceUri,
-    author: &str,
     expected: &SpaceGeneration,
     credential: &SpaceCredentialGrant,
 ) -> Result<VerifiedSceneRepo, Error> {
+    let author = host.repo.as_str();
     let mut url = host
         .endpoint
         .join("xrpc/com.atproto.space.getRepo")

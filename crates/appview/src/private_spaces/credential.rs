@@ -37,7 +37,7 @@ mod scene;
 pub use scene::{SceneError, SceneSelection, SelectionError, StagedScene};
 #[path = "coordinator.rs"]
 mod coordinator;
-pub use coordinator::{EmptySceneError, EmptySceneRuntime};
+pub use coordinator::{SceneReadError, SceneRuntime};
 
 const AUTHORIZE: &str = "xrpc/com.atproto.space.authorizeSpaceSync";
 const PDS_SERVICE: &str = "#atproto_pds";
@@ -218,6 +218,18 @@ impl<'pds> Client<'pds> {
         expected: &SpaceGeneration,
         author: &str,
     ) -> Result<VerifiedSceneRepo, snapshot::Error> {
+        self.snapshot_with_source(session, credential, expected, author)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    async fn snapshot_with_source(
+        &self,
+        session: &SessionRef,
+        credential: &MemberCredential,
+        expected: &SpaceGeneration,
+        author: &str,
+    ) -> Result<(VerifiedSceneRepo, RepoHost), snapshot::Error> {
         tokio::time::timeout(
             snapshot::DEADLINE,
             self.snapshot_before_deadline(session, credential, expected, author),
@@ -232,34 +244,13 @@ impl<'pds> Client<'pds> {
         credential: &MemberCredential,
         expected: &SpaceGeneration,
         author: &str,
-    ) -> Result<VerifiedSceneRepo, snapshot::Error> {
-        if expected.space.kind != MEMBERS_SCENE || atproto_lexicon::validation::syntax::validate_did(author).is_err() {
+    ) -> Result<(VerifiedSceneRepo, RepoHost), snapshot::Error> {
+        if expected.space.kind != MEMBERS_SCENE {
             return Err(snapshot::Error::Audience);
         }
         let space = known_space(&expected.space.authority, &expected.space.space_ref())?;
-        let (authority, world_document) = self.bound_authority(session, &space, credential).await?;
-        let host = if author == space.space_did {
-            RepoHost {
-                endpoint: authority.origin,
-                kem: kem_key(&world_document).ok_or(snapshot::Error::Author)?,
-            }
-        } else {
-            let document = self.resolve(author).await.map_err(|_| snapshot::Error::Author)?;
-            if is_tenor(&document) {
-                return Err(snapshot::Error::Author);
-            }
-            let endpoint = service(&document, PDS_SERVICE, "AtprotoPersonalDataServer")
-                .and_then(|endpoint| origin(self.fetcher(), endpoint))
-                .ok_or(snapshot::Error::Author)?;
-            if endpoint == authority.origin {
-                return Err(snapshot::Error::Author);
-            }
-            RepoHost {
-                endpoint,
-                kem: kem_key(&document).ok_or(snapshot::Error::Author)?,
-            }
-        };
-        let snapshot = snapshot::fetch(self.fetcher(), host, &space, author, expected, &credential.grant).await?;
+        let host = self.repo_host(session, credential, &space, author).await?;
+        let snapshot = snapshot::fetch(self.fetcher(), &host, &space, expected, &credential.grant).await?;
         if !live(credential.grant.claims.iat, credential.grant.claims.exp) {
             return Err(Error::Binding.into());
         }
@@ -267,7 +258,38 @@ impl<'pds> Client<'pds> {
             .check_live_space_grant(session, &credential.member, &space)
             .await
             .map_err(Error::from)?;
-        Ok(snapshot)
+        Ok((snapshot, host))
+    }
+
+    async fn repo_host(
+        &self,
+        session: &SessionRef,
+        credential: &MemberCredential,
+        space: &SpaceUri,
+        repo: &str,
+    ) -> Result<RepoHost, snapshot::Error> {
+        if atproto_lexicon::validation::syntax::validate_did(repo).is_err() {
+            return Err(snapshot::Error::Audience);
+        }
+        let (authority, world) = self.bound_authority(session, space, credential).await?;
+        let (document, endpoint) = if repo == space.space_did {
+            (world, authority.origin)
+        } else {
+            let document = self.resolve(repo).await.map_err(|_| snapshot::Error::Author)?;
+            if is_tenor(&document) {
+                return Err(snapshot::Error::Author);
+            }
+            let endpoint = service(&document, PDS_SERVICE, "AtprotoPersonalDataServer")
+                .and_then(|endpoint| origin(self.fetcher(), endpoint))
+                .filter(|endpoint| *endpoint != authority.origin)
+                .ok_or(snapshot::Error::Author)?;
+            (document, endpoint)
+        };
+        Ok(RepoHost {
+            repo: repo.into(),
+            endpoint,
+            kem: kem_key(&document).ok_or(snapshot::Error::Author)?,
+        })
     }
 
     async fn bound_authority(

@@ -523,14 +523,17 @@ async fn ingest_snapshot(
     repo: &str,
     rev: &str,
     mut records: Vec<SerializedRecord>,
-) -> SnapshotHead {
+) -> (u64, SnapshotHead) {
     records.sort_by_cached_key(SerializedRecord::path);
     let snapshot = verified_fixture(audience, repo, rev, records).await;
-    indexer
+    let seq = indexer
         .ingest_private(PrivateIngestScope::new(&mut audience.clone(), repo), &snapshot)
         .await
         .expect("archive verified snapshot");
-    SnapshotHead::verified(&snapshot).expect("authenticated snapshot head")
+    (
+        seq,
+        SnapshotHead::verified(&snapshot).expect("authenticated snapshot head"),
+    )
 }
 
 /// Absence and a changed World head are not evidence of an empty scene. A
@@ -538,7 +541,7 @@ async fn ingest_snapshot(
 #[tokio::test]
 #[ignore = "integration: uses isolated PostgreSQL and S3"]
 async fn only_current_verified_empty_world_is_serviceable() {
-    use private_scene::{EmptyPlan, Error, plan_empty};
+    use private_scene::{RefreshError, RefreshPlace, RefreshState, plan_refresh};
 
     let pool = motet_testkit::services::database().await;
     let bucket = motet_testkit::services::bucket();
@@ -563,34 +566,40 @@ async fn only_current_verified_empty_world_is_serviceable() {
     let empty = verified_fixture(&audience, WORLD, FIRST_REV, vec![scene.clone()]).await;
     let first = SnapshotHead::verified(&empty).expect("verified empty head");
     assert!(matches!(
-        plan_empty(&pool, &audience, &first).await,
-        Err(Error::Unavailable)
+        plan_refresh(&pool, &audience, 0, &first, None).await,
+        Err(RefreshError::Unavailable)
     ));
-    indexer
+    let first_seq = indexer
         .ingest_private(PrivateIngestScope::new(&mut audience.clone(), WORLD), &empty)
         .await
         .expect("archive empty snapshot");
-    let Ok(EmptyPlan::Current(body)) = plan_empty(&pool, &audience, &first).await else {
-        panic!("the current verified scene must have an empty plan");
-    };
-    assert_eq!(body.pin.cid, scene.cid.to_string());
+    let (_, page) = plan_refresh(&pool, &audience, first_seq, &first, None)
+        .await
+        .expect("current verified scene has an empty plan");
+    assert_eq!(page.scene.pin.cid, scene.cid.to_string());
+    assert_eq!(page.places.len(), 0);
+    assert_eq!(page.next, None);
 
     let post = snapshot_post(key, "3k5c5oqqa2242", "This author repo has not arrived");
     let admission = snapshot_admission(&space, "3k5c5oqqa2243", &post, 1);
-    let advanced = ingest_snapshot(&mut indexer, &audience, WORLD, "3k5c5oqqa2232", vec![scene, admission]).await;
+    let (advanced_seq, advanced) =
+        ingest_snapshot(&mut indexer, &audience, WORLD, "3k5c5oqqa2232", vec![scene, admission]).await;
     assert!(matches!(
-        plan_empty(&pool, &audience, &first).await,
-        Ok(EmptyPlan::Stale)
+        plan_refresh(&pool, &audience, first_seq, &first, None).await,
+        Err(RefreshError::Stale)
     ));
-    assert!(matches!(
-        plan_empty(&pool, &audience, &advanced).await,
-        Ok(EmptyPlan::Nonempty)
-    ));
+    let (_, page) = plan_refresh(&pool, &audience, advanced_seq, &advanced, None)
+        .await
+        .expect("the World is current, but the author needs to be fetched");
+    assert!(
+        matches!(page.places.as_slice(), [RefreshPlace {state: RefreshState::NeedsSnapshot(pin), ..}]
+        if pin.author == BOB && pin.rkey == post.rkey && pin.cid == post.cid.to_string())
+    );
 
-    let removed = ingest_snapshot(&mut indexer, &audience, WORLD, "3k5c5oqqa2233", Vec::new()).await;
+    let (removed_seq, removed) = ingest_snapshot(&mut indexer, &audience, WORLD, "3k5c5oqqa2233", Vec::new()).await;
     assert!(matches!(
-        plan_empty(&pool, &audience, &removed).await,
-        Err(Error::Unavailable)
+        plan_refresh(&pool, &audience, removed_seq, &removed, None).await,
+        Err(RefreshError::Unavailable)
     ));
 }
 
