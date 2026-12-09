@@ -101,11 +101,10 @@ impl SceneRuntime {
         selection: SceneSelection,
         after: Option<Place>,
     ) -> Result<Vec<u8>, SceneReadError> {
-        let slot = Arc::clone(&self.slots)
-            .try_acquire_owned()
-            .map_err(|_| SceneReadError::Unavailable)?;
         let turn = WriteTurn {
-            _slot: slot,
+            _slot: Arc::clone(&self.slots)
+                .try_acquire_owned()
+                .map_err(|_| SceneReadError::Unavailable)?,
             budget: AuthorRetentionBudget::default(),
         };
         tokio::time::timeout(REQUEST_TIMEOUT, self.read_page(client, session, selection, after, turn))
@@ -231,7 +230,7 @@ impl SceneRuntime {
             let seq = writer
                 .ingest_private(PrivateIngestScope::new(&mut audience, &world), &snapshot)
                 .await
-                .map_err(index_error)?;
+                .map_err(|error| index_error(&error))?;
             Ok((seq, turn))
         })
         .await
@@ -253,7 +252,7 @@ impl SceneRuntime {
             let seq = writer
                 .ingest_private(PrivateIngestScope::new(&mut audience, &author), &snapshot)
                 .await
-                .map_err(index_error)?;
+                .map_err(|error| index_error(&error))?;
             let observed = private_scene::resolve_refresh(&pool, &plan).await?;
             for slot in observed.places {
                 match slot.state {
@@ -267,7 +266,7 @@ impl SceneRuntime {
                                 &mut turn.budget,
                             )
                             .await
-                            .map_err(index_error)?;
+                            .map_err(|error| index_error(&error))?;
                     }
                     RefreshState::NeedsSnapshot(post) if post.author == author => {
                         return Err(SceneReadError::Unavailable);
@@ -326,7 +325,7 @@ fn author_error(error: ReaderError) -> SceneReadError {
     }
 }
 
-fn index_error(error: IndexError) -> SceneReadError {
+fn index_error(error: &IndexError) -> SceneReadError {
     match error {
         IndexError::PrivateArchive(PrivateArchiveError::Revision) => SceneReadError::Stale,
         IndexError::PrivateArchive(PrivateArchiveError::Limit) => SceneReadError::Budget,

@@ -40,7 +40,7 @@ fn key(index: u64) -> String {
 fn post(index: u64, body: &str) -> SerializedRecord {
     SerializedRecord::encode(
         Post::NSID,
-        &key(index),
+        key(index),
         &json!({"$type":Post::NSID, "world": WORLD,
         "scene": SCENE, "body": body, "register":"out-of-character", "createdAt":CREATED}),
     )
@@ -63,7 +63,7 @@ async fn world(audience: &SpaceGeneration, rev: &str, posts: &[SerializedRecord]
         records.push(
             SerializedRecord::encode(
                 Admission::NSID,
-                &key(place),
+                key(place),
                 &json!({"$type":Admission::NSID,
             "post":{"uri":uri,"cid":post.cid.to_string()}, "author":AUTHOR, "scene":SCENE,
             "place":{"epoch":1,"seq":place}, "authorityRev":1, "createdAt":CREATED}),

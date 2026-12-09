@@ -513,14 +513,16 @@ pub(super) async fn retention_admission(
     pin: &RecordPin,
 ) -> Result<Option<AdmissionPin>, Error> {
     let space = space_ref.parse().map_err(|_| Error::Unavailable)?;
+    let rkey = pin.address.rkey.as_str();
+    let cid = pin.cid.as_str();
     Ok(decisions(conn, &space, space_ref, generation, None)
         .await?
         .into_iter()
         .find(|candidate| {
             !candidate.closed
                 && candidate.post.author_did == author
-                && candidate.post.rkey == pin.address.rkey
-                && candidate.cid == pin.cid
+                && candidate.post.rkey == rkey
+                && candidate.cid == cid
         })
         .map(|candidate| candidate.admission))
 }
@@ -557,12 +559,12 @@ impl PostObservation {
         if self.ambiguous {
             return Ok(None);
         }
-        let state = if !self.is_current {
+        let state = if self.is_current {
+            self.current_state(audience, candidate)?
+        } else {
             // An author snapshot may predate the admission; no exact pin is
             // not a verified removal and cannot justify skipping this place.
             RefreshState::NeedsSnapshot(candidate.exact_post())
-        } else {
-            self.current_state(audience, candidate)?
         };
         Ok(Some(RefreshPlace { place, state }))
     }

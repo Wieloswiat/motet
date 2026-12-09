@@ -422,8 +422,8 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
     }
 
     async fn match_author_head(&self, source: &RepoHost, expected: &SnapshotHead) -> Result<(), ReaderError> {
-        let commit = self.latest_commit(source).await?;
-        if commit.rev != expected.rev || commit.data.as_slice() != expected.digest.as_slice() {
+        let Commit { rev, data, .. } = self.latest_commit(source).await?;
+        if rev != expected.rev || data.as_slice() != expected.digest.as_slice() {
             return Err(ReaderError::Stale);
         }
         Ok(())
