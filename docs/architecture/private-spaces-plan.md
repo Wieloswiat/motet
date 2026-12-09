@@ -274,14 +274,14 @@ the test stack (replace the dummy credentials):
 
 ```json
 {
-  "endpoint": "http://127.0.0.1:9010",
-  "bucket": "motet-private-local",
-  "accessKeyId": "members-only-local-id",
-  "secretAccessKey": "members-only-local-secret",
-  "region": "us-east-1",
-  "allowHttp": true,
-  "masterKeyFile": "private-master.raw",
-  "namespaceFile": "private-namespace.raw"
+	"endpoint": "http://127.0.0.1:9010",
+	"bucket": "motet-private-local",
+	"accessKeyId": "members-only-local-id",
+	"secretAccessKey": "members-only-local-secret",
+	"region": "us-east-1",
+	"allowHttp": true,
+	"masterKeyFile": "private-master.raw",
+	"namespaceFile": "private-namespace.raw"
 }
 ```
 
@@ -305,7 +305,6 @@ original cookie and sealed read choice). Only the released title and ordered
 post/withheld places are returned. The numeric continuation is a page position
 in that authorized scene, not an identifier or a grant; no record paths or
 totals are returned. The response and all refusals use `private, no-store`.
-
 
 **Scope:** open one Space per private scene cast using the tenor's conditional
 World Space writes (`SpaceWrite::swap`). Publish player posts to the author's
