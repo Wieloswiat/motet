@@ -36,6 +36,7 @@ const FORMAT: u8 = 1;
 const SESSION_PURPOSE: &[u8; 28] = b"motet/appview/oauth/session\0";
 const PENDING_PURPOSE: &[u8; 28] = b"motet/appview/oauth/pending\0";
 const PRIVATE_PENDING_PURPOSE: &[u8; 28] = b"motet/appview/oauth/consent\0";
+const MEMBERS_WORLD_PURPOSE: &[u8; 28] = b"motet/members-world-attempt\0";
 const MAX_WAITERS_PER_SESSION: usize = 32;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -684,6 +685,18 @@ impl SessionStore {
         result
     }
 
+    pub(crate) fn seal_members_world<T: Serialize>(&self, id: uuid::Uuid, value: &T) -> Result<Vec<u8>, StoreError> {
+        self.seal(MEMBERS_WORLD_PURPOSE, &Sha256::digest(id.as_bytes()).into(), value)
+    }
+
+    pub(crate) fn open_members_world<T: DeserializeOwned>(
+        &self,
+        id: uuid::Uuid,
+        sealed: Vec<u8>,
+    ) -> Result<T, StoreError> {
+        self.open(MEMBERS_WORLD_PURPOSE, &Sha256::digest(id.as_bytes()).into(), sealed)
+    }
+
     fn open_session<T: DeserializeOwned>(&self, id: &RowId, row: StoredSession) -> Result<Session<T>, StoreError> {
         Ok(Session {
             grant: self.open(SESSION_PURPOSE, id, row.0)?,
@@ -743,6 +756,19 @@ impl SessionStore {
             .decrypt_in_place_detached(&XNonce::from(nonce), &aad, ciphertext, &Tag::from(tag))
             .map_err(|_| StoreError::Unseal)?;
         serde_json::from_slice(ciphertext).map_err(|_| StoreError::Unseal)
+    }
+}
+
+impl super::Server {
+    pub(crate) fn members_world_seal(&self) -> &SessionStore {
+        &self.store
+    }
+
+    pub(crate) fn members_world_read_is_same_origin(&self, headers: &axum::http::HeaderMap) -> bool {
+        let foreign = headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| !matches!(site.as_bytes(), b"same-origin" | b"none"));
+        !foreign && (!headers.contains_key(axum::http::header::ORIGIN) || super::trusted_origin(headers, &self.origin))
     }
 }
 

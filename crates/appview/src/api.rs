@@ -92,7 +92,7 @@ pub fn router(state: Arc<State>, authenticate: Authenticate) -> Result<axum::Rou
         .method(GET_SCENE, get_scene)
         .method(GET_SESSION, get_session)
         .method(GET_POST_STATUS, get_post_status);
-    writes::world::register(service)
+    writes::world::register(service, state.auth.private_consent_enabled())
         .method(writes::post::CREATE_POST, writes::post::create_post)
         .into_router(state)
 }

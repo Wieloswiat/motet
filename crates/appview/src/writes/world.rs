@@ -16,6 +16,8 @@ use crate::api::State;
 use crate::auth::{pds::PdsError, store::SessionRef};
 use crate::writes::client::{ClientError, Target};
 
+mod creation;
+
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
 const CREATE_WORLD: &str = "at.motet.pilot.tenor.createWorld";
 const OPEN_SCENE: &str = "at.motet.pilot.play.openScene";
@@ -64,7 +66,12 @@ const CONTROLS: Method = Method {
 
 /// Register World and scene procedures with the same browser-session boundary.
 #[must_use]
-pub fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
+pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service<Arc<State>> {
+    let service = if members_creation {
+        creation::register(service)
+    } else {
+        service
+    };
     service
         .method(BEGIN, begin_world)
         .method(FINISH, finish_world)
