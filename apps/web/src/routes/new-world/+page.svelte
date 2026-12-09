@@ -5,4 +5,8 @@
 	let { data }: PageProps = $props();
 </script>
 
-<StartWorld signedIn={data.session !== null} worldHandleDomain={data.worldHandleDomain} />
+<StartWorld
+	signedIn={data.session !== null}
+	worldHandleDomain={data.worldHandleDomain}
+	membersCapability={data.membersCapability}
+/>

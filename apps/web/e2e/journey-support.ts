@@ -289,7 +289,7 @@ function base58(bytes: Buffer): string {
 // Decrypt with Node's crypto, independently of the browser's backup importer.
 // Recomputing the public did:key binds the recovered scalar to the key the
 // browser actually sent in its reservation, rather than merely checking names.
-function backupSecrets(
+export function backupSecrets(
 	file: string,
 	passphrase: string,
 	wrongPassphrase: string,

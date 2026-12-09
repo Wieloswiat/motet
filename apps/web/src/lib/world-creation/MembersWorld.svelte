@@ -1,0 +1,536 @@
+<script lang="ts">
+	import { beforeNavigate } from '$app/navigation';
+	import { onDestroy, onMount, tick } from 'svelte';
+	import { XrpcError } from '#lib/api.js';
+	import WorldOwnerBackup from '#lib/components/WorldOwnerBackup.svelte';
+	import { didKey, generate, sign } from '#lib/owner-key/index.js';
+	import { signGenesis } from '#lib/plc/index.js';
+	import { forgetAttempt, keepAttempt, type ConsentHint } from './attempt.js';
+	import {
+		finishMembersWorld,
+		membersWorldStatus,
+		reenterMembersWorld,
+		stageMembersWorld,
+		type AttemptStatus
+	} from './members-world-api.js';
+
+	let {
+		worldHandleDomain,
+		resumeAttempt,
+		hint,
+		ondiscarded
+	}: {
+		worldHandleDomain: string | null;
+		resumeAttempt: string | null;
+		hint: ConsentHint;
+		ondiscarded: () => void;
+	} = $props();
+
+	type View =
+		| 'checking'
+		| 'prepare'
+		| 'details'
+		| 'backup'
+		| 'approval'
+		| 'finish'
+		| 'uncertain'
+		| 'created'
+		| 'member'
+		| 'unsaved'
+		| 'unavailable'
+		| 'expired';
+
+	type Signed = Awaited<ReturnType<typeof signGenesis>>;
+
+	type Draft = { key: CryptoKeyPair; rotationKey: string; handle: string; name: string };
+
+	type Backup = { draft: Draft; signed: Signed };
+
+	let view = $state<View>('checking');
+	let attempt = $state('');
+	let name = $state('');
+	let handle = $state('');
+	let draft = $state.raw<Draft | null>(null);
+	let backup = $state.raw<Backup | null>(null);
+	let verified = $state.raw<Signed | null>(null);
+	let memberHandle = $state('');
+	let busy = $state(false);
+	let message = $state('');
+	let heading = $state<HTMLHeadingElement | null>(null);
+	let approvalNeeded = $state(false);
+	let prepareAccepted = false;
+	let active = true;
+
+	const unsavedKey = $derived(draft !== null || backup !== null || verified !== null);
+
+	const titles: Record<View, string> = {
+		checking: 'Checking your progress',
+		prepare: 'Ask your account provider',
+		details: 'Name your World',
+		backup: 'Save a recovery backup',
+		approval: 'Your backup is checked',
+		finish: 'Finish creating your World',
+		uncertain: 'We haven’t confirmed creation',
+		created: 'World created',
+		member: 'Your members-only World',
+		unsaved: 'This draft can’t be continued here',
+		unavailable: 'We couldn’t check your progress',
+		expired: 'This draft is no longer available'
+	};
+
+	function show(next: View): void {
+		view = next;
+		void tick().then(() => heading?.focus());
+	}
+
+	function discardLocalKey(): void {
+		draft = null;
+		backup = null;
+		verified = null;
+	}
+
+	onMount(() => {
+		attempt = resumeAttempt ?? '';
+		message =
+			hint === 'denied'
+				? 'You didn’t approve the request. You can try again.'
+				: hint === 'retry'
+					? 'Approval didn’t complete. You can try again.'
+					: '';
+
+		if (resumeAttempt === null) void run(prepare);
+		else void run(restore, message);
+	});
+
+	onDestroy(() => {
+		active = false;
+		discardLocalKey();
+	});
+
+	function warnBeforeUnload(event: BeforeUnloadEvent): void {
+		if (!unsavedKey) return;
+
+		event.preventDefault();
+		event.returnValue = '';
+	}
+
+	beforeNavigate(({ cancel, willUnload }) => {
+		if (
+			unsavedKey &&
+			!willUnload &&
+			!window.confirm('Your draft isn’t ready to leave. Leave anyway?')
+		)
+			cancel();
+	});
+
+	async function run(action: () => Promise<void>, notice = ''): Promise<void> {
+		if (busy || !active) return;
+
+		busy = true;
+		message = notice;
+
+		try {
+			await action();
+		} catch {
+			if (active) message = 'We couldn’t complete that step. Try again.';
+		} finally {
+			if (active) busy = false;
+		}
+	}
+
+	function followApproval(authorizeUrl: string | undefined): boolean {
+		if (authorizeUrl === undefined || !active) return false;
+
+		const url = new URL(authorizeUrl);
+
+		if (url.protocol !== 'https:' || url.username || url.password)
+			throw new Error('Invalid approval link');
+
+		location.assign(url.href);
+
+		return true;
+	}
+
+	function applyStatus(status: AttemptStatus): void {
+		if (!active) return;
+
+		if (status.attempt !== attempt) throw new Error('Unexpected attempt receipt');
+
+		switch (status.phase) {
+			case 'preparing':
+				show(prepareAccepted ? 'details' : 'prepare');
+				break;
+			case 'reserving':
+			case 'reserved':
+				show('unsaved');
+				break;
+			case 'staged':
+			case 'finishing':
+				discardLocalKey();
+				show(status.phase === 'staged' ? 'finish' : 'uncertain');
+				break;
+			case 'created':
+				if (status.world?.sceneRead !== 'membersOnly')
+					throw new Error('Expected members-only receipt');
+				discardLocalKey();
+				show('created');
+				break;
+			case 'abandoned':
+				show('expired');
+				break;
+			default:
+				throw new Error('Unexpected attempt phase');
+		}
+	}
+
+	async function restore(): Promise<void> {
+		try {
+			applyStatus(await membersWorldStatus(attempt));
+		} catch (error) {
+			if (!active) return;
+
+			show(
+				error instanceof XrpcError && error.error === 'WorldDraftExpired'
+					? 'expired'
+					: 'unavailable'
+			);
+		}
+	}
+
+	async function prepare(): Promise<void> {
+		show('prepare');
+
+		if (!attempt) {
+			const id = crypto.randomUUID();
+
+			try {
+				keepAttempt(id);
+			} catch {
+				message = 'This tab can’t keep your progress. Allow site storage before continuing.';
+
+				return;
+			}
+
+			attempt = id;
+		}
+
+		const reply = await stageMembersWorld({ action: 'prepare', attempt });
+
+		if (followApproval(reply.authorizeUrl)) return;
+
+		prepareAccepted = true;
+		approvalNeeded = false;
+		await restore();
+	}
+
+	async function reserve(): Promise<void> {
+		if (draft === null) {
+			const key = await generate();
+			const rotationKey = await didKey(key.publicKey);
+
+			if (!active) return;
+
+			draft = { key, rotationKey, handle: handle.trim(), name: name.trim() };
+		}
+
+		const local = draft;
+
+		try {
+			const reservation = await stageMembersWorld({
+				action: 'reserve',
+				attempt,
+				draft: { handle: local.handle, name: local.name, rotationKey: local.rotationKey }
+			});
+
+			if (
+				reservation.attempt !== attempt ||
+				reservation.phase !== 'reserved' ||
+				!reservation.reservation ||
+				!reservation.signingBytes ||
+				!reservation.tenorUrl ||
+				reservation.operation === undefined
+			)
+				throw new Error('Unexpected reservation');
+
+			const signed = await signGenesis(
+				reservation.operation,
+				reservation.signingBytes,
+				local.rotationKey,
+				local.handle,
+				reservation.tenorUrl,
+				(bytes) => sign(local.key.privateKey, bytes)
+			);
+
+			if (!active) return;
+
+			backup = { draft: local, signed };
+			draft = null;
+			show('backup');
+		} catch (error) {
+			if (active && error instanceof XrpcError && error.error === 'WorldConsentRequired') {
+				discardLocalKey();
+				show('unsaved');
+				message =
+					'Account approval is no longer available for this draft. Start again after discarding it.';
+
+				return;
+			}
+
+			throw error;
+		}
+	}
+
+	function backupVerified(): void {
+		if (backup === null) return;
+
+		verified = backup.signed;
+		backup = null;
+		show('approval');
+	}
+
+	async function approve(): Promise<void> {
+		const reply = await stageMembersWorld({
+			action: 'manage',
+			attempt,
+			signedOperation: verified?.signedOperation
+		});
+
+		const status = await membersWorldStatus(attempt);
+
+		if (!active) return;
+
+		if (!['staged', 'finishing', 'created'].includes(status.phase))
+			throw new Error('Unconfirmed staging');
+
+		approvalNeeded = false;
+		applyStatus(status);
+		followApproval(reply.authorizeUrl);
+	}
+
+	async function finish(): Promise<void> {
+		try {
+			applyStatus(await finishMembersWorld(attempt));
+		} catch (error) {
+			if (!active) return;
+
+			if (error instanceof XrpcError && error.error === 'WorldConsentRequired') {
+				approvalNeeded = true;
+				message = 'Approve the request with your account provider before finishing.';
+
+				return;
+			}
+
+			await restore();
+
+			if (view !== 'created') message = 'We couldn’t confirm creation. Retry this same request.';
+		}
+	}
+
+	async function enter(): Promise<void> {
+		const status = await membersWorldStatus(attempt);
+		const world = status.world;
+
+		if (!active) return;
+
+		if (
+			status.attempt !== attempt ||
+			status.phase !== 'created' ||
+			world?.sceneRead !== 'membersOnly'
+		)
+			throw new Error('World receipt unavailable');
+
+		const result = await reenterMembersWorld(world.did);
+
+		if (!active || followApproval(result.authorizeUrl)) return;
+
+		if (
+			result.access !== 'member' ||
+			result.sceneRead !== 'membersOnly' ||
+			result.did !== world.did ||
+			result.handle !== world.handle
+		) {
+			message = 'We couldn’t confirm that you can enter. Try opening the World again.';
+
+			return;
+		}
+
+		memberHandle = world.handle;
+		show('member');
+	}
+
+	async function discard(): Promise<void> {
+		if (view !== 'expired') {
+			const result = await stageMembersWorld({ action: 'cancel', attempt });
+
+			if (result.attempt !== attempt || result.phase !== 'abandoned')
+				throw new Error('Draft still active');
+		}
+
+		if (!active) return;
+
+		forgetAttempt(attempt);
+		discardLocalKey();
+		ondiscarded();
+	}
+</script>
+
+<svelte:window
+	onbeforeunload={warnBeforeUnload}
+	onpageshow={(event) => {
+		if (event.persisted && view === 'member') {
+			memberHandle = '';
+			show('created');
+		}
+	}}
+/>
+
+<section class="cw-card" aria-labelledby="members-world-heading">
+	<h2 class="cw-h" id="members-world-heading" tabindex="-1" bind:this={heading}>{titles[view]}</h2>
+	{#if view === 'checking'}
+		<p role="status">This may take a moment.</p>
+	{:else if view === 'prepare'}
+		<p>First, ask your account provider to let Motet set up a World for its members.</p>
+		<button
+			class="m-button m-button--variant_filled action"
+			type="button"
+			disabled={busy}
+			onclick={() => run(prepare)}>Continue with your account</button
+		>
+	{:else if view === 'details'}
+		<form
+			class="members-details"
+			onsubmit={(event) => {
+				event.preventDefault();
+				void run(reserve);
+			}}
+		>
+			<div class="m-field__root">
+				<label class="m-field__label" for="member-world-name">World name</label>
+				<div class="m-input__root">
+					<input
+						id="member-world-name"
+						class="m-input__control"
+						bind:value={name}
+						maxlength="640"
+						required
+						disabled={busy || draft !== null}
+					/>
+				</div>
+			</div>
+			<div class="m-field__root">
+				<label class="m-field__label" for="member-world-handle">World handle</label>
+				<div class="m-input__root">
+					<input
+						id="member-world-handle"
+						class="m-input__control"
+						bind:value={handle}
+						placeholder={`your-world.${worldHandleDomain ?? 'example.com'}`}
+						autocomplete="off"
+						autocapitalize="none"
+						spellcheck="false"
+						required
+						disabled={busy || draft !== null}
+					/>
+				</div>
+			</div>
+			<button
+				class="m-button m-button--variant_filled action"
+				type="submit"
+				disabled={busy || !handle.trim() || !name.trim()}
+			>
+				{draft === null ? 'Continue to backup' : 'Retry'}</button
+			>
+		</form>
+	{:else if view === 'backup' && backup !== null}
+		<WorldOwnerBackup
+			key={backup.draft.key}
+			worldDid={backup.signed.did}
+			handle={backup.draft.handle}
+			rotationKey={backup.draft.rotationKey}
+			onverified={backupVerified}
+		/>
+	{:else if view === 'approval'}
+		<p>
+			Keep your backup and passphrase safe. Ask your account provider to approve this World before
+			finishing.
+		</p>
+		<button
+			class="m-button m-button--variant_filled action"
+			type="button"
+			disabled={busy}
+			onclick={() => run(approve)}
+		>
+			Ask for approval</button
+		>
+	{:else if view === 'finish' || view === 'uncertain'}
+		<p>
+			{view === 'uncertain'
+				? 'Retry this same request. Don’t start a new World.'
+				: 'Your backup is checked. Confirm when you’re ready to create the World.'}
+		</p>
+		<div class="actions">
+			<button
+				class="m-button m-button--variant_text"
+				type="button"
+				disabled={busy}
+				onclick={() => run(approve)}>Ask for approval again</button
+			>
+			{#if !approvalNeeded}
+				<button
+					class="m-button m-button--variant_filled"
+					type="button"
+					disabled={busy}
+					onclick={() => run(finish)}
+				>
+					{view === 'uncertain' ? 'Retry creation' : 'Finish creating World'}</button
+				>
+			{/if}
+		</div>
+	{:else if view === 'created'}
+		<p>You checked your backup. Open your World to check your access.</p>
+		<button
+			class="m-button m-button--variant_filled action"
+			type="button"
+			disabled={busy}
+			onclick={() => run(enter)}>Open World</button
+		>
+	{:else if view === 'member'}
+		<p>@{memberHandle}</p>
+		<p>You’ve entered as a member. Scenes aren’t shown on this page.</p>
+	{:else if view === 'unsaved' || view === 'expired'}
+		{#if view === 'unsaved'}
+			<p>
+				The information needed to continue was only in the original page. This draft did not finish
+				creating a World.
+			</p>
+		{/if}
+		<button
+			class="m-button m-button--variant_text action"
+			type="button"
+			disabled={busy}
+			onclick={() => run(discard)}
+		>
+			{view === 'unsaved' ? 'Discard draft and start again' : 'Start again'}</button
+		>
+	{:else if view === 'unavailable'}
+		<p>Return with the same account and tab before trying again.</p>
+		<button
+			class="m-button m-button--variant_text action"
+			type="button"
+			disabled={busy}
+			onclick={() => run(restore)}>Check again</button
+		>
+	{/if}
+	{#if message}<p role="alert">{message}</p>{/if}
+</section>
+
+<style>
+	.members-details {
+		display: grid;
+		gap: 16px;
+		justify-items: start;
+	}
+	.members-details > .m-field__root {
+		width: 100%;
+	}
+</style>
