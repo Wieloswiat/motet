@@ -19,6 +19,7 @@ use crate::auth::{
     private_consent::{ConsentError, Intent},
     store::SessionRef,
 };
+use crate::writes::members_post;
 
 const READ: Method = Method {
     nsid: at_motet_pilot_getmemberscenes::NSID,
@@ -47,7 +48,7 @@ pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request:
     let private = read
         || method
             .as_deref()
-            .is_some_and(|nsid| is_method(nsid) || continuation_wire::is_method(nsid));
+            .is_some_and(|nsid| is_method(nsid) || continuation_wire::is_method(nsid) || members_post::is_method(nsid));
     let mut response = next.run(request).await;
     if read
         && response

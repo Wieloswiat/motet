@@ -271,6 +271,10 @@ impl Server {
 
     /// Browser endpoints and public OAuth client documents.
     pub fn router(self: &Arc<Self>) -> axum::Router {
+        self.router_with_scene_posting(scene_continuation::Posting::Unavailable)
+    }
+
+    pub(crate) fn router_with_scene_posting(self: &Arc<Self>, posting: scene_continuation::Posting) -> axum::Router {
         let router = axum::Router::new()
             .route("/oauth/client-metadata.json", get(metadata))
             .route("/oauth/jwks.json", get(jwks))
@@ -284,7 +288,10 @@ impl Server {
             router
         };
         let router = if self.member_scene_continuation_enabled() {
-            router.route(scene_continuation::CALLBACK, get(scene_continuation::callback))
+            router.route(
+                scene_continuation::CALLBACK,
+                get(scene_continuation::callback).layer(axum::Extension(posting)),
+            )
         } else {
             router
         };

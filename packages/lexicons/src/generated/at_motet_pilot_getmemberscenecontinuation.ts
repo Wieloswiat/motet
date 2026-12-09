@@ -5,6 +5,8 @@ export const GetMemberSceneContinuationNsid = 'at.motet.pilot.getMemberSceneCont
 
 export interface GetMemberSceneContinuationOutput {
   pending: Pending;
+  /** True when this AppView has mounted controlled submission. This says nothing about a grant, cast, or scene access. */
+  postingAvailable?: boolean;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }

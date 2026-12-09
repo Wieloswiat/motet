@@ -10,6 +10,10 @@
 				"schema": {
 					"type": "object",
 					"properties": {
+						"postingAvailable": {
+							"type": "boolean",
+							"description": "True when this AppView has mounted controlled submission. This says nothing about a grant, cast, or scene access."
+						},
 						"pending": {
 							"type": "ref",
 							"ref": "#pending"

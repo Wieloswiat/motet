@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use atproto_record::tid::Tid;
 use atproto_space::SpaceUri;
+use axum::Extension;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -25,6 +26,19 @@ use crate::private_spaces::credential::SceneSelection;
 pub(super) const CALLBACK: &str = "/oauth/member-scene-consent/callback";
 pub(super) const PREFIX: &str = "ms1-";
 const OPEN_WINDOW: Duration = Duration::from_secs(120);
+
+/// Whether this router actually dispatches the controlled post procedure.
+#[derive(Clone, Copy)]
+pub(crate) enum Posting {
+    Unavailable,
+    Mounted,
+}
+
+impl Posting {
+    pub(crate) const fn available(self) -> bool {
+        matches!(self, Self::Mounted)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "camelCase")]
@@ -369,7 +383,11 @@ impl Server {
         &self,
         headers: &HeaderMap,
         expected: Stamp,
+        posting: Posting,
     ) -> Result<Stamp, ContinuationError> {
+        if !posting.available() {
+            return Err(ContinuationError::Unsupported);
+        }
         if expected.purpose != Purpose::Read || expected.status != Phase::Ready {
             return Err(ContinuationError::Gone);
         }
@@ -390,7 +408,11 @@ impl Server {
         &self,
         headers: &HeaderMap,
         expected: Stamp,
+        posting: Posting,
     ) -> Result<ConsentStarted, ContinuationError> {
+        if expected.purpose == Purpose::Post && !posting.available() {
+            return Err(ContinuationError::Unsupported);
+        }
         if expected.status != Phase::Selected {
             return Err(ContinuationError::Gone);
         }
@@ -439,7 +461,7 @@ impl Server {
             .await;
         let result = match started {
             Ok((started, consent)) => {
-                self.stage_scene_callback(awaiting, nonce, started, consent, deadline)
+                self.stage_scene_callback(&session, awaiting, nonce, started, consent, deadline)
                     .await
             }
             Err(error) => Err(error.into()),
@@ -455,6 +477,7 @@ impl Server {
 
     async fn stage_scene_callback(
         &self,
+        session: &SessionRef,
         stamp: Stamp,
         nonce: Uuid,
         started: login::Started,
@@ -474,6 +497,7 @@ impl Server {
         self.store
             .store_scene_pending(
                 &started.state,
+                session,
                 &binding,
                 &PendingScene {
                     pending: started.pending,
@@ -567,16 +591,22 @@ fn selected_target(
 /// grant. No roster or scene read, opener, post intent, or publisher runs here.
 pub(super) async fn callback(
     State(server): State<Arc<Server>>,
+    Extension(posting): Extension<Posting>,
     Query(query): Query<CallbackQuery>,
     headers: HeaderMap,
 ) -> Response {
-    no_store(match finish(&server, query, &headers).await {
+    no_store(match finish(&server, query, &headers, posting).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     })
 }
 
-async fn finish(server: &Server, query: CallbackQuery, headers: &HeaderMap) -> Result<Response, Error> {
+async fn finish(
+    server: &Server,
+    query: CallbackQuery,
+    headers: &HeaderMap,
+    posting: Posting,
+) -> Result<Response, Error> {
     if !server.member_scene_continuation_enabled()
         || !query.state.starts_with(PREFIX)
         || headers.contains_key(header::AUTHORIZATION)
@@ -589,16 +619,25 @@ async fn finish(server: &Server, query: CallbackQuery, headers: &HeaderMap) -> R
         .ok_or(Error::Invalid)?;
     let session =
         SessionRef::from_cookie(session_cookie(headers).map_err(|_| Error::Invalid)?).ok_or(Error::Invalid)?;
+    if server
+        .store
+        .stable_session::<Grant>(&session)
+        .await
+        .map_err(|_| Error::Internal)?
+        .is_none()
+    {
+        return Err(Error::Invalid);
+    }
     let pending = server
         .store
-        .consume_scene_pending::<PendingScene>(&query.state, binding)
+        .consume_scene_pending::<PendingScene>(&query.state, &session, binding)
         .await
         .map_err(|_| Error::Internal)?
         .ok_or(Error::Invalid)?;
     if !pending.consent.callback_matches(&session, &query.iss) {
         return Err(Error::Invalid);
     }
-    let status = callback_status(server, session, &query, pending).await;
+    let status = callback_status(server, session, &query, pending, posting).await;
     let mut response = Redirect::to(match status {
         Phase::Ready => "/play/continue?consent=granted",
         Phase::Denied => "/play/continue?consent=denied",
@@ -609,7 +648,13 @@ async fn finish(server: &Server, query: CallbackQuery, headers: &HeaderMap) -> R
     Ok(response)
 }
 
-async fn callback_status(server: &Server, session: SessionRef, query: &CallbackQuery, pending: PendingScene) -> Phase {
+async fn callback_status(
+    server: &Server,
+    session: SessionRef,
+    query: &CallbackQuery,
+    pending: PendingScene,
+    posting: Posting,
+) -> Phase {
     let PendingScene {
         pending,
         consent,
@@ -621,7 +666,9 @@ async fn callback_status(server: &Server, session: SessionRef, query: &CallbackQ
         return Phase::Retry;
     }
     let generation = consent.generation();
-    if let (Some(code), None) = (&query.code, &query.error) {
+    // A read-only replica can acknowledge a losing Post callback, never install its grant.
+    let posting_refused = stamp.purpose == Purpose::Post && !posting.available();
+    if !posting_refused && let (Some(code), None) = (&query.code, &query.error) {
         let redirect_uri = format!("{}{CALLBACK}", server.origin);
         if let Some(grant) = server
             .verified_consent_candidate(session, &consent, pending, code, &query.state, &redirect_uri)
@@ -635,7 +682,7 @@ async fn callback_status(server: &Server, session: SessionRef, query: &CallbackQ
             return Phase::Ready;
         }
     }
-    let status = if query.code.is_none() && query.error.as_deref() == Some("access_denied") {
+    let status = if !posting_refused && query.code.is_none() && query.error.as_deref() == Some("access_denied") {
         Phase::Denied
     } else {
         Phase::Retry
@@ -655,3 +702,7 @@ async fn callback_status(server: &Server, session: SessionRef, query: &CallbackQ
 #[cfg(test)]
 #[path = "scene_continuation/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "scene_continuation/posting_tests.rs"]
+mod posting_tests;

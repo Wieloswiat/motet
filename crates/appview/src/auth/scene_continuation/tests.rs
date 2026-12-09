@@ -239,43 +239,66 @@ async fn callback_commits_one_grant_and_ready_phase_together() {
     assert!(slot.deadline <= deadline);
 }
 
-/// Both older callbacks' seal purposes must refuse even a structurally valid new pending payload.
+/// A provider reply cannot consume the original pending grant from a different
+/// live login in the same browser, or through either older callback purpose.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
-async fn scene_callback_pending_is_disjoint_from_old_callbacks() {
-    let (_, first, second, _, _) = stores().await;
+async fn scene_callback_pending_requires_original_session_and_binding() {
+    let (_, first, second, _, original) = stores().await;
     let deadline = Utc::now() + chrono::Duration::seconds(30);
-    let payload = json!({"shape":"contains no app version hint"});
-    let key = generate_state();
+    let other_cookie = second
+        .create_session(&json!({"grant":"other"}), deadline)
+        .await
+        .expect("second live browser login");
+    let other = SessionRef::from_cookie(&other_cookie).expect("second session reference");
+    assert!(other != original);
+    let payload = json!({"grant":"original pending"});
+    let binding = generate_state();
+    let state = "scene-callback-unseal";
     first
-        .store_scene_pending("scene-callback-unseal", &key, &payload, deadline)
+        .store_scene_pending(state, &original, &binding, &payload, deadline)
         .await
         .expect("stored scene pending");
     assert_eq!(
         second
-            .consume_scene_pending::<Value>("scene-callback-unseal", &key)
+            .consume_scene_pending::<Value>(state, &other, &binding)
             .await
-            .expect("new callback opens"),
-        Some(payload.clone())
+            .expect("wrong session"),
+        None
     );
-    first
-        .store_scene_pending("scene-callback-legacy", &key, &payload, deadline)
-        .await
-        .expect("stored scene pending");
-    assert!(
+    assert_eq!(
         second
-            .consume_private_pending::<Value>("scene-callback-legacy", &key)
+            .consume_scene_pending::<Value>(state, &original, "another binding")
             .await
-            .is_err()
+            .expect("wrong cookie"),
+        None
     );
-    first
-        .store_scene_pending("scene-callback-login", &key, &payload, deadline)
-        .await
-        .expect("stored scene pending");
-    assert!(
+    assert_eq!(
         second
-            .consume_pending::<Value>("scene-callback-login", &key)
+            .consume_private_pending::<Value>(state, &binding)
             .await
-            .is_err()
+            .expect("private create callback cannot take scene pending"),
+        None
+    );
+    assert_eq!(
+        second
+            .consume_pending::<Value>(state, &binding)
+            .await
+            .expect("login callback cannot take scene pending"),
+        None
+    );
+    assert_eq!(
+        second
+            .consume_scene_pending::<Value>(state, &original, &binding)
+            .await
+            .expect("original can still open on another replica"),
+        Some(payload)
+    );
+    assert_eq!(
+        second
+            .consume_scene_pending::<Value>(state, &original, &binding)
+            .await
+            .expect("state cannot replay"),
+        None
     );
 }

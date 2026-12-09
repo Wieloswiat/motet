@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::credential::{RosterError, SoleScene};
 use crate::api::State;
-use crate::auth::scene_continuation::{ContinuationError, Phase, Purpose, Stamp};
+use crate::auth::scene_continuation::{ContinuationError, Phase, Posting, Purpose, Stamp};
 use crate::writes::world::members_scene;
 
 const STATUS: Method = Method {
@@ -39,8 +39,15 @@ const OPEN: Method = Method {
     max_body: 1024,
 };
 
-pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
-    service.method(STATUS, status).method(CHOICE, choice).method(OPEN, open)
+pub(crate) fn register(service: Service<Arc<State>>, posting: Posting) -> Service<Arc<State>> {
+    service
+        .method(STATUS, move |state, _caller, input| async move {
+            status(&state, &input, posting).await
+        })
+        .method(CHOICE, move |state, _caller, input| async move {
+            choice(&state, input, posting).await
+        })
+        .method(OPEN, open)
 }
 
 pub(crate) fn is_method(method: &str) -> bool {
@@ -62,7 +69,7 @@ struct Open {
     attempt: Uuid,
 }
 
-async fn status(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
+async fn status(state: &State, input: &Input, posting: Posting) -> Result<Response, XrpcError> {
     if !input.params.is_empty() {
         return Err(invalid());
     }
@@ -71,21 +78,26 @@ async fn status(state: Arc<State>, _caller: Caller, input: Input) -> Result<Resp
         .scene_continuation_status(&input.headers)
         .await
         .map_err(|cause| error(&cause))?;
-    Ok(Json(json!({"pending": pending})).into_response())
+    let result = if posting.available() {
+        json!({"pending": pending, "postingAvailable": true})
+    } else {
+        json!({"pending": pending})
+    };
+    Ok(Json(result).into_response())
 }
 
-async fn choice(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
+async fn choice(state: &State, input: Input, posting: Posting) -> Result<Response, XrpcError> {
     if !input.params.is_empty() {
         return Err(invalid());
     }
     let action = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
     let headers = &input.headers;
     match action {
-        Action::SelectRoster { world } => select_roster(&state, &input, &world).await,
+        Action::SelectRoster { world } => select_roster(state, &input, &world).await,
         Action::Consent { id, purpose, status } => {
             let started = state
                 .auth
-                .consent_scene_choice(headers, Stamp { id, purpose, status })
+                .consent_scene_choice(headers, Stamp { id, purpose, status }, posting)
                 .await
                 .map_err(|cause| error(&cause))?;
             let body = if let Some(url) = started.authorize_url {
@@ -110,7 +122,7 @@ async fn choice(state: Arc<State>, _caller: Caller, input: Input) -> Result<Resp
         Action::PreparePost { id, purpose, status } => {
             let pending = state
                 .auth
-                .prepare_scene_post(headers, Stamp { id, purpose, status })
+                .prepare_scene_post(headers, Stamp { id, purpose, status }, posting)
                 .await
                 .map_err(|cause| error(&cause))?;
             Ok(Json(json!({"pending":pending})).into_response())

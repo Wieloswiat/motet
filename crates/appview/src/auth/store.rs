@@ -585,7 +585,7 @@ impl SessionStore {
         pending: &T,
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.store_pending_for(PENDING_PURPOSE, state, browser_binding, pending, expires_at)
+        self.store_pending_for(PENDING_PURPOSE, state, hash(browser_binding), pending, expires_at)
             .await
     }
 
@@ -596,22 +596,28 @@ impl SessionStore {
         pending: &T,
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.store_pending_for(PRIVATE_PENDING_PURPOSE, state, browser_binding, pending, expires_at)
-            .await
+        self.store_pending_for(
+            PRIVATE_PENDING_PURPOSE,
+            state,
+            hash(browser_binding),
+            pending,
+            expires_at,
+        )
+        .await
     }
 
     async fn store_pending_for<T: Serialize + Sync>(
         &self,
         purpose: &[u8; 28],
         state: &str,
-        browser_binding: &str,
+        binding: RowId,
         pending: &T,
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let id = hash(state);
         PendingRow {
             id,
-            binding: hash(browser_binding),
+            binding,
             sealed: self.seal(purpose, &id, pending)?,
             expires_at,
         }
@@ -626,7 +632,8 @@ impl SessionStore {
         state: &str,
         browser_binding: &str,
     ) -> Result<Option<T>, StoreError> {
-        self.consume_pending_for(PENDING_PURPOSE, state, browser_binding).await
+        self.consume_pending_for(PENDING_PURPOSE, state, hash(browser_binding))
+            .await
     }
 
     pub(super) async fn consume_private_pending<T: DeserializeOwned>(
@@ -634,7 +641,7 @@ impl SessionStore {
         state: &str,
         browser_binding: &str,
     ) -> Result<Option<T>, StoreError> {
-        self.consume_pending_for(PRIVATE_PENDING_PURPOSE, state, browser_binding)
+        self.consume_pending_for(PRIVATE_PENDING_PURPOSE, state, hash(browser_binding))
             .await
     }
 
@@ -642,10 +649,9 @@ impl SessionStore {
         &self,
         purpose: &[u8; 28],
         state: &str,
-        browser_binding: &str,
+        binding: RowId,
     ) -> Result<Option<T>, StoreError> {
         let id = hash(state);
-        let binding = hash(browser_binding);
         let row: Option<(Vec<u8>,)> = sqlx::query_as(
             "DELETE FROM service.oauth_pending_logins \
              WHERE id = $1 AND browser_binding = $2 AND expires_at > clock_timestamp() RETURNING sealed",

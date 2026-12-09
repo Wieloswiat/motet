@@ -11,6 +11,9 @@ pub const NSID: &str = "at.motet.pilot.getMemberSceneContinuation";
 #[serde(rename_all = "camelCase")]
 pub struct GetMemberSceneContinuationOutput {
     pub pending: Pending,
+    /// True when this AppView has mounted controlled submission. This says nothing about a grant, cast, or scene access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting_available: Option<bool>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

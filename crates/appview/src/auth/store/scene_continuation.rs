@@ -220,21 +220,38 @@ impl SessionStore {
     pub(in crate::auth) async fn store_scene_pending<T: Serialize + Sync>(
         &self,
         state: &str,
+        session: &SessionRef,
         binding: &str,
         value: &T,
         expiry: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.store_pending_for(CALLBACK_PURPOSE, state, binding, value, expiry)
-            .await
+        self.store_pending_for(
+            CALLBACK_PURPOSE,
+            state,
+            callback_binding(session, binding),
+            value,
+            expiry,
+        )
+        .await
     }
 
     pub(in crate::auth) async fn consume_scene_pending<T: DeserializeOwned>(
         &self,
         state: &str,
+        session: &SessionRef,
         binding: &str,
     ) -> Result<Option<T>, StoreError> {
-        self.consume_pending_for(CALLBACK_PURPOSE, state, binding).await
+        self.consume_pending_for(CALLBACK_PURPOSE, state, callback_binding(session, binding))
+            .await
     }
+}
+
+fn callback_binding(session: &SessionRef, cookie: &str) -> RowId {
+    // The provider bounce may arrive after the browser switched accounts.
+    let mut hash = Sha256::new_with_prefix(CALLBACK_PURPOSE);
+    hash.update(session.as_bytes());
+    hash.update(cookie.as_bytes());
+    hash.finalize().into()
 }
 
 async fn transition(
