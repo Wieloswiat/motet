@@ -54,7 +54,7 @@ impl BrowserFixture {
         }
     }
 
-    async fn start_pending_post(&self, server: &Server) -> (Stamp, Request<Body>) {
+    async fn start_pending_post(&self, server: &Server, result: (&str, &str)) -> (Stamp, Request<Body>) {
         let stamp = Stamp::new(Purpose::Post, Phase::Selected);
         let deadline = Instant::now() + Duration::from_secs(30);
         let space: SpaceUri = SPACE.parse().expect("fixture Space");
@@ -96,8 +96,7 @@ impl BrowserFixture {
         let state = format!("{PREFIX}{}", generate_state());
         let binding = generate_state();
         let provider = &self.provider;
-        // Supply a validated-shape pending envelope; the provider trap distinguishes
-        // a real attempt to exchange it from declining before any outbound request.
+        // Exercise the real sealed pending envelope without asking a provider for a code.
         let pending: PendingScene = serde_json::from_value(json!({
             "pending": {
                 "expected_did": OWNER, "pds": provider, "issuer": provider,
@@ -123,7 +122,7 @@ impl BrowserFixture {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("state", &state)
             .append_pair("iss", provider)
-            .append_pair("code", "fixture-code")
+            .append_pair(result.0, result.1)
             .finish();
         let callback_cookie = login_cookie_name(&state).expect("callback cookie name");
         let request = Request::builder()
@@ -154,15 +153,34 @@ impl BrowserFixture {
 }
 
 /// A Post callback can land on a read-only replica after legitimate
-/// authorization starts elsewhere. It cannot reach the provider or install a
-/// grant, and only its exact authorizing choice becomes retryable.
+/// authorization starts elsewhere. The exact authorizing choice becomes
+/// retryable regardless of the reply; the original grant stays live.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
-async fn post_callback_on_read_only_replica_refuses_before_exchange() {
+async fn post_callback_on_read_only_replica_retries_without_installing_grant() {
     let fixture = setup().await;
-    for (posting, expected_requests) in [(Posting::Unavailable, 0), (Posting::Mounted, 1)] {
+    for (posting, provider_reply, phase, advisory) in [
+        (
+            Posting::Unavailable,
+            ("code", "fixture-code"),
+            Phase::Retry,
+            "/play/continue?consent=retry",
+        ),
+        (
+            Posting::Unavailable,
+            ("error", "access_denied"),
+            Phase::Retry,
+            "/play/continue?consent=retry",
+        ),
+        (
+            Posting::Mounted,
+            ("error", "access_denied"),
+            Phase::Denied,
+            "/play/continue?consent=denied",
+        ),
+    ] {
         let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
-        let (stamp, callback) = browser.start_pending_post(&fixture.primary).await;
+        let (stamp, callback) = browser.start_pending_post(&fixture.primary, provider_reply).await;
         let response = fixture
             .replica
             .router_with_scene_posting(posting)
@@ -170,10 +188,10 @@ async fn post_callback_on_read_only_replica_refuses_before_exchange() {
             .await
             .expect("serve OAuth callback");
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(response.headers()[header::LOCATION], "/play/continue?consent=retry");
+        assert_eq!(response.headers()[header::LOCATION], advisory);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
-        assert_eq!(fixture.attempts.load(Ordering::Relaxed), expected_requests);
+        assert_eq!(fixture.attempts.load(Ordering::Relaxed), 0);
         let slot = fixture
             .primary
             .store
@@ -181,7 +199,7 @@ async fn post_callback_on_read_only_replica_refuses_before_exchange() {
             .await
             .expect("choice lookup")
             .expect("exact claim remains");
-        assert_eq!(slot.stamp, stamp.at(Phase::Retry));
+        assert_eq!(slot.stamp, stamp.at(phase));
         browser.assert_original_grant(&fixture.primary).await;
     }
 }
