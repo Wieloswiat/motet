@@ -1,7 +1,7 @@
 //! Discover one bounded set of scene links through a current member's own roster read.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atproto_client::errors::XrpcError as RemoteError;
 use atproto_identity::key::KeyData;
@@ -51,19 +51,38 @@ pub enum RosterError {
     ConsentRequired,
     #[error("the roster isn't readable by this member and application")]
     Refused,
-    #[error("the roster could not be verified in its current state")]
-    Unverified,
     #[error("the roster is unavailable")]
-    Unavailable,
+    Unavailable { stage: &'static str, class: &'static str },
+}
+
+impl RosterError {
+    fn failed(stage: &'static str, class: &'static str) -> Self {
+        Self::Unavailable { stage, class }
+    }
+
+    fn invalid(stage: &'static str) -> Self {
+        Self::failed(stage, "invalid_evidence")
+    }
 }
 
 impl Client<'_> {
     /// Use the requesting session's own delegation, never a sync sponsor or a public grant.
     /// The caller still needs a separate authority check before opening any link.
     pub async fn member_scenes(&self, session: &SessionRef, world: &str) -> Result<MemberScenes, RosterError> {
-        tokio::time::timeout(DEADLINE, self.read_member_scenes(session, world))
+        let started = Instant::now();
+        let result = tokio::time::timeout(DEADLINE, self.read_member_scenes(session, world))
             .await
-            .map_err(|_| RosterError::Unavailable)?
+            .unwrap_or_else(|_| Err(RosterError::failed("whole_read", "deadline")));
+        // Report only the error selected by the request, not cancelled point reads.
+        if let Err(RosterError::Unavailable { stage, class }) = &result {
+            tracing::debug!(
+                stage,
+                class,
+                elapsed_ms = started.elapsed().as_millis(),
+                "member directory read failed"
+            );
+        }
+        result
     }
 
     pub(in crate::private_spaces) async fn check_roster_host(&self, world: &str) -> Result<(), RosterError> {
@@ -94,14 +113,14 @@ impl Client<'_> {
         self.pds
             .check_live_exact_space_grant(session, &credential.member, space)
             .await
-            .map_err(|error| pds_error(&error))?;
+            .map_err(|error| pds_error("check_session", &error))?;
         let (authority, document) = self
             .bound_authority(session, space, credential)
             .await
             .map_err(|error| credential_error(&error))?;
         let keys = RosterKey {
             world: &space.space_did,
-            key: kem_key(&document).ok_or(RosterError::Unverified)?,
+            key: kem_key(&document).ok_or_else(|| RosterError::invalid("roster_key"))?,
         };
         let mut access = SpaceAccess::credential(self.fetcher().client(), authority.origin.as_str(), &credential.grant)
             .with_kem_keys(&keys);
@@ -111,7 +130,7 @@ impl Client<'_> {
         self.pds
             .check_live_exact_space_grant(session, &credential.member, space)
             .await
-            .map_err(|error| pds_error(&error))?;
+            .map_err(|error| pds_error("recheck_session", &error))?;
         Ok(page)
     }
 }
@@ -120,16 +139,16 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
     let world = space.space_did.as_str();
     let before = get_latest_commit(access, space, world)
         .await
-        .map_err(|error| read_error(&error))?;
+        .map_err(|error| read_error("initial_head", &error))?;
     if !valid_tid(&before.rev) || before.data.len() != 32 {
-        return Err(RosterError::Unverified);
+        return Err(RosterError::invalid("initial_head"));
     }
     let (access_record, membership) = tokio::try_join!(
-        point(access, space, Access::NSID, "self"),
-        point(access, space, Membership::NSID, member),
+        point(access, space, Access::NSID, "self", "access_record"),
+        point(access, space, Membership::NSID, member, "membership_record"),
     )?;
-    let access_record: Access = record(access_record)?;
-    let membership: Membership = record(membership)?;
+    let access_record: Access = record(access_record, "access_record")?;
+    let membership: Membership = record(membership, "membership_record")?;
     check_membership(&access_record, &membership, member)?;
     // The pinned host rechecks the credential against live roster policy on
     // every call. The same authenticated head brackets the nonpublic flag,
@@ -148,7 +167,7 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
         },
     )
     .await
-    .map_err(|error| read_error(&error))?;
+    .map_err(|error| read_error("list_records", &error))?;
     let complete = check_page(&page)?;
     let scene_keys: Vec<_> = stream::iter(page.records.into_iter().map(|pin| verify_pin(access, space, pin)))
         .buffered(PARALLEL_READS)
@@ -156,10 +175,10 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
         .await?;
     if get_latest_commit(access, space, world)
         .await
-        .map_err(|error| read_error(&error))?
+        .map_err(|error| read_error("final_head", &error))?
         != before
     {
-        return Err(RosterError::Unverified);
+        return Err(RosterError::failed("final_head", "head_changed"));
     }
     // The list itself has no MAC. "Complete" is the hosted authority's
     // observation, not a proof of absence or the World's global visibility.
@@ -192,7 +211,7 @@ fn check_page(page: &RecordPage) -> Result<bool, RosterError> {
             .as_deref()
             .is_some_and(|cursor| rows.last().is_none_or(|last| last.rkey != cursor))
     {
-        return Err(RosterError::Unverified);
+        return Err(RosterError::invalid("list_records"));
     }
     Ok(page.cursor.is_none())
 }
@@ -202,21 +221,24 @@ async fn verify_pin(
     space: &SpaceUri,
     pin: RecordEntry,
 ) -> Result<Option<String>, RosterError> {
-    let value = point(access, space, SpaceIndex::NSID, &pin.rkey).await?;
+    let value = point(access, space, SpaceIndex::NSID, &pin.rkey, "directory_pin").await?;
     if value.cid != pin.cid {
-        return Err(RosterError::Unverified);
+        return Err(RosterError::failed("directory_pin", "pin_changed"));
     }
-    let reference: SpaceIndex = record(value)?;
-    let target: SpaceUri = reference.space.parse().map_err(|_| RosterError::Unverified)?;
+    let reference: SpaceIndex = record(value, "directory_pin")?;
+    let target: SpaceUri = reference
+        .space
+        .parse()
+        .map_err(|_| RosterError::invalid("directory_pin"))?;
     if target.space_did != space.space_did || target.to_string() != reference.space {
-        return Err(RosterError::Unverified);
+        return Err(RosterError::invalid("directory_pin"));
     }
     if target.space_type.as_str() != MEMBERS_SCENE {
         return Ok(None);
     }
     let key = target.space_key.as_str();
     if !valid_tid(key) {
-        return Err(RosterError::Unverified);
+        return Err(RosterError::invalid("directory_pin"));
     }
     Ok(Some(key.to_owned()))
 }
@@ -226,17 +248,18 @@ async fn point(
     space: &SpaceUri,
     collection: &str,
     rkey: &str,
+    stage: &'static str,
 ) -> Result<SpaceRecord, RosterError> {
     get_record(access, space, &space.space_did, collection, rkey)
         .await
-        .map_err(|error| read_error(&error))
+        .map_err(|error| read_error(stage, &error))
 }
 
-fn record<T: Record + DeserializeOwned>(record: SpaceRecord) -> Result<T, RosterError> {
+fn record<T: Record + DeserializeOwned>(record: SpaceRecord, stage: &'static str) -> Result<T, RosterError> {
     if record.value.get("$type").and_then(Value::as_str) != Some(T::NSID) {
-        return Err(RosterError::Unverified);
+        return Err(RosterError::invalid(stage));
     }
-    serde_json::from_value(record.value).map_err(|_| RosterError::Unverified)
+    serde_json::from_value(record.value).map_err(|_| RosterError::invalid(stage))
 }
 
 fn valid_tid(value: &str) -> bool {
@@ -245,24 +268,31 @@ fn valid_tid(value: &str) -> bool {
 
 fn credential_error(error: &Error) -> RosterError {
     match error {
-        Error::Unavailable | Error::Refused(_) | Error::ReadRefused => RosterError::Unavailable,
-        Error::Pds(error) => pds_error(error),
-        Error::Delegation | Error::Credential => RosterError::Unverified,
+        Error::Unavailable => RosterError::failed("identity_resolution", "resolution_failed"),
+        Error::AuthorityTransport => RosterError::failed("authority_exchange", "transport"),
+        Error::Refused(_) | Error::ReadRefused => RosterError::failed("authority_exchange", "refused"),
+        Error::Pds(error) => pds_error("session_grant", error),
+        Error::PdsDelegation(error) => pds_error("pds_delegation", error),
+        Error::Delegation => RosterError::invalid("pds_delegation"),
+        Error::Credential => RosterError::invalid("authority_exchange"),
         Error::Space | Error::Authority | Error::Sponsor | Error::Binding | Error::AccessDenied => RosterError::Refused,
     }
 }
 
-fn pds_error(error: &PdsError) -> RosterError {
+fn pds_error(stage: &'static str, error: &PdsError) -> RosterError {
     match error {
         PdsError::Session => RosterError::Refused,
         PdsError::SpaceReadConsent => RosterError::ConsentRequired,
         // A PDS HTTP error is not a verdict from the World authority, even
         // when it is a 401/403. Keep storage and upstream failures retryable.
-        _ => RosterError::Unavailable,
+        PdsError::Store(_) => RosterError::failed(stage, "session_store"),
+        PdsError::Transport => RosterError::failed(stage, "transport"),
+        PdsError::Status(_) => RosterError::failed(stage, "refused"),
+        _ => RosterError::failed(stage, "grant_failed"),
     }
 }
 
-fn read_error(error: &SpaceClientError) -> RosterError {
+fn read_error(stage: &'static str, error: &SpaceClientError) -> RosterError {
     match error {
         SpaceClientError::Refused {
             error:
@@ -274,12 +304,10 @@ fn read_error(error: &SpaceClientError) -> RosterError {
                 },
             ..
         } if authority_denied(code) => RosterError::Refused,
-        SpaceClientError::Transport { .. }
-        | SpaceClientError::Refused {
-            error: RemoteError::Upstream { .. } | RemoteError::RateLimited { .. },
-            ..
-        } => RosterError::Unavailable,
-        _ => RosterError::Unverified,
+        // The SDK flattens per-call timeouts and other transport errors.
+        SpaceClientError::Transport { .. } => RosterError::failed(stage, "transport"),
+        SpaceClientError::Refused { .. } => RosterError::failed(stage, "refused"),
+        _ => RosterError::invalid(stage),
     }
 }
 
@@ -339,11 +367,17 @@ mod tests {
             PdsError::Refresh,
             PdsError::Status(reqwest::StatusCode::FORBIDDEN),
         ] {
-            assert!(matches!(credential_error(&Error::Pds(fault)), RosterError::Unavailable));
+            assert!(matches!(
+                credential_error(&Error::Pds(fault)),
+                RosterError::Unavailable { .. }
+            ));
         }
-        assert!(matches!(pds_error(&PdsError::Session), RosterError::Refused));
         assert!(matches!(
-            pds_error(&PdsError::SpaceReadConsent),
+            pds_error("check_session", &PdsError::Session),
+            RosterError::Refused
+        ));
+        assert!(matches!(
+            pds_error("check_session", &PdsError::SpaceReadConsent),
             RosterError::ConsentRequired
         ));
         let denied = |code: &str| SpaceClientError::Refused {
@@ -354,8 +388,25 @@ mod tests {
                 message: "not for the browser".into(),
             },
         };
-        assert!(matches!(read_error(&denied("CredentialRevoked")), RosterError::Refused));
-        assert!(matches!(read_error(&denied("NotAuthorized")), RosterError::Unverified));
+        let pds_refusal = credential_error(&Error::PdsDelegation(PdsError::Status(reqwest::StatusCode::FORBIDDEN)));
+        assert!(matches!(
+            pds_refusal,
+            RosterError::Unavailable {
+                stage: "pds_delegation",
+                class: "refused"
+            }
+        ));
+        assert!(matches!(
+            read_error("directory_pin", &denied("CredentialRevoked")),
+            RosterError::Refused
+        ));
+        assert!(matches!(
+            read_error("directory_pin", &denied("NotAuthorized")),
+            RosterError::Unavailable {
+                stage: "directory_pin",
+                class: "refused"
+            }
+        ));
     }
 
     /// A valid first page may have no member-scene hints and still leave a
@@ -378,6 +429,12 @@ mod tests {
             cursor: Some("not-the-last-record".into()),
             ..partial
         };
-        assert!(matches!(check_page(&invalid), Err(RosterError::Unverified)));
+        assert!(matches!(
+            check_page(&invalid),
+            Err(RosterError::Unavailable {
+                stage: "list_records",
+                class: "invalid_evidence"
+            })
+        ));
     }
 }

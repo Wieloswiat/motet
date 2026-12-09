@@ -125,7 +125,7 @@ fn roster_error(error: &RosterError) -> XrpcError {
             message: "Roster read consent is required.".into(),
         },
         RosterError::Refused => XrpcError::NotFound,
-        RosterError::Unverified | RosterError::Unavailable => unavailable(),
+        RosterError::Unavailable { .. } => unavailable(),
     }
 }
 

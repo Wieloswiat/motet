@@ -55,8 +55,10 @@ pub enum Error {
     Credential,
     #[error("the credential is not usable by this session for this Space")]
     Binding,
-    #[error("the Space authority could not be contacted")]
+    #[error("an identity could not be resolved")]
     Unavailable,
+    #[error("the Space authority could not be contacted")]
+    AuthorityTransport,
     #[error("the Space authority denied access")]
     AccessDenied,
     #[error("the Space authority refused credential acquisition with HTTP {0}")]
@@ -65,6 +67,8 @@ pub enum Error {
     ReadRefused,
     #[error(transparent)]
     Pds(#[from] PdsError),
+    #[error("the PDS could not issue a delegation")]
+    PdsDelegation(PdsError),
 }
 
 enum ReadConsent {
@@ -152,7 +156,7 @@ impl<'pds> Client<'pds> {
             return Err(Error::Sponsor);
         }
         let key = signing_key(&member).ok_or(Error::Sponsor)?;
-        let delegation = sponsor.delegate().await?;
+        let delegation = sponsor.delegate().await.map_err(Error::PdsDelegation)?;
         verify_delegation(&delegation, sponsor.did(), &space, &key)?;
         let grant = self.exchange(&space, &authority, &delegation).await?;
         self.pds.check_live_space_grant(session, sponsor.did(), &space).await?;
@@ -307,7 +311,7 @@ impl<'pds> Client<'pds> {
             },
         )
         .await
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(|_| Error::AuthorityTransport)?;
         if !response.status.is_success() {
             let code = response
                 .body
