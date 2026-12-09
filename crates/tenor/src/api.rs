@@ -233,7 +233,12 @@ struct SubmitAdmission {
 #[serde(tag = "status", rename_all = "camelCase")]
 enum Submitted {
     /// Durably admitted, at this place.
-    Admitted { epoch: u32, seq: u64 },
+    Admitted {
+        epoch: u32,
+        seq: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        published: Option<bool>,
+    },
     /// Durably refused; the author can be told why.
     Refused { reason: String },
     /// Not decided yet: the record isn't readable (yet). Retry with the same
@@ -264,14 +269,16 @@ async fn submit_admission<R: Records>(
         post: body.post,
         replaces: body.replaces.map(Cid::new),
     };
-    // The rules transaction also queues publication. Acknowledging admission
-    // does not wait for the publisher, and a process exit cannot lose its work.
+    // Public acknowledgement remains decision-only. Private admission can
+    // additionally acknowledge its own already-queued publication.
     let actor =
         crate::authorization::Actor::from_caller(caller, request.world.clone()).map_err(|_| XrpcError::AuthRequired)?;
-    let decision = if private {
+    let (decision, published) = if private {
         admission::admit_private(&state.shard, &private_pds, request, actor).await
     } else {
-        admission::admit_as(&state.shard, &state.records, request, actor).await
+        admission::admit_as(&state.shard, &state.records, request, actor)
+            .await
+            .map(|decision| (decision, false))
     }
     .map_err(|error| match error {
         admission::AdmitError::ActorMismatch => XrpcError::AuthRequired,
@@ -299,6 +306,7 @@ async fn submit_admission<R: Records>(
         Decision::Decided(Ok(Outcome::Admitted(a))) => Submitted::Admitted {
             epoch: a.place.epoch,
             seq: a.place.seq,
+            published: published.then_some(true),
         },
         Decision::Decided(Ok(Outcome::Refused(refusal))) => Submitted::Refused {
             reason: refusal_code(&refusal).to_owned(),

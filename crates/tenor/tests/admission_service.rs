@@ -580,6 +580,8 @@ async fn signed_player_admission_is_attributed_and_retries_publish_once() {
     let (status, first) = send(&alice, request.clone(), &token).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["status"], "admitted");
+    assert!(first.get("published").is_none());
+    assert_eq!(fixture.published_admissions().await, 0);
     let audits = fixture.audits().await;
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0]["actor"], ALICE);

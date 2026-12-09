@@ -362,8 +362,12 @@ Checking that a scene is open and that the author is in its cast does not reserv
 permission across an external PDS request. A permission change can leave the
 version in the person's private Space repo without admitting it. Report saved,
 awaiting admission, and admitted separately; if an earlier decision cannot be
-confirmed, do not claim that it was refused. Only a verified admission lets the
-protected reader consider the post.
+confirmed, do not claim that it was refused. A private submit reply can also
+confirm that the exact World-owned admission already committed in its intended
+Space. The tenor completes only that operation and does not wait for other
+queued decisions. If it cannot confirm publication, the admission decision
+still stands. Publication does not authorize a reader or replace verification
+of the current World and author versions.
 
 **Files:** `tenor/src/{admission,publication,scenes}.rs`,
 `tenor/src/spaces/{access,http,mod}.rs`; `appview/src/{api,outbox}.rs`,

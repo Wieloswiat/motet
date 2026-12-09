@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Ask the World to admit a post version authored by the service-auth issuer. The token audience is the hosted World DID or that DID with #motet_tenor, and lxm is this method. Identical retries return the recorded outcome even if membership changes. For a new operation, the tenor reads the version back from the author's PDS and checks current membership and scene cast in the World transaction.
+/// Ask the World to admit a post version authored by the service-auth issuer. The token audience is the hosted World DID or that DID with #motet_tenor, and lxm is this method. Identical retries of public posts return the recorded outcome even if membership changes. For private posts the author must still have access to the exact Space. For a new operation, the tenor reads the version back from the author's PDS and checks current membership and scene cast in the World transaction.
 pub const NSID: &str = "at.motet.pilot.play.submitAdmission";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +28,9 @@ pub struct SubmitAdmissionOutput {
     /// Present for an admitted post.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<i64>,
+    /// True only if the exact admitted private post’s World record was durably published in the same Space generation before the reply. Absent for public posts or when private publication was not confirmed. This is not permission or a promise to read the scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<bool>,
     /// Present for a refused post.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

@@ -18,7 +18,7 @@ use motet_lexicons::at_motet_pilot_closing::Closing;
 use motet_lexicons::at_motet_pilot_scene::Scene;
 use motet_lexicons::com_atproto_repo_strongref::StrongRef;
 use motet_rules::world::{Admission, Outcome};
-use motet_rules::{Did, OperationId};
+use motet_rules::{Cid, Did, OperationId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::task::JoinHandle;
@@ -51,6 +51,8 @@ pub enum PublicationError {
     PredecessorUnpublished,
     #[error("the rules position or authority revision exceeds the lexicon integer range")]
     IntegerRange,
+    #[error("invalid private publication state: {0}")]
+    Invariant(&'static str),
     #[error(transparent)]
     Transaction(#[from] TxnError),
     #[error(transparent)]
@@ -253,52 +255,165 @@ impl Op for Publish {
         if self.key.as_ref() != keys::publication_queue(intent.sequence) {
             return Err(QueueError::State("intent does not match its publication position").into());
         }
-        if let crate::world::SceneReadPolicy::Closing(cutoff) =
-            crate::world::scene_read_policy(txn, &intent.world).await?
-            && (intent.sequence >= cutoff.publication_before || next_sequence(txn).await? < cutoff.publication_before)
-        {
-            return Err(QueueError::State("intent is outside the frozen publication horizon").into());
-        }
+        check_horizon(txn, &intent).await?;
         let index = keys::publication(intent.sequence);
         if txn.get(&index).await?.is_some() {
             txn.delete(self.key.to_vec());
             return Ok(false);
         }
-        let previous = if let Some(previous) = intent.previous {
-            let value = txn
-                .get(&keys::publication(previous))
-                .await?
-                .ok_or(PublicationError::PredecessorUnpublished)?;
-            Some(serde_json::from_slice::<Receipt>(&value)?)
-        } else {
-            None
-        };
-        if let Destination::Space { uri, generation } = &intent.destination {
-            let info = spaces::info_txn(txn, uri).await?;
-            if info.deleted || info.generation != *generation {
-                return Err(PublicationError::StaleAudience);
-            }
-        }
-        let receipt = if intent.closing {
-            let closing = Closing {
-                admission: previous
-                    .ok_or(QueueError::State("closing has no admission receipt"))?
-                    .record,
-                post: post_ref(&intent.admission),
-                scene: intent.admission.scene.to_string(),
-                place: place(&intent.admission)?,
-                created_at: Datetime::now().into_string(),
-                extra: serde_json::Map::new(),
-            };
-            write_record(txn, &intent.world, intent.destination, &closing).await?
-        } else {
-            let record = admission_record(&intent.admission)?;
-            write_record(txn, &intent.world, intent.destination, &record).await?
-        };
-        txn.put(index, serde_json::to_vec(&receipt)?.into());
-        txn.delete(self.key.to_vec());
+        publish_intent(txn, self.key.to_vec(), index, intent).await?;
         Ok(true)
     }
+}
+
+/// Attest only the already-decided private operation, not a record located by
+/// place or by the latest publication for a post. The caller checked live read
+/// access and the exact durable rules receipt in this transaction.
+pub(crate) async fn complete_private(
+    txn: &mut Txn<'_>,
+    operation: &OperationId,
+    admission: &Admission,
+    audience: &SpaceInfo,
+) -> Result<(), PublicationError> {
+    let world = Did::new(&audience.space.space_did);
+    let position = txn
+        .get(&keys::publication_operation(&world, operation))
+        .await?
+        .ok_or(PublicationError::Invariant("operation has no publication position"))?;
+    let position = sequence(&position)?;
+    let index = keys::publication(position);
+    let queue = keys::publication_queue(position);
+    let receipt = match (txn.get(&index).await?, txn.get(&queue).await?) {
+        (Some(value), None) => serde_json::from_slice::<Receipt>(&value)?,
+        (None, Some(value)) => {
+            let intent: Intent = serde_json::from_slice(&value)?;
+            if intent.sequence != position || intent.world != world || intent.closing || intent.admission != *admission
+            {
+                return Err(PublicationError::Invariant(
+                    "operation points to a different publication intent",
+                ));
+            }
+            check_destination(&intent.destination, audience)?;
+            check_horizon(txn, &intent).await?;
+            publish_intent(txn, queue, index, intent).await?
+        }
+        _ => {
+            return Err(PublicationError::Invariant(
+                "operation lacks exactly one publication intent or receipt",
+            ));
+        }
+    };
+    verify_private_receipt(txn, &receipt, admission, audience).await
+}
+
+fn check_destination(destination: &Destination, audience: &SpaceInfo) -> Result<(), PublicationError> {
+    match destination {
+        Destination::Space { uri, generation } if *uri == audience.space => {
+            if audience.deleted || *generation != audience.generation {
+                return Err(PublicationError::StaleAudience);
+            }
+            Ok(())
+        }
+        _ => Err(PublicationError::Invariant(
+            "publication has a different private destination",
+        )),
+    }
+}
+
+async fn verify_private_receipt(
+    txn: &Txn<'_>,
+    receipt: &Receipt,
+    admission: &Admission,
+    audience: &SpaceInfo,
+) -> Result<(), PublicationError> {
+    check_destination(&receipt.destination, audience)?;
+    let bad = || PublicationError::Invariant("receipt does not bind the exact World-owned admission");
+    let uri = RecordUri::parse(&receipt.record.uri).map_err(|_| bad())?;
+    if uri.to_string() != receipt.record.uri
+        || uri.space != audience.space
+        || uri.author_did != audience.space.space_did
+        || uri.collection != AdmissionRecord::NSID
+        || uri.rkey != receipt.rkey
+        || Tid::decode(&uri.rkey).is_err()
+    {
+        return Err(bad());
+    }
+    let row = spaces::record_txn(txn, &uri.space, AdmissionRecord::NSID, &uri.rkey)
+        .await?
+        .ok_or_else(bad)?;
+    if row.rkey != uri.rkey
+        || row.collection != AdmissionRecord::NSID
+        || row.cid != receipt.record.cid
+        || atproto_dasl::cid::compute_cid(&row.value).to_string() != row.cid
+    {
+        return Err(bad());
+    }
+    let value = atproto_dasl::from_slice_to_json(&row.value).map_err(|_| bad())?;
+    if value.get("$type").and_then(serde_json::Value::as_str) != Some(AdmissionRecord::NSID) {
+        return Err(bad());
+    }
+    let record: AdmissionRecord = serde_json::from_value(value)?;
+    if record.post != post_ref(admission)
+        || record.author != admission.author.as_str()
+        || record.scene != admission.scene.as_str()
+        || record.place != place(admission)?
+        || u64::try_from(record.authority_rev).ok() != Some(admission.authority_rev)
+        || record.replaces.as_deref() != admission.replaces.as_ref().map(Cid::as_str)
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+async fn check_horizon(txn: &Txn<'_>, intent: &Intent) -> Result<(), PublicationError> {
+    if let crate::world::SceneReadPolicy::Closing(cutoff) = crate::world::scene_read_policy(txn, &intent.world).await?
+        && (intent.sequence >= cutoff.publication_before || next_sequence(txn).await? < cutoff.publication_before)
+    {
+        return Err(QueueError::State("intent is outside the frozen publication horizon").into());
+    }
+    Ok(())
+}
+
+async fn publish_intent(
+    txn: &mut Txn<'_>,
+    queue: Vec<u8>,
+    index: Vec<u8>,
+    intent: Intent,
+) -> Result<Receipt, PublicationError> {
+    let previous = if let Some(previous) = intent.previous {
+        let value = txn
+            .get(&keys::publication(previous))
+            .await?
+            .ok_or(PublicationError::PredecessorUnpublished)?;
+        Some(serde_json::from_slice::<Receipt>(&value)?)
+    } else {
+        None
+    };
+    if let Destination::Space { uri, generation } = &intent.destination {
+        let info = spaces::info_txn(txn, uri).await?;
+        if info.deleted || info.generation != *generation {
+            return Err(PublicationError::StaleAudience);
+        }
+    }
+    let receipt = if intent.closing {
+        let closing = Closing {
+            admission: previous
+                .ok_or(QueueError::State("closing has no admission receipt"))?
+                .record,
+            post: post_ref(&intent.admission),
+            scene: intent.admission.scene.to_string(),
+            place: place(&intent.admission)?,
+            created_at: Datetime::now().into_string(),
+            extra: serde_json::Map::new(),
+        };
+        write_record(txn, &intent.world, intent.destination, &closing).await?
+    } else {
+        let record = admission_record(&intent.admission)?;
+        write_record(txn, &intent.world, intent.destination, &record).await?
+    };
+    txn.put(index, serde_json::to_vec(&receipt)?.into());
+    txn.delete(queue);
+    Ok(receipt)
 }
 
 fn post_ref(admission: &Admission) -> StrongRef {

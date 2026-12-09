@@ -1,6 +1,8 @@
 //! Verify one explicitly requested player post without accepting a credential
 //! from the caller or granting AppView authority access.
 
+use std::time::Duration;
+
 use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
 use motet_lexicons::{Record, at_motet_pilot_post::Post, at_motet_pilot_scene::Scene};
@@ -9,7 +11,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::{Actor, AdmitError, Command, Decision, Handle, Op, Outcome, ReadBack, Request, SubmitError, Txn, receipt};
 use crate::pds::{Pds, PrivateReadFailure};
+use crate::publication::{self, PublicationError};
 use crate::spaces::{self, MEMBERS_SCENE, SpaceError, SpaceInfo, credentials};
+
+const PUBLICATION_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct PrivateRequest {
@@ -109,8 +114,54 @@ pub(crate) async fn admit_private(
     pds: &Pds,
     request: Request,
     actor: Actor,
-) -> Result<Decision, AdmitError> {
+) -> Result<(Decision, bool), AdmitError> {
     let private = PrivateRequest::new(actor, request)?;
+    let decision = decide(shard, pds, &private).await?;
+    let Decision::Decided(Ok(Outcome::Admitted(admission))) = &decision else {
+        return Ok((decision, false));
+    };
+    let publication = CompletePublication {
+        private,
+        admission: admission.clone(),
+    };
+    // The decision already committed. A timeout neither cancels a queued
+    // operation nor proves it did not publish. The background publisher can
+    // recover it even if this caller leaves before enqueuing the completion.
+    let published = match tokio::time::timeout(PUBLICATION_WAIT, shard.run(publication)).await {
+        Ok(result) => result??,
+        Err(_) => false,
+    };
+    Ok((decision, published))
+}
+
+struct CompletePublication {
+    private: PrivateRequest,
+    admission: motet_rules::world::Admission,
+}
+
+impl Op for CompletePublication {
+    type Output = bool;
+    type Error = AdmitError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<bool, AdmitError> {
+        let private = self.private;
+        let state = private.authorized(txn).await?;
+        private.actor.check_fresh(txn).await?;
+        let inconsistent = || PublicationError::Invariant("matching private admission decision missing");
+        let decided = receipt(txn, &private.actor, &private.request.op, &private.request.post, None)
+            .map_err(|_| inconsistent())?;
+        if !matches!(decided, Some(Outcome::Admitted(admitted)) if admitted == self.admission) {
+            return Err(inconsistent().into());
+        }
+        match publication::complete_private(txn, &private.request.op, &self.admission, &state).await {
+            Ok(()) => Ok(true),
+            Err(PublicationError::PredecessorUnpublished | PublicationError::StaleAudience) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+async fn decide(shard: &Handle, pds: &Pds, private: &PrivateRequest) -> Result<Decision, AdmitError> {
     let first = shard.run(Preflight(private.clone())).await??;
     let generation = match first {
         Prepared::Read(generation) => generation,
@@ -147,7 +198,13 @@ pub(crate) async fn admit_private(
         shard.run(retire).await??;
         return read_failed(shard, private, failure).await;
     }
-    let error = match shard.run(Decide { private, proof }).await {
+    let error = match shard
+        .run(Decide {
+            private: private.clone(),
+            proof,
+        })
+        .await
+    {
         Ok(Ok(decision)) => return Ok(decision),
         Ok(Err(error)) => error,
         Err(error) => error.into(),
@@ -158,7 +215,7 @@ pub(crate) async fn admit_private(
 
 async fn read_failed(
     shard: &Handle,
-    private: PrivateRequest,
+    private: &PrivateRequest,
     failure: PrivateReadFailure,
 ) -> Result<Decision, AdmitError> {
     if failure == PrivateReadFailure::Invariant {
@@ -173,7 +230,7 @@ async fn read_failed(
     } else {
         Decision::Unreachable
     };
-    match shard.run(Preflight(private)).await?? {
+    match shard.run(Preflight(private.clone())).await?? {
         Prepared::Read(_) => Ok(pending),
         Prepared::Done(decision) => Ok(decision),
     }
@@ -261,7 +318,7 @@ impl Op for Decide {
         )
         .await?;
         // The rules command checks current cast, open state and sanctions.
-        // Token consumption, decision, audit and exact Space publication are one operation.
+        // Token consumption, decision, audit and the publication intent commit together.
         private.actor.consume(txn).await?;
         let post = private.read_back();
         let outcome = txn

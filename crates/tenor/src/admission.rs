@@ -86,6 +86,8 @@ pub enum AdmitError {
     #[error("private admission read invariant failed")]
     PrivateReadInvariant,
     #[error(transparent)]
+    PrivatePublication(#[from] crate::publication::PublicationError),
+    #[error(transparent)]
     Shard(#[from] SubmitError),
     #[error(transparent)]
     Space(#[from] SpaceError),

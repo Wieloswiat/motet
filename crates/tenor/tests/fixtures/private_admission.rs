@@ -211,6 +211,283 @@ async fn reject_wrong_proofs(f: &Fixture, pds: &PersonalPds, input: &Value) {
     }
 }
 
+struct QueuePrivate {
+    op: &'static str,
+    post: Value,
+}
+
+impl Op for QueuePrivate {
+    type Output = bytes::Bytes;
+    type Error = motet_tenor::publication::QueueError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, Self::Error> {
+        let world = Did::new(WORLD);
+        let op = motet_rules::OperationId::new(format!("{PLAYER}/{}", self.op));
+        let uri = self.post.get("uri").and_then(Value::as_str).expect("fixture URI");
+        let cid = self.post.get("cid").and_then(Value::as_str).expect("fixture CID");
+        let space_record = atproto_space::RecordUri::parse(uri).expect("private fixture record");
+        let outcome = txn
+            .command(
+                world.clone(),
+                op.clone(),
+                motet_rules::world::Command::Admit {
+                    post: ReadBack {
+                        author: Did::new(PLAYER),
+                        scene: SceneId::new(space_record.space.space_key.as_str()),
+                        post: StrongRef::new(RecordUri::new(uri), Cid::new(cid)),
+                    },
+                    replaces: None,
+                },
+            )
+            .await?
+            .expect("fixture rules command");
+        assert!(matches!(outcome, motet_rules::world::Outcome::Admitted(_)));
+        let position = txn
+            .get(&keys::publication_operation(&world, &op))
+            .await?
+            .expect("durable publication index");
+        let position = u64::from_be_bytes(position.as_ref().try_into().expect("publication position"));
+        Ok(keys::publication_queue(position).into())
+    }
+}
+
+struct ObservePrivateDeletion(RecordUri);
+
+impl Op for ObservePrivateDeletion {
+    type Output = ();
+    type Error = motet_tenor::publication::QueueError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), Self::Error> {
+        let outcome = txn
+            .command(
+                Did::new(WORLD),
+                motet_rules::OperationId::new("fixture-deletion"),
+                motet_rules::world::Command::ObserveDeletion { post: self.0 },
+            )
+            .await?
+            .expect("fixture rules command");
+        assert!(matches!(outcome, motet_rules::world::Outcome::Closed(_)));
+        Ok(())
+    }
+}
+
+struct ReplaceRow {
+    key: Vec<u8>,
+    value: bytes::Bytes,
+}
+
+impl Op for ReplaceRow {
+    type Output = ();
+    type Error = std::convert::Infallible;
+
+    fn run(self, txn: &mut Txn<'_>) -> impl Future<Output = Result<(), Self::Error>> {
+        txn.put(self.key, self.value);
+        std::future::ready(Ok(()))
+    }
+}
+
+/// A positive publication acknowledgement has a World-owned admission even
+/// when the periodic publisher has never run.
+#[tokio::test]
+async fn signed_private_ack_follows_its_world_publication() {
+    let mut f = Fixture::with_scene_policy(true).await;
+    let space = open_space(&f).await;
+    let (pds, task) = personal_pds(&f, space.clone()).await;
+    let request = submit(&pds, "before-read");
+    let mut unrelated = request["post"].clone();
+    unrelated["uri"] = json!(
+        atproto_space::RecordUri::new(
+            space.clone(),
+            PLAYER.into(),
+            POST_COLLECTION.into(),
+            atproto_record::tid::Tid::new().to_string(),
+        )
+        .to_string()
+    );
+    let queued = f
+        .handle()
+        .run(QueuePrivate {
+            op: "unrelated",
+            post: unrelated,
+        })
+        .await
+        .expect("writer response")
+        .expect("unrelated queued decision");
+    let (status, acknowledged) = f.post(ADMIT, request.clone(), PLAYER).await;
+    assert_eq!(status, StatusCode::OK, "{acknowledged}");
+    assert_eq!(acknowledged["status"], "admitted");
+    let record = assert_private_place(&f, &space, &request, &acknowledged).await;
+    assert_eq!(acknowledged["published"], true);
+    assert!(f.handle().reader().get(&queued).await.expect("queue lookup").is_some());
+
+    // Reopen the writer and retry the exact request with a fresh token. The
+    // World record's key/CID and author's read count cannot change.
+    f.reopen().await;
+    let (status, recovered) = f.post(ADMIT, request.clone(), PLAYER).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered, acknowledged);
+    assert_eq!(assert_private_place(&f, &space, &request, &recovered).await, record);
+    assert_eq!(pds.requests.lock().expect("fixture lock").len(), 1);
+    task.abort();
+}
+
+/// A worker-published record can attest an old decision, while a corrupted
+/// receipt must not make an authenticated replay report success or publish again.
+#[tokio::test]
+async fn signed_private_replay_checks_the_workers_exact_receipt() {
+    let mut f = Fixture::with_scene_policy(true).await;
+    let space = open_space(&f).await;
+    let (pds, task) = personal_pds(&f, space.clone()).await;
+    let request = submit(&pds, "worker-won");
+    let handle = f.handle();
+    let key = handle
+        .run(QueuePrivate {
+            op: "worker-won",
+            post: request["post"].clone(),
+        })
+        .await
+        .expect("writer response")
+        .expect("prior decision is queued");
+    assert!(
+        handle
+            .run(motet_tenor::publication::Publish { key })
+            .await
+            .expect("worker reaches writer")
+            .expect("worker publishes prior decision")
+    );
+    let raw = Request::post(format!("/xrpc/{ADMIT}"))
+        .header("authorization", format!("Bearer {}", f.token(PLAYER, WORLD, ADMIT)))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&request).expect("signed retry body")))
+        .expect("signed retry");
+    let reply = f.router().oneshot(raw).await.expect("signed retry reaches the writer");
+    assert_eq!(reply.status(), StatusCode::OK);
+    // The consumer never sees the body, even though tenor completed the RPC.
+    drop(reply);
+    f.reopen().await;
+    let (status, acknowledged) = f.post(ADMIT, request.clone(), PLAYER).await;
+    assert_eq!(status, StatusCode::OK, "{acknowledged}");
+    assert_eq!(acknowledged["published"], true);
+    let original = assert_private_place(&f, &space, &request, &acknowledged).await;
+    let key = keys::publication(0);
+    let handle = f.handle();
+    let receipt_bytes = handle
+        .reader()
+        .get(&key)
+        .await
+        .expect("receipt read")
+        .expect("worker receipt");
+    let mut receipt: Value = serde_json::from_slice(&receipt_bytes).expect("worker receipt JSON");
+    receipt["record"]["cid"] = json!(record_cid(&json!({"different": "version"})).to_string());
+    handle
+        .run(ReplaceRow {
+            key,
+            value: serde_json::to_vec(&receipt).expect("fixture JSON").into(),
+        })
+        .await
+        .expect("writer response")
+        .expect("inject corrupt receipt");
+    let (status, rejected) = f.post(ADMIT, request.clone(), PLAYER).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(rejected.get("published").is_none());
+    assert_eq!(rejected["error"], "InternalServerError");
+    assert_eq!(
+        assert_private_place(&f, &space, &request, &acknowledged).await,
+        original
+    );
+    assert!(pds.requests.lock().expect("fixture lock").is_empty());
+    task.abort();
+}
+
+/// A prior unpublished closing cannot roll back a new admission or be
+/// published on behalf of the submitter. The recovering worker can finish
+/// both, with a replay then attesting the new admission rather than the old.
+#[tokio::test]
+async fn signed_private_decision_survives_blocked_publication() {
+    let mut f = Fixture::with_scene_policy(true).await;
+    let space = open_space(&f).await;
+    let (pds, task) = personal_pds(&f, space.clone()).await;
+    let request = submit(&pds, "recreated");
+    let handle = f.handle();
+    handle
+        .run(QueuePrivate {
+            op: "original",
+            post: request["post"].clone(),
+        })
+        .await
+        .expect("writer response")
+        .expect("first version queued");
+    let uri = RecordUri::new(request["post"]["uri"].as_str().expect("fixture URI"));
+    handle
+        .run(ObservePrivateDeletion(uri))
+        .await
+        .expect("writer response")
+        .expect("deletion queued");
+    let (status, decision) = f.post(ADMIT, request.clone(), PLAYER).await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["status"], "admitted");
+    assert!(decision.get("published").is_none());
+    for position in 0..3 {
+        assert!(
+            handle
+                .reader()
+                .get(&keys::publication_queue(position))
+                .await
+                .expect("queued")
+                .is_some()
+        );
+        assert!(
+            handle
+                .reader()
+                .get(&keys::publication(position))
+                .await
+                .expect("not published")
+                .is_none()
+        );
+    }
+    assert_eq!(pds.requests.lock().expect("fixture lock").len(), 1);
+    f.reopen().await;
+    for position in 0..3 {
+        let key = keys::publication_queue(position).into();
+        assert!(
+            f.handle()
+                .run(motet_tenor::publication::Publish { key })
+                .await
+                .expect("worker reaches writer")
+                .expect("worker recovers exact intent")
+        );
+    }
+    let (status, affirmed) = f.post(ADMIT, request, PLAYER).await;
+    assert_eq!(status, StatusCode::OK, "{affirmed}");
+    assert_eq!(affirmed["published"], true);
+    assert_eq!(affirmed["epoch"], decision["epoch"]);
+    assert_eq!(affirmed["seq"], decision["seq"]);
+    assert_eq!(pds.requests.lock().expect("fixture lock").len(), 1);
+    task.abort();
+}
+
+async fn assert_private_place(f: &Fixture, space: &SpaceUri, request: &Value, response: &Value) -> String {
+    let world = Did::new(WORLD);
+    let records = spaces::storage::ReadStorage::new(f.handle().reader(), &world)
+        .list_records(space, ADMISSION_COLLECTION, None, 2, true)
+        .await
+        .expect("committed private World admissions");
+    assert_eq!(
+        records.records.len(),
+        1,
+        "signed admission acknowledged before its World publication"
+    );
+    let record = records.records.first().expect("the one World admission");
+    let value = atproto_dasl::from_slice_to_json(&record.value).expect("World admission DRISL");
+    assert_eq!(value.get("post"), request.get("post"));
+    assert_eq!(value.get("author").and_then(Value::as_str), Some(PLAYER));
+    assert_eq!(
+        value.get("place"),
+        Some(&json!({"epoch": response["epoch"], "seq": response["seq"]}))
+    );
+    record.cid.clone()
+}
+
 /// The tenor admits a credential-authenticated remote version only into the
 /// same Space, rejects tampered content, and stops a read overtaken by removal.
 #[tokio::test]
@@ -272,7 +549,8 @@ async fn verifies_remote_private_version_and_rechecks_role_before_publication() 
     let drained = motet_tenor::publication::drain(f.handle())
         .await
         .expect("drain admissions");
-    assert_eq!(drained.published, 1);
+    // The API already completed its own publication. Recovery finds no work.
+    assert_eq!(drained.published, 0);
     let world = Did::new(WORLD);
     let records = spaces::storage::ReadStorage::new(reader, &world)
         .list_records(&space, ADMISSION_COLLECTION, None, 100, true)

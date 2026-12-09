@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Ask the World to admit a post version authored by the service-auth issuer. The token audience is the hosted World DID or that DID with #motet_tenor, and lxm is this method. Identical retries return the recorded outcome even if membership changes. For a new operation, the tenor reads the version back from the author's PDS and checks current membership and scene cast in the World transaction.",
+			"description": "Ask the World to admit a post version authored by the service-auth issuer. The token audience is the hosted World DID or that DID with #motet_tenor, and lxm is this method. Identical retries of public posts return the recorded outcome even if membership changes. For private posts the author must still have access to the exact Space. For a new operation, the tenor reads the version back from the author's PDS and checks current membership and scene cast in the World transaction.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
@@ -41,6 +41,10 @@
 							"type": "integer",
 							"minimum": 0,
 							"description": "Present for an admitted post."
+						},
+						"published": {
+							"type": "boolean",
+							"description": "True only if the exact admitted private post’s World record was durably published in the same Space generation before the reply. Absent for public posts or when private publication was not confirmed. This is not permission or a promise to read the scene."
 						},
 						"reason": {
 							"type": "string",
