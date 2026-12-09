@@ -17,7 +17,7 @@ export type Refusal =
 
 export type AuthorProgress =
 	| { status: 'prepared' | 'writeUnconfirmed' | 'awaitingAdmission' | 'admissionUnconfirmed' }
-	| ({ status: 'admitted' } & Place)
+	| ({ status: 'admitted'; published?: true } & Place)
 	| { status: 'refused'; reason: Refusal };
 
 export type PostDraft = { attempt: string; selection: string; body: string; register: Register };

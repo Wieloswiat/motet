@@ -135,7 +135,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		expect(actions).toEqual([]);
 		await bob.getByLabel('Posting as').selectOption('out-of-character');
 		await editor.fill(text);
-		memberPlayStage(info, 'Send once and require an exact admission receipt');
+		memberPlayStage(info, 'Send once and require a durable admission receipt');
 		const submitted = waitForPost(bob, 'send');
 
 		await bob.getByRole('button', { name: 'Post', exact: true }).click();
@@ -143,13 +143,19 @@ test('a cast member explicitly posts and a different member reads the exact admi
 
 		expect(response.status()).toBe(200);
 		expect(response.headers()['cache-control']).toBe('private, no-store');
-		const receipt: { status: string; epoch: number; seq: number } = await response.json();
+
+		const receipt: { status: string; epoch: number; seq: number; published?: boolean } =
+			await response.json();
+
 		const attempt: string = response.request().postDataJSON().attempt;
 
 		expect(receipt.status).toBe('admitted');
-		await expect(
-			bob.getByRole('region', { name: 'Write a post' }).getByRole('status')
-		).toContainText('Admitted.');
+		expect(receipt.published, 'World admission must be durably published before reading').toBe(
+			true
+		);
+		await expect(bob.getByRole('region', { name: 'Write a post' }).getByRole('status')).toHaveText(
+			'Admitted and published.'
+		);
 		await expect(
 			bob.getByRole('region', { name: 'Admitted posts' }).getByText(text, { exact: true })
 		).toHaveCount(0);
@@ -196,7 +202,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		expect(actions).toEqual(['send', 'status']);
 		await expect(
 			bob.getByRole('region', { name: 'Your last post' }).getByRole('status')
-		).toContainText('Admitted.');
+		).toHaveText('Admitted and published.');
 		await expect(bob.getByText(text, { exact: true })).toHaveCount(0);
 
 		const saved = await bob.evaluate(() => ({

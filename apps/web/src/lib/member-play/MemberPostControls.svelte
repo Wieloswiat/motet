@@ -47,14 +47,16 @@
 		prepared: 'The post hasn’t been confirmed as sent.',
 		writeUnconfirmed: 'We haven’t confirmed that the post was saved.',
 		awaitingAdmission: 'Waiting for the World to admit this post.',
-		admissionUnconfirmed: 'We haven’t confirmed the World’s decision.',
-		admitted: 'Admitted.'
+		admissionUnconfirmed: 'We haven’t confirmed the World’s decision.'
 	};
 
-	const decided = $derived(progress?.status === 'admitted' || progress?.status === 'refused');
+	const published = $derived(progress?.status === 'admitted' && progress.published === true);
+	const awaitingPublication = $derived(progress?.status === 'admitted' && !published);
+	const complete = $derived(published || progress?.status === 'refused');
 
 	const canRetry = $derived(
-		progress?.status === 'writeUnconfirmed' ||
+		awaitingPublication ||
+			progress?.status === 'writeUnconfirmed' ||
 			progress?.status === 'awaitingAdmission' ||
 			progress?.status === 'admissionUnconfirmed'
 	);
@@ -227,15 +229,19 @@
 		{/if}
 		{#if progress}
 			<p role="status">
-				{progress.status === 'refused'
-					? `Refused: ${refusal[progress.reason]}`
-					: descriptions[progress.status]}
+				{#if progress.status === 'refused'}
+					Refused: {refusal[progress.reason]}
+				{:else if progress.status === 'admitted'}
+					{published ? 'Admitted and published.' : 'Admitted. Publication hasn’t been confirmed.'}
+				{:else}
+					{descriptions[progress.status]}
+				{/if}
 			</p>
 		{/if}
 		{#if issue}<p role="alert" class="issue">{issue}</p>{/if}
 		{#if attempt}
 			<div class="post-actions">
-				{#if !decided}
+				{#if !complete}
 					<button
 						class="m-button m-button--variant_outline"
 						type="button"
@@ -248,7 +254,8 @@
 						class="m-button m-button--variant_outline"
 						type="button"
 						onclick={() => check('retry')}
-						disabled={busy}>Check and retry admission</button
+						disabled={busy}
+						>{awaitingPublication ? 'Check publication' : 'Check and retry admission'}</button
 					>
 				{/if}
 				{#if canResend}
@@ -259,7 +266,7 @@
 						disabled={busy}>Send the same draft again</button
 					>
 				{/if}
-				{#if progress?.status === 'admitted' && selection && sentSelection === selection && onrefresh}
+				{#if published && selection && sentSelection === selection && onrefresh}
 					<button
 						class="m-button m-button--variant_outline"
 						type="button"
@@ -267,7 +274,7 @@
 						disabled={busy}>Refresh scene</button
 					>
 				{/if}
-				{#if decided}
+				{#if complete}
 					<button
 						class="m-button m-button--variant_text"
 						type="button"
