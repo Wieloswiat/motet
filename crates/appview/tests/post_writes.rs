@@ -28,6 +28,7 @@ use motet_appview::auth::{
     store::{SessionRef, SessionStore},
 };
 use motet_appview::outbox;
+use motet_appview::outbox::cutoff::{self, CloseResult, StartedClosing};
 use motet_appview::writes::client::Client;
 use motet_net::{Fetcher, Policy};
 use motet_rules::world::Command;
@@ -52,6 +53,7 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt as _;
 
 const WORLD: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+const OTHER_WORLD: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
 const OWNER: &str = "did:web:owner.example";
 const AUTHOR: &str = "did:web:alice.example";
 const OTHER_AUTHOR: &str = "did:web:bob.example";
@@ -83,28 +85,28 @@ impl IdentityResolver for Directory {
     }
 }
 
-struct Initialize;
+struct Initialize(&'static str, &'static str);
 
 impl Op for Initialize {
     type Output = ();
     type Error = PublicationError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<(), Self::Error> {
-        let world = Did::new(WORLD);
+        let world = Did::new(self.0);
         txn.begin_world(world.clone(), 1).expect("fresh World");
         let signing = txn.generate_key(&world, Purpose::Signing).expect("signing key");
         txn.generate_key(&world, Purpose::Kem).expect("KEM key");
         let info = WorldInfo {
             did: world.clone(),
             owner: Did::new(OWNER),
-            handle: "world.motet.test".into(),
+            handle: self.1.into(),
             epoch: 1,
             status: Status::Active,
             created: atproto_record::datetime::Datetime::now().into_string(),
-            document: document(WORLD, &signing),
+            document: document(self.0, &signing),
         };
         txn.put(keys::world_info(&world), serde_json::to_vec(&info)?.into());
-        txn.put(keys::handle("world.motet.test"), WORLD.as_bytes().into());
+        txn.put(keys::handle(self.1), self.0.as_bytes().into());
         repo::genesis(txn, &world).await?;
         spaces::bootstrap(txn, &world, &Did::new(OWNER), ProfileInput::default()).await?;
         let members = spaces::world_space(&world, spaces::MEMBERS).expect("members Space");
@@ -212,6 +214,10 @@ struct Network {
     fail_scene_check: AtomicBool,
     scene_replies: Mutex<VecDeque<Option<(StatusCode, Value)>>>,
     scene_check_pause: Mutex<Option<SceneCheckPause>>,
+    refresh_pause: Mutex<Option<SceneCheckPause>>,
+    nonce_pause: Mutex<Option<SceneCheckPause>>,
+    create_pause: Mutex<Option<SceneCheckPause>>,
+    service_token_pause: Mutex<Option<SceneCheckPause>>,
     tenor_faults: Mutex<VecDeque<StatusCode>>,
     failing_op: Mutex<Option<String>>,
     visible: AtomicBool,
@@ -237,6 +243,17 @@ impl Records for AuthorRepo {
     }
 }
 
+async fn pause_request(slot: &Mutex<Option<SceneCheckPause>>) -> bool {
+    let pause = slot.lock().expect("request pause").take();
+    if let Some(pause) = pause {
+        pause.reached.send(()).expect("test observes the request");
+        pause.resume.await.expect("test releases the request");
+        true
+    } else {
+        false
+    }
+}
+
 fn nonce(mut response: Response) -> Response {
     response
         .headers_mut()
@@ -246,6 +263,15 @@ fn nonce(mut response: Response) -> Response {
 
 async fn create_record(State(network): State<Arc<Network>>, Json(input): Json<Value>) -> Response {
     network.writes.fetch_add(1, Ordering::SeqCst);
+    if pause_request(&network.nonce_pause).await {
+        let mut response = nonce((StatusCode::UNAUTHORIZED, Json(json!({"error":"use_dpop_nonce"}))).into_response());
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("DPoP error=\"use_dpop_nonce\""),
+        );
+        return response;
+    }
+    pause_request(&network.create_pause).await;
     if network.fail_pds.load(Ordering::SeqCst) {
         return nonce((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"Unavailable"}))).into_response());
     }
@@ -256,7 +282,8 @@ async fn create_record(State(network): State<Arc<Network>>, Json(input): Json<Va
         Some("at.motet.pilot.post")
     );
     let record = input.get("record").expect("record");
-    assert_eq!(record.get("world").and_then(Value::as_str), Some(WORLD));
+    let world = record.get("world").and_then(Value::as_str).expect("World");
+    assert!(matches!(world, WORLD | OTHER_WORLD));
     assert_eq!(record.get("scene").and_then(Value::as_str), Some(SCENE));
     let rkey = input.get("rkey").and_then(Value::as_str).expect("create-only key");
     assert!(
@@ -279,7 +306,7 @@ async fn create_record(State(network): State<Arc<Network>>, Json(input): Json<Va
             Fetched {
                 cid: Cid::new(cid),
                 author: Did::new(author),
-                world: Did::new(WORLD),
+                world: Did::new(world),
                 scene: SceneId::new(SCENE),
             },
         );
@@ -295,7 +322,7 @@ async fn create_record(State(network): State<Arc<Network>>, Json(input): Json<Va
         Fetched {
             cid: Cid::new(cid.clone()),
             author: Did::new(author),
-            world: Did::new(WORLD),
+            world: Did::new(world),
             scene: SceneId::new(SCENE),
         },
     );
@@ -315,6 +342,23 @@ async fn create_record(State(network): State<Arc<Network>>, Json(input): Json<Va
         return nonce((StatusCode::OK, Body::from_stream(dropped)).into_response());
     }
     nonce(Json(json!({"uri":uri,"cid":cid})).into_response())
+}
+
+async fn refresh_token(State(network): State<Arc<Network>>) -> Response {
+    pause_request(&network.refresh_pause).await;
+    let scope = concat!(
+        "atproto repo:at.motet.pilot.post repo:at.motet.pilot.profile repo:at.motet.pilot.character ",
+        "rpc?lxm=at.motet.pilot.tenor.reserveWorld&lxm=at.motet.pilot.tenor.createWorld",
+        "&lxm=at.motet.pilot.play.openScene&lxm=at.motet.pilot.play.setSceneCast",
+        "&lxm=at.motet.pilot.play.closeScene&lxm=at.motet.pilot.play.submitAdmission&aud=*",
+    );
+    nonce(
+        Json(
+            json!({"access_token":"refreshed", "token_type":"DPoP", "expires_in":600,
+       "scope":scope, "sub":AUTHOR}),
+        )
+        .into_response(),
+    )
 }
 
 async fn get_record(State(network): State<Arc<Network>>, Query(query): Query<HashMap<String, String>>) -> Response {
@@ -355,14 +399,18 @@ async fn service_token(
     headers: axum::http::HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    pause_request(&network.service_token_pause).await;
     network.tokens.fetch_add(1, Ordering::SeqCst);
     let audience = query.get("aud").expect("audience");
     let method = query.get("lxm").expect("method");
-    assert_eq!(audience, &format!("{WORLD}#motet_tenor"));
+    assert!(matches!(
+        audience.strip_suffix("#motet_tenor"),
+        Some(WORLD | OTHER_WORLD)
+    ));
     assert_eq!(method, SUBMIT);
     let author = match headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) {
         Some("DPoP other-access-private") => OTHER_AUTHOR,
-        Some("DPoP access-private" | "DPoP fresh") => AUTHOR,
+        Some("DPoP access-private" | "DPoP fresh" | "DPoP refreshed") => AUTHOR,
         other => panic!("unexpected PDS access token: {other:?}"),
     };
     let (signed, jti) = token(&network.key, author, audience, method);
@@ -384,16 +432,7 @@ struct TenorProxy {
 
 async fn public_scene(State(proxy): State<TenorProxy>, request: Request) -> Response {
     assert!(!request.headers().contains_key(header::AUTHORIZATION));
-    let pause = proxy
-        .network
-        .scene_check_pause
-        .lock()
-        .expect("scene check pause")
-        .take();
-    if let Some(pause) = pause {
-        pause.reached.send(()).expect("test observes the check");
-        pause.resume.await.expect("test releases the check");
-    }
+    pause_request(&proxy.network.scene_check_pause).await;
     let reply = proxy
         .network
         .scene_replies
@@ -483,6 +522,10 @@ impl Fixture {
             fail_scene_check: AtomicBool::new(false),
             scene_replies: Mutex::new(VecDeque::new()),
             scene_check_pause: Mutex::new(None),
+            refresh_pause: Mutex::new(None),
+            nonce_pause: Mutex::new(None),
+            create_pause: Mutex::new(None),
+            service_token_pause: Mutex::new(None),
             tenor_faults: Mutex::new(VecDeque::new()),
             failing_op: Mutex::new(None),
             visible: AtomicBool::new(false),
@@ -498,6 +541,7 @@ impl Fixture {
                 .route("/xrpc/com.atproto.repo.createRecord", post(create_record))
                 .route("/xrpc/com.atproto.repo.getRecord", get(get_record))
                 .route("/xrpc/com.atproto.server.getServiceAuth", get(service_token))
+                .route("/oauth/token", post(refresh_token))
                 .with_state(Arc::clone(&network)),
         )
         .await;
@@ -512,7 +556,16 @@ impl Fixture {
                 checkpoint_every: Duration::from_secs(3600),
             },
         );
-        tenor.run(Initialize).await.expect("writer").expect("World setup");
+        tenor
+            .run(Initialize(WORLD, "world.motet.test"))
+            .await
+            .expect("writer")
+            .expect("World setup");
+        tenor
+            .run(Initialize(OTHER_WORLD, "other.motet.test"))
+            .await
+            .expect("writer")
+            .expect("second World setup");
         let identities: Arc<dyn IdentityResolver> = Arc::new(Directory(BTreeMap::from([
             (AUTHOR.into(), document(AUTHOR, &network.key)),
             (OTHER_AUTHOR.into(), document(OTHER_AUTHOR, &network.key)),
@@ -553,11 +606,18 @@ impl Fixture {
                 .with_state(proxy),
         )
         .await;
-        let world_doc: Document = serde_json::from_value(json!({"id": WORLD, "service": [{
-            "id":"#motet_tenor", "type":"MotetTenor", "serviceEndpoint":tenor_url,
-        }]}))
-        .expect("World DID document");
-        let directory: Arc<dyn IdentityResolver> = Arc::new(Directory(BTreeMap::from([(WORLD.into(), world_doc)])));
+        let directory: Arc<dyn IdentityResolver> = Arc::new(Directory(
+            [WORLD, OTHER_WORLD]
+                .into_iter()
+                .map(|world| {
+                    let doc = serde_json::from_value(json!({"id":world, "service":[{
+                        "id":"#motet_tenor", "type":"MotetTenor", "serviceEndpoint":tenor_url,
+                    }]}))
+                    .expect("World DID document");
+                    (world.into(), doc)
+                })
+                .collect(),
+        ));
         let client = Arc::new(
             Client::new(
                 fetcher.clone(),
@@ -631,6 +691,10 @@ impl Fixture {
     }
 
     fn scene_post_request(cookie: &str, op: &str, body: &str, scene: &str) -> Request {
+        Self::world_post_request(cookie, op, body, WORLD, scene)
+    }
+
+    fn world_post_request(cookie: &str, op: &str, body: &str, world: &str, scene: &str) -> Request {
         Request::builder()
             .method("POST")
             .uri("/xrpc/at.motet.pilot.createPost")
@@ -638,7 +702,7 @@ impl Fixture {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, format!("__Host-motet_session={cookie}"))
             .body(Body::from(
-                json!({"op":op,"world":WORLD,"scene":scene,"body":body, "register":"in-character"}).to_string(),
+                json!({"op":op,"world":world,"scene":scene,"body":body, "register":"in-character"}).to_string(),
             ))
             .expect("request")
     }
@@ -652,10 +716,14 @@ impl Fixture {
     }
 
     async fn post_with(&self, op: &str, body: &str) -> (StatusCode, Value) {
+        self.post_in_world(WORLD, op, body).await
+    }
+
+    async fn post_in_world(&self, world: &str, op: &str, body: &str) -> (StatusCode, Value) {
         let response = self
             .router
             .clone()
-            .oneshot(self.post_request_with(op, body))
+            .oneshot(Self::world_post_request(&self.cookie, op, body, world, SCENE))
             .await
             .expect("AppView response");
         let status = response.status();
@@ -820,6 +888,294 @@ async fn space_only_scene_never_enters_the_public_outbox_or_pds() {
         .expect("outbox");
     assert_eq!(jobs, 0, "even the local public outbox must not receive private prose");
     assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
+}
+
+fn pause_at(
+    slot: &Mutex<Option<SceneCheckPause>>,
+) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+    let (reached, observed) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *slot.lock().expect("request pause") = Some(SceneCheckPause { reached, resume });
+    (observed, release)
+}
+
+async fn cutoff_pool(fixture: &Fixture) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*fixture.pool.connect_options()).clone())
+        .await
+        .expect("independent AppView database pool")
+}
+
+async fn cutoff_receipt(fixture: &Fixture, world: &str) -> StartedClosing {
+    let head = repo::head(fixture.tenor.reader(), &Did::new(world))
+        .await
+        .expect("repo head")
+        .expect("World repo");
+    StartedClosing {
+        world: Did::new(world),
+        actor: Did::new(OWNER),
+        op: atproto_record::tid::Tid::new().to_string(),
+        expected_revision: 0,
+        revision: 1,
+        initial_public_cid: head.cid,
+        initial_public_data: head.data,
+        initial_public_rev: head.rev,
+        publication_before: 0,
+    }
+}
+
+async fn reached(boundary: tokio::sync::oneshot::Receiver<()>) {
+    tokio::time::timeout(Duration::from_secs(8), boundary)
+        .await
+        .expect("request reaches boundary")
+        .expect("PDS request reaches fixture");
+}
+
+async fn blocked_close(pool: &PgPool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO service.public_post_cutoff AS gate %')",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("inspect the independent close connection");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("close actually waits on the live sender transaction");
+}
+
+/// First close racing the first enqueue must win even when no gate row existed
+/// and the delayed World proof says the scene remains in the public repo.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn cutoff_first_close_rejects_delayed_public_enqueue() {
+    let fixture = Fixture::new(false).await;
+    let (checking, release) = pause_at(&fixture.network.scene_check_pause);
+    let router = fixture.router.clone();
+    let request = fixture.post_request();
+    let post = tokio::spawn(async move { router.oneshot(request).await.expect("AppView response") });
+    reached(checking).await;
+
+    let independent = cutoff_pool(&fixture).await;
+    let mut receipt = cutoff_receipt(&fixture, WORLD).await;
+    assert_eq!(
+        cutoff::close(&independent, &receipt).await.expect("close"),
+        CloseResult::Closed
+    );
+    independent.close().await;
+    let empty_archive = motet_appview::archive::Archive::new(Arc::new(InMemory::new()), "cutoff-rebuild");
+    motet_appview::projection::rebuild(&fixture.pool, &empty_archive)
+        .await
+        .expect("rebuild projections");
+    let restarted = cutoff_pool(&fixture).await;
+    assert_eq!(
+        cutoff::close(&restarted, &receipt).await.expect("idempotent close"),
+        CloseResult::Replayed
+    );
+    receipt.initial_public_data = atproto_dasl::compute_cid_from_json(&json!({"different": "MST"})).expect("other CID");
+    assert_eq!(
+        cutoff::close(&restarted, &receipt).await.expect("conflicting close"),
+        CloseResult::Conflict
+    );
+
+    release.send(()).expect("World still returns the exact public record");
+    assert_eq!(post.await.expect("post handler").status(), StatusCode::CONFLICT);
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM service.outbox")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("outbox");
+    assert_eq!(
+        jobs, 0,
+        "even the local public outbox must not receive the rejected draft"
+    );
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
+}
+
+/// A close can commit while refresh is in flight. A prepared grant returned
+/// after close is not permission to start any create request.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn cutoff_during_grant_refresh_prevents_dispatch() {
+    let mut fixture = Fixture::new(false).await;
+    let mut grant = fixture
+        .store
+        .get_session::<Grant>(&fixture.cookie)
+        .await
+        .expect("read grant")
+        .expect("grant")
+        .grant;
+    grant.expires_at = Utc::now().timestamp() - 1;
+    fixture.cookie = fixture
+        .store
+        .create_session(&grant, Utc::now() + ChronoDuration::hours(1))
+        .await
+        .expect("expired access token session");
+
+    let (refreshing, release) = pause_at(&fixture.network.refresh_pause);
+    let router = fixture.router.clone();
+    let request = fixture.post_request();
+    let post = tokio::spawn(async move { router.oneshot(request).await.expect("AppView response") });
+    reached(refreshing).await;
+    let independent = cutoff_pool(&fixture).await;
+    let receipt = cutoff_receipt(&fixture, WORLD).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), cutoff::close(&independent, &receipt))
+            .await
+            .expect("refresh must not hold the dispatch fence")
+            .expect("close"),
+        CloseResult::Closed
+    );
+    release.send(()).expect("supply the fresh grant after close");
+    assert_eq!(post.await.expect("post handler").status(), StatusCode::CONFLICT);
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
+}
+
+/// If a dispatch already won, a healthy separate closer cannot overtake its
+/// nonce retry. Subsequent requests still cannot acquire send permission.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn cutoff_waits_for_inflight_create_including_nonce_retry() {
+    let fixture = Fixture::new(false).await;
+    let (first_attempt, start_retry) = pause_at(&fixture.network.nonce_pause);
+    let (retrying, finish) = pause_at(&fixture.network.create_pause);
+    let (preparing_admission, release_token) = pause_at(&fixture.network.service_token_pause);
+    let router = fixture.router.clone();
+    let request = fixture.post_request();
+    let post = tokio::spawn(async move { router.oneshot(request).await.expect("AppView response") });
+    reached(first_attempt).await;
+    let independent = cutoff_pool(&fixture).await;
+    let receipt = cutoff_receipt(&fixture, WORLD).await;
+    let closing = tokio::spawn(async move { cutoff::close(&independent, &receipt).await.expect("close") });
+    blocked_close(&fixture.pool).await;
+    start_retry.send(()).expect("PDS challenges with a nonce");
+    reached(retrying).await;
+    assert!(
+        !closing.is_finished(),
+        "the retry is still part of the guarded dispatch"
+    );
+    finish.send(()).expect("PDS receives and finishes the retry");
+    reached(preparing_admission).await;
+    assert_eq!(closing.await.expect("closer"), CloseResult::Closed);
+    release_token.send(()).expect("signed token arrives after close");
+    let answer = post.await.expect("post handler");
+    assert_eq!(answer.status(), StatusCode::OK);
+    let answer: Value = serde_json::from_slice(&to_bytes(answer.into_body(), 4096).await.expect("body")).expect("JSON");
+    assert_eq!(answer["status"], "failed", "public publication alone is not admission");
+    assert_eq!(fixture.post().await.0, StatusCode::CONFLICT);
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 2);
+    assert!(
+        fixture.network.submissions.lock().expect("submissions").is_empty(),
+        "closed local gate must not start admission"
+    );
+}
+
+/// An old uncertain send can commit late, but after close only read-back may
+/// prove it. It must not resend or fence the same author's next open World.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn cutoff_reconciles_old_send_without_blocking_an_open_world() {
+    let fixture = Fixture::new(true).await;
+    let op = atproto_record::tid::Tid::new().to_string();
+    assert_eq!(
+        fixture.post_with(&op, "old public draft").await.0,
+        StatusCode::BAD_GATEWAY
+    );
+    let pds_reads = fixture.network.reads.load(Ordering::SeqCst);
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 1);
+    let receipt = cutoff_receipt(&fixture, WORLD).await;
+    assert_eq!(
+        cutoff::close(&cutoff_pool(&fixture).await, &receipt)
+            .await
+            .expect("close"),
+        CloseResult::Closed
+    );
+    fixture.network.fail_pds.store(false, Ordering::SeqCst);
+    fixture.network.visible.store(true, Ordering::SeqCst);
+    let (stop, worker) = fixture.worker();
+    sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp() WHERE op_id = $1")
+        .bind(&op)
+        .execute(&fixture.pool)
+        .await
+        .expect("make read-back due");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.network.reads.load(Ordering::SeqCst) == pds_reads {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the independent worker rechecks the author's public PDS");
+    assert_eq!(
+        fixture.network.writes.load(Ordering::SeqCst),
+        1,
+        "absence is not permission to resend"
+    );
+    assert_eq!(
+        fixture.post_with(&op, "changed private draft").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let next = atproto_record::tid::Tid::new().to_string();
+    let (status, admitted) = fixture.post_in_world(OTHER_WORLD, &next, "another World").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(admitted["status"], "admitted");
+    let next_cutoff = cutoff_receipt(&fixture, OTHER_WORLD).await;
+    cutoff::close(&cutoff_pool(&fixture).await, &next_cutoff)
+        .await
+        .expect("close the second World");
+    assert_eq!(
+        fixture.post_in_world(OTHER_WORLD, &next, "another World").await,
+        (status, admitted)
+    );
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 2);
+
+    let record: Value =
+        sqlx::query_scalar("SELECT payload->'record' FROM service.outbox WHERE op_id = $1 AND state = 'queued'")
+            .bind(&op)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("old send remains uncertain");
+    let uri = format!("at://{AUTHOR}/at.motet.pilot.post/{op}");
+    let cid = atproto_dasl::compute_cid_from_json(&record)
+        .expect("record digest")
+        .to_string();
+    fixture.network.records.lock().expect("records").insert(
+        uri.clone(),
+        Fetched {
+            cid: Cid::new(cid.clone()),
+            author: Did::new(AUTHOR),
+            world: Did::new(WORLD),
+            scene: SceneId::new(SCENE),
+        },
+    );
+    fixture
+        .network
+        .values
+        .lock()
+        .expect("values")
+        .insert(uri.clone(), record);
+    sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp() WHERE op_id = $1")
+        .bind(&op)
+        .execute(&fixture.pool)
+        .await
+        .expect("make late commit read-back due");
+    wait_for(&fixture.pool, "failed", false).await;
+    stop.send(true).expect("stop worker");
+    worker.await.expect("worker exits");
+    let (_, reconciled) = fixture.status(&uri).await;
+    assert_eq!(reconciled["status"], "failed");
+    assert_eq!(reconciled["cid"], cid);
+    assert!(reconciled["reason"].as_str().expect("reason").contains("public PDS"));
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 2);
+    let submissions = fixture.network.submissions.lock().expect("submissions");
+    assert_eq!(submissions.len(), 1);
+    assert_eq!(submissions[0]["world"], OTHER_WORLD);
 }
 
 /// A positive preflight at enqueue is not a lasting permission to send.

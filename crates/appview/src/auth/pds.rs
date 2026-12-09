@@ -5,6 +5,7 @@
 //! never hands the member's OAuth token to the tenor.
 
 use std::fmt;
+use std::time::Duration;
 
 use atproto_client::client::{
     Auth, CallLimits, DpopBody, DpopPresentation, XrpcResponse, dpop_call_as, is_nonce_challenge, xrpc_call_with_limits,
@@ -319,6 +320,55 @@ impl PdsClient {
         successful_body(response)
     }
 
+    /// Prepare without holding the World fence across grant refresh.
+    pub(crate) async fn prepare_public_post(
+        &self,
+        session: &SessionRef,
+        author: &str,
+        rkey: &str,
+        record: &Value,
+    ) -> Result<PreparedPublicPost, PdsError> {
+        let grant = self.fresh_grant(session).await?;
+        if grant.did != author {
+            return Err(PdsError::Session);
+        }
+        let url = method_url(&self.fetcher, &grant.pds, CREATE_RECORD)?;
+        let body = json!({"repo": author, "collection": POST, "rkey": rkey, "record": record});
+        Ok(PreparedPublicPost { grant, url, body })
+    }
+
+    /// Run all PDS create attempts under the caller's World fence. The bound
+    /// includes any SDK nonce retry; it cannot tell whether the PDS committed.
+    pub(crate) async fn dispatch_public_post(&self, prepared: PreparedPublicPost) -> Result<Value, PdsError> {
+        let response = tokio::time::timeout(
+            Duration::from_secs(25),
+            resource_call(
+                &self.fetcher,
+                &prepared.grant,
+                Method::POST,
+                &prepared.url,
+                Some(&prepared.body),
+            ),
+        )
+        .await
+        .map_err(|_| PdsError::Transport)??;
+        successful_body(response)
+    }
+
+    pub(crate) async fn get_pinned_public_post(
+        &self,
+        session: &SessionRef,
+        author: &str,
+        pds: &str,
+        rkey: &str,
+    ) -> Result<Option<Value>, PdsError> {
+        let grant = self.fresh_grant(session).await?;
+        if grant.did != author || grant.pds != pds {
+            return Err(PdsError::Endpoint);
+        }
+        self.get_record_with_grant(&grant, POST, rkey).await
+    }
+
     /// Read a record from the authorized member's repo after an uncertain write.
     ///
     /// A missing record is distinct from an unavailable PDS; only the former
@@ -333,12 +383,21 @@ impl PdsClient {
             return Err(PdsError::InvalidRequest);
         }
         let grant = self.fresh_grant(session).await?;
+        self.get_record_with_grant(&grant, collection, rkey).await
+    }
+
+    async fn get_record_with_grant(
+        &self,
+        grant: &Grant,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<Value>, PdsError> {
         let mut url = method_url(&self.fetcher, &grant.pds, GET_RECORD)?;
         url.query_pairs_mut()
             .append_pair("repo", &grant.did)
             .append_pair("collection", collection)
             .append_pair("rkey", rkey);
-        let response = resource_call(&self.fetcher, &grant, Method::GET, &url, None).await?;
+        let response = resource_call(&self.fetcher, grant, Method::GET, &url, None).await?;
         if response.status == StatusCode::NOT_FOUND
             || (response.status == StatusCode::BAD_REQUEST
                 && response
@@ -511,6 +570,19 @@ impl PdsClient {
         grant.scope = token.scope;
         grant.expires_at = expires_at;
         Ok(grant)
+    }
+}
+
+/// A one-use PDS request. Grant material never leaves this module.
+pub(crate) struct PreparedPublicPost {
+    grant: Grant,
+    url: Url,
+    body: Value,
+}
+
+impl PreparedPublicPost {
+    pub(crate) fn pds(&self) -> &str {
+        &self.grant.pds
     }
 }
 

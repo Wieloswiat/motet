@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::auth::{self, store::SessionRef};
 use crate::writes::{client::Client, post};
+
+pub mod cutoff;
 
 const LEASE: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_secs(1);
@@ -33,9 +35,12 @@ pub struct Job {
 /// Queues an operation once. Account insertion is serialized so a concurrent
 /// insert cannot become visible ahead of an earlier uncommitted operation.
 pub async fn enqueue(pool: &PgPool, account: &str, op_id: &str, kind: &str, payload: &Value) -> sqlx::Result<Uuid> {
-    insert(pool, account, op_id, kind, payload, None, None)
+    let mut tx = pool.begin().await?;
+    let id = insert(&mut tx, account, op_id, kind, payload, None, None)
         .await?
-        .ok_or(sqlx::Error::RowNotFound)
+        .ok_or(sqlx::Error::RowNotFound)?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// Look up a retry without inserting its body or depending on the scene host.
@@ -54,16 +59,32 @@ pub(crate) async fn existing_post(
     Ok(row.map(|(id, kind, stored)| (id, kind == POST_KIND && stored.as_ref() == Some(request))))
 }
 
-pub(crate) async fn enqueue_post(
+pub(crate) enum EnqueuePost {
+    Ready(Uuid),
+    Conflict,
+    Closed,
+}
+
+pub(crate) async fn enqueue_public_post(
     pool: &PgPool,
     account: &str,
     op_id: &str,
     payload: &Value,
     request: &Value,
     session: &SessionRef,
-) -> sqlx::Result<Option<Uuid>> {
-    insert(
-        pool,
+    world: &str,
+) -> sqlx::Result<EnqueuePost> {
+    let mut tx = pool.begin().await?;
+    if !cutoff::lock_open(&mut tx, world).await? {
+        tx.commit().await?;
+        return Ok(match existing_post(pool, account, op_id, request).await? {
+            Some((id, true)) => EnqueuePost::Ready(id),
+            Some((_, false)) => EnqueuePost::Conflict,
+            None => EnqueuePost::Closed,
+        });
+    }
+    let id = insert(
+        &mut tx,
         account,
         op_id,
         POST_KIND,
@@ -71,11 +92,13 @@ pub(crate) async fn enqueue_post(
         Some(request),
         Some(session.as_bytes()),
     )
-    .await
+    .await?;
+    tx.commit().await?;
+    Ok(id.map_or(EnqueuePost::Conflict, EnqueuePost::Ready))
 }
 
 async fn insert(
-    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
     account: &str,
     op_id: &str,
     kind: &str,
@@ -83,12 +106,11 @@ async fn insert(
     request: Option<&Value>,
     session: Option<&[u8]>,
 ) -> sqlx::Result<Option<Uuid>> {
-    let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(account)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    let id = sqlx::query_scalar(
+    sqlx::query_scalar(
         "INSERT INTO service.outbox (id, account, op_id, kind, payload, request, session_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (account, op_id) DO UPDATE SET op_id = EXCLUDED.op_id \
@@ -102,15 +124,14 @@ async fn insert(
     .bind(payload)
     .bind(request)
     .bind(session)
-    .fetch_optional(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(id)
+    .fetch_optional(&mut **tx)
+    .await
 }
 
 /// Claims due jobs, preserving PDS write and tenor admission order per account.
 ///
 /// A published post waiting on admission does not block later PDS writes.
+/// Closed-World reconciliation has no sends and cannot block open jobs.
 /// `attempts` is the claim generation, not a retry count alone.
 pub async fn claim(pool: &PgPool, owner: &str, limit: i64, lease: Duration) -> sqlx::Result<Vec<Job>> {
     claim_matching(pool, owner, limit, lease, None, None).await
@@ -128,15 +149,19 @@ async fn claim_matching(
         "UPDATE service.outbox o SET lease_owner = $1, lease_until = clock_timestamp() + $2, attempts = attempts + 1 \
          WHERE o.id IN ( \
              SELECT j.id FROM service.outbox j \
-             WHERE j.state = 'queued' AND NOT j.paused AND j.next_attempt_at <= clock_timestamp() \
+             LEFT JOIN service.public_post_cutoff g ON g.world = j.payload->>'world' AND j.kind = 'create-post' \
+             WHERE j.state = 'queued' AND (NOT j.paused OR g.started IS NOT NULL) \
+               AND j.next_attempt_at <= clock_timestamp() \
                AND (j.lease_until IS NULL OR j.lease_until <= clock_timestamp()) \
                AND ($4::text IS NULL OR j.kind = $4) AND ($5::uuid IS NULL OR j.id = $5) \
-               AND NOT EXISTS ( \
+               AND (g.started IS NOT NULL OR NOT EXISTS ( \
                    SELECT 1 FROM service.outbox e \
+                   LEFT JOIN service.public_post_cutoff eg ON eg.world = e.payload->>'world' AND e.kind = 'create-post' \
                    WHERE e.account = j.account AND e.state = 'queued' AND e.sequence < j.sequence \
+                     AND eg.started IS NULL \
                      AND NOT (j.kind = 'create-post' AND j.payload->>'stage' IN ('publish', 'publishing') \
-                              AND e.kind = 'create-post' AND e.payload->>'stage' = 'admission')) \
-             ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) \
+                              AND e.kind = 'create-post' AND e.payload->>'stage' = 'admission'))) \
+             ORDER BY (g.started IS NOT NULL), j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) \
          RETURNING o.id, o.account, o.op_id, o.kind, o.payload, o.attempts, o.session_id",
     )
     .bind(owner)
@@ -172,20 +197,81 @@ pub async fn finish(pool: &PgPool, job: &Job, owner: &str, failed: bool, outcome
     Ok(done.rows_affected() == 1)
 }
 
-/// Claims the send boundary again after remote scene verification. Preserve
-/// `publishing` on a resend because an earlier request may still succeed.
-pub(crate) async fn mark_publishing(pool: &PgPool, job: &Job, owner: &str) -> sqlx::Result<bool> {
+pub(crate) enum DispatchPermission<T> {
+    Open(T),
+    Closed,
+    Stale,
+}
+
+/// Record the PDS origin and uncertain stage before any external request. The
+/// permission is checked again after this commit, at actual network dispatch.
+pub(crate) async fn mark_publishing(
+    pool: &PgPool,
+    job: &Job,
+    owner: &str,
+    world: &str,
+    pds: &str,
+) -> sqlx::Result<DispatchPermission<()>> {
+    let mut tx = pool.begin().await?;
+    if !cutoff::lock_open(&mut tx, world).await? {
+        return Ok(DispatchPermission::Closed);
+    }
     let updated = sqlx::query(
-        "UPDATE service.outbox SET payload = jsonb_set(payload, '{stage}', '\"publishing\"'::jsonb) \
+        "UPDATE service.outbox SET payload = payload || jsonb_build_object('stage', 'publishing', 'pds', $5::text) \
          WHERE id = $1 AND lease_owner = $2 AND attempts = $3 AND state = 'queued' \
-           AND lease_until > clock_timestamp() AND payload->>'stage' IN ('publish', 'publishing')",
+           AND lease_until > clock_timestamp() AND payload->>'world' = $4 \
+           AND payload->>'stage' IN ('publish', 'publishing') AND coalesce(payload->>'pds', $5) = $5",
     )
     .bind(job.id)
     .bind(owner)
     .bind(job.attempts)
-    .execute(pool)
+    .bind(world)
+    .bind(pds)
+    .execute(&mut *tx)
     .await?;
-    Ok(updated.rows_affected() == 1)
+    tx.commit().await?;
+    Ok(if updated.rows_affected() == 1 {
+        DispatchPermission::Open(())
+    } else {
+        DispatchPermission::Stale
+    })
+}
+
+/// Keep this transaction across the bounded external dispatch. It is not a
+/// distributed acknowledgement: a disconnect can release the database locks
+/// before the network request completes, and a timed-out PDS can still commit.
+pub(crate) async fn dispatch_permission(
+    pool: &PgPool,
+    job: &Job,
+    owner: &str,
+    world: &str,
+    stage: &str,
+) -> sqlx::Result<DispatchPermission<Transaction<'static, Postgres>>> {
+    let mut tx = pool.begin().await?;
+    if !cutoff::lock_open(&mut tx, world).await? {
+        return Ok(DispatchPermission::Closed);
+    }
+    // Evaluate the lease after obtaining the job lock: a wait for another
+    // transaction must not let a previously checked lease expire unnoticed.
+    let live: Option<bool> = sqlx::query_scalar(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT lease_until FROM service.outbox \
+             WHERE id = $1 AND lease_owner = $2 AND attempts = $3 AND state = 'queued' \
+               AND payload->>'world' = $4 AND payload->>'stage' = $5 FOR SHARE \
+         ) SELECT coalesce(lease_until > clock_timestamp(), false) FROM locked",
+    )
+    .bind(job.id)
+    .bind(owner)
+    .bind(job.attempts)
+    .bind(world)
+    .bind(stage)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(if live == Some(true) {
+        DispatchPermission::Open(tx)
+    } else {
+        DispatchPermission::Stale
+    })
 }
 
 /// Makes a stage transition durable before the corresponding outbound call.
@@ -210,8 +296,9 @@ pub(crate) async fn may_submit(pool: &PgPool, job: &Job, owner: &str) -> sqlx::R
         "SELECT EXISTS (SELECT 1 FROM service.outbox j \
          WHERE j.id = $1 AND j.lease_owner = $2 AND j.attempts = $3 AND j.state = 'queued' \
            AND j.lease_until > clock_timestamp() AND j.payload->>'stage' = 'admission' \
-           AND NOT EXISTS (SELECT 1 FROM service.outbox e WHERE e.account = j.account \
-                           AND e.state = 'queued' AND e.sequence < j.sequence))",
+           AND NOT EXISTS (SELECT 1 FROM service.outbox e \
+               LEFT JOIN service.public_post_cutoff eg ON eg.world = e.payload->>'world' AND e.kind = 'create-post' \
+               WHERE e.account = j.account AND e.state = 'queued' AND e.sequence < j.sequence AND eg.started IS NULL))",
     )
     .bind(job.id)
     .bind(owner)
@@ -228,10 +315,9 @@ fn retry_delay(job: &Job) -> Duration {
 /// Reschedules a PDS write only when the caller knows no request was sent.
 pub(crate) async fn retry_publication(pool: &PgPool, job: &Job, owner: &str) -> sqlx::Result<bool> {
     let updated = sqlx::query(
-        "UPDATE service.outbox SET payload = jsonb_set(payload, '{stage}', '\"publish\"'::jsonb), \
-         next_attempt_at = clock_timestamp() + $4, lease_owner = NULL, lease_until = NULL \
+        "UPDATE service.outbox SET next_attempt_at = clock_timestamp() + $4, lease_owner = NULL, lease_until = NULL \
          WHERE id = $1 AND lease_owner = $2 AND attempts = $3 AND state = 'queued' \
-           AND lease_until > clock_timestamp() AND payload->>'stage' = 'publishing'",
+           AND lease_until > clock_timestamp() AND payload->>'stage' = 'publish'",
     )
     .bind(job.id)
     .bind(owner)
