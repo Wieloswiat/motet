@@ -15,11 +15,11 @@ use std::sync::Arc;
 use motet_log::Seq;
 use sqlx::PgPool;
 
-use crate::archive::private::{PrivateArchiveError, PrivateStore, RepoScope, SnapshotHead};
+use crate::archive::private::{PrivateArchiveError, PrivateStore, RecordPin, RepoScope, SnapshotHead, StagedSnapshot};
 use crate::archive::{Archive, ArchiveError, ArchiveWriter};
 use crate::event::Event;
 use crate::private_spaces::{access::SpaceGeneration, snapshot::VerifiedSceneRepo};
-use crate::projection::{self, ApplyBatch, ProjectionError};
+use crate::projection::{self, ApplyBatch, ProjectionError, RetentionPlan};
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
@@ -56,6 +56,31 @@ impl<'a> PrivateIngestScope<'a> {
     pub const fn new(current: &'a mut SpaceGeneration, author_repo: &'a str) -> Self {
         Self { current, author_repo }
     }
+}
+
+const RETENTION_ATTEMPTS: u8 = 16;
+
+/// One coordinated refresh may check at most this many exact admissions.
+/// A new retention checks at most 513 World decision rows in each of planning and apply.
+#[derive(Debug)]
+pub struct AuthorRetentionBudget(u8);
+
+impl Default for AuthorRetentionBudget {
+    fn default() -> Self {
+        Self(RETENTION_ATTEMPTS)
+    }
+}
+
+impl AuthorRetentionBudget {
+    fn charge(&mut self) -> Result<(), PrivateArchiveError> {
+        self.0 = self.0.checked_sub(1).ok_or(PrivateArchiveError::Limit)?;
+        Ok(())
+    }
+}
+
+enum PrivateFormat {
+    Legacy,
+    Selective,
 }
 
 /// The one process indexing into this deployment.
@@ -97,25 +122,44 @@ impl Indexer {
         Ok(seq)
     }
 
-    /// Append a snapshot verified for the coordinator's current scope. The
-    /// caller must serialize changes to `current` with this operation. The
-    /// verifier's generation came from its earlier request, not the peer.
+    /// Append a complete verified snapshot for the coordinator's current scope.
+    /// Author snapshots are evidence-only, even for already admitted posts.
     pub async fn ingest_private(
         &mut self,
         live: PrivateIngestScope<'_>,
         snapshot: &VerifiedSceneRepo,
     ) -> Result<Seq, IndexError> {
-        if self.poisoned {
-            return Err(IndexError::Poisoned);
-        }
         let scope = RepoScope::for_job(live.current, live.author_repo);
+        let format = if scope.repo == scope.space.authority {
+            PrivateFormat::Legacy
+        } else {
+            PrivateFormat::Selective
+        };
+        self.ingest_protected(scope, snapshot, format).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn ingest_v2_fixture(
+        &mut self,
+        live: PrivateIngestScope<'_>,
+        snapshot: &VerifiedSceneRepo,
+    ) -> Result<Seq, IndexError> {
+        let scope = RepoScope::for_job(live.current, live.author_repo);
+        self.ingest_protected(scope, snapshot, PrivateFormat::Legacy).await
+    }
+
+    async fn ingest_protected(
+        &mut self,
+        scope: RepoScope,
+        snapshot: &VerifiedSceneRepo,
+        format: PrivateFormat,
+    ) -> Result<Seq, IndexError> {
+        let store = self.protected_store()?;
         scope.check(snapshot)?;
-        let position = self.archive.next();
-        let store = self
-            .private
-            .as_ref()
-            .ok_or(ArchiveError::PrivateUnavailable(position))?;
-        let baseline = projection::plan_private(&self.pool, &scope, snapshot).await?;
+        let baseline = match format {
+            PrivateFormat::Legacy => projection::plan_private(&self.pool, &scope, snapshot).await?,
+            PrivateFormat::Selective => projection::plan_author_snapshot(&self.pool, &scope).await?,
+        };
         let head = SnapshotHead::verified(snapshot)?;
         if let Some((seq, previous)) = &baseline.head {
             if previous == &head {
@@ -125,10 +169,70 @@ impl Indexer {
                 return Err(PrivateArchiveError::Revision.into());
             }
         }
-        let stage = store.stage_delta(position, &baseline, snapshot).await?;
+        let position = self.archive.next();
+        let stage = match format {
+            PrivateFormat::Legacy => store.stage_delta(position, &baseline, snapshot).await?,
+            PrivateFormat::Selective => store.stage_author_snapshot(position, &baseline, snapshot, head).await?,
+        };
+        self.commit_private(&store, stage, format).await
+    }
+
+    /// Materialize only the requested exact current author pin and only with a
+    /// definite admission at the current archived World head. The coordinator
+    /// must keep one shared budget per refresh and recheck the remote generation.
+    pub async fn retain_private_author(
+        &mut self,
+        live: PrivateIngestScope<'_>,
+        snapshot: &VerifiedSceneRepo,
+        rkey: &str,
+        cid: &str,
+        budget: &mut AuthorRetentionBudget,
+    ) -> Result<Seq, IndexError> {
+        budget.charge()?;
+        let store = self.protected_store()?;
+        let scope = RepoScope::for_job(live.current, live.author_repo);
+        scope.check(snapshot)?;
+        let pin = RecordPin::from_record(snapshot.author_post(rkey).ok_or(PrivateArchiveError::Retention)?);
+        if pin.cid != cid {
+            return Err(PrivateArchiveError::Retention.into());
+        }
+        let head = SnapshotHead::verified(snapshot)?;
+        let plan = projection::plan_retention(&self.pool, &scope, pin.clone(), &head).await?;
+        match plan {
+            RetentionPlan::Already { seq, locator } => {
+                // Lost or damaged retained bytes do not become eligible for repair.
+                store.read_payload(&scope, &pin, locator).await?;
+                Ok(seq)
+            }
+            RetentionPlan::New(permit) => {
+                let stage = store.stage_retention(self.archive.next(), *permit, snapshot).await?;
+                self.commit_private(&store, stage, PrivateFormat::Selective).await
+            }
+        }
+    }
+
+    fn protected_store(&self) -> Result<Arc<PrivateStore>, IndexError> {
+        if self.poisoned {
+            return Err(IndexError::Poisoned);
+        }
+        self.private
+            .clone()
+            .ok_or_else(|| ArchiveError::PrivateUnavailable(self.archive.next()).into())
+    }
+
+    async fn commit_private(
+        &mut self,
+        store: &PrivateStore,
+        stage: StagedSnapshot,
+        format: PrivateFormat,
+    ) -> Result<Seq, IndexError> {
         let locator = stage.locator();
         self.poisoned = true;
-        let seq = match self.archive.append_private(locator).await {
+        let appended = match format {
+            PrivateFormat::Legacy => self.archive.append_private(locator).await,
+            PrivateFormat::Selective => self.archive.append_selective(locator).await,
+        };
+        let seq = match appended {
             Ok(seq) => seq,
             Err(error) => {
                 // The exact locator may already be canonical. Only a known
@@ -139,16 +243,24 @@ impl Indexer {
                 return Err(error.into());
             }
         };
-        let (scope, evidence) = store.read_evidence(seq, locator).await?;
-        let mut conn = self.pool.acquire().await?;
-        projection::apply_batch(
-            &mut conn,
-            projection::LIVE,
-            seq,
-            ApplyBatch::Private(&scope, &evidence, locator),
-        )
-        .await?;
+        match format {
+            PrivateFormat::Legacy => {
+                let (scope, evidence) = store.read_evidence(seq, locator).await?;
+                self.apply_protected(seq, ApplyBatch::Private(&scope, &evidence, locator))
+                    .await?;
+            }
+            PrivateFormat::Selective => {
+                let (scope, evidence) = store.read_selective(seq, locator).await?;
+                self.apply_protected(seq, ApplyBatch::Selective(&scope, &evidence, locator))
+                    .await?;
+            }
+        }
         self.poisoned = false;
         Ok(seq)
+    }
+
+    async fn apply_protected(&self, seq: Seq, batch: ApplyBatch<'_>) -> Result<(), ProjectionError> {
+        let mut conn = self.pool.acquire().await.map_err(|_| ProjectionError::PrivateDb)?;
+        projection::apply_batch(&mut conn, projection::LIVE, seq, batch).await
     }
 }

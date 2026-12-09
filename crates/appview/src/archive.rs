@@ -25,6 +25,7 @@ pub mod private;
 /// The segment format this code writes and reads.
 pub const FORMAT: u32 = 1;
 const PRIVATE_FORMAT: u32 = 2;
+const SELECTIVE_FORMAT: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Segment {
@@ -42,6 +43,7 @@ struct PrivateSegment {
 pub(crate) enum ArchivedBatch {
     Public(Vec<Event>),
     Private(private::Locator),
+    Selective(private::Locator),
 }
 
 #[derive(Debug, Error)]
@@ -97,7 +99,7 @@ impl Archive {
             .into_iter()
             .map(|(seq, batch)| match batch {
                 ArchivedBatch::Public(events) => Ok((seq, events)),
-                ArchivedBatch::Private(_) => Err(ArchiveError::PrivateReference(seq)),
+                ArchivedBatch::Private(_) | ArchivedBatch::Selective(_) => Err(ArchiveError::PrivateReference(seq)),
             })
             .collect()
     }
@@ -149,12 +151,17 @@ impl ArchiveWriter {
     }
 
     pub(crate) async fn append_private(&mut self, evidence: private::Locator) -> Result<Seq, ArchiveError> {
+        self.append_protected(PRIVATE_FORMAT, evidence).await
+    }
+
+    pub(crate) async fn append_selective(&mut self, evidence: private::Locator) -> Result<Seq, ArchiveError> {
+        self.append_protected(SELECTIVE_FORMAT, evidence).await
+    }
+
+    async fn append_protected(&mut self, format: u32, evidence: private::Locator) -> Result<Seq, ArchiveError> {
         // A private locator is a fixed array of bytes; it has no private record metadata.
-        let bytes = serde_json::to_vec(&PrivateSegment {
-            format: PRIVATE_FORMAT,
-            evidence,
-        })
-        .expect("an opaque locator always serializes");
+        let bytes =
+            serde_json::to_vec(&PrivateSegment { format, evidence }).expect("an opaque locator always serializes");
         self.append_encoded(bytes.into()).await
     }
 
@@ -191,6 +198,9 @@ fn decode(seq: Seq, bytes: &[u8]) -> Result<ArchivedBatch, ArchiveError> {
             .map_err(|_| invalid()),
         PRIVATE_FORMAT => serde_json::from_slice::<PrivateSegment>(bytes)
             .map(|segment| ArchivedBatch::Private(segment.evidence))
+            .map_err(|_| invalid()),
+        SELECTIVE_FORMAT => serde_json::from_slice::<PrivateSegment>(bytes)
+            .map(|segment| ArchivedBatch::Selective(segment.evidence))
             .map_err(|_| invalid()),
         _ => Err(invalid()),
     }

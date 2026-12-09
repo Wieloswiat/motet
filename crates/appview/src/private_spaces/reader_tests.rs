@@ -46,7 +46,7 @@ use crate::MIGRATOR;
 use crate::archive::{Archive, private::PrivateStore};
 use crate::auth::pds::Grant;
 use crate::auth::store::SessionStore;
-use crate::indexer::{Indexer, PrivateIngestScope};
+use crate::indexer::{AuthorRetentionBudget, Indexer, PrivateIngestScope};
 use crate::private_spaces::access::{PrivateResponse, SpaceGeneration};
 use crate::private_spaces::snapshot::verified_fixture;
 use crate::projection;
@@ -529,6 +529,30 @@ async fn ingest_snapshot(
         .expect("archive verified snapshot");
 }
 
+async fn retain_authored(
+    indexer: &mut Indexer,
+    audience: &SpaceGeneration,
+    rev: &str,
+    mut records: Vec<SerializedRecord>,
+    pins: [(&str, String); 2],
+) {
+    records.sort_by_cached_key(SerializedRecord::path);
+    let author = verified_fixture(audience, BOB, rev, records).await;
+    let mut budget = AuthorRetentionBudget::default();
+    for (rkey, cid) in pins {
+        indexer
+            .retain_private_author(
+                PrivateIngestScope::new(&mut audience.clone(), BOB),
+                &author,
+                rkey,
+                &cid,
+                &mut budget,
+            )
+            .await
+            .expect("retain only that admitted pin");
+    }
+}
+
 async fn scene_archive(
     pool: &PgPool,
     audience: &SpaceGeneration,
@@ -574,17 +598,21 @@ async fn scene_archive(
         closed_admission,
         closing,
         snapshot_admission(space, "3k5c5oqqa2247", &changed, 8),
-        snapshot_admission(space, "3k5c5oqqa2252", &pending, 12),
         snapshot_admission(space, "3k5c5oqqa2253", &pending, 14),
         snapshot_admission(space, "3k5c5oqqa2254", &early, 14),
     ];
     let retired_admission = snapshot_admission(space, "3k5c5oqqa2255", &retired, 11);
     world.push(retired_admission.clone());
     ingest_snapshot(&mut indexer, audience, WORLD, FIRST_REV, world.clone()).await;
+    let pins = [
+        ("3k5c5oqqa2223", early.cid.to_string()),
+        ("3k5c5oqqa2224", late.cid.to_string()),
+    ];
     let mut posts = vec![early, late, closed, draft, retired];
     let stable = posts.len();
     posts.extend([removed.clone(), changed.clone()]);
     ingest_snapshot(&mut indexer, audience, BOB, FIRST_REV, posts.clone()).await;
+    retain_authored(&mut indexer, audience, FIRST_REV, posts.clone(), pins).await;
     posts.truncate(stable);
     posts.push(snapshot_post(key, &changed.rkey, "Unadmitted author edit"));
     ingest_snapshot(&mut indexer, audience, BOB, "3k5c5oqqa2232", posts.clone()).await;

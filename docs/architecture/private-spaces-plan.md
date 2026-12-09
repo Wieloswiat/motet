@@ -218,6 +218,30 @@ complete snapshot or none. Store identical record bytes in two Spaces, erase
 one Space's key and ciphertext, and verify the other remains readable only in
 its own audience. **Running stack:** yes for S3/PostgreSQL and STAR HTTP.
 
+### Keep pending author prose out of storage
+
+A complete authenticated author snapshot records the exact set and its
+removals, not the contents of any post. The encrypted archive evidence names
+only record pins and the previous and current author heads. Keeping a body
+requires a separate archive entry: the exact author pin must still be current
+and have one definite, unclosed World admission in the same scene generation.
+That entry records both observed repo heads. It does not advance the author’s
+revision. Replay checks these facts in archive order and never fetches a body.
+
+Each coordinated refresh has a budget of 16 retention attempts. An attempt
+looks up one author pin without scanning the author’s repo. Planning and apply
+each check at most 512 World decision rows plus one lookahead. A retry of a retained pin does not
+write new bytes. A missing or damaged body or wrapped key means unavailable,
+not erased. An observed removal permanently suppresses that scoped address,
+even if identical bytes return. Intentional erasure would need its own durable
+record and recovery policy; this archive format does not implement it.
+
+Public V1 segments and private V2 evidence remain readable. V3 uses a separate
+sealed evidence format; an older AppView cannot replay it. Protected V2 author
+bodies remain historical and are not adopted or served by the new reader.
+World snapshots still use V2. Rebuild the derived schema with ingestion stopped;
+this is not a procedure for recovering a production private archive after loss.
+
 ## 4. Read and write one private scene end to end
 
 **Scope:** open one Space per private scene cast using the tenor's conditional

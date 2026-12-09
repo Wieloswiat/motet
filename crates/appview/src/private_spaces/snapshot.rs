@@ -90,6 +90,17 @@ impl VerifiedSceneRepo {
     pub fn records(&self) -> &[SnapshotRecord] {
         &self.records
     }
+
+    /// Author snapshots contain only posts, in authenticated STAR path order.
+    pub(crate) fn author_post(&self, rkey: &str) -> Option<&SnapshotRecord> {
+        if self.commit.repo == self.expected.space.authority {
+            return None;
+        }
+        self.records
+            .binary_search_by(|record| record.rkey.as_str().cmp(rkey))
+            .ok()
+            .and_then(|index| self.records.get(index))
+    }
 }
 
 impl fmt::Debug for VerifiedSceneRepo {

@@ -12,6 +12,7 @@ use motet_rules::world::Place;
 use sqlx::{PgConnection, PgPool, types::Json};
 
 use crate::archive::private::evidence::WorldDecision;
+use crate::archive::private::selective::Admission as AdmissionPin;
 use crate::archive::private::{Locator, RecordAddress, RecordPin, RepoScope};
 use crate::private_spaces::access::SpaceGeneration;
 
@@ -75,7 +76,7 @@ pub(crate) async fn watermark(conn: &mut PgConnection) -> Result<Option<i64>, Er
 }
 
 struct Candidate {
-    place: Place,
+    admission: AdmissionPin,
     post: RecordUri,
     cid: String,
     closed: bool,
@@ -91,10 +92,13 @@ pub(crate) async fn plan(
     let world = space.space_did.as_str();
     let generation = audience.generation.to_string();
     let mut tx = pool.begin().await.map_err(db)?;
-    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL statement_timeout = '2s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+    sqlx::raw_sql(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+         SET LOCAL statement_timeout = '2s'; SET LOCAL search_path TO projection",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
     let scene: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT c.cid, v.payload FROM projection.private_current c
          LEFT JOIN projection.private_versions v USING (space,generation,repo,collection,rkey,cid)
@@ -150,16 +154,16 @@ async fn decisions(
 ) -> Result<Vec<Candidate>, Error> {
     let rows: Vec<DecisionRow> = sqlx::query_as(
         "WITH bounded AS MATERIALIZED (
-            SELECT collection,rkey,cid,decision FROM projection.private_versions
+            SELECT collection,rkey,cid,decision FROM private_versions
             WHERE space=$1 AND generation=$2 AND repo=$3 AND collection IN ($4,$5) LIMIT $6
          ) SELECT v.collection,v.rkey,v.cid,CASE WHEN v.collection=$4 THEN EXISTS (
-            SELECT 1 FROM projection.private_current c WHERE c.space=$1 AND c.generation=$2
+            SELECT 1 FROM private_current c WHERE c.space=$1 AND c.generation=$2
               AND c.repo=$3 AND (c.collection,c.rkey,c.cid)=(v.collection,v.rkey,v.cid)
               AND NOT EXISTS (
-                 SELECT 1 FROM projection.private_removals r WHERE r.space=$1 AND r.generation=$2
+                 SELECT 1 FROM private_removals r WHERE r.space=$1 AND r.generation=$2
                    AND r.repo=$3 AND (r.collection,r.rkey)=(v.collection,v.rkey)
               ) AND NOT EXISTS (
-                 SELECT 1 FROM projection.private_versions h WHERE h.space=$1 AND h.generation=$2
+                 SELECT 1 FROM private_versions h WHERE h.space=$1 AND h.generation=$2
                    AND h.repo=$3 AND (h.collection,h.rkey)=(v.collection,v.rkey) AND h.cid<>v.cid
               )
          ) ELSE false END,v.decision FROM bounded v",
@@ -226,13 +230,38 @@ async fn decisions(
         let identity = (place, uri.to_string(), cid, admission.post.uri, admission.post.cid);
         let closed = closings.contains(&identity);
         out.push(Candidate {
-            place,
+            admission: AdmissionPin {
+                uri: identity.1,
+                cid: identity.2,
+                place,
+            },
             post,
             cid: identity.4,
             closed,
         });
     }
     Ok(out)
+}
+
+/// Used by live planning and replay in the caller's projection transaction.
+pub(super) async fn retention_admission(
+    conn: &mut PgConnection,
+    space_ref: &str,
+    generation: &str,
+    author: &str,
+    pin: &RecordPin,
+) -> Result<Option<AdmissionPin>, Error> {
+    let space = space_ref.parse().map_err(|_| Error::Unavailable)?;
+    let mut matched = None;
+    for candidate in decisions(conn, &space, space_ref, generation, None).await? {
+        if candidate.post.author_did == author && candidate.post.rkey == pin.address.rkey && candidate.cid == pin.cid {
+            if candidate.closed || matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some(candidate.admission);
+        }
+    }
+    Ok(matched)
 }
 
 fn place(epoch: u64, seq: u64) -> Result<Place, Error> {
@@ -269,6 +298,7 @@ async fn post_bodies(
          ), (
             SELECT v.payload FROM projection.private_versions v WHERE v.space=$1 AND v.generation=$2
               AND v.collection=$3 AND (v.repo,v.rkey,v.cid)=(w.repo,w.rkey,w.cid)
+              AND v.retention='retained'
          ) FROM unnest($4::text[],$5::text[],$6::text[]) WITH ORDINALITY AS w(repo,rkey,cid,ordinal)
          ORDER BY w.ordinal",
     )
@@ -289,12 +319,16 @@ async fn post_bodies(
         .zip(rows)
         .filter_map(|(candidate, (removed, current, ambiguous, locator))| {
             if candidate.closed || removed {
-                return Some(Ok((candidate.place, None)));
+                return Some(Ok((candidate.admission.place, None)));
             }
-            // History can disqualify an address; it cannot establish that an
-            // unsampled deletion and byte-identical recreation never happened.
-            if !current || ambiguous {
+            // An observed alternate version disqualifies this create-only address.
+            if ambiguous {
                 return None;
+            }
+            // An author snapshot may predate the admission. A missing pin is
+            // not a verified removal and must not make a page look empty.
+            if !current {
+                return Some(Err(Error::Unavailable));
             }
             let body = locator.ok_or(Error::Unavailable).and_then(|locator| {
                 BodyRef::new(
@@ -306,7 +340,7 @@ async fn post_bodies(
                     &locator,
                 )
             });
-            Some(body.map(|body| (candidate.place, Some(body))))
+            Some(body.map(|body| (candidate.admission.place, Some(body))))
         })
         .take(PAGE_SIZE + 1)
         .collect()

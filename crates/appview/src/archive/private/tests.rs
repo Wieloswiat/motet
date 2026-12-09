@@ -11,6 +11,8 @@ use crate::indexer::{IndexError, Indexer, PrivateIngestScope};
 use crate::private_spaces::snapshot::verified_fixture;
 use crate::projection::{self, ProjectionError};
 
+mod selective;
+
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const AUTHOR: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
 const SCENE: &str = "3k5c5oqqa2222";
@@ -34,11 +36,15 @@ fn body() -> SerializedRecord {
 }
 
 fn post(key: &str) -> SerializedRecord {
+    post_with_body(key, SECRET)
+}
+
+fn post_with_body(key: &str, body: &str) -> SerializedRecord {
     SerializedRecord::encode(
         Post::NSID,
         key,
         &json!({
-            "$type": Post::NSID, "world": WORLD, "scene": SCENE, "body": SECRET,
+            "$type": Post::NSID, "world": WORLD, "scene": SCENE, "body": body,
             "register": "out-of-character", "createdAt": "2026-12-08T00:00:00Z"
         }),
     )
@@ -165,6 +171,7 @@ struct LostPutReply {
     backing: Arc<dyn ObjectStore>,
     prefix: &'static str,
     reconcile_unavailable: bool,
+    audit: Option<Arc<std::sync::Mutex<Vec<Path>>>>,
 }
 
 impl fmt::Display for LostPutReply {
@@ -182,6 +189,9 @@ impl ObjectStore for LostPutReply {
         opts: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
         let written = self.backing.put_opts(path, body, opts).await?;
+        if let Some(audit) = &self.audit {
+            audit.lock().expect("fixture audit").push(path.clone());
+        }
         if path.as_ref().starts_with(self.prefix) {
             return Err(object_store::Error::Generic {
                 store: "fixture",
@@ -247,6 +257,7 @@ async fn failed_private_stage_cleans_its_real_writes_and_redacts_store_errors() 
         backing: Arc::clone(&private),
         prefix: "evidence/",
         reconcile_unavailable: false,
+        audit: None,
     }));
     let target = audience(SCENE, 12);
     let scope = RepoScope::for_job(&target, AUTHOR);
@@ -391,7 +402,7 @@ async fn ingest_author(
     snapshot: &VerifiedSceneRepo,
 ) -> Result<Seq, IndexError> {
     indexer
-        .ingest_private(PrivateIngestScope::new(current, AUTHOR), snapshot)
+        .ingest_v2_fixture(PrivateIngestScope::new(current, AUTHOR), snapshot)
         .await
 }
 
@@ -600,7 +611,7 @@ async fn damaged_private_index_cannot_supply_a_new_predecessor() {
     let mut current = audience(SCENE, 12);
     let first = verified_fixture(&current, AUTHOR, REV, vec![body()]).await;
     indexer
-        .ingest_private(PrivateIngestScope::new(&mut current, AUTHOR), &first)
+        .ingest_v2_fixture(PrivateIngestScope::new(&mut current, AUTHOR), &first)
         .await
         .expect("first snapshot");
     let removal = verified_fixture(&current, AUTHOR, "3k5c5oqqa2232", vec![]).await;
@@ -610,7 +621,7 @@ async fn damaged_private_index_cannot_supply_a_new_predecessor() {
         .expect("damage derived index only");
     assert!(matches!(
         indexer
-            .ingest_private(PrivateIngestScope::new(&mut current, AUTHOR), &removal)
+            .ingest_v2_fixture(PrivateIngestScope::new(&mut current, AUTHOR), &removal)
             .await,
         Err(IndexError::Projection(ProjectionError::PrivateState))
     ));
@@ -623,7 +634,7 @@ async fn damaged_private_index_cannot_supply_a_new_predecessor() {
     let mut indexer = Indexer::start(pool, &all).await.expect("restart from repaired index");
     assert_eq!(
         indexer
-            .ingest_private(PrivateIngestScope::new(&mut current, AUTHOR), &removal)
+            .ingest_v2_fixture(PrivateIngestScope::new(&mut current, AUTHOR), &removal)
             .await
             .expect("next snapshot"),
         1
@@ -647,14 +658,14 @@ async fn conflicting_and_uncertain_private_appends_preserve_reachable_objects() 
     let mut scope = audience(SCENE, 12);
     let first = verified_fixture(&scope, AUTHOR, REV, vec![body()]).await;
     first_writer
-        .ingest_private(PrivateIngestScope::new(&mut scope, AUTHOR), &first)
+        .ingest_v2_fixture(PrivateIngestScope::new(&mut scope, AUTHOR), &first)
         .await
         .expect("first canonical locator");
     let before_rival = listed(private.as_ref()).await;
     let next = verified_fixture(&scope, AUTHOR, "3k5c5oqqa2232", vec![body(), post("3k5c5oqqa2227")]).await;
     assert!(matches!(
         rival
-            .ingest_private(PrivateIngestScope::new(&mut scope, AUTHOR), &next)
+            .ingest_v2_fixture(PrivateIngestScope::new(&mut scope, AUTHOR), &next)
             .await,
         Err(IndexError::Archive(ArchiveError::Fenced(0)))
     ));
@@ -668,6 +679,7 @@ async fn conflicting_and_uncertain_private_appends_preserve_reachable_objects() 
                 backing: Arc::clone(&ordinary),
                 prefix: "archive/",
                 reconcile_unavailable,
+                audit: None,
             }),
             "archive",
         )
@@ -678,7 +690,7 @@ async fn conflicting_and_uncertain_private_appends_preserve_reachable_objects() 
         .expect("already caught up");
     assert_eq!(
         reconciled
-            .ingest_private(PrivateIngestScope::new(&mut scope, AUTHOR), &next)
+            .ingest_v2_fixture(PrivateIngestScope::new(&mut scope, AUTHOR), &next)
             .await
             .expect("exact bytes reconciled"),
         1
@@ -692,7 +704,7 @@ async fn conflicting_and_uncertain_private_appends_preserve_reachable_objects() 
         .expect("already caught up");
     assert!(matches!(
         uncertain
-            .ingest_private(PrivateIngestScope::new(&mut scope, AUTHOR), &newest)
+            .ingest_v2_fixture(PrivateIngestScope::new(&mut scope, AUTHOR), &newest)
             .await,
         Err(IndexError::Archive(ArchiveError::Unresolved(2)))
     ));
@@ -715,7 +727,7 @@ async fn conflicting_and_uncertain_private_appends_preserve_reachable_objects() 
     );
     assert_eq!(
         restarted
-            .ingest_private(PrivateIngestScope::new(&mut scope, AUTHOR), &newest)
+            .ingest_v2_fixture(PrivateIngestScope::new(&mut scope, AUTHOR), &newest)
             .await
             .expect("same receipt after restart"),
         2
@@ -740,18 +752,18 @@ async fn observed_removal_survives_same_cid_reappearance_and_rebuild() {
     let returned = verified_fixture(&current, AUTHOR, "3k5c5oqqa2233", vec![body()]).await;
     let version = || sqlx::query_as::<_, (String, Vec<u8>)>("SELECT cid, payload FROM projection.private_versions");
     indexer
-        .ingest_private(PrivateIngestScope::new(&mut current, AUTHOR), &present)
+        .ingest_v2_fixture(PrivateIngestScope::new(&mut current, AUTHOR), &present)
         .await
         .expect("present");
     let original = version().fetch_one(&pool).await.expect("original stored version");
     indexer
-        .ingest_private(PrivateIngestScope::new(&mut current, AUTHOR), &absent)
+        .ingest_v2_fixture(PrivateIngestScope::new(&mut current, AUTHOR), &absent)
         .await
         .expect("removed");
     let count = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM projection.private_current");
     assert_eq!(count().fetch_one(&pool).await.expect("not current"), 0);
     indexer
-        .ingest_private(PrivateIngestScope::new(&mut current, AUTHOR), &returned)
+        .ingest_v2_fixture(PrivateIngestScope::new(&mut current, AUTHOR), &returned)
         .await
         .expect("reappeared");
     assert_eq!(listed(private.as_ref()).await.len(), 5); // three evidence, one body and key

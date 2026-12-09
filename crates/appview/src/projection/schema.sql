@@ -191,6 +191,7 @@ CREATE TABLE private_heads (
     rev text COLLATE "C" NOT NULL,
     digest bytea NOT NULL CHECK (octet_length(digest) = 32),
     archive_seq bigint NOT NULL,
+    evidence_format smallint NOT NULL CHECK (evidence_format IN (2, 3)),
     evidence bytea NOT NULL CHECK (octet_length(evidence) = 16),
     PRIMARY KEY (space, generation, repo)
 );
@@ -201,8 +202,15 @@ CREATE TABLE private_versions (
     collection text NOT NULL,
     rkey text NOT NULL,
     cid text NOT NULL,
-    payload bytea NOT NULL CHECK (octet_length(payload) = 16),
+    payload bytea CHECK (octet_length(payload) = 16),
+    retained_seq bigint,
+    retention text NOT NULL,
     decision jsonb,
+    CHECK (
+        (retention = 'legacy' AND payload IS NOT NULL AND retained_seq IS NULL)
+        OR (retention = 'never' AND payload IS NULL AND retained_seq IS NULL AND decision IS NULL)
+        OR (retention = 'retained' AND payload IS NOT NULL AND retained_seq IS NOT NULL AND decision IS NULL)
+    ),
     PRIMARY KEY (space, generation, repo, collection, rkey, cid)
 );
 -- A returned address must not inherit an older admission. This records

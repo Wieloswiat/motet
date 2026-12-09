@@ -22,6 +22,7 @@ use crate::private_spaces::snapshot::{SnapshotRecord, VerifiedSceneRepo};
 
 mod envelope;
 pub(crate) mod evidence;
+pub(crate) mod selective;
 use envelope::{DataKey, Sealer};
 use evidence::WorldDecision;
 
@@ -52,6 +53,8 @@ pub enum PrivateArchiveError {
     HistoricalVersion,
     #[error("verified private snapshot revision is older or conflicts with the checkpoint")]
     Revision,
+    #[error("the private record may not be retained at these checkpoints")]
+    Retention,
 }
 
 /// The ordinary archive may store this locator and nothing about its audience.
@@ -372,7 +375,8 @@ impl PrivateStore {
         for (version, record) in payloads {
             let version = evidence.versions.get(version).ok_or(PrivateArchiveError::Envelope)?;
             let record = snapshot.records().get(record).ok_or(PrivateArchiveError::Envelope)?;
-            self.write_payload(scope, version, &record.value, stage).await?;
+            self.write_payload(scope, &version.pin, version.payload, &record.value, stage)
+                .await?;
         }
         self.put(stage, locator.path("evidence"), packed).await
     }
@@ -384,28 +388,37 @@ impl PrivateStore {
         scope: &RepoScope,
         evidence: &SnapshotEvidence,
     ) -> Result<Bytes, PrivateArchiveError> {
+        self.seal_private(seq, locator, scope, evidence, ("evidence-key", "evidence"))
+    }
+
+    fn seal_private(
+        &self,
+        seq: Seq,
+        locator: Locator,
+        scope: &RepoScope,
+        evidence: &impl Serialize,
+        domain: (&str, &str),
+    ) -> Result<Bytes, PrivateArchiveError> {
         let plain = Zeroizing::new(serde_json::to_vec(evidence).map_err(|_| PrivateArchiveError::Envelope)?);
         if plain.len() > MAX_EVIDENCE_BYTES {
             return Err(PrivateArchiveError::Limit);
         }
         let key = DataKey::generate()?;
-        let wrapped = self
-            .sealer
-            .wrap(&key, &self.context("evidence-key", locator, &seq)?, scope)?;
-        let sealed = key.seal(&self.context("evidence", locator, &(seq, scope))?, &plain)?;
+        let wrapped = self.sealer.wrap(&key, &self.context(domain.0, locator, &seq)?, scope)?;
+        let sealed = key.seal(&self.context(domain.1, locator, &(seq, scope))?, &plain)?;
         pack(&wrapped, &sealed)
     }
 
     async fn write_payload(
         &self,
         scope: &RepoScope,
-        record: &ArchivedRecord,
+        pin: &RecordPin,
+        id: Locator,
         plain: &[u8],
         stage: &mut StagedSnapshot,
     ) -> Result<(), PrivateArchiveError> {
         let key = DataKey::generate()?;
-        let id = record.payload;
-        let identity = (scope, &record.pin);
+        let identity = (scope, pin);
         let sealed = key.seal(&self.context("payload", id, &identity)?, plain)?;
         let wrapped = self
             .sealer
@@ -421,6 +434,15 @@ impl PrivateStore {
         seq: Seq,
         id: Locator,
     ) -> Result<(RepoScope, SnapshotEvidence), PrivateArchiveError> {
+        self.read_private(seq, id, ("evidence-key", "evidence")).await
+    }
+
+    async fn read_private<T: serde::de::DeserializeOwned>(
+        &self,
+        seq: Seq,
+        id: Locator,
+        domain: (&str, &str),
+    ) -> Result<(RepoScope, T), PrivateArchiveError> {
         let envelope = self
             .get(
                 id.path("evidence"),
@@ -428,8 +450,8 @@ impl PrivateStore {
             )
             .await?;
         let (wrapped, sealed) = unpack(&envelope)?;
-        let (key, scope): (_, RepoScope) = self.sealer.unwrap(&self.context("evidence-key", id, &seq)?, wrapped)?;
-        let plain = Zeroizing::new(key.open(&self.context("evidence", id, &(seq, &scope))?, sealed)?);
+        let (key, scope): (_, RepoScope) = self.sealer.unwrap(&self.context(domain.0, id, &seq)?, wrapped)?;
+        let plain = Zeroizing::new(key.open(&self.context(domain.1, id, &(seq, &scope))?, sealed)?);
         if plain.len() > MAX_EVIDENCE_BYTES {
             return Err(PrivateArchiveError::Limit);
         }

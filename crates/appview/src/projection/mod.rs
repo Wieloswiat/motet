@@ -17,7 +17,10 @@ use atproto_space::from_legacy_space_uri;
 use motet_log::Seq;
 use sqlx::{Connection, PgConnection, PgPool};
 
-use crate::archive::private::{Locator, PrivateArchiveError, RepoScope, RepoState, SnapshotEvidence};
+use crate::archive::private::selective::Evidence as SelectiveEvidence;
+use crate::archive::private::{
+    Locator, PrivateArchiveError, RecordPin, RepoScope, RepoState, SnapshotEvidence, SnapshotHead,
+};
 use crate::archive::{Archive, ArchiveError, ArchivedBatch};
 use crate::event::{Action, Event, RecordEvent, SpaceRecordEvent};
 use crate::private_spaces::snapshot::VerifiedSceneRepo;
@@ -25,8 +28,10 @@ use crate::private_spaces::snapshot::VerifiedSceneRepo;
 mod private;
 pub(crate) mod private_scene;
 
+pub(crate) use private::selective::{RetentionPermit, RetentionPlan};
+
 /// Bump with any change to `schema.sql` or to what [`apply`] writes.
-pub const PROJECTION_VERSION: i32 = 6;
+pub const PROJECTION_VERSION: i32 = 7;
 
 /// The schema the API reads.
 pub const LIVE: &str = "projection";
@@ -84,15 +89,25 @@ pub async fn ensure(pool: &PgPool, archive: &Archive) -> Result<(), ProjectionEr
 /// Authenticate one previously applied envelope so a live checkpoint cannot
 /// mask a missing store or a wrong master. Full validation requires replay.
 async fn check_private_store(pool: &PgPool, archive: &Archive) -> Result<(), ProjectionError> {
-    let head: Option<(i64, Vec<u8>)> =
-        sqlx::query_as("SELECT archive_seq, evidence FROM projection.private_heads LIMIT 1")
+    let head: Option<(i64, i16, Vec<u8>)> =
+        sqlx::query_as("SELECT archive_seq, evidence_format, evidence FROM projection.private_heads LIMIT 1")
             .fetch_optional(pool)
             .await
             .map_err(|_| ProjectionError::PrivateDb)?;
-    if let Some((seq, locator)) = head {
+    if let Some((seq, format, locator)) = head {
         let seq = seq.try_into().map_err(|_| ProjectionError::PrivateState)?;
+        let locator = Locator::from_bytes(&locator)?;
         let store = archive.private_store().ok_or(ArchiveError::PrivateUnavailable(seq))?;
-        store.read_evidence(seq, Locator::from_bytes(&locator)?).await?;
+        match format {
+            2 => {
+                store.read_evidence(seq, locator).await?;
+            }
+            3 if matches!(
+                store.read_selective(seq, locator).await?.1,
+                SelectiveEvidence::AuthorSnapshot(_)
+            ) => {}
+            _ => return Err(ProjectionError::PrivateState),
+        }
     }
     Ok(())
 }
@@ -141,6 +156,17 @@ async fn replay(pool: &PgPool, archive: &Archive, schema: &'static str, from: Se
                 let (scope, evidence) = store.read_evidence(seq, locator).await?;
                 apply_batch(&mut conn, schema, seq, ApplyBatch::Private(&scope, &evidence, locator)).await?;
             }
+            ArchivedBatch::Selective(locator) => {
+                let store = archive.private_store().ok_or(ArchiveError::PrivateUnavailable(seq))?;
+                let (scope, evidence) = store.read_selective(seq, locator).await?;
+                apply_batch(
+                    &mut conn,
+                    schema,
+                    seq,
+                    ApplyBatch::Selective(&scope, &evidence, locator),
+                )
+                .await?;
+            }
         }
     }
     Ok(())
@@ -163,6 +189,7 @@ pub async fn apply(
 pub(crate) enum ApplyBatch<'a> {
     Public(&'a [Event]),
     Private(&'a RepoScope, &'a SnapshotEvidence, Locator),
+    Selective(&'a RepoScope, &'a SelectiveEvidence, Locator),
 }
 
 pub(crate) async fn plan_private(
@@ -170,14 +197,41 @@ pub(crate) async fn plan_private(
     scope: &RepoScope,
     snapshot: &VerifiedSceneRepo,
 ) -> Result<RepoState, ProjectionError> {
-    let mut tx = pool.begin().await.map_err(|_| ProjectionError::PrivateDb)?;
-    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL search_path TO projection")
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| ProjectionError::PrivateDb)?;
+    let mut tx = private_observation(pool).await?;
     let state = private::plan(&mut tx, scope, snapshot).await?;
     tx.commit().await.map_err(|_| ProjectionError::PrivateDb)?;
     Ok(state)
+}
+
+pub(crate) async fn plan_author_snapshot(pool: &PgPool, scope: &RepoScope) -> Result<RepoState, ProjectionError> {
+    let mut tx = private_observation(pool).await?;
+    let state = private::selective::plan_snapshot(&mut tx, scope).await?;
+    tx.commit().await.map_err(|_| ProjectionError::PrivateDb)?;
+    Ok(state)
+}
+
+pub(crate) async fn plan_retention(
+    pool: &PgPool,
+    scope: &RepoScope,
+    pin: RecordPin,
+    expected: &SnapshotHead,
+) -> Result<RetentionPlan, ProjectionError> {
+    let mut tx = private_observation(pool).await?;
+    let plan = private::selective::plan_retention(&mut tx, scope, pin, expected).await?;
+    tx.commit().await.map_err(|_| ProjectionError::PrivateDb)?;
+    Ok(plan)
+}
+
+async fn private_observation(pool: &PgPool) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, ProjectionError> {
+    let mut tx = pool.begin().await.map_err(|_| ProjectionError::PrivateDb)?;
+    sqlx::raw_sql(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+                   SET LOCAL search_path TO projection; SET LOCAL statement_timeout = '2s'",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ProjectionError::PrivateDb)?;
+    Ok(tx)
 }
 
 pub(crate) async fn apply_batch(
@@ -205,6 +259,9 @@ pub(crate) async fn apply_batch(
         ApplyBatch::Public(events) => apply_public(&mut tx, seq, events).await?,
         ApplyBatch::Private(scope, evidence, locator) => {
             private::apply(&mut tx, position, scope, evidence, locator).await?;
+        }
+        ApplyBatch::Selective(scope, evidence, locator) => {
+            private::selective::apply(&mut tx, position, scope, evidence, locator).await?;
         }
     }
     sqlx::query("UPDATE meta SET archive_seq = $1")
