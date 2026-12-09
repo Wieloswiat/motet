@@ -1,9 +1,13 @@
+import { code, encode } from '@ipld/dag-cbor';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import {
 	at_motet_pilot_createpost as createPost,
 	at_motet_pilot_getpoststatus as getPostStatus,
-	at_motet_pilot_openscene as openScene
+	at_motet_pilot_openscene as openScene,
+	at_motet_pilot_post as postRecord
 } from '@motet/lexicons';
+import { CID } from 'multiformats/cid';
+import { sha256 } from 'multiformats/hashes/sha2';
 import {
 	app,
 	projectionTimeout,
@@ -273,23 +277,42 @@ test('failed admission reports its reason and edited drafts get new operations',
 	await openPublicScene(page, world, owner);
 	const text = `Draft ${uniqueLabel('p')}`;
 	const edited = `Edited draft ${uniqueLabel('p')}`;
-	const operations: string[] = [];
+	const attempts: createPost.CreatePostInput[] = [];
+	const failedUris: string[] = [];
+	const statusLookups = new Set<string | null>();
+
+	page.on('request', (request) => {
+		const url = new URL(request.url());
+
+		if (url.pathname === `/xrpc/${getPostStatus.GetPostStatusNsid}`)
+			statusLookups.add(url.searchParams.get('uri'));
+	});
 
 	await page.route(`**/xrpc/${createPost.CreatePostNsid}`, async (route) => {
 		const input: createPost.CreatePostInput = route.request().postDataJSON();
-		operations.push(input.op);
-		const response = await route.fetch();
-		expect(response.status()).toBe(200);
-		const result: createPost.CreatePostOutput = await response.json();
+		attempts.push(input);
 
-		if (operations.length < 3) {
-			await route.fulfill({
-				response,
-				json: { ...result, status: 'failed', reason: 'Admission unavailable' }
-			});
-		} else {
-			await route.fulfill({ response });
-		}
+		if (attempts.length > 2) return route.fallback();
+
+		// Don't publish a real post behind a response that says admission failed.
+		const record: postRecord.Post = {
+			$type: postRecord.PostNsid,
+			world: input.world,
+			scene: input.scene,
+			body: input.body,
+			register: input.register,
+			createdAt: '2026-01-01T00:00:00.000Z'
+		};
+
+		const failure: createPost.CreatePostOutput = {
+			uri: `at://${owner.did}/${postRecord.PostNsid}/${input.op}`,
+			cid: CID.createV1(code, await sha256.digest(encode(record))).toString(),
+			status: 'failed',
+			reason: 'Admission unavailable'
+		};
+
+		failedUris.push(failure.uri);
+		await route.fulfill({ json: failure });
 	});
 
 	await page.getByRole('textbox', { name: 'Write a post' }).fill(text);
@@ -298,13 +321,20 @@ test('failed admission reports its reason and edited drafts get new operations',
 	await page.getByLabel('Posting as').selectOption('out-of-character');
 	await page.getByRole('button', { name: 'Post', exact: true }).click();
 	await expect(page.getByRole('status')).toHaveText('Admission failed: Admission unavailable');
-	await page.getByRole('textbox', { name: 'Write a post' }).fill(edited);
-	await page.getByRole('button', { name: 'Post', exact: true }).click();
+	await post(page, edited);
 	await expect(page.getByRole('status')).toContainText('Admitted. Your post is now in the scene.', {
 		timeout: projectionTimeout
 	});
-	expect(new Set(operations).size).toBe(3);
-	await expect(page.getByRole('region', { name: 'Admitted posts' })).toContainText(edited);
+	expect(attempts.map(({ body, register }) => [body, register])).toEqual([
+		[text, 'in-character'],
+		[text, 'out-of-character'],
+		[edited, 'out-of-character']
+	]);
+	expect(new Set(attempts.map(({ op }) => op)).size).toBe(3);
+	expect(failedUris.filter((uri) => statusLookups.has(uri))).toEqual([]);
+	const posts = page.getByRole('region', { name: 'Admitted posts' }).getByRole('article');
+	await expect(posts).toHaveCount(1);
+	await expect(posts).toContainText(edited);
 });
 
 // A missing cast or membership check could admit an outsider, or the AppView
