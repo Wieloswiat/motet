@@ -30,7 +30,8 @@ use atproto_space::types::SPACE_URI_PREFIX;
 use atproto_space::{LexBytes, RecordUri, SpaceUri};
 use axum::Json;
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, Request};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -156,38 +157,39 @@ pub fn authenticate(next: Authenticate, state: Arc<State>) -> Authenticate {
     })
 }
 
-/// Apply private caching and MAC headers outside auth and admission so
-/// refusals carry the same protection as successful credential reads.
-pub async fn credential_read_headers(request: Request, next: Next) -> Response {
-    let private = request.uri().path().strip_prefix("/xrpc/").is_some_and(|nsid| {
-        METHODS
-            .iter()
-            .any(|method| method.nsid == nsid && matches!(method.access, Access::SpaceCredential))
-    });
-    let needs_mac = matches!(
-        request.uri().path(),
-        "/xrpc/com.atproto.space.getRepo"
-            | "/xrpc/com.atproto.space.getLatestCommit"
-            | "/xrpc/com.atproto.space.listRepoOps"
-            | "/xrpc/com.atproto.space.getRecord"
-    );
+/// Preserve credential-read headers even when a standalone Space router refuses a request.
+pub async fn credential_read_headers(
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+    next: Next,
+) -> Response {
     let mut response = next.run(request).await;
-    if private {
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    }
-    if needs_mac {
-        response
-            .headers_mut()
-            .append(header::VARY, HeaderValue::from_static(ACCEPT_SIGNATURE_HEADER));
-        for name in [COMMIT_HEADER, RECORD_HEADER, SIGNATURE_INPUT_HEADER, SIGNATURE_HEADER] {
-            response
-                .headers_mut()
-                .append(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(name));
-        }
+    if let Ok(Path(nsid)) = path {
+        apply_read_headers(&nsid, false, response.headers_mut());
     }
     response
+}
+
+pub(crate) fn apply_read_headers(nsid: &str, private: bool, headers: &mut HeaderMap) {
+    if private
+        || METHODS
+            .iter()
+            .any(|method| method.nsid == nsid && matches!(method.access, Access::SpaceCredential))
+    {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    if matches!(
+        nsid,
+        "com.atproto.space.getRepo"
+            | "com.atproto.space.getLatestCommit"
+            | "com.atproto.space.listRepoOps"
+            | "com.atproto.space.getRecord"
+    ) {
+        headers.append(header::VARY, HeaderValue::from_static(ACCEPT_SIGNATURE_HEADER));
+        for name in [COMMIT_HEADER, RECORD_HEADER, SIGNATURE_INPUT_HEADER, SIGNATURE_HEADER] {
+            headers.append(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(name));
+        }
+    }
 }
 
 async fn dispatch(state: Arc<State>, nsid: &str, caller: Caller, input: Input) -> Result<Response, XrpcError> {

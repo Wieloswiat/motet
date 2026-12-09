@@ -53,14 +53,29 @@ const PUBLIC_ONLY: &str = "did:plc:eeeeeeeeeeeeeeeeeeeeeeee";
 const RECORD_REPO: &str = "did:plc:cccccccccccccccccccccccc";
 const RECORD_COLLECTIONS: [&str; 2] = ["com.example.first", "com.example.second"];
 
-fn varies_on_mac(headers: &HeaderMap) -> bool {
+fn header_list_contains(headers: &HeaderMap, name: &str, expected: &str) -> bool {
     headers
-        .get_all("vary")
+        .get_all(name)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(str::trim)
-        .any(|value| value == "*" || value.eq_ignore_ascii_case(ACCEPT_SIGNATURE_HEADER))
+        .any(|value| value.eq_ignore_ascii_case(expected))
+}
+
+fn varies_on_mac(headers: &HeaderMap) -> bool {
+    header_list_contains(headers, "vary", ACCEPT_SIGNATURE_HEADER) || header_list_contains(headers, "vary", "*")
+}
+
+fn assert_mac_read_headers(headers: &HeaderMap, covered: &str) {
+    assert_eq!(headers.get("cache-control").expect("private read"), "private, no-store");
+    assert!(varies_on_mac(headers));
+    for name in [covered, SIGNATURE_INPUT_HEADER, SIGNATURE_HEADER] {
+        assert!(
+            header_list_contains(headers, "access-control-expose-headers", name),
+            "missing exposed {name}"
+        );
+    }
 }
 
 fn mac_response(headers: &HeaderMap, covered: &str) -> MacResponse {
@@ -687,12 +702,13 @@ async fn private_bytes_require_an_issued_bound_unrevoked_credential() {
     );
     let response = f
         .get(
-            "com.atproto.space.getRecord",
+            "com.atproto.space.get%52ecord",
             &query,
             f.headers(&credential, MacProfile::Record),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_mac_read_headers(response.headers(), RECORD_HEADER);
     let mac = mac_response(response.headers(), RECORD_HEADER);
     let record = json_body(response).await;
     verify_record_mac(
@@ -930,6 +946,29 @@ impl Op for RemoveMember {
     }
 }
 
+/// A percent-encoded spelling reaches the same authorization and cache boundary as its canonical NSID.
+#[tokio::test]
+async fn encoded_space_reads_are_private_even_before_credentials_verify() {
+    let f = Fixture::new().await;
+    let record = f.get("com.atproto.space.get%52ecord", &[], HeaderMap::new()).await;
+    assert_eq!(record.status(), StatusCode::UNAUTHORIZED);
+    assert_mac_read_headers(record.headers(), RECORD_HEADER);
+
+    let page = f.get("com.atproto.space.list%52ecords", &[], HeaderMap::new()).await;
+    assert_eq!(page.status(), StatusCode::UNAUTHORIZED);
+    let headers = page.headers();
+    assert_eq!(
+        headers.get("cache-control").expect("private refusal"),
+        "private, no-store"
+    );
+    assert!(!varies_on_mac(headers));
+    assert!(!header_list_contains(
+        headers,
+        "access-control-expose-headers",
+        RECORD_HEADER
+    ));
+}
+
 /// A raw JSON dump or a MAC over a different commit would not pass the
 /// independent STAR consumer's framing, identity, digest and MAC checks.
 #[tokio::test]
@@ -939,13 +978,14 @@ async fn star_export_and_record_macs_interoperate_with_the_protocol_consumer() {
     let uri = space().to_string();
     let response = f
         .get(
-            "com.atproto.space.getRepo",
+            "com.atproto.space.get%52epo",
             &[("space", &uri), ("repo", WORLD)],
             f.headers(&credential, MacProfile::Commit),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "application/vnd.dasl.star");
+    assert_mac_read_headers(response.headers(), COMMIT_HEADER);
     let mac = mac_response(response.headers(), COMMIT_HEADER);
     let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
     let params = VerifyRepoParams::new(uri, WORLD, &f.kem.key_share, f.kem.shared_secret.clone(), mac);

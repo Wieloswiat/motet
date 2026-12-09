@@ -12,8 +12,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::Json;
-use axum::extract::State as AxumState;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, Request, State as AxumState};
 use axum::http::{HeaderMap, StatusCode, header, uri::Authority};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use motet_rules::world::{Outcome, Refusal};
 use motet_rules::{Cid, Did, OperationId, StrongRef};
@@ -98,17 +100,23 @@ pub fn served_router<R: Records + 'static>(
             limits,
             motet_xrpc::limits::enforce,
         ))
-        .layer(axum::middleware::from_fn(crate::spaces::http::credential_read_headers))
-        .layer(axum::middleware::from_fn(receipt::no_store)))
+        .layer(axum::middleware::from_fn(response_headers)))
 }
 
 pub fn router<R: Records + 'static>(
     state: Arc<State<R>>,
     authenticate: Authenticate,
 ) -> Result<axum::Router, RouterError> {
-    Ok(routes(state, authenticate)?
-        .layer(axum::middleware::from_fn(crate::spaces::http::credential_read_headers))
-        .layer(axum::middleware::from_fn(receipt::no_store)))
+    Ok(routes(state, authenticate)?.layer(axum::middleware::from_fn(response_headers)))
+}
+
+// Match the decoded NSID used by dispatch, even if admission or auth rejects it first.
+async fn response_headers(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if let Ok(Path(nsid)) = path {
+        crate::spaces::http::apply_read_headers(&nsid, nsid == receipt::METHOD.nsid, response.headers_mut());
+    }
+    response
 }
 
 fn routes<R: Records + 'static>(state: Arc<State<R>>, authenticate: Authenticate) -> Result<axum::Router, RouterError> {

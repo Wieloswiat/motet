@@ -273,7 +273,7 @@ async fn ordinary_requests_share_one_budget_across_routes() {
     started.try_recv().expect("the first route waits on the request body");
 
     let overload = fixture.router.clone().oneshot(
-        Request::get("/xrpc/com.atproto.server.describeServer")
+        Request::get("/xrpc/com.atproto.server.describe%53erver")
             .body(Body::empty())
             .unwrap(),
     );
@@ -282,18 +282,24 @@ async fn ordinary_requests_share_one_budget_across_routes() {
     };
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(response.headers().get("cache-control").is_none());
-    let credential_page = fixture
-        .router
-        .clone()
-        .oneshot(
-            Request::get("/xrpc/com.atproto.space.listRecords")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(credential_page.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(credential_page.headers()["cache-control"], "private, no-store");
+    for private_path in [
+        "/xrpc/com.atproto.space.listRecords",
+        "/xrpc/com.atproto.space.list%52ecords",
+        "/xrpc/at.motet.pilot.tenor.get%4DembersWorldCreationReceipt",
+    ] {
+        let refused = fixture
+            .router
+            .clone()
+            .oneshot(Request::get(private_path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE, "{private_path}");
+        assert_eq!(
+            refused.headers().get("cache-control").expect("private refusal"),
+            "private, no-store",
+            "{private_path}"
+        );
+    }
 
     let deadline = entered_at + DEADLINE;
     let tick = Duration::from_millis(1);

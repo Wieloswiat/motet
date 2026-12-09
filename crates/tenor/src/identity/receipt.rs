@@ -1,11 +1,6 @@
 //! Read-only recovery of a previously signed, independently authorized reservation.
 
 use atproto_identity::plc::{self, Operation, PlcState};
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, Request};
-use axum::http::{HeaderValue, header};
-use axum::middleware::Next;
-use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use motet_lexicons::at_motet_pilot_tenor_getmembersworldcreationreceipt::NSID;
@@ -130,15 +125,4 @@ async fn verify_created(
         return Err(IdentityError::Inconsistent);
     }
     Ok(())
-}
-
-/// Mark registry and limit rejections private as well as handler responses.
-pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    if path.is_ok_and(|Path(nsid)| nsid == NSID) {
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    }
-    response
 }
