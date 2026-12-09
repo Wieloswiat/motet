@@ -9,16 +9,11 @@
 				"encoding": "application/json",
 				"schema": {
 					"type": "object",
-					"required": [
-						"action"
-					],
+					"required": ["action"],
 					"properties": {
 						"action": {
 							"type": "string",
-							"enum": [
-								"stage",
-								"open"
-							]
+							"enum": ["stage", "open"]
 						},
 						"world": {
 							"type": "string",
