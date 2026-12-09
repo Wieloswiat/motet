@@ -9,4 +9,5 @@
 	signedIn={data.session !== null}
 	worldHandleDomain={data.worldHandleDomain}
 	membersCapability={data.membersCapability}
+	memberPlay={data.memberPlay}
 />

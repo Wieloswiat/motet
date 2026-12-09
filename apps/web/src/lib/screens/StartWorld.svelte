@@ -19,11 +19,13 @@
 	let {
 		signedIn,
 		worldHandleDomain,
-		membersCapability
+		membersCapability,
+		memberPlay = false
 	}: {
 		signedIn: boolean;
 		worldHandleDomain: string | null;
 		membersCapability: 'off' | 'unavailable' | 'available';
+		memberPlay?: boolean;
 	} = $props();
 
 	let audience = $state<'anyone' | 'members'>('anyone');
@@ -323,6 +325,7 @@
 			{#if signedIn && membersCapability === 'available' && members !== null}
 				<MembersWorld
 					{worldHandleDomain}
+					{memberPlay}
 					resumeAttempt={members.attempt}
 					hint={members.hint}
 					oncompletion={(complete) => (membersCreated = complete)}

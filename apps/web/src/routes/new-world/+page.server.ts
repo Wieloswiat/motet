@@ -1,6 +1,7 @@
 import { at_motet_pilot_getmembersworldcreationcapability as capability } from '@motet/lexicons';
 import { XrpcError } from '#lib/api.js';
 import { serverQuery } from '#lib/server/appview.js';
+import { memberPlayStatus } from '#lib/server/member-play.js';
 import type { PageServerLoad } from './$types';
 
 type MembersCapability = 'off' | 'unavailable' | 'available';
@@ -30,10 +31,19 @@ async function membersCapability(request: Request): Promise<MembersCapability> {
 	return 'unavailable';
 }
 
-export const load: PageServerLoad = async ({ parent, request }) => ({
-	worldHandleDomain: process.env.MOTET_WORLD_HANDLE_DOMAIN?.trim() || null,
-	membersCapability:
-		process.env.MOTET_WEB_MEMBERS_WORLD_CREATION === 'true' && (await parent()).session !== null
-			? await membersCapability(request)
-			: 'off'
-});
+export const load: PageServerLoad = async ({ parent, request }) => {
+	const signedIn = (await parent()).session !== null;
+
+	const [creation, play] = await Promise.all([
+		process.env.MOTET_WEB_MEMBERS_WORLD_CREATION === 'true' && signedIn
+			? membersCapability(request)
+			: ('off' as const),
+		memberPlayStatus(request, signedIn)
+	]);
+
+	return {
+		worldHandleDomain: process.env.MOTET_WORLD_HANDLE_DOMAIN?.trim() || null,
+		membersCapability: creation,
+		memberPlay: play !== null
+	};
+};

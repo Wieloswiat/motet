@@ -3,6 +3,8 @@
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
 	import WorldOwnerBackup from '#lib/components/WorldOwnerBackup.svelte';
+	import { followMemberConsent } from '#lib/member-play/api.js';
+	import MemberSceneOpen from '#lib/member-play/MemberSceneOpen.svelte';
 	import { didKey, generate, sign } from '#lib/owner-key/index.js';
 	import { signGenesis } from '#lib/plc/index.js';
 	import { forgetAttempt, keepAttempt, type ConsentHint } from './attempt.js';
@@ -16,12 +18,14 @@
 
 	let {
 		worldHandleDomain,
+		memberPlay,
 		resumeAttempt,
 		hint,
 		oncompletion,
 		ondiscarded
 	}: {
 		worldHandleDomain: string | null;
+		memberPlay: boolean;
 		resumeAttempt: string | null;
 		hint: ConsentHint;
 		oncompletion: (complete: boolean) => void;
@@ -56,6 +60,7 @@
 	let backup = $state.raw<Backup | null>(null);
 	let verified = $state.raw<Signed | null>(null);
 	let memberHandle = $state('');
+	let memberDid = $state('');
 	let busy = $state(false);
 	let message = $state('');
 	let heading = $state<HTMLHeadingElement | null>(null);
@@ -141,16 +146,7 @@
 	}
 
 	function followApproval(authorizeUrl: string | undefined): boolean {
-		if (authorizeUrl === undefined || !active) return false;
-
-		const url = new URL(authorizeUrl);
-
-		if (url.protocol !== 'https:' || url.username || url.password)
-			throw new Error('Invalid approval link');
-
-		location.assign(url.href);
-
-		return true;
+		return active && followMemberConsent(authorizeUrl);
 	}
 
 	function applyStatus(status: AttemptStatus): void {
@@ -357,6 +353,7 @@
 		}
 
 		memberHandle = world.handle;
+		memberDid = world.did;
 		show('member');
 	}
 
@@ -381,6 +378,7 @@
 	onpageshow={(event) => {
 		if (event.persisted && view === 'member') {
 			memberHandle = '';
+			memberDid = '';
 			show('created');
 		}
 	}}
@@ -501,6 +499,7 @@
 	{:else if view === 'member'}
 		<p>Member access confirmed.</p>
 		<p>Who can read scenes: World members.</p>
+		{#if memberPlay}<MemberSceneOpen world={memberDid} onrecheck={() => run(enter)} />{/if}
 	{:else if view === 'unsaved' || view === 'expired'}
 		{#if view === 'unsaved'}
 			<p>

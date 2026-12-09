@@ -5,7 +5,9 @@
 	import { readRecentWorlds, type RecentWorld } from '#lib/motet/recent-worlds.js';
 	import { world } from '#lib/motet/world.js';
 	import { parseWorldTarget } from './world-target.js';
+	import type { PageProps } from './$types';
 
+	let { data }: { data?: Pick<PageProps['data'], 'memberPlay'> } = $props();
 	let lookupOpen = $state(false);
 	let lookupInput: HTMLInputElement;
 	let actor = $state('');
@@ -96,6 +98,15 @@
 						<p class="form-error" id="world-actor-error" role="alert">{targetError}</p>
 					{/if}
 				</form>
+				{#if data?.memberPlay}
+					<a
+						class="m-button m-button--variant_text m-button--size_sm"
+						href={resolve('/play/continue')}
+						data-sveltekit-reload
+					>
+						Open with member access
+					</a>
+				{/if}
 			</div>
 
 			{#if recentWorlds.length > 0}
