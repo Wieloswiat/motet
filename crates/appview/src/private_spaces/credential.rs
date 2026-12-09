@@ -57,6 +57,8 @@ pub enum Error {
     Binding,
     #[error("the Space authority could not be contacted")]
     Unavailable,
+    #[error("the Space authority denied access")]
+    AccessDenied,
     #[error("the Space authority refused credential acquisition with HTTP {0}")]
     Refused(StatusCode),
     #[error("the Space authority refused the writer listing")]
@@ -307,7 +309,18 @@ impl<'pds> Client<'pds> {
         .await
         .map_err(|_| Error::Unavailable)?;
         if !response.status.is_success() {
-            return Err(Error::Refused(response.status));
+            let code = response
+                .body
+                .as_ref()
+                .and_then(|body| body.get("error"))
+                .and_then(serde_json::Value::as_str);
+            return Err(
+                if response.status.is_client_error() && code.is_some_and(authority_denied) {
+                    Error::AccessDenied
+                } else {
+                    Error::Refused(response.status)
+                },
+            );
         }
         let Minted { credential } =
             serde_json::from_value(response.body.ok_or(Error::Credential)?).map_err(|_| Error::Credential)?;
@@ -346,6 +359,13 @@ impl<'pds> Client<'pds> {
     fn fetcher(&self) -> &Fetcher {
         self.pds.private_space_fetcher()
     }
+}
+
+fn authority_denied(code: &str) -> bool {
+    matches!(
+        code,
+        "AccountNotAuthorized" | "AppNotAuthorized" | "CredentialRevoked" | "SpaceNotFound" | "SpaceDeleted"
+    )
 }
 
 #[derive(Deserialize)]

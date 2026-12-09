@@ -222,6 +222,7 @@ const CAP_PROVIDER: &str = "https://player.example.com";
 
 struct CreationFixture {
     pool: sqlx::PgPool,
+    store: SessionStore,
     off: axum::Router,
     on: axum::Router,
     owner: String,
@@ -288,9 +289,11 @@ impl CreationFixture {
             crate::api::router(state, authenticate).unwrap()
         };
         let off = router(auth());
+        let store = server.store.clone();
         let on = router(server);
         Self {
             pool,
+            store,
             off,
             on,
             owner,
@@ -514,6 +517,35 @@ async fn member_directory_is_controlled_same_origin_and_requires_exact_read_cons
         assert_eq!(denied.1[header::CACHE_CONTROL], "private, no-store");
         assert!(denied.2.get("sceneKeys").is_none());
     }
+    let reference = SessionRef::from_cookie(&fixture.owner).expect("reader's cookie reference");
+    let mut existing = fixture
+        .store
+        .stable_session::<Grant>(&reference)
+        .await
+        .unwrap()
+        .expect("live reader");
+    existing.grant.scope = Target::Roster(members(WORLD).expect("known roster")).scope(&config());
+    assert!(
+        fixture
+            .store
+            .install_consent(&reference, existing.generation, &existing.grant)
+            .await
+            .unwrap()
+    );
+    let mut roster = fixture
+        .store
+        .stable_session::<Grant>(&reference)
+        .await
+        .unwrap()
+        .expect("installed roster grant");
+    roster.grant.scope = SCOPE.into();
+    assert!(
+        fixture
+            .store
+            .install_consent(&reference, roster.generation, &roster.grant)
+            .await
+            .unwrap()
+    );
     let consent = fixture
         .call(true, "GET", &path, Some(&fixture.owner), Some(CAP_ORIGIN), None)
         .await;
@@ -521,6 +553,37 @@ async fn member_directory_is_controlled_same_origin_and_requires_exact_read_cons
     assert_eq!(consent.2["error"], "ConsentRequired");
     assert_eq!(consent.1[header::CACHE_CONTROL], "private, no-store");
     assert!(consent.2.get("sceneKeys").is_none());
+
+    fixture
+        .store
+        .revoke(&fixture.owner)
+        .await
+        .expect("revoke the browser session");
+    let revoked = fixture
+        .call(true, "GET", &path, Some(&fixture.owner), Some(CAP_ORIGIN), None)
+        .await;
+    assert_eq!(revoked.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(revoked.1[header::CACHE_CONTROL], "private, no-store");
+    assert!(revoked.2.get("sceneKeys").is_none());
+}
+
+/// An unreadable session does not tell the AppView whether its reader still
+/// belongs, even before the handler reaches the World authority.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn member_directory_session_database_outage_is_unavailable() {
+    let fixture = CreationFixture::new().await;
+    fixture.pool.close().await;
+    let path = format!("at.motet.pilot.getMemberScenes?world={WORLD}");
+    let unavailable = fixture
+        .call(true, "GET", &path, Some(&fixture.owner), Some(CAP_ORIGIN), None)
+        .await;
+    assert_eq!(unavailable.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavailable.1[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(
+        unavailable.2,
+        json!({"error":"Unavailable", "message":"The member directory is temporarily unavailable."})
+    );
 }
 
 /// The exact directory grant never covers managing the World or a scene, and

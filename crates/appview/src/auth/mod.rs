@@ -161,7 +161,15 @@ impl Server {
                 } else {
                     store.get_session::<Grant>(cookie).await
                 }
-                .map_err(|_| XrpcError::Internal)?
+                .map_err(|_| {
+                    use crate::private_spaces::entry;
+
+                    if entry::is_method(context.nsid) {
+                        entry::unavailable()
+                    } else {
+                        XrpcError::Internal
+                    }
+                })?
                 .ok_or(XrpcError::AuthRequired)?;
                 Ok(Caller::AppviewSession {
                     did: session.grant.did,

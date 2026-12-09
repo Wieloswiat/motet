@@ -19,8 +19,8 @@ use motet_lexicons::group_opensocial_space::Space as SpaceIndex;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::{Client, Error, MEMBERS, MEMBERS_SCENE, MemberCredential, ReadConsent, kem_key};
-use crate::auth::store::SessionRef;
+use super::{Client, Error, MEMBERS, MEMBERS_SCENE, MemberCredential, ReadConsent, authority_denied, kem_key};
+use crate::auth::{pds::PdsError, store::SessionRef};
 
 const CANDIDATES: u32 = 16;
 const PARALLEL_READS: usize = 4;
@@ -94,7 +94,7 @@ impl Client<'_> {
         self.pds
             .check_live_exact_space_grant(session, &credential.member, space)
             .await
-            .map_err(|_| RosterError::Refused)?;
+            .map_err(|error| pds_error(&error))?;
         let (authority, document) = self
             .bound_authority(session, space, credential)
             .await
@@ -111,7 +111,7 @@ impl Client<'_> {
         self.pds
             .check_live_exact_space_grant(session, &credential.member, space)
             .await
-            .map_err(|_| RosterError::Refused)?;
+            .map_err(|error| pds_error(&error))?;
         Ok(page)
     }
 }
@@ -130,9 +130,7 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
     )?;
     let access_record: Access = record(access_record)?;
     let membership: Membership = record(membership)?;
-    if access_record.public != Some(false) || membership.member != member || membership.roles.is_empty() {
-        return Err(RosterError::Refused);
-    }
+    check_membership(&access_record, &membership, member)?;
     // The pinned host rechecks the credential against live roster policy on
     // every call. The same authenticated head brackets the nonpublic flag,
     // explicit membership, and directory pins so they can't span a policy change.
@@ -169,6 +167,15 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
     scene_keys.sort_unstable();
     scene_keys.dedup();
     Ok(MemberScenes { scene_keys, complete })
+}
+
+// Tenor has already checked the effective read grant. The signed record
+// here binds explicit membership to this viewer, not to any role list.
+fn check_membership(access: &Access, membership: &Membership, member: &str) -> Result<(), RosterError> {
+    if access.public != Some(false) || membership.member != member {
+        return Err(RosterError::Refused);
+    }
+    Ok(())
 }
 
 fn check_page(page: &RecordPage) -> Result<bool, RosterError> {
@@ -238,19 +245,35 @@ fn valid_tid(value: &str) -> bool {
 
 fn credential_error(error: &Error) -> RosterError {
     match error {
-        Error::Unavailable => RosterError::Unavailable,
-        Error::Refused(status) if status.is_server_error() => RosterError::Unavailable,
-        Error::Pds(crate::auth::pds::PdsError::SpaceReadConsent) => RosterError::ConsentRequired,
-        _ => RosterError::Refused,
+        Error::Unavailable | Error::Refused(_) | Error::ReadRefused => RosterError::Unavailable,
+        Error::Pds(error) => pds_error(error),
+        Error::Delegation | Error::Credential => RosterError::Unverified,
+        Error::Space | Error::Authority | Error::Sponsor | Error::Binding | Error::AccessDenied => RosterError::Refused,
+    }
+}
+
+fn pds_error(error: &PdsError) -> RosterError {
+    match error {
+        PdsError::Session => RosterError::Refused,
+        PdsError::SpaceReadConsent => RosterError::ConsentRequired,
+        // A PDS HTTP error is not a verdict from the World authority, even
+        // when it is a 401/403. Keep storage and upstream failures retryable.
+        _ => RosterError::Unavailable,
     }
 }
 
 fn read_error(error: &SpaceClientError) -> RosterError {
     match error {
         SpaceClientError::Refused {
-            error: RemoteError::Unauthorized { .. },
+            error:
+                RemoteError::Unauthorized { code, .. }
+                | RemoteError::Lexicon {
+                    status: 400..=499,
+                    code,
+                    ..
+                },
             ..
-        } => RosterError::Refused,
+        } if authority_denied(code) => RosterError::Refused,
         SpaceClientError::Transport { .. }
         | SpaceClientError::Refused {
             error: RemoteError::Upstream { .. } | RemoteError::RateLimited { .. },
@@ -276,6 +299,64 @@ impl KemKeySource for RosterKey<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The consumer of authority-checked, authenticated records must use
+    /// explicit membership, not impose its own role requirement.
+    #[test]
+    fn consumer_accepts_roleless_membership_after_authority_verification() {
+        let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        let member = Membership {
+            member: did.into(),
+            roles: vec![],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            extra: serde_json::Map::new(),
+        };
+        let mut access = Access {
+            public: Some(false),
+            grants: vec![],
+            extra: serde_json::Map::new(),
+        };
+        check_membership(&access, &member, did).expect("member with a current direct grant");
+        assert!(matches!(
+            check_membership(&access, &member, "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"),
+            Err(RosterError::Refused)
+        ));
+        access.public = Some(true);
+        assert!(matches!(
+            check_membership(&access, &member, did),
+            Err(RosterError::Refused)
+        ));
+    }
+
+    /// A provider 403 or damaged stored grant cannot answer for the World.
+    /// A named denial from the verified authority can.
+    #[test]
+    fn roster_error_keeps_provider_and_authority_attribution_separate() {
+        use crate::auth::store::StoreError;
+        for fault in [
+            PdsError::Store(StoreError::Unseal),
+            PdsError::Transport,
+            PdsError::Refresh,
+            PdsError::Status(reqwest::StatusCode::FORBIDDEN),
+        ] {
+            assert!(matches!(credential_error(&Error::Pds(fault)), RosterError::Unavailable));
+        }
+        assert!(matches!(pds_error(&PdsError::Session), RosterError::Refused));
+        assert!(matches!(
+            pds_error(&PdsError::SpaceReadConsent),
+            RosterError::ConsentRequired
+        ));
+        let denied = |code: &str| SpaceClientError::Refused {
+            method: "getRecord".into(),
+            host: "https://tenor.example.test".into(),
+            error: RemoteError::Unauthorized {
+                code: code.into(),
+                message: "not for the browser".into(),
+            },
+        };
+        assert!(matches!(read_error(&denied("CredentialRevoked")), RosterError::Refused));
+        assert!(matches!(read_error(&denied("NotAuthorized")), RosterError::Unverified));
+    }
 
     /// A valid first page may have no member-scene hints and still leave a
     /// directory suffix unexamined. A malformed page cannot attest either.

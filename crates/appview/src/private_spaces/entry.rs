@@ -36,8 +36,12 @@ pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
     service.method(READ, read).method(CONSENT, consent)
 }
 
+pub(crate) fn is_method(nsid: &str) -> bool {
+    nsid == READ.nsid || nsid == CONSENT.nsid
+}
+
 pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
-    let private = path.is_ok_and(|Path(nsid)| nsid == READ.nsid || nsid == CONSENT.nsid);
+    let private = path.is_ok_and(|Path(nsid)| is_method(&nsid));
     let mut response = next.run(request).await;
     if private {
         response
@@ -125,7 +129,7 @@ fn roster_error(error: &RosterError) -> XrpcError {
     }
 }
 
-fn unavailable() -> XrpcError {
+pub(crate) fn unavailable() -> XrpcError {
     XrpcError::Protocol {
         status: StatusCode::SERVICE_UNAVAILABLE,
         name: "Unavailable",

@@ -916,7 +916,10 @@ async fn roster_discovers_a_scene_after_join_and_refuses_a_removed_member() {
         json!({"sceneKeys": [fixture.space.space_key.as_str()], "complete": true})
     );
     assert!(
-        client.read_current_roster(&bob, &reader).await.is_err(),
+        matches!(
+            client.read_current_roster(&bob, &reader).await,
+            Err(RosterError::Refused)
+        ),
         "one member cannot borrow the other's credential"
     );
     fixture
