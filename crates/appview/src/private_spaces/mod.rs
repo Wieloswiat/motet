@@ -4,4 +4,5 @@ pub mod access;
 pub(crate) mod continuation_wire;
 pub mod credential;
 pub(crate) mod entry;
+pub(crate) mod read_wire;
 pub mod snapshot;

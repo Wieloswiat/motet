@@ -14,7 +14,8 @@ use motet_xrpc::{Access, Caller, Kind, Method, RegistryError, XrpcError};
 use serde::Serialize;
 use sqlx::PgPool;
 
-use crate::private_spaces::entry;
+use crate::private_spaces::credential::SceneRuntime;
+use crate::private_spaces::{continuation_wire, entry, read_wire};
 use crate::{auth, writes};
 
 #[derive(Debug)]
@@ -75,8 +76,31 @@ pub fn served_router(
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
 ) -> Result<axum::Router, RegistryError> {
+    served_routes(state, authenticate, limits, None)
+}
+
+/// The controlled play methods require the shared protected runtime and continuation guard.
+pub fn served_router_with_members_play(
+    state: Arc<State>,
+    authenticate: Authenticate,
+    limits: motet_xrpc::limits::Limits,
+    runtime: Arc<SceneRuntime>,
+) -> anyhow::Result<axum::Router> {
+    anyhow::ensure!(
+        state.auth.member_scene_continuation_enabled(),
+        "members play requires the scene continuation guard"
+    );
+    Ok(served_routes(state, authenticate, limits, Some(runtime))?)
+}
+
+fn served_routes(
+    state: Arc<State>,
+    authenticate: Authenticate,
+    limits: motet_xrpc::limits::Limits,
+    runtime: Option<Arc<SceneRuntime>>,
+) -> Result<axum::Router, RegistryError> {
     let oauth = state.auth.router();
-    Ok(router_inner(state, authenticate)?
+    Ok(router_inner(state, authenticate, runtime)?
         .merge(oauth)
         .route("/_health", axum::routing::get(|| async { "ok" }))
         .layer(axum::middleware::from_fn_with_state(
@@ -87,10 +111,14 @@ pub fn served_router(
 }
 
 pub fn router(state: Arc<State>, authenticate: Authenticate) -> Result<axum::Router, RegistryError> {
-    Ok(router_inner(state, authenticate)?.layer(axum::middleware::from_fn(entry::no_store)))
+    Ok(router_inner(state, authenticate, None)?.layer(axum::middleware::from_fn(entry::no_store)))
 }
 
-fn router_inner(state: Arc<State>, authenticate: Authenticate) -> Result<axum::Router, RegistryError> {
+fn router_inner(
+    state: Arc<State>,
+    authenticate: Authenticate,
+    runtime: Option<Arc<SceneRuntime>>,
+) -> Result<axum::Router, RegistryError> {
     let service = Service::new(authenticate)
         .method(GET_RECORD_VERSION, get_record_version)
         .method(GET_WORLD, get_world)
@@ -100,6 +128,10 @@ fn router_inner(state: Arc<State>, authenticate: Authenticate) -> Result<axum::R
         .method(GET_POST_STATUS, get_post_status);
     let controlled = state.auth.private_consent_enabled();
     let service = if controlled { entry::register(service) } else { service };
+    let service = match runtime {
+        Some(runtime) => read_wire::register(continuation_wire::register(service), runtime),
+        None => service,
+    };
     writes::world::register(service, controlled)
         .method(writes::post::CREATE_POST, writes::post::create_post)
         .into_router(state)

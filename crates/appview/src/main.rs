@@ -5,9 +5,10 @@ use std::time::Duration;
 use anyhow::Context as _;
 use atproto_tap::TapConfig;
 use clap::{Parser, Subcommand};
-use motet_appview::archive::Archive;
+use motet_appview::archive::{Archive, private::PrivateStore};
 use motet_appview::config::{Config, Serve};
 use motet_appview::indexer::Indexer;
+use motet_appview::private_spaces::credential::SceneRuntime;
 use motet_appview::{MIGRATOR, api, auth, outbox, projection, public_space, tap, writes};
 use motet_net::identity::DidResolver;
 use motet_net::{Fetcher, Policy};
@@ -50,7 +51,8 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve(serve_args) => serve(serve_args).await,
         Command::Rebuild(config) => {
-            let (pool, archive) = connect(&config).await?;
+            let protected = config.protected_store().await?;
+            let (pool, archive) = connect(&config, protected.as_ref()).await?;
             projection::rebuild(&pool, &archive).await?;
             Ok(())
         }
@@ -62,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn connect(config: &Config) -> anyhow::Result<(PgPool, Archive)> {
+async fn connect(config: &Config, protected: Option<&Arc<PrivateStore>>) -> anyhow::Result<(PgPool, Archive)> {
     let pool = PgPool::connect(&config.database_url).await.context("database")?;
     MIGRATOR.run(&pool).await.context("migrations")?;
     let bucket = AmazonS3Builder::new()
@@ -75,7 +77,12 @@ async fn connect(config: &Config) -> anyhow::Result<(PgPool, Archive)> {
         .with_conditional_put(S3ConditionalPut::ETagMatch)
         .build()
         .context("bucket configuration")?;
-    Ok((pool, Archive::new(Arc::new(bucket), &config.archive_prefix)))
+    let archive = Archive::new(Arc::new(bucket), &config.archive_prefix);
+    let archive = match protected {
+        Some(store) => archive.with_private_store(Arc::clone(store)),
+        None => archive,
+    };
+    Ok((pool, archive))
 }
 
 #[derive(PartialEq, Eq)]
@@ -132,7 +139,9 @@ async fn ingest_tap(
     reason = "Service startup and graceful task joins share a lifecycle and must not abandon in-flight batches."
 )]
 async fn serve(args: Serve) -> anyhow::Result<()> {
-    let (pool, archive) = connect(&args.config).await?;
+    args.validate_members_play()?;
+    let protected = args.config.protected_store().await?;
+    let (pool, archive) = connect(&args.config, protected.as_ref()).await?;
     let indexer = Arc::new(Mutex::new(
         Indexer::start(pool.clone(), &archive).await.context("indexer")?,
     ));
@@ -163,24 +172,33 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
         Some(provider) => oauth.with_private_consent(provider, client.default_target().audience())?,
         None => oauth,
     };
+    let oauth = if args.members_play {
+        oauth.with_member_scene_continuation()?
+    } else {
+        oauth
+    };
     let service_did = args.service_did.clone();
     let service_auth =
         motet_xrpc::service_auth::authenticate(Arc::clone(&resolver), Arc::new(move |aud: &str| aud == service_did));
     let authenticate = oauth.authenticate(service_auth);
-    let app = api::served_router(
-        Arc::new(api::State {
-            pool: pool.clone(),
-            auth: Arc::clone(&oauth),
-            client: Arc::clone(&client),
-        }),
-        authenticate,
-        motet_xrpc::limits::Limits::new(
-            args.max_in_flight,
-            1,
-            Duration::from_secs(args.request_timeout_secs),
-            None,
-        ),
-    )?;
+    let state = Arc::new(api::State {
+        pool: pool.clone(),
+        auth: Arc::clone(&oauth),
+        client: Arc::clone(&client),
+    });
+    let limits = motet_xrpc::limits::Limits::new(
+        args.max_in_flight,
+        1,
+        Duration::from_secs(args.request_timeout_secs),
+        None,
+    );
+    let app = if args.members_play {
+        let store = protected.context("members play requires the protected archive")?;
+        let runtime = Arc::new(SceneRuntime::new(pool.clone(), store, Arc::clone(&indexer)));
+        api::served_router_with_members_play(state, authenticate, limits, runtime)?
+    } else {
+        api::served_router(state, authenticate, limits)?
+    };
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(listen = %args.listen, "appview serving");
@@ -194,7 +212,7 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
     ));
     let mut outbox = tokio::spawn(outbox::run(pool, Arc::clone(&oauth), client, input_shutdown.clone()));
     let mut input = tokio::spawn(ingest_tap(
-        indexer,
+        Arc::clone(&indexer),
         args.tap_url,
         args.tap_admin_password,
         input_shutdown,
@@ -249,6 +267,11 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
     } else {
         outbox.await.context("outbox task")
     };
+    if args.members_play {
+        // A request timeout may have detached an append. No new request can
+        // start now; take the same guard before dropping the runtime.
+        drop(indexer.lock().await);
+    }
     result
         .and(input_result)
         .and(api_result)

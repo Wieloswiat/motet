@@ -6,6 +6,10 @@ use tokio::sync::Semaphore;
 #[derive(Debug, Clone)]
 pub struct StreamPermit(pub Arc<tokio::sync::OwnedSemaphorePermit>);
 
+/// Marks a refusal made by this outer limiter, not by an application handler.
+#[derive(Debug, Clone, Copy)]
+pub struct LimitRefusal;
+
 #[derive(Debug, Clone)]
 pub struct Limits {
     ordinary: Arc<Semaphore>,
@@ -39,7 +43,7 @@ pub async fn enforce(
     let streaming = limits.stream_path.is_some_and(|path| request.uri().path() == path);
     let permits = if streaming { &limits.streams } else { &limits.ordinary };
     let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return refuse(StatusCode::SERVICE_UNAVAILABLE);
     };
     if streaming {
         let mut request = request;
@@ -48,8 +52,14 @@ pub async fn enforce(
     }
     let response = tokio::time::timeout(limits.timeout, next.run(request))
         .await
-        .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response());
+        .unwrap_or_else(|_| refuse(StatusCode::GATEWAY_TIMEOUT));
     drop(permit);
+    response
+}
+
+fn refuse(status: StatusCode) -> Response {
+    let mut response = status.into_response();
+    response.extensions_mut().insert(LimitRefusal);
     response
 }
 

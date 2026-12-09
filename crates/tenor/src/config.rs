@@ -21,6 +21,10 @@ pub struct Config {
     #[arg(long, env = "MOTET_TENOR_LISTEN", default_value = "127.0.0.1:2584")]
     pub listen: SocketAddr,
 
+    /// Enable controlled members play on a loopback listener only.
+    #[arg(long, env = "MOTET_MEMBERS_PLAY")]
+    pub members_play: bool,
+
     /// Public origin advertised in each World's DID document.
     #[arg(long, env = "MOTET_TENOR_PUBLIC_URL")]
     pub public_url: url::Url,

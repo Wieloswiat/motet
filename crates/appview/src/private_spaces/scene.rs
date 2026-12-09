@@ -26,6 +26,7 @@ use crate::writes::world::members_scene::ValidatedOpened;
 
 const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAGE_BYTES: usize = 1024 * 1024;
+pub(in crate::private_spaces) const MAX_PLAY_SEQUENCE: u64 = (1_u64 << 53) - 1;
 const SELECTION_LIFETIME: Duration = Duration::from_secs(120);
 
 /// A short-lived scene choice verified by the server, not a reader grant or an OAuth continuation.
@@ -276,12 +277,18 @@ async fn stage_page<'client, 'pds>(
     let plan = private_scene::plan(pool, audience, after)
         .await?
         .ok_or(ReaderError::NotFound)?;
-    let response = stage_parsed_page(reader, store, plan.scene, plan.places, plan.next).await?;
+    let response = stage_parsed_page(reader, store, plan.scene, plan.places, plan.next, PageFormat::Pinned).await?;
     Ok(StagedScene {
         reader: response,
         pool: pool.clone(),
         watermark: plan.watermark,
     })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PageFormat {
+    Pinned,
+    Play,
 }
 
 pub(super) async fn stage_parsed_page<'client, 'pds>(
@@ -290,6 +297,7 @@ pub(super) async fn stage_parsed_page<'client, 'pds>(
     scene: BodyRef,
     body_refs: Vec<(Place, Option<BodyRef>)>,
     next: Option<Place>,
+    format: PageFormat,
 ) -> Result<ReaderRequest<'client, 'pds>, SceneError> {
     let mut remaining = PAGE_BYTES;
     let scene = materialize(store, scene, &mut remaining).await?;
@@ -302,7 +310,12 @@ pub(super) async fn stage_parsed_page<'client, 'pds>(
         places.push(PlacedPost { place, post });
     }
     let mut output = BoundedPage(Vec::new());
-    serde_json::to_writer(&mut output, &Page { scene, places, next }).map_err(|error| {
+    let page = Page { scene, places, next };
+    match format {
+        PageFormat::Pinned => serde_json::to_writer(&mut output, &page),
+        PageFormat::Play => serde_json::to_writer(&mut output, &PlayPage::from_page(page)?),
+    }
+    .map_err(|error| {
         if error.is_io() {
             SceneError::ByteBudget
         } else {
@@ -318,6 +331,85 @@ struct Page {
     scene: PinnedRecord,
     places: Vec<PlacedPost>,
     next: Option<Place>,
+}
+
+#[derive(Serialize)]
+struct PlayPage {
+    title: String,
+    places: Vec<PlayPlace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<Place>,
+}
+
+impl PlayPage {
+    fn from_page(
+        Page {
+            mut scene,
+            places,
+            next,
+        }: Page,
+    ) -> Result<Self, SceneError> {
+        let title = take_text(&mut scene.value, "title")?;
+        let places = places
+            .into_iter()
+            .map(PlayPlace::from_placed)
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            title,
+            places,
+            next: next.map(play_place).transpose()?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum PlayPlace {
+    Post {
+        place: Place,
+        body: String,
+        register: PlayRegister,
+    },
+    Withheld {
+        place: Place,
+    },
+}
+
+impl PlayPlace {
+    fn from_placed(PlacedPost { place, post }: PlacedPost) -> Result<Self, SceneError> {
+        let place = play_place(place)?;
+        let Some(mut post) = post else {
+            return Ok(Self::Withheld { place });
+        };
+        let body = take_text(&mut post.value, "body")?;
+        let register = match post.value.get("register").and_then(Value::as_str) {
+            Some("in-character") => PlayRegister::InCharacter,
+            Some("out-of-character") => PlayRegister::OutOfCharacter,
+            _ => return Err(SceneError::Unavailable),
+        };
+        Ok(Self::Post { place, body, register })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum PlayRegister {
+    InCharacter,
+    OutOfCharacter,
+}
+
+fn play_place(place: Place) -> Result<Place, SceneError> {
+    if place.seq > MAX_PLAY_SEQUENCE {
+        return Err(SceneError::Unavailable);
+    }
+    Ok(place)
+}
+
+fn take_text(value: &mut Value, field: &str) -> Result<String, SceneError> {
+    match value.get_mut(field).map(Value::take) {
+        Some(Value::String(text)) => Ok(text),
+        _ => Err(SceneError::Unavailable),
+    }
 }
 
 #[derive(Serialize)]
@@ -379,6 +471,60 @@ impl io::Write for BoundedPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Display only admitted text and numeric positions, never the source
+    /// identifiers carried by the internal read. Equal content is not one place.
+    #[test]
+    fn play_presentation_keeps_distinct_places_but_not_private_identifiers() {
+        let pinned = |value| PinnedRecord {
+            cid: "private-cid".into(),
+            uri: "private-uri".into(),
+            value,
+        };
+        let post = || {
+            pinned(
+                serde_json::json!({"body":"same text","register":"out-of-character","scene":"hidden","author":"hidden"}),
+            )
+        };
+        let place = |seq| Place { epoch: 2, seq };
+        let page = PlayPage::from_page(Page {
+            scene: pinned(serde_json::json!({"title":"A scene","openedBy":"hidden"})),
+            places: vec![
+                PlacedPost {
+                    place: place(4),
+                    post: Some(post()),
+                },
+                PlacedPost {
+                    place: place(5),
+                    post: Some(post()),
+                },
+                PlacedPost {
+                    place: place(6),
+                    post: None,
+                },
+            ],
+            next: Some(place(MAX_PLAY_SEQUENCE)),
+        })
+        .expect("safe authorized presentation");
+        let rendered = serde_json::to_value(page).expect("play wire JSON");
+        assert!(
+            rendered
+                == serde_json::json!({"title":"A scene","places":[
+            {"kind":"post","place":{"epoch":2,"seq":4},"body":"same text","register":"out-of-character"},
+            {"kind":"post","place":{"epoch":2,"seq":5},"body":"same text","register":"out-of-character"},
+            {"kind":"withheld","place":{"epoch":2,"seq":6}}
+        ],"next":{"epoch":2,"seq":MAX_PLAY_SEQUENCE}}),
+            "presentation leaked a field or lost a place"
+        );
+        assert!(
+            PlayPage::from_page(Page {
+                scene: pinned(serde_json::json!({"title":"A scene"})),
+                places: vec![],
+                next: Some(place(MAX_PLAY_SEQUENCE + 1)),
+            })
+            .is_err()
+        );
+    }
 
     /// A bounded roster can omit a scene still in the unread suffix; a positive hint is usable either way.
     #[test]

@@ -35,6 +35,10 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !config.members_play || config.listen.ip().is_loopback(),
+        "members play requires a loopback tenor listener"
+    );
     let bucket = AmazonS3Builder::new()
         .with_endpoint(&config.s3_endpoint)
         .with_bucket_name(&config.s3_bucket)
@@ -86,16 +90,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         Arc::<DidResolver>::clone(&resolver),
         Arc::new(move |aud| api::accepts_audience(aud, &audience)),
     );
-    let app = api::served_router(
-        state,
-        authenticate,
-        motet_xrpc::limits::Limits::new(
-            config.max_in_flight,
-            config.max_firehose_connections,
-            Duration::from_secs(config.request_timeout_secs),
-            Some("/xrpc/com.atproto.sync.subscribeRepos"),
-        ),
-    )?;
+    let limits = motet_xrpc::limits::Limits::new(
+        config.max_in_flight,
+        config.max_firehose_connections,
+        Duration::from_secs(config.request_timeout_secs),
+        Some("/xrpc/com.atproto.sync.subscribeRepos"),
+    );
+    let app = if config.members_play {
+        api::served_router_with_members_play(state, authenticate, limits)?
+    } else {
+        api::served_router(state, authenticate, limits)?
+    };
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, shard = %config.shard, "tenor serving");

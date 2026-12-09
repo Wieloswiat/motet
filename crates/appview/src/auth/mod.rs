@@ -147,6 +147,9 @@ impl Server {
                 }
                 let cookie = unique_cookie(context.headers, SESSION_COOKIE).map_err(|()| XrpcError::AuthRequired)?;
                 let Some(cookie) = cookie else {
+                    if crate::private_spaces::read_wire::is_method(context.nsid) {
+                        return Err(XrpcError::AuthRequired);
+                    }
                     return service_auth(context).await;
                 };
                 if *context.method != axum::http::Method::GET && !trusted_origin(context.headers, &origin) {
@@ -165,9 +168,11 @@ impl Server {
                     store.get_session::<Grant>(cookie).await
                 }
                 .map_err(|_| {
-                    use crate::private_spaces::entry;
+                    use crate::private_spaces::{entry, read_wire};
 
-                    if entry::is_method(context.nsid) {
+                    if read_wire::is_method(context.nsid) {
+                        read_wire::unavailable()
+                    } else if entry::is_method(context.nsid) {
                         entry::unavailable()
                     } else {
                         XrpcError::Internal

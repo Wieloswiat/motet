@@ -1,9 +1,22 @@
 //! Configuration, from flags or the environment (`MOTET_APPVIEW_*`).
 
+use std::fs::File;
+use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::{Context as _, ensure};
 use clap::Args;
+use futures::TryStreamExt as _;
+use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::{ObjectStore as _, path::Path as ObjectPath};
+use serde::Deserialize;
+use url::{Host, Url};
+use zeroize::Zeroizing;
+
+use crate::archive::private::PrivateStore;
 
 #[derive(Debug, Clone, Args)]
 pub struct Config {
@@ -27,6 +40,10 @@ pub struct Config {
     #[arg(long, env = "MOTET_APPVIEW_ARCHIVE_PREFIX", default_value = "archive")]
     pub archive_prefix: String,
 
+    /// Protected archive configuration for explicitly isolated private playback and offline rebuild.
+    #[arg(long, env = "MOTET_APPVIEW_PRIVATE_ARCHIVE_CONFIG")]
+    pub private_archive_config: Option<PathBuf>,
+
     /// Allow plain HTTP and private addresses, including federation requests. Development only.
     #[arg(long, env = "MOTET_ALLOW_PRIVATE_NETWORK")]
     pub allow_private_network: bool,
@@ -48,6 +65,10 @@ pub struct Serve {
 
     #[arg(long, env = "MOTET_APPVIEW_LISTEN", default_value = "127.0.0.1:2583")]
     pub listen: SocketAddr,
+
+    /// Enable controlled members play on a loopback listener only.
+    #[arg(long, env = "MOTET_MEMBERS_PLAY")]
+    pub members_play: bool,
 
     /// The DID this AppView answers service auth for, with its fragment.
     #[arg(
@@ -91,4 +112,248 @@ pub struct Serve {
     /// Tap administrator password for HTTP Basic authentication.
     #[arg(long, env = "MOTET_APPVIEW_TAP_ADMIN_PASSWORD", hide_env_values = true)]
     pub tap_admin_password: Option<String>,
+}
+
+impl Serve {
+    pub fn validate_members_play(&self) -> anyhow::Result<()> {
+        if self.members_play {
+            ensure!(
+                self.listen.ip().is_loopback(),
+                "members play requires a loopback AppView listener"
+            );
+            ensure!(
+                self.private_consent_pds.is_some(),
+                "members play requires a configured private consent provider"
+            );
+            ensure!(
+                self.config.private_archive_config.is_some(),
+                "members play requires protected archive configuration"
+            );
+            ensure!(
+                self.request_timeout_secs >= 45,
+                "members play requires an AppView request timeout of at least 45 seconds"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProtectedArchive {
+    endpoint: String,
+    bucket: String,
+    access_key_id: String,
+    #[serde(deserialize_with = "zeroized_string")]
+    secret_access_key: Zeroizing<String>,
+    region: String,
+    master_key_file: PathBuf,
+    namespace_file: PathBuf,
+    #[serde(default)]
+    allow_http: bool,
+}
+
+impl Config {
+    /// Both serving and offline rebuild must open the same protected archive.
+    /// Only the explicit file configures this client; it inherits no public defaults.
+    pub async fn protected_store(&self) -> anyhow::Result<Option<Arc<PrivateStore>>> {
+        let Some(path) = self.private_archive_config.as_deref() else {
+            return Ok(None);
+        };
+        Ok(Some(ProtectedArchive::load(path, self).await?))
+    }
+}
+
+impl ProtectedArchive {
+    async fn load(path: &Path, public: &Config) -> anyhow::Result<Arc<PrivateStore>> {
+        const FILE_LIMIT: u64 = 8192;
+        let mut bytes = Zeroizing::new(Vec::new());
+        protected_file(path)?
+            .take(FILE_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .context("read protected archive configuration")?;
+        ensure!(
+            u64::try_from(bytes.len())? <= FILE_LIMIT,
+            "protected archive configuration exceeded its size limit"
+        );
+        let config: Self =
+            serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid protected archive configuration"))?;
+        let endpoint = config.endpoint(public)?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let master = read_key(&parent.join(&config.master_key_file))?;
+        let namespace = read_key(&parent.join(&config.namespace_file))?;
+        ensure!(
+            *master != [0; 32] && *namespace != [0; 32] && *master != *namespace,
+            "protected archive master and namespace must be distinct, nonzero values"
+        );
+        let bucket = AmazonS3Builder::new()
+            .with_endpoint(endpoint.as_str())
+            .with_bucket_name(&config.bucket)
+            .with_access_key_id(&config.access_key_id)
+            .with_secret_access_key(config.secret_access_key.as_str())
+            .with_region(&config.region)
+            .with_allow_http(config.allow_http)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .build()
+            .map_err(|_| anyhow::anyhow!("invalid protected archive bucket configuration"))?;
+        // Before starting the writer, confirm access without changing the store.
+        let prefix = ObjectPath::from("startup-check");
+        tokio::time::timeout(Duration::from_secs(5), bucket.list(Some(&prefix)).try_next())
+            .await
+            .map_err(|_| anyhow::anyhow!("protected archive startup check timed out"))?
+            .map_err(|_| anyhow::anyhow!("protected archive bucket is unavailable"))?;
+        Ok(Arc::new(PrivateStore::new(Arc::new(bucket), *namespace, master)))
+    }
+
+    fn endpoint(&self, public: &Config) -> anyhow::Result<Url> {
+        ensure!(
+            !self.bucket.eq_ignore_ascii_case(&public.s3_bucket)
+                && self.access_key_id != public.s3_access_key
+                && self.secret_access_key.as_str() != public.s3_secret_key.as_str(),
+            "protected archive must use a separate bucket and credentials",
+        );
+        ensure!(
+            !self.bucket.is_empty()
+                && !self.access_key_id.is_empty()
+                && !self.secret_access_key.is_empty()
+                && !self.region.is_empty(),
+            "protected archive requires explicit storage settings",
+        );
+        let endpoint = Url::parse(&self.endpoint).map_err(|_| anyhow::anyhow!("invalid protected archive endpoint"))?;
+        let loopback = match endpoint.host() {
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        ensure!(
+            endpoint.host().is_some()
+                && endpoint.username().is_empty()
+                && endpoint.password().is_none()
+                && endpoint.path() == "/"
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none()
+                && (endpoint.scheme() == "https" || (self.allow_http && endpoint.scheme() == "http" && loopback)),
+            "protected archive requires an HTTPS origin or explicit loopback HTTP",
+        );
+        Ok(endpoint)
+    }
+}
+
+fn zeroized_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+fn protected_file(path: &Path) -> anyhow::Result<File> {
+    ensure!(
+        std::fs::metadata(path)
+            .context("inspect protected archive input")?
+            .is_file(),
+        "protected archive input must be a regular file"
+    );
+    let file = File::open(path).context("open protected archive input")?;
+    let metadata = file.metadata().context("inspect protected archive input")?;
+    ensure!(metadata.is_file(), "protected archive input must be a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        ensure!(
+            metadata.permissions().mode() & 0o077 == 0,
+            "protected archive input must not be accessible to group or others"
+        );
+    }
+    Ok(file)
+}
+
+fn read_key(path: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    let mut file = protected_file(path)?;
+    let mut key = Zeroizing::new([0; 32]);
+    file.read_exact(key.as_mut())
+        .context("protected archive key must contain 32 raw bytes")?;
+    ensure!(
+        file.read(&mut [0]).context("read protected archive key")? == 0,
+        "protected archive key must contain 32 raw bytes"
+    );
+    Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn public_config() -> Config {
+        Config {
+            database_url: "postgresql://127.0.0.1/motet".into(),
+            s3_endpoint: "https://objects.example.test".into(),
+            s3_bucket: "ordinary".into(),
+            s3_access_key: "ordinary-access".into(),
+            s3_secret_key: "ordinary-secret".into(),
+            s3_region: "us-east-1".into(),
+            s3_allow_http: true,
+            archive_prefix: "archive".into(),
+            private_archive_config: None,
+            allow_private_network: true,
+            plc_directory: "https://plc.example.test".into(),
+        }
+    }
+
+    /// Even a development server that allows private networking must never
+    /// accidentally use its ordinary bucket, principal, or external plaintext.
+    #[test]
+    fn protected_archive_does_not_inherit_public_permissions() {
+        let public = public_config();
+        let mut protected = ProtectedArchive {
+            endpoint: "http://127.0.0.1:9010".into(),
+            bucket: "members-only".into(),
+            access_key_id: "members-access".into(),
+            secret_access_key: Zeroizing::new("members-secret".into()),
+            region: "us-east-1".into(),
+            master_key_file: "master".into(),
+            namespace_file: "namespace".into(),
+            allow_http: false,
+        };
+        assert!(protected.endpoint(&public).is_err());
+        protected.allow_http = true;
+        assert!(protected.endpoint(&public).is_ok());
+        protected.endpoint = "http://objects.example.test".into();
+        assert!(protected.endpoint(&public).is_err());
+        protected.endpoint = public.s3_endpoint.clone();
+        protected.bucket = public.s3_bucket.clone();
+        assert!(protected.endpoint(&public).is_err());
+        "members-only".clone_into(&mut protected.bucket);
+        protected.access_key_id = public.s3_access_key.clone();
+        assert!(protected.endpoint(&public).is_err());
+    }
+
+    /// A valid ordinary CLI may not activate protected read without explicitly
+    /// giving it local reachability, storage, issuer and request budget.
+    #[test]
+    fn members_play_rejects_an_incompatible_server_before_startup() {
+        let mut args = Serve {
+            max_in_flight: 8,
+            request_timeout_secs: 30,
+            config: public_config(),
+            listen: "0.0.0.0:2583".parse().expect("ordinary listener"),
+            members_play: false,
+            service_did: "did:web:app.example.test#motet_appview".into(),
+            public_origin: "https://app.example.test".into(),
+            default_pds: "https://pds.example.test".into(),
+            private_consent_pds: None,
+            tenor_url: "https://tenor.example.test".into(),
+            tenor_did: "did:web:tenor.example.test".into(),
+            oauth_signing_key_file: "oauth".into(),
+            session_key_file: "session".into(),
+            tap_url: None,
+            tap_admin_password: None,
+        };
+        assert!(args.validate_members_play().is_ok());
+        args.members_play = true;
+        assert!(args.validate_members_play().is_err());
+        args.listen = "127.0.0.1:2583".parse().expect("loopback listener");
+        assert!(args.validate_members_play().is_err());
+        args.private_consent_pds = Some(args.default_pds.clone());
+        args.config.private_archive_config = Some("protected.json".into());
+        assert!(args.validate_members_play().is_err());
+        args.request_timeout_secs = 45;
+        assert!(args.validate_members_play().is_ok());
+    }
 }

@@ -255,6 +255,58 @@ this is not a procedure for recovering a production private archive after loss.
 
 ## 4. Read and write one private scene end to end
 
+### Run the controlled reader in an isolated stack
+
+`--members-play` (or `MOTET_MEMBERS_PLAY=true`) enables the AppView
+continuation and reader and, separately on the tenor process, the existing
+hosted holder verdict. Both processes must bind to loopback when enabled. This
+restricts the listeners, not proxies; run this only in an isolated test stack
+with a trusted local HTTPS proxy and an explicitly approved consent provider.
+This does not enable private World writes, widen consent, or change either
+server's default deployment. The web adapter also has its own server-only
+`MOTET_WEB_MEMBERS_PLAY` guard. Set the AppView's ordinary HTTP request timeout
+explicitly to at least 45 seconds for this stack; the scene coordinator keeps
+its 40-second refresh limit.
+
+Use a separate S3 bucket and dedicated credentials restricted to that bucket.
+`MOTET_APPVIEW_PRIVATE_ARCHIVE_CONFIG` points to a file such as the following in
+the test stack (replace the dummy credentials):
+
+```json
+{
+  "endpoint": "http://127.0.0.1:9010",
+  "bucket": "motet-private-local",
+  "accessKeyId": "members-only-local-id",
+  "secretAccessKey": "members-only-local-secret",
+  "region": "us-east-1",
+  "allowHttp": true,
+  "masterKeyFile": "private-master.raw",
+  "namespaceFile": "private-namespace.raw"
+}
+```
+
+Generate the master and namespace independently as 32 raw bytes each. Keep
+them stable, back up the original values off-node, and keep the JSON and key
+files private (for example mode `0600`, not in Git). Relative key paths are
+relative to the JSON file. Plain HTTP is permitted only with `allowHttp` on
+an explicit loopback IP endpoint, independently of federation settings. The
+ordinary archive's credentials are never reused for the restricted bucket.
+Verify ACL isolation in the stack as well; distinct names do not prove that
+an operator set the bucket policy correctly.
+
+The protected store is attached to the archive before AppView starts its one
+writer. Use the same JSON, namespace and master for offline `rebuild` with
+serving stopped. Missing bindings never fall back to the ordinary store. A
+public-only stack without the controlled flag and protected file needs no
+private deployment secrets.
+
+The browser requests one page with `readMemberScene` (same-origin POST,
+original cookie and sealed read choice). Only the released title and ordered
+post/withheld places are returned. The numeric continuation is a page position
+in that authorized scene, not an identifier or a grant; no record paths or
+totals are returned. The response and all refusals use `private, no-store`.
+
+
 **Scope:** open one Space per private scene cast using the tenor's conditional
 World Space writes (`SpaceWrite::swap`). Publish player posts to the author's
 personal Space repo using **create-only author-scoped TIDs with read-back

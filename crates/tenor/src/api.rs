@@ -95,7 +95,25 @@ pub fn served_router<R: Records + 'static>(
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
 ) -> Result<axum::Router, RouterError> {
-    Ok(routes(state, authenticate, false)?
+    served_routes(state, authenticate, limits, false)
+}
+
+/// Opt in to the hosted holder verdict without changing the server's admission limits.
+pub fn served_router_with_members_play<R: Records + 'static>(
+    state: Arc<State<R>>,
+    authenticate: Authenticate,
+    limits: motet_xrpc::limits::Limits,
+) -> Result<axum::Router, RouterError> {
+    served_routes(state, authenticate, limits, true)
+}
+
+fn served_routes<R: Records + 'static>(
+    state: Arc<State<R>>,
+    authenticate: Authenticate,
+    limits: motet_xrpc::limits::Limits,
+    members_play: bool,
+) -> Result<axum::Router, RouterError> {
+    Ok(routes(state, authenticate, members_play)?
         .layer(axum::middleware::from_fn_with_state(
             limits,
             motet_xrpc::limits::enforce,

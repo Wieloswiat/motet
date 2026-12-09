@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use super::reader::CheckedReader;
-use super::scene::stage_parsed_page;
+use super::scene::{PageFormat, stage_parsed_page};
 use super::{Client, ReaderError, SceneError, SceneSelection};
 use crate::archive::private::{PrivateArchiveError, PrivateStore, SnapshotHead};
 use crate::auth::store::SessionRef;
@@ -101,15 +101,41 @@ impl SceneRuntime {
         selection: SceneSelection,
         after: Option<Place>,
     ) -> Result<Vec<u8>, SceneReadError> {
+        self.read_format(client, session, selection, after, PageFormat::Pinned)
+            .await
+    }
+
+    pub(in crate::private_spaces) async fn read_play(
+        &self,
+        client: &Client<'_>,
+        session: &SessionRef,
+        selection: SceneSelection,
+        after: Option<Place>,
+    ) -> Result<Vec<u8>, SceneReadError> {
+        self.read_format(client, session, selection, after, PageFormat::Play)
+            .await
+    }
+
+    async fn read_format(
+        &self,
+        client: &Client<'_>,
+        session: &SessionRef,
+        selection: SceneSelection,
+        after: Option<Place>,
+        format: PageFormat,
+    ) -> Result<Vec<u8>, SceneReadError> {
         let turn = WriteTurn {
             _slot: Arc::clone(&self.slots)
                 .try_acquire_owned()
                 .map_err(|_| SceneReadError::Unavailable)?,
             budget: AuthorRetentionBudget::default(),
         };
-        tokio::time::timeout(REQUEST_TIMEOUT, self.read_page(client, session, selection, after, turn))
-            .await
-            .map_err(|_| SceneReadError::Budget)?
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            self.read_page(client, session, selection, after, turn, format),
+        )
+        .await
+        .map_err(|_| SceneReadError::Budget)?
     }
 
     async fn read_page(
@@ -119,6 +145,7 @@ impl SceneRuntime {
         selection: SceneSelection,
         after: Option<Place>,
         turn: WriteTurn,
+        format: PageFormat,
     ) -> Result<Vec<u8>, SceneReadError> {
         let reader = client.begin_selected_reader(session, &selection).await?;
         let world = reader.world_snapshot().await?;
@@ -130,7 +157,7 @@ impl SceneRuntime {
         let (plan, initial) = private_scene::plan_refresh(&self.pool, audience, seq, &head, after).await?;
         let plan = Arc::new(plan);
         let (_turn, authors) = self.refresh_authors(&reader, &commit, &plan, &initial, turn).await?;
-        self.release_page(reader, &commit, &plan, &authors).await
+        self.release_page(reader, &commit, &plan, &authors, format).await
     }
 
     async fn refresh_authors(
@@ -174,6 +201,7 @@ impl SceneRuntime {
         world: &Commit,
         plan: &RefreshPlan,
         authors: &[ObservedAuthor],
+        format: PageFormat,
     ) -> Result<Vec<u8>, SceneReadError> {
         let ready = private_scene::resolve_refresh(&self.pool, plan).await?;
         check_retained_heads(&ready, authors)?;
@@ -191,7 +219,7 @@ impl SceneRuntime {
                 Ok((slot.place, body))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let staged = stage_parsed_page(reader, &self.store, ready.scene.clone(), bodies, ready.next).await?;
+        let staged = stage_parsed_page(reader, &self.store, ready.scene.clone(), bodies, ready.next, format).await?;
         for observed in authors {
             staged
                 .check_author_head(&observed.source, &observed.checkpoint.head)

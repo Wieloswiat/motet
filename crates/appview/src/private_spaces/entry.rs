@@ -13,6 +13,7 @@ use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 
 use super::credential::RosterError;
+use super::{continuation_wire, read_wire};
 use crate::api::State;
 use crate::auth::{
     private_consent::{ConsentError, Intent},
@@ -41,8 +42,21 @@ pub(crate) fn is_method(nsid: &str) -> bool {
 }
 
 pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
-    let private = path.is_ok_and(|Path(nsid)| is_method(&nsid));
+    let method = path.ok().map(|Path(nsid)| nsid);
+    let read = method.as_deref().is_some_and(read_wire::is_method);
+    let private = read
+        || method
+            .as_deref()
+            .is_some_and(|nsid| is_method(nsid) || continuation_wire::is_method(nsid));
     let mut response = next.run(request).await;
+    if read
+        && response
+            .extensions()
+            .get::<motet_xrpc::limits::LimitRefusal>()
+            .is_some()
+    {
+        response = read_wire::unavailable().into_response();
+    }
     if private {
         response
             .headers_mut()
