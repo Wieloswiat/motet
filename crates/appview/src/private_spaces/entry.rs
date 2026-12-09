@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::Request;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -35,12 +36,8 @@ pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
     service.method(READ, read).method(CONSENT, consent)
 }
 
-pub(crate) async fn no_store(request: Request, next: Next) -> Response {
-    let private = request
-        .uri()
-        .path()
-        .strip_prefix("/xrpc/")
-        .is_some_and(|nsid| nsid == READ.nsid || nsid == CONSENT.nsid);
+pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
+    let private = path.is_ok_and(|Path(nsid)| nsid == READ.nsid || nsid == CONSENT.nsid);
     let mut response = next.run(request).await;
     if private {
         response

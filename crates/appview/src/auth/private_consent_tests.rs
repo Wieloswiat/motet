@@ -495,6 +495,11 @@ async fn member_directory_is_controlled_same_origin_and_requires_exact_read_cons
 
     let fixture = CreationFixture::new().await;
     let path = format!("at.motet.pilot.getMemberScenes?world={WORLD}");
+    // Route spelling must not change the cache policy on an authentication refusal.
+    let encoded = path.replace(".getMemberScenes", ".%67etMemberScenes");
+    let denied = fixture.call(true, "GET", &encoded, None, None, None).await;
+    assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(denied.1[header::CACHE_CONTROL], "private, no-store");
     let absent = fixture
         .call(false, "GET", &path, Some(&fixture.owner), None, None)
         .await;
