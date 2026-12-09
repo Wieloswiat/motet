@@ -1,0 +1,79 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.openAndSelectMemberScene",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Explicitly dispatch the original staged open and keep an opaque selection. A confirmed opening is reported even if the local selection is unavailable.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["attempt"],
+					"properties": {
+						"attempt": {
+							"type": "string"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"opened": {
+							"type": "boolean"
+						},
+						"continuation": {
+							"type": "string",
+							"enum": ["selected", "unavailable"]
+						},
+						"pending": {
+							"type": "ref",
+							"ref": "#pending"
+						}
+					},
+					"required": ["opened", "continuation"]
+				}
+			},
+			"errors": [
+				{
+					"name": "NotSupported"
+				},
+				{
+					"name": "Unavailable"
+				},
+				{
+					"name": "ContinuationInUse"
+				},
+				{
+					"name": "ConsentRequired"
+				},
+				{
+					"name": "WorldSceneOpenConsentRequired"
+				},
+				{
+					"name": "Forbidden"
+				}
+			]
+		},
+		"pending": {
+			"type": "object",
+			"required": ["id", "purpose", "status"],
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"purpose": {
+					"type": "string",
+					"enum": ["read", "post"]
+				},
+				"status": {
+					"type": "string",
+					"enum": ["opening", "selected", "authorizing", "ready", "denied", "retry"]
+				}
+			}
+		}
+	}
+}

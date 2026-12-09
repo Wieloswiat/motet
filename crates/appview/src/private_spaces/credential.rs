@@ -34,6 +34,7 @@ mod roster;
 pub use roster::{MemberScenes, RosterError};
 #[path = "scene.rs"]
 mod scene;
+pub(crate) use scene::SoleScene;
 pub use scene::{SceneError, SceneSelection, SelectionError, StagedScene};
 #[path = "coordinator.rs"]
 mod coordinator;

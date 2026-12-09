@@ -18,6 +18,7 @@ use super::{
     Client, MEMBERS_SCENE, MemberCredential, MemberScenes, ReaderError, ReaderRequest, RosterError, known_space,
 };
 use crate::archive::private::PrivateStore;
+use crate::auth::scene_continuation::RestoredSelection;
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::PrivateResponse;
 use crate::projection::private_scene::{self, BodyRef};
@@ -33,7 +34,7 @@ pub struct SceneSelection {
     session: SessionRef,
     space: SpaceUri,
     expected_generation: Option<Tid>,
-    selected: Instant,
+    expires: Instant,
 }
 
 impl fmt::Debug for SceneSelection {
@@ -49,12 +50,26 @@ impl SceneSelection {
             session,
             space: space.clone(),
             expected_generation: Some(generation),
-            selected,
+            expires: selected + SELECTION_LIFETIME,
         }
     }
 
+    pub(crate) fn from_continuation(restored: RestoredSelection) -> Self {
+        let (session, space, expected_generation, expires) = restored.into_parts();
+        Self {
+            session,
+            space,
+            expected_generation,
+            expires,
+        }
+    }
+
+    pub(crate) const fn deadline(&self) -> Instant {
+        self.expires
+    }
+
     pub(crate) fn consent_target(&self) -> Option<(SessionRef, &SpaceUri, Option<Tid>)> {
-        (self.selected.elapsed() < SELECTION_LIFETIME).then_some((self.session, &self.space, self.expected_generation))
+        (Instant::now() < self.expires).then_some((self.session, &self.space, self.expected_generation))
     }
 }
 
@@ -63,6 +78,13 @@ fn is_members_scene(space: &SpaceUri) -> bool {
     space.space_type.as_str() == MEMBERS_SCENE
         && matches!(parse_input(&space.space_did), Ok(InputType::Plc(did)) if did == space.space_did)
         && matches!(Tid::decode(scene), Ok(tid) if tid.encode() == scene)
+}
+
+pub(crate) enum SoleScene {
+    Empty,
+    Incomplete,
+    Multiple,
+    Selected(SceneSelection),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -148,6 +170,30 @@ impl<'pds> Client<'pds> {
         select_hint(*session, space, &directory)
     }
 
+    /// Select only the sole verified scene of a complete directory. No keys leave this check.
+    pub(crate) async fn select_sole_member_scene(
+        &self,
+        session: &SessionRef,
+        world: &str,
+    ) -> Result<SoleScene, RosterError> {
+        let directory = self.member_scenes(session, world).await?;
+        if !directory.complete {
+            return Ok(SoleScene::Incomplete);
+        }
+        let key = match directory.scene_keys.as_slice() {
+            [] => return Ok(SoleScene::Empty),
+            [key] => key,
+            _ => return Ok(SoleScene::Multiple),
+        };
+        let space =
+            known_space(world, &format!("at:space/{world}/{MEMBERS_SCENE}/{key}")).map_err(|_| RosterError::Refused)?;
+        if !is_members_scene(&space) {
+            return Err(RosterError::Refused);
+        }
+        let selection = select_hint(*session, space, &directory).map_err(|_| RosterError::Refused)?;
+        Ok(SoleScene::Selected(selection))
+    }
+
     /// Stage already admitted material using only the selected reader's exact scene consent.
     pub async fn stage_selected_scene(
         &self,
@@ -216,7 +262,7 @@ fn select_hint(
         session,
         space,
         expected_generation: None,
-        selected: Instant::now(),
+        expires: Instant::now() + SELECTION_LIFETIME,
     })
 }
 

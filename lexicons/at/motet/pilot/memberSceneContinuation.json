@@ -1,0 +1,90 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberSceneContinuation",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Choose the sole scene of a complete verified roster, explicitly request consent, prepare post permission, or cancel the displayed choice.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["action"],
+					"properties": {
+						"action": {
+							"type": "string",
+							"enum": ["selectRoster", "consent", "cancel", "preparePost"]
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"id": {
+							"type": "string"
+						},
+						"purpose": {
+							"type": "string",
+							"enum": ["read", "post"]
+						},
+						"status": {
+							"type": "string",
+							"enum": ["opening", "selected", "authorizing", "ready", "denied", "retry"]
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"directory": {
+							"type": "string",
+							"enum": ["empty", "sole", "multiple", "incomplete"]
+						},
+						"pending": {
+							"type": "ref",
+							"ref": "#pending"
+						},
+						"authorizeUrl": {
+							"type": "string",
+							"format": "uri"
+						}
+					},
+					"nullable": ["pending"]
+				}
+			},
+			"errors": [
+				{
+					"name": "NotSupported"
+				},
+				{
+					"name": "Unavailable"
+				},
+				{
+					"name": "ContinuationInUse"
+				},
+				{
+					"name": "ConsentRequired"
+				}
+			]
+		},
+		"pending": {
+			"type": "object",
+			"required": ["id", "purpose", "status"],
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"purpose": {
+					"type": "string",
+					"enum": ["read", "post"]
+				},
+				"status": {
+					"type": "string",
+					"enum": ["opening", "selected", "authorizing", "ready", "denied", "retry"]
+				}
+			}
+		}
+	}
+}

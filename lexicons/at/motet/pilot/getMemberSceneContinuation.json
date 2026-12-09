@@ -1,0 +1,49 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getMemberSceneContinuation",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Get coarse status for the current browser choice. This does not read or open a scene.",
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"pending": {
+							"type": "ref",
+							"ref": "#pending"
+						}
+					},
+					"required": ["pending"],
+					"nullable": ["pending"]
+				}
+			},
+			"errors": [
+				{
+					"name": "NotSupported"
+				},
+				{
+					"name": "Unavailable"
+				}
+			]
+		},
+		"pending": {
+			"type": "object",
+			"required": ["id", "purpose", "status"],
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"purpose": {
+					"type": "string",
+					"enum": ["read", "post"]
+				},
+				"status": {
+					"type": "string",
+					"enum": ["opening", "selected", "authorizing", "ready", "denied", "retry"]
+				}
+			}
+		}
+	}
+}

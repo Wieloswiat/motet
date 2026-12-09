@@ -10,6 +10,7 @@ pub mod at_motet_pilot_closing;
 pub mod at_motet_pilot_createpost;
 pub mod at_motet_pilot_finishmembersworld;
 pub mod at_motet_pilot_finishworld;
+pub mod at_motet_pilot_getmemberscenecontinuation;
 pub mod at_motet_pilot_getmemberscenes;
 pub mod at_motet_pilot_getmembersworldattempt;
 pub mod at_motet_pilot_getmembersworldcreationcapability;
@@ -19,6 +20,8 @@ pub mod at_motet_pilot_getscene;
 pub mod at_motet_pilot_getscenecontrols;
 pub mod at_motet_pilot_getworld;
 pub mod at_motet_pilot_listscenes;
+pub mod at_motet_pilot_memberscenecontinuation;
+pub mod at_motet_pilot_openandselectmemberscene;
 pub mod at_motet_pilot_openmembersscene;
 pub mod at_motet_pilot_openscene;
 pub mod at_motet_pilot_play_closescene;
@@ -131,6 +134,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.createPost", include_str!("../../../../lexicons/at/motet/pilot/createPost.json")),
     ("at.motet.pilot.finishMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/finishMembersWorld.json")),
     ("at.motet.pilot.finishWorld", include_str!("../../../../lexicons/at/motet/pilot/finishWorld.json")),
+    ("at.motet.pilot.getMemberSceneContinuation", include_str!("../../../../lexicons/at/motet/pilot/getMemberSceneContinuation.json")),
     ("at.motet.pilot.getMemberScenes", include_str!("../../../../lexicons/at/motet/pilot/getMemberScenes.json")),
     ("at.motet.pilot.getMembersWorldAttempt", include_str!("../../../../lexicons/at/motet/pilot/getMembersWorldAttempt.json")),
     ("at.motet.pilot.getMembersWorldCreationCapability", include_str!("../../../../lexicons/at/motet/pilot/getMembersWorldCreationCapability.json")),
@@ -140,6 +144,8 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/getSceneControls.json")),
     ("at.motet.pilot.getWorld", include_str!("../../../../lexicons/at/motet/pilot/getWorld.json")),
     ("at.motet.pilot.listScenes", include_str!("../../../../lexicons/at/motet/pilot/listScenes.json")),
+    ("at.motet.pilot.memberSceneContinuation", include_str!("../../../../lexicons/at/motet/pilot/memberSceneContinuation.json")),
+    ("at.motet.pilot.openAndSelectMemberScene", include_str!("../../../../lexicons/at/motet/pilot/openAndSelectMemberScene.json")),
     ("at.motet.pilot.openMembersScene", include_str!("../../../../lexicons/at/motet/pilot/openMembersScene.json")),
     ("at.motet.pilot.openScene", include_str!("../../../../lexicons/at/motet/pilot/openScene.json")),
     ("at.motet.pilot.play.closeScene", include_str!("../../../../lexicons/at/motet/pilot/play/closeScene.json")),

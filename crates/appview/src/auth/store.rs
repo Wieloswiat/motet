@@ -28,6 +28,11 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use thiserror::Error;
 
+#[path = "store/scene_continuation.rs"]
+mod scene_continuation;
+
+pub(in crate::auth) use scene_continuation::SceneSlot;
+
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const SECRET_LEN: usize = 32;
@@ -329,16 +334,7 @@ impl SessionStore {
         let Some(mut tx) = self.lock_session(id).await? else {
             return Ok(false);
         };
-        let result = sqlx::query(
-            "UPDATE service.oauth_sessions SET sealed = $3, generation = generation + 1 \
-             WHERE id = $1 AND generation = $2 AND NOT refreshing AND NOT revoked AND expires_at > clock_timestamp()",
-        )
-        .bind(id.as_slice())
-        .bind(expected_generation)
-        .bind(sealed)
-        .execute(&mut *tx)
-        .await?;
-        if result.rows_affected() != 1 {
+        if !Self::write_consent_grant(&mut tx, id, expected_generation, sealed).await? {
             return Ok(false);
         }
         if let Some(proof) = proof {
@@ -346,6 +342,24 @@ impl SessionStore {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn write_consent_grant(
+        tx: &mut Transaction<'_, Postgres>,
+        id: &RowId,
+        expected_generation: i64,
+        sealed: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE service.oauth_sessions SET sealed = $3, generation = generation + 1 \
+             WHERE id = $1 AND generation = $2 AND NOT refreshing AND NOT revoked AND expires_at > clock_timestamp()",
+        )
+        .bind(id.as_slice())
+        .bind(expected_generation)
+        .bind(sealed)
+        .execute(&mut **tx)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// One caller in one live browser generation can spend the exact receipt proof.

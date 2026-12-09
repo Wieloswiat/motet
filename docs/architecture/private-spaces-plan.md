@@ -279,6 +279,18 @@ short-lived and lives only inside the current process. The consent callback
 cannot resume it after restart or serve a page.
 No AppView route or default tenor route enables this path yet.
 
+The controlled browser bridge keeps one pending scene choice per original
+AppView session in PostgreSQL. AppView stores the verified choice sealed and
+returns only an opaque ID, purpose and status. Status is read-only. Consent,
+cancel and post permission compare what the browser actually displayed. A
+cancelled or expired choice cannot change a newer grant when its OAuth callback
+arrives. The callback never opens, reads or posts to a scene. A roster choice
+requires the sole hint of a complete directory; an authenticated opener can
+choose its own actual result independently. If storing that choice fails after
+a confirmed open, AppView still reports that the scene opened. Bridge storage
+never renews the original selection window or stores private prose or a holder
+key. Losing a choice requires explicit selection again.
+
 **Files:** `tenor/src/{admission,publication,scenes}.rs`,
 `tenor/src/spaces/{access,http,mod}.rs`; `appview/src/{api,outbox}.rs`,
 `writes/`, `private_spaces/`, projection schema; private scene lexicons and

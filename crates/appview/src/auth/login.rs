@@ -122,6 +122,7 @@ pub(super) enum Start<'a> {
         issuer: &'a str,
         scope: &'a str,
         redirect_uri: &'a str,
+        state_prefix: &'a str,
     },
 }
 
@@ -164,14 +165,9 @@ impl Client {
             }
         };
         let (pkce_verifier, code_challenge) = atproto_oauth::pkce::generate();
-        let state = if matches!(target, Start::Reconsent { .. }) {
-            format!(
-                "{}{state}",
-                super::private_consent::STATE_PREFIX,
-                state = generate_state()
-            )
-        } else {
-            generate_state()
+        let state = match target {
+            Start::Reconsent { state_prefix, .. } => format!("{state_prefix}{}", generate_state()),
+            Start::SignIn(_) | Start::SignUp(_) => generate_state(),
         };
         let private_dpop_key = generate_key(KeyType::P256Private).map_err(|_| Error::Internal)?;
         let (scope, redirect_uri) = match target {

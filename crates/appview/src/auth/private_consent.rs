@@ -75,6 +75,10 @@ pub(super) struct Config {
 }
 
 impl Config {
+    pub(super) fn provider(&self) -> &str {
+        &self.provider
+    }
+
     fn accepts(&self, grant: &Grant) -> bool {
         grant.pds == self.provider && grant.issuer == self.provider
     }
@@ -266,7 +270,7 @@ fn management_scope(world: &str) -> String {
 }
 
 #[derive(Serialize, Deserialize)]
-struct PendingConsent {
+pub(super) struct PendingConsent {
     owner: Vec<u8>,
     generation: i64,
     did: String,
@@ -293,7 +297,7 @@ fn exact_grant(returned: &str, requested: &str) -> bool {
     scope_set(returned) == scope_set(requested)
 }
 
-fn covers(grant: &Grant, requested: &str) -> bool {
+pub(super) fn covers(grant: &Grant, requested: &str) -> bool {
     if grant.expires_at <= Utc::now().timestamp() {
         return false;
     }
@@ -365,6 +369,28 @@ impl Server {
         if !matches!(intent.target, Target::Receipt(_)) && covers(&current.grant, &requested) {
             return Ok(no_store(Json(json!({})).into_response()));
         }
+        let (started, consent) = self
+            .start_scoped_consent(
+                current,
+                intent,
+                requested,
+                &format!("{}{CALLBACK}", self.origin),
+                STATE_PREFIX,
+            )
+            .await?;
+        stage_login(self, started, |pending| PendingPrivate { pending, consent })
+            .await
+            .map_err(|_| ConsentError::Unavailable)
+    }
+
+    pub(super) async fn start_scoped_consent(
+        &self,
+        current: super::store::Session<Grant>,
+        intent: Intent,
+        requested: String,
+        redirect_uri: &str,
+        state_prefix: &str,
+    ) -> Result<(login::Started, PendingConsent), ConsentError> {
         let grant = current.grant;
         let started = self
             .client
@@ -373,7 +399,8 @@ impl Server {
                 pds: &grant.pds,
                 issuer: &grant.issuer,
                 scope: &requested,
-                redirect_uri: &format!("{}{CALLBACK}", self.origin),
+                redirect_uri,
+                state_prefix,
             })
             .await
             .map_err(|_| ConsentError::Unavailable)?;
@@ -387,9 +414,12 @@ impl Server {
             target: intent.target,
             requested,
         };
-        stage_login(self, started, |pending| PendingPrivate { pending, consent })
-            .await
-            .map_err(|_| ConsentError::Unavailable)
+        Ok((started, consent))
+    }
+
+    pub(super) fn wanted_scene_scope(&self, intent: &Intent) -> Result<String, ConsentError> {
+        let config = self.private_consent.as_ref().ok_or(ConsentError::Unsupported)?;
+        Ok(intent.target.scope(config))
     }
 
     /// Check consent for a trusted continuation without starting PAR or finalizing anything.
@@ -517,7 +547,7 @@ impl Server {
         Ok((config, grant))
     }
 
-    async fn approved_owner_grant(
+    pub(super) async fn approved_owner_grant(
         &self,
         headers: &HeaderMap,
         expected: Option<SessionRef>,
@@ -606,38 +636,13 @@ impl Server {
         code: &str,
         state: &str,
     ) -> bool {
-        let Some(config) = &self.private_consent else {
-            return false;
-        };
-        let Ok(Some(current)) = self.store.stable_session::<Grant>(&reference).await else {
-            return false;
-        };
-        if current.generation != consent.generation
-            || !consent.matches(&current.grant)
-            || !config.accepts(&current.grant)
-            || !consent.target.matches_owner(config, &current.grant)
-            || consent.requested != consent.target.scope(config)
-        {
-            return false;
-        }
         let redirect_uri = format!("{}{CALLBACK}", self.origin);
-        let Ok(candidate) = self
-            .client
-            .finish_at(pending, code, state, &consent.issuer, &redirect_uri)
+        let Some(candidate) = self
+            .verified_consent_candidate(reference, consent, pending, code, state, &redirect_uri)
             .await
         else {
-            tracing::debug!("private consent could not complete the bound OAuth exchange");
             return false;
         };
-        if !consent.matches(&candidate) || !exact_grant(&candidate.scope, &consent.requested) {
-            tracing::debug!("private consent returned a different account or scope");
-            return false;
-        }
-        if let Some(space) = consent.target.space()
-            && !self.verify_candidate_read(&candidate, space).await
-        {
-            return false;
-        }
         if let Target::Receipt(binding) = &consent.target {
             let Ok(scope) = binding.proof_scope(consent.attempt) else {
                 return false;
@@ -652,6 +657,45 @@ impl Server {
                 .await
                 .unwrap_or(false)
         }
+    }
+
+    pub(super) async fn verified_consent_candidate(
+        &self,
+        reference: SessionRef,
+        consent: &PendingConsent,
+        pending: login::Pending,
+        code: &str,
+        state: &str,
+        redirect_uri: &str,
+    ) -> Option<Grant> {
+        let config = self.private_consent.as_ref()?;
+        let current = self.store.stable_session::<Grant>(&reference).await.ok()??;
+        if current.generation != consent.generation
+            || !consent.matches(&current.grant)
+            || !config.accepts(&current.grant)
+            || !consent.target.matches_owner(config, &current.grant)
+            || consent.requested != consent.target.scope(config)
+        {
+            return None;
+        }
+        let Ok(candidate) = self
+            .client
+            .finish_at(pending, code, state, &consent.issuer, redirect_uri)
+            .await
+        else {
+            tracing::debug!("private consent could not complete the bound OAuth exchange");
+            return None;
+        };
+        if !consent.matches(&candidate) || !exact_grant(&candidate.scope, &consent.requested) {
+            tracing::debug!("private consent returned a different account or scope");
+            return None;
+        }
+        if let Some(space) = consent.target.space()
+            && !self.verify_candidate_read(&candidate, space).await
+        {
+            return None;
+        }
+        Some(candidate)
     }
 
     async fn verify_candidate_read(&self, candidate: &Grant, space: &SpaceUri) -> bool {
@@ -697,6 +741,14 @@ pub(super) async fn callback(
 }
 
 impl PendingConsent {
+    pub(super) const fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub(super) fn callback_matches(&self, reference: &SessionRef, issuer: &str) -> bool {
+        reference.as_bytes() == self.owner && issuer == self.issuer
+    }
+
     fn matches(&self, grant: &Grant) -> bool {
         grant.did == self.did && grant.pds == self.pds && grant.issuer == self.issuer
     }

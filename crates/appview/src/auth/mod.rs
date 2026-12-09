@@ -6,6 +6,7 @@
 pub mod login;
 pub mod pds;
 pub mod private_consent;
+pub(crate) mod scene_continuation;
 pub mod store;
 
 use std::path::Path;
@@ -49,6 +50,7 @@ pub struct Server {
     pds: PdsClient,
     jwks: Value,
     private_consent: Option<private_consent::Config>,
+    member_scene_continuation: bool,
 }
 
 impl std::fmt::Debug for Server {
@@ -117,6 +119,7 @@ impl Server {
             pds,
             jwks: json!({"keys": [public_key]}),
             private_consent: None,
+            member_scene_continuation: false,
         }))
     }
 
@@ -275,6 +278,11 @@ impl Server {
         } else {
             router
         };
+        let router = if self.member_scene_continuation_enabled() {
+            router.route(scene_continuation::CALLBACK, get(scene_continuation::callback))
+        } else {
+            router
+        };
         router
             .layer(axum::middleware::map_response(browser_response))
             .with_state(Arc::clone(self))
@@ -329,6 +337,9 @@ async fn metadata(State(server): State<Arc<Server>>) -> Json<Value> {
         redirect_uris.push(format!("{}{}", server.origin, private_consent::CALLBACK));
         config.metadata_scope()
     });
+    if server.member_scene_continuation_enabled() {
+        redirect_uris.push(format!("{}{}", server.origin, scene_continuation::CALLBACK));
+    }
     Json(json!({
         "client_id": format!("{}/oauth/client-metadata.json", server.origin),
         "client_name": "Motet",
@@ -443,7 +454,7 @@ async fn callback(
     Query(query): Query<CallbackQuery>,
 ) -> Result<Response, Error> {
     let previous = unique_cookie(&headers, SESSION_COOKIE).map_err(|()| Error::Invalid)?;
-    if query.state.starts_with(private_consent::STATE_PREFIX) {
+    if query.state.starts_with(private_consent::STATE_PREFIX) || query.state.starts_with(scene_continuation::PREFIX) {
         return Err(Error::Invalid);
     }
     let name = login_cookie_name(&query.state)?;
