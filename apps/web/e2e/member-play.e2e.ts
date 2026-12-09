@@ -118,18 +118,18 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await bob.getByRole('button', { name: 'Find a World' }).click();
 		await bob.getByRole('link', { name: 'Open with member access' }).click();
 		await expect(bob).toHaveURL(play);
-		await checkKnownWorld(bob, world);
+		await checkKnownWorld(bob, world, 'consent-required');
 		await bob.getByRole('button', { name: 'Allow member access check' }).click();
 		await consent(bob, bobAccount, false, '/play/continue');
 		await expect(bob.getByRole('status')).toHaveText('Approval didn’t complete.');
 		await expect(bob.getByRole('link', { name: 'Back to Home' })).toBeVisible();
 		expect(bobRequests.count(read)).toBe(0);
 
-		await checkKnownWorld(bob, world);
+		await checkKnownWorld(bob, world, 'consent-required');
 		await bob.getByRole('button', { name: 'Allow member access check' }).click();
 		await consent(bob, bobAccount, true, '/play/continue');
 		await expect(bob.getByRole('button', { name: 'View scene', exact: true })).toHaveCount(0);
-		await checkKnownWorld(bob, world);
+		await checkKnownWorld(bob, world, 'authorized');
 		await expect(bob.getByRole('heading', { name: 'World scenes' })).toBeFocused();
 		await expect(bob.getByText('Member access confirmed.', { exact: true })).toBeVisible();
 		await expect(bob.getByText(title, { exact: true })).toHaveCount(0);
@@ -218,11 +218,11 @@ test('an owner opens a scene and a different member can find and explicitly read
 		memberPlayStage(info, 'Cancel the old choice and reapprove roster access');
 		await bob.getByRole('button', { name: 'Back to scenes' }).click();
 		await bob.getByRole('button', { name: 'Cancel request' }).click();
-		await checkKnownWorld(bob, world);
+		await checkKnownWorld(bob, world, 'consent-required');
 		await bob.getByRole('button', { name: 'Allow member access check' }).click();
 		await consent(bob, bobAccount, true, '/play/continue');
 		memberPlayStage(info, 'Check the World again with more than one scene');
-		await checkKnownWorld(bob, world);
+		await checkKnownWorld(bob, world, 'authorized');
 		await expect(bob.getByText('Member access confirmed.', { exact: true })).toBeVisible({
 			timeout: interactionTimeout
 		});

@@ -24,10 +24,10 @@ async function findSceneThroughRoster(page: Page, account: Account, world: strin
 	await page.goto('/');
 	await page.getByRole('button', { name: 'Find a World' }).click();
 	await page.getByRole('link', { name: 'Open with member access' }).click();
-	await checkKnownWorld(page, world);
+	await checkKnownWorld(page, world, 'consent-required');
 	await page.getByRole('button', { name: 'Allow member access check' }).click();
 	await consent(page, account, true, '/play/continue');
-	await checkKnownWorld(page, world);
+	await checkKnownWorld(page, world, 'authorized');
 }
 
 async function viewScene(page: Page, title: string): Promise<void> {

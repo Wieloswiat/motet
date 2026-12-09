@@ -93,9 +93,32 @@ export async function reviewScene(page: Page, title: string, cast: string): Prom
 	});
 }
 
-export async function checkKnownWorld(page: Page, world: string): Promise<void> {
+export async function checkKnownWorld(
+	page: Page,
+	world: string,
+	expected: 'consent-required' | 'authorized'
+): Promise<void> {
 	await page.getByLabel('World DID', { exact: true }).fill(world);
-	await page.getByRole('button', { name: 'Check member access', exact: true }).click();
+
+	const [directory] = await Promise.all([
+		page.waitForResponse(
+			(response) =>
+				response.url() === `${app}/xrpc/at.motet.pilot.memberSceneContinuation` &&
+				response.request().method() === 'POST' &&
+				response.request().postDataJSON().action === 'selectRoster',
+			{ timeout: interactionTimeout }
+		),
+		page.getByRole('button', { name: 'Check member access', exact: true }).click()
+	]);
+
+	expect(directory.status(), 'the roster check must reflect the current consent').toBe(
+		expected === 'authorized' ? 200 : 403
+	);
+
+	if (expected === 'consent-required') {
+		const refusal = await directory.json();
+		expect(refusal.error === 'ConsentRequired').toBe(true);
+	}
 }
 
 export async function approveSceneRead(page: Page, account: Account): Promise<void> {
