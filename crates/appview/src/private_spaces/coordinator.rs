@@ -1,5 +1,6 @@
 //! Resolve only genuinely empty member scenes in a controlled runtime.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +39,12 @@ pub struct EmptySceneRuntime {
     store: Arc<PrivateStore>,
     indexer: Arc<Mutex<Indexer>>,
     slots: Arc<Semaphore>,
+}
+
+impl fmt::Debug for EmptySceneRuntime {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("EmptySceneRuntime").finish_non_exhaustive()
+    }
 }
 
 impl EmptySceneRuntime {
