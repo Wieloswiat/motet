@@ -27,7 +27,7 @@ use url::Url;
 
 use super::pds::{Grant, authorization_call};
 
-/// The client metadata and every PAR request must declare the same permissions.
+/// Permissions requested on ordinary sign-in and signup.
 pub const SCOPE: &str = concat!(
     "atproto ",
     "repo:at.motet.pilot.post ",
@@ -116,6 +116,13 @@ struct Metadata {
 pub(super) enum Start<'a> {
     SignIn(&'a str),
     SignUp(&'a str),
+    Reconsent {
+        did: &'a str,
+        pds: &'a str,
+        issuer: &'a str,
+        scope: &'a str,
+        redirect_uri: &'a str,
+    },
 }
 
 impl Client {
@@ -151,10 +158,28 @@ impl Client {
                 let (pds, metadata) = self.discover_signup(server).await?;
                 (None, None, pds, metadata)
             }
+            Start::Reconsent { did, pds, issuer, .. } => {
+                let metadata = self.reconsent_server(did, pds, issuer).await?;
+                (Some(did.to_owned()), None, Some(pds.to_owned()), metadata)
+            }
         };
         let (pkce_verifier, code_challenge) = atproto_oauth::pkce::generate();
-        let state = generate_state();
+        let state = if matches!(target, Start::Reconsent { .. }) {
+            format!(
+                "{}{state}",
+                super::private_consent::STATE_PREFIX,
+                state = generate_state()
+            )
+        } else {
+            generate_state()
+        };
         let private_dpop_key = generate_key(KeyType::P256Private).map_err(|_| Error::Internal)?;
+        let (scope, redirect_uri) = match target {
+            Start::Reconsent {
+                scope, redirect_uri, ..
+            } => (scope, redirect_uri),
+            Start::SignIn(_) | Start::SignUp(_) => (SCOPE, &*self.oauth.redirect_uri),
+        };
         let form = {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
             form.append_pair("response_type", "code")
@@ -162,13 +187,19 @@ impl Client {
                 .append_pair("code_challenge_method", "S256")
                 .append_pair("client_id", &self.oauth.client_id)
                 .append_pair("state", &state)
-                .append_pair("redirect_uri", &self.oauth.redirect_uri)
-                .append_pair("scope", SCOPE);
+                .append_pair("redirect_uri", redirect_uri)
+                .append_pair("scope", scope);
             if let Some(hint) = handle.as_deref().or(expected_did.as_deref()) {
                 form.append_pair("login_hint", hint);
             }
-            if matches!(target, Start::SignUp(_)) {
-                form.append_pair("prompt", "create");
+            match target {
+                Start::SignIn(_) => {}
+                Start::SignUp(_) => {
+                    form.append_pair("prompt", "create");
+                }
+                Start::Reconsent { .. } => {
+                    form.append_pair("prompt", "consent");
+                }
             }
             form.finish()
         };
@@ -216,7 +247,19 @@ impl Client {
     }
 
     /// Complete a browser-bound, already consumed pending request.
-    pub async fn finish(&self, mut pending: Pending, code: &str, state: &str, issuer: &str) -> Result<Grant, Error> {
+    pub async fn finish(&self, pending: Pending, code: &str, state: &str, issuer: &str) -> Result<Grant, Error> {
+        self.finish_at(pending, code, state, issuer, &self.oauth.redirect_uri)
+            .await
+    }
+
+    pub(super) async fn finish_at(
+        &self,
+        mut pending: Pending,
+        code: &str,
+        state: &str,
+        issuer: &str,
+        redirect_uri: &str,
+    ) -> Result<Grant, Error> {
         let now = Utc::now().timestamp();
         if state != pending.state
             || issuer != pending.issuer
@@ -236,7 +279,7 @@ impl Client {
         let private_dpop_key = KeyData::new(KeyType::P256Private, std::mem::take(&mut pending.dpop_private_key));
         let form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("client_id", &self.oauth.client_id)
-            .append_pair("redirect_uri", &self.oauth.redirect_uri)
+            .append_pair("redirect_uri", redirect_uri)
             .append_pair("grant_type", "authorization_code")
             .append_pair("code", code)
             .append_pair("code_verifier", &pending.pkce_verifier)
@@ -317,6 +360,18 @@ impl Client {
         })
     }
 
+    pub(super) async fn reconsent_signing_key(&self, did: &str, pds: &str) -> Result<KeyData, Error> {
+        let document = self.document(did).await?;
+        if pds_endpoint(&self.fetcher, &document)? != pds {
+            return Err(Error::Invalid("the account's PDS has changed"));
+        }
+        document
+            .verification_method_multibase("atproto")
+            .and_then(|key| atproto_identity::key::identify_key(key).ok())
+            .filter(|key| matches!(key.key_type(), KeyType::K256Public | KeyType::P256Public))
+            .ok_or(Error::Invalid("the account has no compatible signing key"))
+    }
+
     pub(super) async fn verified_account_handle(&self, did: &str) -> Option<String> {
         let document = self.document(did).await.ok()?;
         self.verified_handle(&document).await.ok()
@@ -381,6 +436,18 @@ impl Client {
         confirm_handle(&document, handle.as_deref())?;
         let pds = pds_endpoint(&self.fetcher, &document)?.to_owned();
         Ok((Some(did), handle, pds))
+    }
+
+    async fn reconsent_server(&self, did: &str, pds: &str, issuer: &str) -> Result<Metadata, Error> {
+        let document = self.document(did).await?;
+        if pds_endpoint(&self.fetcher, &document)? != pds {
+            return Err(Error::Invalid("the account's PDS has changed"));
+        }
+        let metadata = self.discover(pds).await?;
+        if metadata.server.issuer != issuer {
+            return Err(Error::Invalid("the account's authorization issuer has changed"));
+        }
+        Ok(metadata)
     }
 
     async fn discover(&self, pds: &str) -> Result<Metadata, Error> {

@@ -76,7 +76,6 @@ impl fmt::Debug for Grant {
             .field("token_endpoint", &self.token_endpoint)
             .field("revocation_endpoint", &self.revocation_endpoint)
             .field("expires_at", &self.expires_at)
-            .field("scope", &self.scope)
             .field("credentials", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -159,12 +158,7 @@ impl SpaceReadGrant<'_> {
     }
 
     pub(crate) async fn delegate(&self) -> Result<String, PdsError> {
-        let mut url = method_url(self.fetcher, self.pds(), GET_SPACE_DELEGATION)?;
-        url.query_pairs_mut().append_pair("space", &self.space.to_string());
-        let response = resource_call(self.fetcher, &self.grant, Method::GET, &url, None).await?;
-        let result: ServiceAuthResponse =
-            serde_json::from_value(successful_body(response)?).map_err(|_| PdsError::Response)?;
-        Ok(result.token)
+        space_delegation(self.fetcher, &self.grant, self.space).await
     }
 }
 
@@ -259,6 +253,15 @@ impl PdsClient {
             return Err(PdsError::InvalidRequest);
         }
         let grant = self.fresh_grant(session).await?;
+        self.service_token_from_grant(&grant, audience, method).await
+    }
+
+    pub(super) async fn service_token_from_grant(
+        &self,
+        grant: &Grant,
+        audience: &str,
+        method: &str,
+    ) -> Result<String, PdsError> {
         let mut url = method_url(&self.fetcher, &grant.pds, GET_SERVICE_AUTH)?;
         let expiry = Utc::now()
             .timestamp()
@@ -268,7 +271,7 @@ impl PdsClient {
             .append_pair("aud", audience)
             .append_pair("lxm", method)
             .append_pair("exp", &expiry);
-        let response = resource_call(&self.fetcher, &grant, Method::GET, &url, None).await?;
+        let response = resource_call(&self.fetcher, grant, Method::GET, &url, None).await?;
         let body = successful_body(response)?;
         let answer: ServiceAuthResponse = serde_json::from_value(body).map_err(|_| PdsError::Response)?;
         check_service_token(&answer.token, &grant.did, audience, method)?;
@@ -670,6 +673,16 @@ impl PrivatePost<'_> {
         }
         Ok(true)
     }
+}
+
+pub(super) async fn space_delegation(fetcher: &Fetcher, grant: &Grant, space: &SpaceUri) -> Result<String, PdsError> {
+    require_space_read(grant, space)?;
+    let mut url = method_url(fetcher, &grant.pds, GET_SPACE_DELEGATION)?;
+    url.query_pairs_mut().append_pair("space", &space.to_string());
+    let response = resource_call(fetcher, grant, Method::GET, &url, None).await?;
+    let result: ServiceAuthResponse =
+        serde_json::from_value(successful_body(response)?).map_err(|_| PdsError::Response)?;
+    Ok(result.token)
 }
 
 fn require_space_read(grant: &Grant, space: &SpaceUri) -> Result<(), PdsError> {

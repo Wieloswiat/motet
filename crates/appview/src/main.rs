@@ -159,6 +159,10 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
         Arc::clone(&resolver),
     )
     .context("AppView OAuth")?;
+    let oauth = match &args.private_consent_pds {
+        Some(provider) => oauth.with_private_consent(provider, client.default_target().audience())?,
+        None => oauth,
+    };
     let service_did = args.service_did.clone();
     let service_auth =
         motet_xrpc::service_auth::authenticate(Arc::clone(&resolver), Arc::new(move |aud: &str| aud == service_did));

@@ -64,6 +64,10 @@ pub struct Serve {
     #[arg(long, env = "MOTET_APPVIEW_DEFAULT_PDS")]
     pub default_pds: String,
 
+    /// Enable explicit private consent only for this known-compatible PDS/AS origin.
+    #[arg(long, env = "MOTET_APPVIEW_PRIVATE_CONSENT_PDS")]
+    pub private_consent_pds: Option<String>,
+
     /// Default tenor for reserving and creating Worlds.
     #[arg(long, env = "MOTET_APPVIEW_TENOR_URL")]
     pub tenor_url: String,

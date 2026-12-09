@@ -1,0 +1,596 @@
+//! Explicit same-owner PDS consent for one new members-only World journey.
+//!
+//! Prepare can request only the reserve RPC because the World DID is not known
+//! yet. Once the owner has signed the reservation, management adds the exact
+//! members Space and private create/open RPCs. An actual opened scene supplies
+//! its own key for narrower read/write consent; reentry needs no create RPC.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use anyhow::{Context as _, ensure};
+use atproto_identity::resolve::{InputType, parse_input};
+use atproto_record::tid::Tid;
+use atproto_space::SpaceUri;
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use url::Url;
+use uuid::Uuid;
+
+use super::login::{self, SCOPE};
+use super::pds::{Grant, space_delegation, validate_endpoint};
+use super::{
+    CallbackQuery, Error, Server, SessionRef, login_cookie_name, no_store, session_cookie, set_cookie, stage_login,
+    trusted_origin, unique_cookie,
+};
+
+pub(super) const CALLBACK: &str = "/oauth/private-consent/callback";
+pub(super) const STATE_PREFIX: &str = "private_";
+
+const MEMBERS: &str = "group.opensocial.members";
+const SCENE: &str = motet_lexicons::at_motet_pilot_space_membersscene::NSID;
+const POST: &str = "at.motet.pilot.post";
+const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveMembersWorld";
+const CREATE_WORLD: &str = "at.motet.pilot.tenor.createMembersWorld";
+const OPEN_SCENE: &str = "at.motet.pilot.play.openMembersScene";
+const CHECK_READER: &str = "at.motet.pilot.tenor.checkReaderAccess";
+
+/// Opt-in to one operator-verified personal PDS with the pinned Spaces support.
+/// Neither a browser parameter nor ordinary account signup sets this allowlist.
+pub(super) struct Config {
+    provider: String,
+    tenor_audience: String,
+    reserve: String,
+    create: String,
+}
+
+impl Config {
+    fn accepts(&self, grant: &Grant) -> bool {
+        grant.pds == self.provider && grant.issuer == self.provider
+    }
+
+    pub(super) fn metadata_scope(&self) -> String {
+        format!(
+            "{SCOPE} {} {} rpc:{OPEN_SCENE}?aud=* rpc:{CHECK_READER}?aud=* \
+             space:{MEMBERS}?authority=*&skey=self&action=read \
+             space:{SCENE}?authority=*&skey=*&action=read \
+             space:{SCENE}?authority=*&skey=*&action=create&collection={POST}",
+            self.reserve, self.create,
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Target {
+    Prepare,
+    Manage {
+        space: SpaceUri,
+        reservation: String,
+    },
+    OwnerReentry(SpaceUri),
+    Scene {
+        space: SpaceUri,
+        generation: String,
+        write: bool,
+    },
+}
+
+/// A server-side private consent continuation.
+///
+/// The trusted producer must authenticate the owner and verify its reservation
+/// or successful scene receipt before building this non-browser input.
+pub struct Intent {
+    owner: SessionRef,
+    attempt: Uuid,
+    target: Target,
+}
+
+impl fmt::Debug for Intent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Intent").finish_non_exhaustive()
+    }
+}
+
+impl Intent {
+    /// A signed-in owner is explicitly starting a private World reservation.
+    #[must_use]
+    pub const fn prepare(owner: SessionRef, attempt: Uuid) -> Self {
+        Self {
+            owner,
+            attempt,
+            target: Target::Prepare,
+        }
+    }
+
+    /// Use the DID computed from the exact owner-signed verified reservation.
+    #[must_use]
+    pub fn from_reserved_world(owner: SessionRef, attempt: Uuid, reservation: &str, signed_did: &str) -> Option<Self> {
+        if reservation.len() != 43
+            || !reservation
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            return None;
+        }
+        Some(Self {
+            owner,
+            attempt,
+            target: Target::Manage {
+                space: members(signed_did)?,
+                reservation: reservation.to_owned(),
+            },
+        })
+    }
+
+    /// Re-enter an already created World identified by a trusted receipt.
+    /// A receipt does not establish a current World role or read grant.
+    #[must_use]
+    pub fn from_created_world(owner: SessionRef, attempt: Uuid, world: &str) -> Option<Self> {
+        Some(Self {
+            owner,
+            attempt,
+            target: Target::OwnerReentry(members(world)?),
+        })
+    }
+
+    /// Use the exact Space and generation returned by an authorized tenor open.
+    #[must_use]
+    pub fn from_opened_scene(
+        owner: SessionRef,
+        attempt: Uuid,
+        space: SpaceUri,
+        generation: &str,
+        write: bool,
+    ) -> Option<Self> {
+        if space.space_type.as_str() != SCENE
+            || !world_did(&space.space_did)
+            || Tid::decode(space.space_key.as_str()).is_err()
+            || Tid::decode(generation).is_err()
+        {
+            return None;
+        }
+        Some(Self {
+            owner,
+            attempt,
+            target: Target::Scene {
+                space,
+                generation: generation.to_owned(),
+                write,
+            },
+        })
+    }
+}
+
+fn world_did(value: &str) -> bool {
+    matches!(parse_input(value), Ok(InputType::Plc(did)) if did == value)
+}
+
+fn members(world: &str) -> Option<SpaceUri> {
+    if !world_did(world) {
+        return None;
+    }
+    format!("at:space/{world}/{MEMBERS}/self").parse().ok()
+}
+
+impl Target {
+    fn write_scope(space: &SpaceUri) -> String {
+        format!(
+            "space:{SCENE}?authority={}&skey={}&action=create&collection={POST}",
+            space.space_did, space.space_key
+        )
+    }
+
+    fn scope(&self, config: &Config) -> String {
+        match self {
+            Self::Prepare => format!("{SCOPE} {}", config.reserve),
+            Self::Manage { space, .. } => format!("{} {}", management_scope(&space.space_did), config.create),
+            Self::OwnerReentry(space) => management_scope(&space.space_did),
+            Self::Scene { space, write, .. } => {
+                let mut scope = format!("{} {}", management_scope(&space.space_did), read_scope(space));
+                if *write {
+                    scope.push(' ');
+                    scope.push_str(&Self::write_scope(space));
+                }
+                scope
+            }
+        }
+    }
+
+    fn space(&self) -> Option<&SpaceUri> {
+        match self {
+            Self::Prepare => None,
+            Self::Manage { space, .. } | Self::OwnerReentry(space) | Self::Scene { space, .. } => Some(space),
+        }
+    }
+
+    fn resume(&self) -> &'static str {
+        match self {
+            Self::Prepare | Self::Manage { .. } | Self::OwnerReentry(_) => "/new-world",
+            Self::Scene { .. } => "/play/continue",
+        }
+    }
+}
+
+fn management_scope(world: &str) -> String {
+    format!(
+        "{SCOPE} rpc:{OPEN_SCENE}?aud=* rpc:{CHECK_READER}?aud=* space:{MEMBERS}?authority={world}&skey=self&action=read"
+    )
+}
+
+fn read_scope(space: &SpaceUri) -> String {
+    format!(
+        "space:{}?authority={}&skey={}&action=read",
+        space.space_type, space.space_did, space.space_key
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingConsent {
+    owner: Vec<u8>,
+    generation: i64,
+    did: String,
+    pds: String,
+    issuer: String,
+    attempt: Uuid,
+    target: Target,
+    requested: String,
+}
+
+// Keep legacy login's required return_to absent. A pre-upgrade AppView must
+// not deserialize a private continuation as authorization to replace login.
+#[derive(Serialize, Deserialize)]
+struct PendingPrivate {
+    pending: login::Pending,
+    consent: PendingConsent,
+}
+
+fn scope_set(scope: &str) -> BTreeSet<&str> {
+    scope.split_ascii_whitespace().collect()
+}
+
+fn exact_grant(returned: &str, requested: &str) -> bool {
+    scope_set(returned) == scope_set(requested)
+}
+
+fn covers(grant: &Grant, requested: &str) -> bool {
+    if grant.expires_at <= Utc::now().timestamp() {
+        return false;
+    }
+    let granted = scope_set(&grant.scope);
+    requested.split_ascii_whitespace().all(|scope| granted.contains(scope))
+}
+
+/// Why an explicit consent start could not be made. No provider data escapes.
+#[derive(Debug, thiserror::Error)]
+pub enum ConsentError {
+    #[error("private consent is unavailable for this account provider")]
+    Unsupported,
+    #[error("the same authenticated owner session is required")]
+    Session,
+    #[error("private consent could not be started")]
+    Unavailable,
+}
+
+/// A short-lived token for immediate dispatch to the configured tenor.
+pub struct CreationToken(String);
+
+impl fmt::Debug for CreationToken {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("CreationToken").finish_non_exhaustive()
+    }
+}
+
+impl CreationToken {
+    /// Consume the wrapper when sending this token on the one trusted request.
+    #[must_use]
+    pub fn into_bearer(self) -> String {
+        self.0
+    }
+}
+
+impl Server {
+    /// Enable the private scope ceiling only for one configured PDS/AS origin.
+    /// Call while constructing the server, before sharing it with request tasks.
+    pub fn with_private_consent(
+        mut self: Arc<Self>,
+        provider: &str,
+        tenor_audience: &str,
+    ) -> anyhow::Result<Arc<Self>> {
+        let provider = validate_endpoint(self.pds.private_space_fetcher(), provider)?;
+        ensure!(provider.path() == "/", "private consent provider must be an origin");
+        let bare = tenor_audience
+            .strip_suffix("#motet_tenor")
+            .context("invalid private tenor audience")?;
+        ensure!(
+            matches!(parse_input(bare), Ok(InputType::Plc(did) | InputType::Web(did)) if did == bare),
+            "private consent needs a canonical tenor service DID"
+        );
+        let encoded = url::form_urlencoded::byte_serialize(tenor_audience.as_bytes()).collect::<String>();
+        let config = Config {
+            provider: provider.origin().ascii_serialization(),
+            tenor_audience: tenor_audience.to_owned(),
+            reserve: format!("rpc:{RESERVE_WORLD}?aud={encoded}"),
+            create: format!("rpc:{CREATE_WORLD}?aud={encoded}"),
+        };
+        Arc::get_mut(&mut self)
+            .context("configure private consent before sharing the auth server")?
+            .private_consent = Some(config);
+        Ok(self)
+    }
+
+    /// Start a real permission request, or return `authorizeUrl: null` if the
+    /// same live owner grant already covers the trusted continuation.
+    /// Does not finish a World or perform any scene operation.
+    pub async fn start_private_consent(&self, headers: &HeaderMap, intent: Intent) -> Result<Response, ConsentError> {
+        let (config, current) = self.bound_owner_grant(headers, &intent).await?;
+        let requested = intent.target.scope(config);
+        if covers(&current.grant, &requested) {
+            return Ok(no_store(Json(json!({"authorizeUrl": null})).into_response()));
+        }
+        let grant = current.grant;
+        let started = self
+            .client
+            .start(login::Start::Reconsent {
+                did: &grant.did,
+                pds: &grant.pds,
+                issuer: &grant.issuer,
+                scope: &requested,
+                redirect_uri: &format!("{}{CALLBACK}", self.origin),
+            })
+            .await
+            .map_err(|_| ConsentError::Unavailable)?;
+        let consent = PendingConsent {
+            owner: intent.owner.as_bytes().to_vec(),
+            generation: current.generation,
+            did: grant.did,
+            pds: grant.pds,
+            issuer: grant.issuer,
+            attempt: intent.attempt,
+            target: intent.target,
+            requested,
+        };
+        stage_login(self, started, |pending| PendingPrivate { pending, consent })
+            .await
+            .map_err(|_| ConsentError::Unavailable)
+    }
+
+    /// Check consent for a trusted continuation without starting PAR or finalizing anything.
+    /// A successful check alone is not a World membership or management decision.
+    pub async fn private_consent_ready(&self, headers: &HeaderMap, intent: &Intent) -> Result<bool, ConsentError> {
+        Ok(self.checked_owner_grant(headers, intent).await?.is_some())
+    }
+
+    /// Check the exact reservation intent and obtain its matching tenor token.
+    ///
+    /// Dispatch immediately for the stored reservation. The final session check
+    /// cannot revoke a token already handed to an external request.
+    pub async fn private_creation_token(
+        &self,
+        headers: &HeaderMap,
+        intent: &Intent,
+    ) -> Result<Option<CreationToken>, ConsentError> {
+        let method = match intent.target {
+            Target::Prepare => RESERVE_WORLD,
+            Target::Manage { .. } => CREATE_WORLD,
+            Target::OwnerReentry(_) | Target::Scene { .. } => return Ok(None),
+        };
+        let Some((config, checked)) = self.checked_owner_grant(headers, intent).await? else {
+            return Ok(None);
+        };
+        let token = self
+            .pds
+            .service_token_from_grant(&checked.grant, &config.tenor_audience, method)
+            .await
+            .map_err(|_| ConsentError::Unavailable)?;
+        let (_, live) = self.bound_owner_grant(headers, intent).await?;
+        Ok((live.generation == checked.generation).then_some(CreationToken(token)))
+    }
+
+    async fn checked_owner_grant(
+        &self,
+        headers: &HeaderMap,
+        intent: &Intent,
+    ) -> Result<Option<(&Config, super::store::Session<Grant>)>, ConsentError> {
+        let (config, current) = self.bound_owner_grant(headers, intent).await?;
+        if !covers(&current.grant, &intent.target.scope(config)) {
+            return Ok(None);
+        }
+        if let Some(space) = intent.target.space()
+            && !self.verify_candidate_read(&current.grant, space).await
+        {
+            return Ok(None);
+        }
+        let (_, live) = self.bound_owner_grant(headers, intent).await?;
+        Ok((live.generation == current.generation).then_some((config, current)))
+    }
+
+    /// Whether this AppView has the operator's private-consent backend enabled.
+    #[must_use]
+    pub const fn private_consent_enabled(&self) -> bool {
+        self.private_consent.is_some()
+    }
+
+    /// Check the browser owner and return the configured PDS/AS origin pin.
+    /// A binding permits staging a local attempt, not reserve or create.
+    pub async fn private_creation_binding(&self, headers: &HeaderMap) -> Result<(SessionRef, &str), ConsentError> {
+        let (config, owner, _) = self.approved_owner_grant(headers, None).await?;
+        Ok((owner, &config.provider))
+    }
+
+    async fn bound_owner_grant(
+        &self,
+        headers: &HeaderMap,
+        intent: &Intent,
+    ) -> Result<(&Config, super::store::Session<Grant>), ConsentError> {
+        let (config, _, grant) = self.approved_owner_grant(headers, Some(intent.owner)).await?;
+        Ok((config, grant))
+    }
+
+    async fn approved_owner_grant(
+        &self,
+        headers: &HeaderMap,
+        expected: Option<SessionRef>,
+    ) -> Result<(&Config, SessionRef, super::store::Session<Grant>), ConsentError> {
+        let config = self.private_consent.as_ref().ok_or(ConsentError::Unsupported)?;
+        if !trusted_origin(headers, &self.origin) || headers.contains_key(header::AUTHORIZATION) {
+            return Err(ConsentError::Session);
+        }
+        let owner = session_cookie(headers)
+            .ok()
+            .and_then(SessionRef::from_cookie)
+            .ok_or(ConsentError::Session)?;
+        if expected.is_some_and(|expected| expected != owner) {
+            return Err(ConsentError::Session);
+        }
+        let current = self
+            .store
+            .stable_session::<Grant>(&owner)
+            .await
+            .map_err(|_| ConsentError::Unavailable)?
+            .ok_or(ConsentError::Session)?;
+        if !config.accepts(&current.grant) {
+            return Err(ConsentError::Unsupported);
+        }
+        Ok((config, owner, current))
+    }
+
+    async fn finish_private_consent(
+        &self,
+        pending: login::Pending,
+        consent: PendingConsent,
+        browser_session: &str,
+        query: CallbackQuery,
+        binding_cookie: &str,
+    ) -> Result<Response, Error> {
+        let reference = SessionRef::from_cookie(browser_session).ok_or(Error::Invalid)?;
+        if reference.as_bytes() != consent.owner || query.iss != consent.issuer {
+            return Err(Error::Invalid);
+        }
+        let (code, status) = match (query.code.as_deref(), query.error.as_deref()) {
+            (Some(code), None) => (Some(code), "retry"),
+            (None, Some("access_denied")) => (None, "denied"),
+            (None, Some(_)) => (None, "retry"),
+            _ => return Err(Error::Invalid),
+        };
+        let installed = if let Some(code) = code {
+            self.verify_and_install_consent(reference, &consent, pending, code, &query.state)
+                .await
+        } else {
+            false
+        };
+        let status = if installed { "granted" } else { status };
+        let mut resume = Url::parse(&self.origin)
+            .map_err(|_| Error::Internal)?
+            .join(consent.target.resume())
+            .map_err(|_| Error::Internal)?;
+        resume
+            .query_pairs_mut()
+            .append_pair("consentAttempt", &consent.attempt.to_string())
+            .append_pair("consent", status);
+        let mut response = Redirect::to(&resume[url::Position::BeforePath..]).into_response();
+        set_cookie(&mut response, binding_cookie, "", 0)?;
+        Ok(no_store(response))
+    }
+
+    async fn verify_and_install_consent(
+        &self,
+        reference: SessionRef,
+        consent: &PendingConsent,
+        pending: login::Pending,
+        code: &str,
+        state: &str,
+    ) -> bool {
+        let Some(config) = &self.private_consent else {
+            return false;
+        };
+        let Ok(Some(current)) = self.store.stable_session::<Grant>(&reference).await else {
+            return false;
+        };
+        if current.generation != consent.generation
+            || !consent.matches(&current.grant)
+            || !config.accepts(&current.grant)
+            || consent.requested != consent.target.scope(config)
+        {
+            return false;
+        }
+        let redirect_uri = format!("{}{CALLBACK}", self.origin);
+        let Ok(candidate) = self
+            .client
+            .finish_at(pending, code, state, &consent.issuer, &redirect_uri)
+            .await
+        else {
+            tracing::debug!("private consent could not complete the bound OAuth exchange");
+            return false;
+        };
+        if !consent.matches(&candidate) || !exact_grant(&candidate.scope, &consent.requested) {
+            tracing::debug!("private consent returned a different account or scope");
+            return false;
+        }
+        if let Some(space) = consent.target.space()
+            && !self.verify_candidate_read(&candidate, space).await
+        {
+            return false;
+        }
+        self.store
+            .install_consent(&reference, consent.generation, &candidate)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn verify_candidate_read(&self, candidate: &Grant, space: &SpaceUri) -> bool {
+        let Ok(key) = self.client.reconsent_signing_key(&candidate.did, &candidate.pds).await else {
+            tracing::debug!("private consent could not verify the account signing key");
+            return false;
+        };
+        let Ok(token) = space_delegation(self.pds.private_space_fetcher(), candidate, space).await else {
+            tracing::debug!("private consent could not obtain the member's direct delegation");
+            return false;
+        };
+        let verified =
+            crate::private_spaces::credential::verify_delegation(&token, &candidate.did, space, &key).is_ok();
+        if !verified {
+            tracing::debug!("private consent refused an invalid direct delegation");
+        }
+        verified
+    }
+}
+
+pub(super) async fn callback(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<CallbackQuery>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    if !query.state.starts_with(STATE_PREFIX) || headers.contains_key(header::AUTHORIZATION) {
+        return Err(Error::Invalid);
+    }
+    let name = login_cookie_name(&query.state)?;
+    let binding = unique_cookie(&headers, &name)
+        .map_err(|()| Error::Invalid)?
+        .ok_or(Error::Invalid)?;
+    let owner = session_cookie(&headers).map_err(|_| Error::Invalid)?;
+    let pending = server
+        .store
+        .consume_private_pending::<PendingPrivate>(&query.state, binding)
+        .await
+        .map_err(|_| Error::Internal)?
+        .ok_or(Error::Invalid)?;
+    server
+        .finish_private_consent(pending.pending, pending.consent, owner, query, &name)
+        .await
+}
+
+impl PendingConsent {
+    fn matches(&self, grant: &Grant) -> bool {
+        grant.did == self.did && grant.pds == self.pds && grant.issuer == self.issuer
+    }
+}
+
+#[cfg(test)]
+#[path = "private_consent_tests.rs"]
+mod tests;

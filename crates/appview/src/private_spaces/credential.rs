@@ -395,7 +395,7 @@ fn origin(fetcher: &Fetcher, endpoint: &str) -> Option<Url> {
     (url.path() == "/").then_some(url)
 }
 
-fn verify_delegation(token: &str, member: &str, space: &SpaceUri, key: &KeyData) -> Result<(), Error> {
+pub(crate) fn verify_delegation(token: &str, member: &str, space: &SpaceUri, key: &KeyData) -> Result<(), Error> {
     let claims = verify_delegation_token(token, &space.space_did, space, key).map_err(|_| Error::Delegation)?;
     if claims.iss != member
         || !live(claims.iat, claims.exp)

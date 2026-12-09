@@ -35,6 +35,7 @@ const COOKIE_LEN: usize = 43;
 const FORMAT: u8 = 1;
 const SESSION_PURPOSE: &[u8; 28] = b"motet/appview/oauth/session\0";
 const PENDING_PURPOSE: &[u8; 28] = b"motet/appview/oauth/pending\0";
+const PRIVATE_PENDING_PURPOSE: &[u8; 28] = b"motet/appview/oauth/consent\0";
 const MAX_WAITERS_PER_SESSION: usize = 32;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -235,6 +236,44 @@ impl SessionStore {
         Ok(result)
     }
 
+    /// Observe a grant without triggering refresh recovery or changing the session.
+    pub(super) async fn stable_session<T: DeserializeOwned>(
+        &self,
+        reference: &SessionRef,
+    ) -> Result<Option<Session<T>>, StoreError> {
+        self.read_session(&reference.0)
+            .await?
+            .filter(|row| !row.2)
+            .map(|row| self.open_session(&reference.0, row))
+            .transpose()
+    }
+
+    /// Install an independently consented grant only over the generation the
+    /// user started with. Unlike refresh, no old PDS credential was consumed.
+    pub(super) async fn install_consent<T: Serialize + Sync>(
+        &self,
+        reference: &SessionRef,
+        expected_generation: i64,
+        grant: &T,
+    ) -> Result<bool, StoreError> {
+        let id = &reference.0;
+        let sealed = self.seal(SESSION_PURPOSE, id, grant)?;
+        let Some(mut tx) = self.lock_session(id).await? else {
+            return Ok(false);
+        };
+        let result = sqlx::query(
+            "UPDATE service.oauth_sessions SET sealed = $3, generation = generation + 1 \
+             WHERE id = $1 AND generation = $2 AND NOT refreshing AND NOT revoked AND expires_at > clock_timestamp()",
+        )
+        .bind(id.as_slice())
+        .bind(expected_generation)
+        .bind(sealed)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Renews one generation at most once across all AppView instances.
     ///
     /// A concurrent caller that observed an older generation receives the
@@ -420,9 +459,32 @@ impl SessionStore {
         pending: &T,
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        self.store_pending_for(PENDING_PURPOSE, state, browser_binding, pending, expires_at)
+            .await
+    }
+
+    pub(super) async fn store_private_pending<T: Serialize + Sync>(
+        &self,
+        state: &str,
+        browser_binding: &str,
+        pending: &T,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.store_pending_for(PRIVATE_PENDING_PURPOSE, state, browser_binding, pending, expires_at)
+            .await
+    }
+
+    async fn store_pending_for<T: Serialize + Sync>(
+        &self,
+        purpose: &[u8; 28],
+        state: &str,
+        browser_binding: &str,
+        pending: &T,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
         let id = hash(state);
         let binding = hash(browser_binding);
-        let sealed = self.seal(PENDING_PURPOSE, &id, pending)?;
+        let sealed = self.seal(purpose, &id, pending)?;
         sqlx::query(
             "INSERT INTO service.oauth_pending_logins (id, browser_binding, sealed, expires_at) \
              VALUES ($1, $2, $3, $4)",
@@ -443,6 +505,24 @@ impl SessionStore {
         state: &str,
         browser_binding: &str,
     ) -> Result<Option<T>, StoreError> {
+        self.consume_pending_for(PENDING_PURPOSE, state, browser_binding).await
+    }
+
+    pub(super) async fn consume_private_pending<T: DeserializeOwned>(
+        &self,
+        state: &str,
+        browser_binding: &str,
+    ) -> Result<Option<T>, StoreError> {
+        self.consume_pending_for(PRIVATE_PENDING_PURPOSE, state, browser_binding)
+            .await
+    }
+
+    async fn consume_pending_for<T: DeserializeOwned>(
+        &self,
+        purpose: &[u8; 28],
+        state: &str,
+        browser_binding: &str,
+    ) -> Result<Option<T>, StoreError> {
         let id = hash(state);
         let binding = hash(browser_binding);
         let row: Option<(Vec<u8>,)> = sqlx::query_as(
@@ -453,7 +533,7 @@ impl SessionStore {
         .bind(binding.as_slice())
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|(sealed,)| self.open(PENDING_PURPOSE, &id, sealed)).transpose()
+        row.map(|(sealed,)| self.open(purpose, &id, sealed)).transpose()
     }
 
     /// Removes expired sessions and pending logins and returns the number

@@ -5,6 +5,7 @@
 
 pub mod login;
 pub mod pds;
+pub mod private_consent;
 pub mod store;
 
 use std::path::Path;
@@ -47,6 +48,7 @@ pub struct Server {
     pool: PgPool,
     pds: PdsClient,
     jwks: Value,
+    private_consent: Option<private_consent::Config>,
 }
 
 impl std::fmt::Debug for Server {
@@ -114,6 +116,7 @@ impl Server {
             store,
             pds,
             jwks: json!({"keys": [public_key]}),
+            private_consent: None,
         }))
     }
 
@@ -243,13 +246,19 @@ impl Server {
 
     /// Browser endpoints and public OAuth client documents.
     pub fn router(self: &Arc<Self>) -> axum::Router {
-        axum::Router::new()
+        let router = axum::Router::new()
             .route("/oauth/client-metadata.json", get(metadata))
             .route("/oauth/jwks.json", get(jwks))
             .route("/oauth/sign-in", post(sign_in))
             .route("/oauth/sign-up", post(sign_up))
             .route("/oauth/callback", get(callback))
-            .route("/oauth/sign-out", post(sign_out))
+            .route("/oauth/sign-out", post(sign_out));
+        let router = if self.private_consent_enabled() {
+            router.route(private_consent::CALLBACK, get(private_consent::callback))
+        } else {
+            router
+        };
+        router
             .layer(axum::middleware::map_response(browser_response))
             .with_state(Arc::clone(self))
     }
@@ -298,15 +307,20 @@ async fn browser_response(response: Response) -> Response {
 }
 
 async fn metadata(State(server): State<Arc<Server>>) -> Json<Value> {
+    let mut redirect_uris = vec![format!("{}/oauth/callback", server.origin)];
+    let scope = server.private_consent.as_ref().map(|config| {
+        redirect_uris.push(format!("{}{}", server.origin, private_consent::CALLBACK));
+        config.metadata_scope()
+    });
     Json(json!({
         "client_id": format!("{}/oauth/client-metadata.json", server.origin),
         "client_name": "Motet",
         "client_uri": server.origin,
         "application_type": "web",
-        "redirect_uris": [format!("{}/oauth/callback", server.origin)],
+        "redirect_uris": redirect_uris,
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
-        "scope": login::SCOPE,
+        "scope": scope.as_deref().unwrap_or(login::SCOPE),
         "token_endpoint_auth_method": "private_key_jwt",
         "token_endpoint_auth_signing_alg": "ES256",
         "dpop_bound_access_tokens": true,
@@ -369,21 +383,30 @@ async fn sign_up(
 async fn start(server: &Server, target: login::Start<'_>, return_to: Option<&str>) -> Result<Response, Error> {
     let return_to = safe_return_path(&server.origin, return_to.unwrap_or("/"))?;
     let started = server.client.start(target).await.map_err(|_| Error::Invalid)?;
-    let binding = generate_state();
+    stage_login(server, started, |pending| PendingLogin { pending, return_to }).await
+}
+
+async fn stage_login<T: Serialize + Sync>(
+    server: &Server,
+    started: login::Started,
+    envelope: impl FnOnce(login::Pending) -> T,
+) -> Result<Response, Error> {
     let name = login_cookie_name(&started.state)?;
-    server
-        .store
-        .store_pending(
-            &started.state,
-            &binding,
-            &PendingLogin {
-                pending: started.pending,
-                return_to,
-            },
-            Utc::now() + Duration::seconds(LOGIN_SECONDS),
-        )
-        .await
-        .map_err(|_| Error::Internal)?;
+    let binding = generate_state();
+    let expires_at = Utc::now() + Duration::seconds(LOGIN_SECONDS);
+    let pending = envelope(started.pending);
+    let stored = if started.state.starts_with(private_consent::STATE_PREFIX) {
+        server
+            .store
+            .store_private_pending(&started.state, &binding, &pending, expires_at)
+            .await
+    } else {
+        server
+            .store
+            .store_pending(&started.state, &binding, &pending, expires_at)
+            .await
+    };
+    stored.map_err(|_| Error::Internal)?;
     let mut response = Json(json!({"authorizeUrl": started.location})).into_response();
     set_cookie(&mut response, &name, &binding, LOGIN_SECONDS)?;
     Ok(no_store(response))
@@ -392,7 +415,8 @@ async fn start(server: &Server, target: login::Start<'_>, return_to: Option<&str
 #[derive(Deserialize)]
 struct CallbackQuery {
     state: String,
-    code: String,
+    code: Option<String>,
+    error: Option<String>,
     iss: String,
 }
 
@@ -402,6 +426,9 @@ async fn callback(
     Query(query): Query<CallbackQuery>,
 ) -> Result<Response, Error> {
     let previous = unique_cookie(&headers, SESSION_COOKIE).map_err(|()| Error::Invalid)?;
+    if query.state.starts_with(private_consent::STATE_PREFIX) {
+        return Err(Error::Invalid);
+    }
     let name = login_cookie_name(&query.state)?;
     let binding = unique_cookie(&headers, &name)
         .map_err(|()| Error::Invalid)?
@@ -412,9 +439,12 @@ async fn callback(
         .await
         .map_err(|_| Error::Internal)?
         .ok_or(Error::Invalid)?;
+    let (Some(code), None) = (query.code, query.error) else {
+        return Err(Error::Invalid);
+    };
     let grant = server
         .client
-        .finish(pending.pending, &query.code, &query.state, &query.iss)
+        .finish(pending.pending, &code, &query.state, &query.iss)
         .await
         .map_err(|_| Error::Invalid)?;
     let cookie = server
