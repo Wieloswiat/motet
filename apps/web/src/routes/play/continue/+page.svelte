@@ -58,7 +58,7 @@
 
 	$effect(() => {
 		// Fresh AppView status may only prepare a visible choice, never take it.
-		choice = data.session && data.available ? data.pending : null;
+		choice = data.session && data.memberPlay === 'available' ? data.pending : null;
 		forgetWorld();
 	});
 
@@ -264,14 +264,20 @@
 					{directory !== null ? 'World scenes' : 'Member access'}
 				</h1>
 			</header>
-			{#if !data.session}
+			{#if data.sessionUnavailable}
+				<p>We couldn’t check your sign-in. Try again later.</p>
+			{:else if !data.session}
 				<p>Sign in to check member access.</p>
 				<a
 					class="m-button m-button--variant_filled"
 					href={resolve('/sign-in?returnTo=%2Fplay%2Fcontinue')}>Sign in</a
 				>
-			{:else if !data.available}
-				<p>Member access is unavailable here right now.</p>
+			{:else if data.memberPlay !== 'available'}
+				<p>
+					{data.memberPlay === 'off'
+						? 'Member access isn’t available here.'
+						: 'Member access checks are unavailable. Try again, or look up a public World.'}
+				</p>
 			{:else if choice}
 				{@const selected = choice}
 				{#if directory !== null}<p>Member access confirmed.</p>{/if}

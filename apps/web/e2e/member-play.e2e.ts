@@ -113,7 +113,9 @@ async function signMemberIntoRoster(
 }
 
 async function reviewScene(page: Page, title: string, cast: string): Promise<void> {
-	await page.getByRole('button', { name: 'Open a scene', exact: true }).click();
+	await page
+		.getByRole('button', { name: 'Open a scene', exact: true })
+		.click({ timeout: interactionTimeout });
 	await page.getByLabel('Scene title').fill(title);
 	await page.getByLabel('Cast members (optional)').fill(cast);
 	await page.getByRole('button', { name: 'Review scene' }).click();
@@ -236,7 +238,24 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await expect(bob.getByRole('button', { name: 'View scene', exact: true })).toBeVisible();
 		expect(bobRequests.count(read)).toBe(0);
 
+		const released = bob.waitForResponse((response) => response.url() === `${app}${read}`, {
+			timeout: interactionTimeout
+		});
+
 		await bob.getByRole('button', { name: 'View scene', exact: true }).press('Enter');
+		const readable = await released;
+
+		expect(readable.status()).toBe(200);
+		expect(readable.headers()['cache-control']).toBe('private, no-store');
+
+		const foreign = await alice.request.post(`${app}${read}`, {
+			headers: { origin: app, 'sec-fetch-site': 'same-origin' },
+			data: { id: readable.request().postDataJSON().id }
+		});
+
+		expect(foreign.status(), 'another live cookie cannot exercise this reader choice').toBe(404);
+		expect(foreign.headers()['cache-control']).toBe('private, no-store');
+		expect('title' in (await foreign.json())).toBe(false);
 		await expect(bob.getByRole('heading', { name: title, exact: true })).toBeFocused({
 			timeout: interactionTimeout
 		});

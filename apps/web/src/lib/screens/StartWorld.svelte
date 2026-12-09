@@ -20,12 +20,12 @@
 		signedIn,
 		worldHandleDomain,
 		membersCapability,
-		memberPlay = false
+		memberPlay = 'off'
 	}: {
 		signedIn: boolean;
 		worldHandleDomain: string | null;
 		membersCapability: 'off' | 'unavailable' | 'available';
-		memberPlay?: boolean;
+		memberPlay?: 'off' | 'unavailable' | 'available';
 	} = $props();
 
 	let audience = $state<'anyone' | 'members'>('anyone');

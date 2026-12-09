@@ -1,27 +1,32 @@
-import {
-	decodeMemberSceneStatus,
-	memberSceneStatusMethod,
-	type MemberSceneStatus
-} from '#lib/member-play/api.js';
-import { serverQuery } from './appview.js';
+import { XrpcError } from '#lib/api.js';
+import { decodeMemberSceneStatus, type MemberSceneStatus } from '#lib/member-play/api.js';
+import { serverMemberSceneStatus } from './appview.js';
+
+export type MemberPlayStatus =
+	{ kind: 'off' | 'unavailable' } | { kind: 'available'; status: MemberSceneStatus };
 
 export async function memberPlayStatus(
 	request: Request,
 	signedIn: boolean
-): Promise<MemberSceneStatus | null> {
-	if (process.env.MOTET_WEB_MEMBERS_PLAY !== 'true' || !signedIn) return null;
+): Promise<MemberPlayStatus> {
+	if (process.env.MOTET_WEB_MEMBERS_PLAY !== 'true' || !signedIn) return { kind: 'off' };
 
 	try {
-		// This controlled method only reports an opaque choice; it never reads the Scene.
-		const result = await serverQuery<MemberSceneStatus>(
-			request,
-			memberSceneStatusMethod,
-			{},
-			{ timeoutMs: 2000 }
-		);
+		const result = await serverMemberSceneStatus(request);
 
-		return decodeMemberSceneStatus(result);
-	} catch {
-		return null;
+		if (result === undefined) return { kind: 'off' };
+
+		const status = decodeMemberSceneStatus(result);
+
+		return status ? { kind: 'available', status } : { kind: 'unavailable' };
+	} catch (error) {
+		if (
+			error instanceof XrpcError &&
+			error.status === 501 &&
+			(error.error === 'MethodNotImplemented' || error.error === 'NotSupported')
+		)
+			return { kind: 'off' };
+
+		return { kind: 'unavailable' };
 	}
 }

@@ -25,7 +25,7 @@
 		ondiscarded
 	}: {
 		worldHandleDomain: string | null;
-		memberPlay: boolean;
+		memberPlay: 'off' | 'unavailable' | 'available';
 		resumeAttempt: string | null;
 		hint: ConsentHint;
 		oncompletion: (complete: boolean) => void;
@@ -499,7 +499,11 @@
 	{:else if view === 'member'}
 		<p>Member access confirmed.</p>
 		<p>Who can read scenes: World members.</p>
-		{#if memberPlay}<MemberSceneOpen world={memberDid} onrecheck={() => run(enter)} />{/if}
+		{#if memberPlay === 'available'}
+			<MemberSceneOpen world={memberDid} onrecheck={() => run(enter)} />
+		{:else if memberPlay === 'unavailable'}
+			<p>Scene access checks are unavailable. Try again later.</p>
+		{/if}
 	{:else if view === 'unsaved' || view === 'expired'}
 		{#if view === 'unsaved'}
 			<p>

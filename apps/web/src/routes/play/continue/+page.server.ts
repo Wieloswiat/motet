@@ -10,5 +10,8 @@ export const load: PageServerLoad = async ({ parent, request, setHeaders }) => {
 	const { session } = await parent();
 	const status = await memberPlayStatus(request, session !== null);
 
-	return { available: status !== null, pending: status?.pending ?? null };
+	return {
+		memberPlay: status.kind,
+		pending: status.kind === 'available' ? status.status.pending : null
+	};
 };

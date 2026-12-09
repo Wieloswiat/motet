@@ -98,7 +98,7 @@
 						<p class="form-error" id="world-actor-error" role="alert">{targetError}</p>
 					{/if}
 				</form>
-				{#if data?.memberPlay}
+				{#if data?.memberPlay === 'available'}
 					<a
 						class="m-button m-button--variant_text m-button--size_sm"
 						href={resolve('/play/continue')}
@@ -106,6 +106,8 @@
 					>
 						Open with member access
 					</a>
+				{:else if data?.memberPlay === 'unavailable'}
+					<p>Member access checks are unavailable. Try again, or look up a public World.</p>
 				{/if}
 			</div>
 
