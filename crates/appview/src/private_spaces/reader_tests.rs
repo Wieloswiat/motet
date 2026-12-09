@@ -43,13 +43,16 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::MIGRATOR;
-use crate::archive::{Archive, private::PrivateStore};
+use crate::archive::{
+    Archive,
+    private::{PrivateStore, SnapshotHead},
+};
 use crate::auth::pds::Grant;
 use crate::auth::store::SessionStore;
 use crate::indexer::{AuthorRetentionBudget, Indexer, PrivateIngestScope};
 use crate::private_spaces::access::{PrivateResponse, SpaceGeneration};
 use crate::private_spaces::snapshot::verified_fixture;
-use crate::projection;
+use crate::projection::{self, private_scene};
 
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const ALICE: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -520,13 +523,75 @@ async fn ingest_snapshot(
     repo: &str,
     rev: &str,
     mut records: Vec<SerializedRecord>,
-) {
+) -> SnapshotHead {
     records.sort_by_cached_key(SerializedRecord::path);
     let snapshot = verified_fixture(audience, repo, rev, records).await;
     indexer
         .ingest_private(PrivateIngestScope::new(&mut audience.clone(), repo), &snapshot)
         .await
         .expect("archive verified snapshot");
+    SnapshotHead::verified(&snapshot).expect("authenticated snapshot head")
+}
+
+/// Absence and a changed World head are not evidence of an empty scene. A
+/// World admission also blocks an empty page before the author body arrives.
+#[tokio::test]
+#[ignore = "integration: uses isolated PostgreSQL and S3"]
+async fn only_current_verified_empty_world_is_serviceable() {
+    use private_scene::{EmptyPlan, Error, plan_empty};
+
+    let pool = motet_testkit::services::database().await;
+    let bucket = motet_testkit::services::bucket();
+    let store = Arc::new(PrivateStore::new(
+        Arc::clone(&bucket),
+        [14; 32],
+        Zeroizing::new([15; 32]),
+    ));
+    let archive = Archive::new(bucket, "empty-world").with_private_store(store);
+    let mut indexer = Indexer::start(pool.clone(), &archive).await.expect("open archive");
+    let key = "3k5c5oqqa2223";
+    let audience = SpaceGeneration {
+        space: SpaceId {
+            authority: WORLD.into(),
+            kind: MEMBERS_SCENE.into(),
+            key: key.into(),
+        },
+        generation: 1,
+    };
+    let space = known_space(WORLD, &audience.space.space_ref()).expect("scene Space");
+    let scene = snapshot_scene(key);
+    let empty = verified_fixture(&audience, WORLD, FIRST_REV, vec![scene.clone()]).await;
+    let first = SnapshotHead::verified(&empty).expect("verified empty head");
+    assert!(matches!(
+        plan_empty(&pool, &audience, &first).await,
+        Err(Error::Unavailable)
+    ));
+    indexer
+        .ingest_private(PrivateIngestScope::new(&mut audience.clone(), WORLD), &empty)
+        .await
+        .expect("archive empty snapshot");
+    let Ok(EmptyPlan::Current(body)) = plan_empty(&pool, &audience, &first).await else {
+        panic!("the current verified scene must have an empty plan");
+    };
+    assert_eq!(body.pin.cid, scene.cid.to_string());
+
+    let post = snapshot_post(key, "3k5c5oqqa2242", "This author repo has not arrived");
+    let admission = snapshot_admission(&space, "3k5c5oqqa2243", &post, 1);
+    let advanced = ingest_snapshot(&mut indexer, &audience, WORLD, "3k5c5oqqa2232", vec![scene, admission]).await;
+    assert!(matches!(
+        plan_empty(&pool, &audience, &first).await,
+        Ok(EmptyPlan::Stale)
+    ));
+    assert!(matches!(
+        plan_empty(&pool, &audience, &advanced).await,
+        Ok(EmptyPlan::Nonempty)
+    ));
+
+    let removed = ingest_snapshot(&mut indexer, &audience, WORLD, "3k5c5oqqa2233", Vec::new()).await;
+    assert!(matches!(
+        plan_empty(&pool, &audience, &removed).await,
+        Err(Error::Unavailable)
+    ));
 }
 
 async fn retain_authored(

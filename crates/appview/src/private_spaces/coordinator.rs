@@ -9,12 +9,12 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use super::scene::stage_parsed_page;
 use super::{Client, ReaderError, SceneError, SceneSelection};
-use crate::archive::private::{PrivateStore, SnapshotHead};
+use crate::archive::private::{PrivateArchiveError, PrivateStore, SnapshotHead};
 use crate::auth::store::SessionRef;
-use crate::indexer::{Indexer, PrivateIngestScope};
+use crate::indexer::{IndexError, Indexer, PrivateIngestScope};
 use crate::private_spaces::access::SpaceGeneration;
 use crate::private_spaces::snapshot::VerifiedSceneRepo;
-use crate::projection::private_scene;
+use crate::projection::private_scene::{self, EmptyPlan};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const WRITER_WAIT: Duration = Duration::from_secs(2);
@@ -28,6 +28,8 @@ pub enum EmptySceneError {
     Page(#[from] SceneError),
     #[error("this scene has recorded decisions and cannot be served by the empty-scene reader")]
     NotServiceable,
+    #[error("the verified World snapshot is no longer current")]
+    Stale,
     #[error("the private scene is temporarily unavailable")]
     Unavailable,
 }
@@ -72,10 +74,11 @@ impl EmptySceneRuntime {
         tokio::time::timeout(REQUEST_TIMEOUT, async {
             let reader = client.begin_selected_reader(session, &selection).await?;
             let snapshot = reader.world_snapshot().await?;
-            let audience = reader.audience().clone();
             let commit = snapshot.commit().clone();
             let head = SnapshotHead::verified(&snapshot).map_err(|_| EmptySceneError::Unavailable)?;
-            let _slot = self.append_world(snapshot, slot).await?;
+            reader.recheck_world_snapshot(&commit).await?;
+            let audience = reader.audience().clone();
+            let _slot = self.append_world(snapshot, audience.clone(), slot).await?;
             let body = self.empty_body(&audience, &head).await?;
             let staged = stage_parsed_page(reader, &self.store, body, Vec::new(), None).await?;
             let released = staged.release_world_snapshot(&commit).await?;
@@ -89,20 +92,24 @@ impl EmptySceneRuntime {
     async fn append_world(
         &self,
         snapshot: VerifiedSceneRepo,
+        mut audience: SpaceGeneration,
         slot: OwnedSemaphorePermit,
     ) -> Result<OwnedSemaphorePermit, EmptySceneError> {
         let mut writer = tokio::time::timeout(WRITER_WAIT, Arc::clone(&self.indexer).lock_owned())
             .await
             .map_err(|_| EmptySceneError::Unavailable)?;
-        let mut audience = snapshot.expected_audience().clone();
         let world = audience.space.authority.clone();
-        // If a reader disconnects, finish the append and hold its slot until
-        // projection apply has completed.
+        // The indexer compares the scoped local head under this guard before
+        // writing. No local guard can serialize changes at the remote authority.
+        // Once started, finish append and apply even if the request disconnects.
         tokio::spawn(async move {
             writer
                 .ingest_private(PrivateIngestScope::new(&mut audience, &world), &snapshot)
                 .await
-                .map_err(|_| EmptySceneError::Unavailable)?;
+                .map_err(|error| match error {
+                    IndexError::PrivateArchive(PrivateArchiveError::Revision) => EmptySceneError::Stale,
+                    _ => EmptySceneError::Unavailable,
+                })?;
             Ok(slot)
         })
         .await
@@ -114,9 +121,13 @@ impl EmptySceneRuntime {
         audience: &SpaceGeneration,
         head: &SnapshotHead,
     ) -> Result<private_scene::BodyRef, EmptySceneError> {
-        private_scene::plan_empty(&self.pool, audience, head)
+        match private_scene::plan_empty(&self.pool, audience, head)
             .await
             .map_err(|_| EmptySceneError::Unavailable)?
-            .ok_or(EmptySceneError::NotServiceable)
+        {
+            EmptyPlan::Current(body) => Ok(body),
+            EmptyPlan::Nonempty => Err(EmptySceneError::NotServiceable),
+            EmptyPlan::Stale => Err(EmptySceneError::Stale),
+        }
     }
 }

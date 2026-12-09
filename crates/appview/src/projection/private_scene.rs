@@ -75,29 +75,38 @@ pub(crate) async fn watermark(conn: &mut PgConnection) -> Result<Option<i64>, Er
         .map_err(db)
 }
 
+pub(crate) enum EmptyPlan {
+    Current(BodyRef),
+    Nonempty,
+    Stale,
+}
+
 /// Accept only the scoped World head just authenticated by the coordinator.
 /// A historical decision means the empty-only reader cannot interpret this scene.
 pub(crate) async fn plan_empty(
     pool: &PgPool,
     audience: &SpaceGeneration,
     expected: &SnapshotHead,
-) -> Result<Option<BodyRef>, Error> {
-    let (cid, locator, decisions): (String, Option<Vec<u8>>, bool) = sqlx::query_as(
-        "SELECT c.cid, v.payload, EXISTS (
+) -> Result<EmptyPlan, Error> {
+    let (current, cid, locator, decisions): (bool, Option<String>, Option<Vec<u8>>, bool) = sqlx::query_as(
+        "SELECT (h.rev,h.digest)=($6,$7), c.cid, v.payload, EXISTS (
             SELECT 1 FROM projection.private_versions d
             WHERE (d.space,d.generation,d.repo)=(h.space,h.generation,h.repo)
               AND d.collection IN ($8,$9)
          )
          FROM projection.private_heads h
-         JOIN projection.private_current c USING (space,generation,repo)
-         JOIN projection.private_versions v USING (space,generation,repo,collection,rkey,cid)
-         WHERE (h.space,h.generation,h.repo)=($1,$2,$3)
-           AND (c.collection,c.rkey)=($4,$5) AND (h.rev,h.digest)=($6,$7)
+         LEFT JOIN projection.private_current c
+           ON (c.space,c.generation,c.repo)=(h.space,h.generation,h.repo)
+           AND (c.collection,c.rkey)=($4,$5)
            AND NOT EXISTS (
               SELECT 1 FROM projection.private_removals r
               WHERE (r.space,r.generation,r.repo,r.collection,r.rkey)=
                     (c.space,c.generation,c.repo,c.collection,c.rkey)
-           )",
+           )
+         LEFT JOIN projection.private_versions v
+           ON (v.space,v.generation,v.repo,v.collection,v.rkey,v.cid)=
+              (c.space,c.generation,c.repo,c.collection,c.rkey,c.cid)
+         WHERE (h.space,h.generation,h.repo)=($1,$2,$3)",
     )
     .bind(audience.space.space_ref())
     .bind(audience.generation.to_string())
@@ -112,18 +121,21 @@ pub(crate) async fn plan_empty(
     .await
     .map_err(db)?
     .ok_or(Error::Unavailable)?;
-    if decisions {
-        return Ok(None);
+    if !current {
+        return Ok(EmptyPlan::Stale);
     }
-    BodyRef::new(
+    let scene = BodyRef::new(
         audience,
         &audience.space.authority,
         Scene::NSID,
         audience.space.key.clone(),
-        cid,
+        cid.ok_or(Error::Unavailable)?,
         &locator.ok_or(Error::Unavailable)?,
-    )
-    .map(Some)
+    )?;
+    if decisions {
+        return Ok(EmptyPlan::Nonempty);
+    }
+    Ok(EmptyPlan::Current(scene))
 }
 
 struct Candidate {

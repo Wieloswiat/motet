@@ -381,6 +381,33 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
             .await
     }
 
+    pub(super) async fn recheck_world_snapshot(&self, expected: &Commit) -> Result<(), ReaderError> {
+        self.match_world_head(expected).await?;
+        self.recheck_reader().await
+    }
+
+    async fn recheck_reader(&self) -> Result<(), ReaderError> {
+        let generation = match &self.proof {
+            ReaderProof::ServiceToken => {
+                self.client
+                    .verify_reader(&self.session, &self.reader, &self.space)
+                    .await?
+            }
+            ReaderProof::SceneCredential(credential) => {
+                self.client
+                    .verify_scene_reader(&self.session, &self.reader, &self.space, credential)
+                    .await?
+            }
+        };
+        if generation != self.audience.generation {
+            return Err(ReaderError::Audience);
+        }
+        if self.lease.decision(elapsed_millis(self.started)) != Decision::Serve {
+            return Err(ReaderError::Stale);
+        }
+        Ok(())
+    }
+
     pub(super) fn stage(self, response: PrivateResponse) -> Result<ReaderRequest<'client, 'pds>, ReaderError> {
         if response.audience() != self.audience() {
             return Err(ReaderError::Audience);
@@ -419,25 +446,9 @@ impl ReaderRequest<'_, '_> {
             .list_writers(&sponsor.session, &checked.space, sponsor, None, Some(1))
             .await
             .map_err(|_| ReaderError::Sponsor)?;
-        if let ReleaseCheck::WorldHead(expected) = check {
-            checked.match_world_head(expected).await?;
-        }
-        let generation = match &checked.proof {
-            ReaderProof::ServiceToken => {
-                checked
-                    .client
-                    .verify_reader(&checked.session, &checked.reader, &checked.space)
-                    .await?
-            }
-            ReaderProof::SceneCredential(credential) => {
-                checked
-                    .client
-                    .verify_scene_reader(&checked.session, &checked.reader, &checked.space, credential)
-                    .await?
-            }
-        };
-        if generation != checked.audience.generation {
-            return Err(ReaderError::Audience);
+        match check {
+            ReleaseCheck::Sponsor(_) => checked.recheck_reader().await?,
+            ReleaseCheck::WorldHead(expected) => checked.recheck_world_snapshot(expected).await?,
         }
         let permit = checked
             .lease
