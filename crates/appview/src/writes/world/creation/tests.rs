@@ -334,8 +334,11 @@ async fn recovery_can_complete_only_an_exact_finishing_attempt_without_rebinding
         "the finished row must still not be rebound"
     );
     let original_row = store.load(id, OWNER, original).await.expect("original binding remains");
-    assert!(matches!(original_row.phase(), Phase::Created { created }
-        if created.world == signed.did && created.fingerprint == signed.fingerprint));
+    let Phase::Created { created } = original_row.phase() else {
+        panic!("the original session must see the completed receipt");
+    };
+    assert_eq!(created.world, signed.did);
+    assert_eq!(created.fingerprint, signed.fingerprint);
     assert!(
         store.created(OWNER, &signed.did).await.is_ok(),
         "known-DID reentry can retrieve the saved owner receipt"
