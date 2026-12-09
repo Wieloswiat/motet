@@ -18,11 +18,13 @@ async function membersCapability(request: Request): Promise<MembersCapability> {
 
 		if (result.available === false) return 'off';
 	} catch (error) {
-		if (error instanceof XrpcError) {
-			if (error.status === 501 && error.error === 'MethodNotImplemented') return 'off';
-
-			if ([401, 403, 404].includes(error.status)) return 'off';
-		}
+		// Older AppViews use this exact XRPC error for unregistered methods.
+		if (
+			error instanceof XrpcError &&
+			error.status === 501 &&
+			error.error === 'MethodNotImplemented'
+		)
+			return 'off';
 	}
 
 	return 'unavailable';

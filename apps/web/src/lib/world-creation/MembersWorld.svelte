@@ -18,11 +18,13 @@
 		worldHandleDomain,
 		resumeAttempt,
 		hint,
+		oncompletion,
 		ondiscarded
 	}: {
 		worldHandleDomain: string | null;
 		resumeAttempt: string | null;
 		hint: ConsentHint;
+		oncompletion: (complete: boolean) => void;
 		ondiscarded: () => void;
 	} = $props();
 
@@ -63,7 +65,7 @@
 
 	const unsavedKey = $derived(draft !== null || backup !== null || verified !== null);
 
-	const titles: Record<View, string> = {
+	const titles: Record<Exclude<View, 'member'>, string> = {
 		checking: 'Checking your progress',
 		prepare: 'Ask your account provider',
 		details: 'Name your World',
@@ -71,8 +73,7 @@
 		approval: 'Your backup is checked',
 		finish: 'Finish creating your World',
 		uncertain: 'We haven’t confirmed creation',
-		created: 'World created',
-		member: 'Your members-only World',
+		created: 'Check your access',
 		unsaved: 'This draft can’t be continued here',
 		unavailable: 'We couldn’t check your progress',
 		expired: 'This draft is no longer available'
@@ -80,6 +81,7 @@
 
 	function show(next: View): void {
 		view = next;
+		oncompletion(next === 'created' || next === 'member');
 		void tick().then(() => heading?.focus());
 	}
 
@@ -385,7 +387,9 @@
 />
 
 <section class="cw-card" aria-labelledby="members-world-heading">
-	<h2 class="cw-h" id="members-world-heading" tabindex="-1" bind:this={heading}>{titles[view]}</h2>
+	<h2 class="cw-h" id="members-world-heading" tabindex="-1" bind:this={heading}>
+		{view === 'member' ? `@${memberHandle}` : titles[view]}
+	</h2>
 	{#if view === 'checking'}
 		<p role="status">This may take a moment.</p>
 	{:else if view === 'prepare'}
@@ -495,8 +499,8 @@
 			onclick={() => run(enter)}>Open World</button
 		>
 	{:else if view === 'member'}
-		<p>@{memberHandle}</p>
-		<p>You’ve entered as a member. Scenes aren’t shown on this page.</p>
+		<p>Member access confirmed.</p>
+		<p>Who can read scenes: World members.</p>
 	{:else if view === 'unsaved' || view === 'expired'}
 		{#if view === 'unsaved'}
 			<p>

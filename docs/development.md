@@ -142,6 +142,7 @@ of the same name, including when direnv loads it.
 | `lexgen-check`              | Checked-in generated code matches the lexicons                                              |
 | `tests`                     | Rust nextest suites and Vitest, including property and browser component tests              |
 | `tests-integration`         | Real PostgreSQL/S3 boundaries and production-build Playwright journeys                      |
+| `tests-members-world`       | Opted-in World creation, owner backup, hosted approval and live member reentry              |
 | `network-smoke`             | Two local PDS profiles reach the AppView through PLC, relay and Tap                         |
 | `devenv test`               | Local service-backed CI gate                                                                |
 | `mutants`, `mutants-web`    | Rust and TypeScript/Svelte mutation analysis                                                |
@@ -164,6 +165,31 @@ Use CI failures as evidence. Fix the cause; do not add retries, weaken a
 threshold, or skip a test to make the badge green. Branch protection must
 require the `checks` and `gate` jobs; repository files cannot configure that
 hosting-side setting by themselves.
+
+### Controlled members-only World browser checks
+
+The normal `tests-integration` command checks that a signed-in account does
+not get a members-only choice on the default-off stack. To test creation,
+stop that stack first. In a disposable local workspace with `tls-setup`
+complete, start the pinned services with both backend options:
+
+```sh
+MOTET_APPVIEW_PRIVATE_CONSENT_PDS=https://pds.motet.test \
+  MOTET_TENOR_MEMBERS_WORLD_WRITES=true devenv up
+```
+
+In another terminal, run `devenv shell -- tests-members-world`. The command
+starts the production web preview with its local opt-in set. A default-off
+or mismatched stack fails the enabled tests instead of satisfying them with
+public fallback. Do not run these commands against deployed infrastructure.
+
+The maintained command expects a normal successful finish. A separate
+isolated run can set `MOTET_E2E_MEMBERS_WORLD_CREATION=fault` with
+`MOTET_WEB_MEMBERS_WORLD_CREATION=true` and run the same Playwright file.
+That mode requires a test-only loopback proxy to drop the first successful
+`at.motet.pilot.tenor.createMembersWorld` response _after_ tenor handles it.
+It checks that PLC already contains the World, then reloads and retries the
+same attempt. It is not part of the ordinary dev-shell command or ingress.
 
 ## Review checklist
 

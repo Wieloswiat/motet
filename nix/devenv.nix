@@ -508,6 +508,15 @@ in
       '';
     };
 
+    tests-members-world = {
+      description = "Run the enabled members-only World browser checks (needs opted-in devenv up)";
+      exec = ''
+        set -euo pipefail
+        MOTET_WEB_MEMBERS_WORLD_CREATION=true MOTET_E2E_MEMBERS_WORLD_CREATION=enabled \
+          pnpm --filter @motet/web exec playwright test e2e/members-world.e2e.ts --workers=1
+      '';
+    };
+
     # Design.
     theme-creator = {
       description = "Serve the Theme Creator, an editor for World themes (exported; saves only in the browser)";

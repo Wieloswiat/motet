@@ -28,6 +28,13 @@
 
 	let audience = $state<'anyone' | 'members'>('anyone');
 	let members = $state<{ attempt: string | null; hint: ConsentHint } | null>(null);
+	let membersCreated = $state(false);
+
+	const title = $derived(
+		signedIn && membersCapability === 'available' && members !== null && membersCreated
+			? 'World created'
+			: 'Start a World'
+	);
 
 	onMount(() => {
 		const url = new URL(location.href);
@@ -305,19 +312,20 @@
 
 <svelte:window onbeforeunload={warnBeforeUnload} />
 <svelte:head>
-	<title>Start a World</title>
+	<title>{title}</title>
 </svelte:head>
 
 <div {@attach world(pageRef)} class="m-page__root">
 	<main class="m-page__main" id="main-content" tabindex="-1">
 		<div class="cw-main" bind:this={stepCard}>
-			<h1>Start a World</h1>
+			<h1>{title}</h1>
 
 			{#if signedIn && membersCapability === 'available' && members !== null}
 				<MembersWorld
 					{worldHandleDomain}
 					resumeAttempt={members.attempt}
 					hint={members.hint}
+					oncompletion={(complete) => (membersCreated = complete)}
 					ondiscarded={() => {
 						members = null;
 						audience = 'anyone';

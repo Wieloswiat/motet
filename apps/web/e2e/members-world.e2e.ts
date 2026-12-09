@@ -21,7 +21,8 @@ import {
 } from './journey-support.js';
 
 const lane = process.env.MOTET_E2E_MEMBERS_WORLD_CREATION;
-const enabled = lane === 'enabled';
+const loseReply = lane === 'fault';
+const enabled = lane === 'enabled' || loseReply;
 const setup = `${app}/new-world`;
 const stagePath = `/xrpc/${stage.StageMembersWorldNsid}`;
 const finishPath = `/xrpc/${finish.FinishMembersWorldNsid}`;
@@ -96,12 +97,11 @@ async function toBackup(page: Page, handle: string): Promise<void> {
 test.use({ trace: 'off', screenshot: 'off' });
 
 test.describe('controlled members-only World creation', () => {
-	test.skip(!lane, 'Requires the isolated controlled creation fixture.');
 	test.setTimeout(180_000);
 
 	// A query hint, old AppView, or unsupported account must never enable private setup.
-	test('off and unsupported accounts keep the public setup', async ({ page }) => {
-		test.skip(enabled, 'This lane needs a disabled or unsupported backend.');
+	test('off, unsupported, or unavailable creation keeps the public setup', async ({ page }) => {
+		test.skip(enabled, 'This lane checks the public fallback when private setup is unavailable.');
 
 		await signUp(page);
 		await page.goto(`/new-world?consentAttempt=${randomUUID()}&consent=granted`);
@@ -110,7 +110,10 @@ test.describe('controlled members-only World creation', () => {
 		await expect(page.getByLabel('World name')).toBeVisible();
 		await expect(page.getByLabel('World handle')).toBeVisible();
 		await expect(page.getByRole('radio', { name: 'World members' })).toHaveCount(0);
-		await expect(page.getByText('Members-only setup is unavailable right now.')).toHaveCount(0);
+		const outage = page.getByText('Members-only setup is unavailable right now.');
+
+		if (lane === 'unavailable') await expect(outage).toBeVisible();
+		else await expect(outage).toHaveCount(0);
 	});
 
 	// Reload must not regenerate the owner key under the same reservation or take the public path.
@@ -139,10 +142,8 @@ test.describe('controlled members-only World creation', () => {
 
 	// Denial must not publish. A lost tenor response must retry the sealed attempt,
 	// and an authenticated creation receipt alone does not grant member access.
-	test('backs up locally, retries exact finish, and rechecks member entry', async ({
-		page
-	}, testInfo) => {
-		test.skip(!enabled, 'Needs the enabled creation backend and its one-shot finish fault.');
+	test('backs up locally, finishes, and rechecks member entry', async ({ page }, testInfo) => {
+		test.skip(!enabled, 'Needs the enabled creation backend.');
 
 		const requests: { url: string; body: string }[] = [];
 		const errors: Error[] = [];
@@ -211,22 +212,36 @@ test.describe('controlled members-only World creation', () => {
 		await page.reload();
 		await expect(page.getByRole('button', { name: 'Finish creating World' })).toBeVisible();
 		expect(requests.filter(({ url }) => url === `${app}${finishPath}`)).toHaveLength(1);
-		const failed = page.waitForResponse((response) => response.url() === `${app}${finishPath}`);
+
+		const firstFinish = page.waitForResponse(
+			(response) => response.url() === `${app}${finishPath}`
+		);
+
 		await page.getByRole('button', { name: 'Finish creating World' }).click();
-		expect((await failed).status()).toBe(502);
-		await expect(
-			page.getByRole('heading', { name: 'We haven’t confirmed creation' })
-		).toBeVisible();
-		expect((await page.request.get(plc)).status()).toBe(200);
-		await page.reload();
-		await page.getByRole('button', { name: 'Retry creation' }).click();
+		expect((await firstFinish).status()).toBe(loseReply ? 502 : 200);
+
+		if (loseReply) {
+			await expect(
+				page.getByRole('heading', { name: 'We haven’t confirmed creation' })
+			).toBeVisible();
+			expect((await page.request.get(plc)).status()).toBe(200);
+			await page.reload();
+			await page.getByRole('button', { name: 'Retry creation' }).click();
+		}
+
 		await expect(page.getByRole('heading', { name: 'World created' })).toBeVisible();
+		expect((await page.request.get(plc)).status()).toBe(200);
 		await expect(page.getByText(`@${handle}`, { exact: true })).toHaveCount(0);
 		expect(requests.filter(({ url }) => url === `${app}${reenterPath}`)).toHaveLength(0);
 		await page.getByRole('button', { name: 'Open World' }).click();
 		await expect(page.getByText(`@${handle}`, { exact: true })).toBeVisible();
-		await expect(page.getByRole('heading', { name: 'Your members-only World' })).toBeFocused();
-		expect(await page.title()).toBe('Start a World');
+		await expect(page.getByRole('heading', { name: `@${handle}`, exact: true })).toBeFocused();
+		await expect(page.getByRole('heading', { name: 'World created', level: 1 })).toBeVisible();
+		await expect(page).toHaveTitle('World created');
+		await expect(page.getByText('Member access confirmed.', { exact: true })).toBeVisible();
+		const home = page.getByRole('link', { name: 'Motet home' });
+
+		await expect(home).toHaveAttribute('href', '/');
 		await page.screenshot({ path: testInfo.outputPath('desktop-live-member-entry.png') });
 		await page.reload();
 		await expect(page.getByRole('button', { name: 'Open World' })).toBeVisible();
@@ -256,7 +271,7 @@ test.describe('controlled members-only World creation', () => {
 			url === `${app}${finishPath}` ? [body] : []
 		);
 
-		expect(finishes).toEqual(Array<string>(3).fill(JSON.stringify({ attempt })));
+		expect(finishes).toEqual(Array<string>(loseReply ? 3 : 2).fill(JSON.stringify({ attempt })));
 		expect(
 			requests.flatMap(({ body, url }) =>
 				url === `${app}${reenterPath}` ? [JSON.parse(body)] : []
@@ -290,6 +305,8 @@ test.describe('controlled members-only World creation', () => {
 			phase: 'created',
 			world: { did: worldDid, handle, sceneRead: 'membersOnly' }
 		});
+		await home.click();
+		await expect(page).toHaveURL(`${app}/`);
 		expect(errors).toEqual([]);
 	});
 });
