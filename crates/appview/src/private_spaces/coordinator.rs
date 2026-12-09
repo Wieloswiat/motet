@@ -199,14 +199,16 @@ impl SceneRuntime {
                 .await
                 .map_err(author_error)?;
         }
-        let bytes = staged.release_world_snapshot(world).await?;
-        for observed in authors {
-            private_scene::check_refresh_author(&self.pool, plan, &observed.source.repo, &observed.checkpoint).await?;
-        }
-        if private_scene::resolve_refresh(&self.pool, plan).await? != ready {
+        let touched: Vec<_> = authors
+            .iter()
+            .map(|observed| (observed.source.repo.as_str(), &observed.checkpoint))
+            .collect();
+        if private_scene::resolve_refresh_checked(&self.pool, plan, &touched).await? != ready {
             return Err(SceneReadError::Stale);
         }
-        Ok(bytes)
+        // Observe the live reader last. Independent authorities and the local
+        // database cannot share an atomic snapshot with output.
+        Ok(staged.release_world_snapshot(world).await?)
     }
 
     async fn writer(&self) -> Result<OwnedMutexGuard<Indexer>, SceneReadError> {

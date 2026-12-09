@@ -236,11 +236,16 @@ scoped repo heads, not a second decision search. The 16-attempt retention
 budget is separate: V3 planning and apply can each reread up to 513 decision
 rows for each retain, in addition to the initial page plan and the bounded
 checkpoint and pin checks. These are not limits on total physical reads.
-A retained pin reads its existing body; a missing or damaged body or wrapped
-key means unavailable,
-not erased. An observed removal permanently suppresses that scoped address,
-even if identical bytes return. Intentional erasure would need its own durable
-record and recovery policy; this archive format does not implement it.
+A retained pin reads its existing body. A missing or damaged body or wrapped
+key means unavailable, not erased. An observed removal permanently suppresses
+that scoped address, even if identical bytes return. Intentional erasure would
+need its own durable record and recovery policy; this archive format does not
+implement it.
+
+The coordinator rechecks touched author heads and the prepared page before
+its final World and reader checks. Changes after those checks can still race
+output. If a reader disconnects after an archive append has started, that append
+and its projection update finish; the request does not release a partial page.
 
 Public V1 segments and private V2 evidence remain readable. V3 uses a separate
 sealed evidence format; an older AppView cannot replay it. Protected V2 author

@@ -155,10 +155,10 @@ async fn refresh_keeps_unresolved_prefix_and_detects_same_head_retention() {
         }])
         .await
         .expect("advance the unrelated global watermark");
-    check_refresh_author(&pool, &plan, AUTHOR, &author)
+    let checked = resolve_refresh_checked(&pool, &plan, &[(AUTHOR, &author)])
         .await
-        .expect("pinned author head");
-    assert!(resolve_refresh(&pool, &plan).await.expect("scoped view is current") == after);
+        .expect("pinned author head and scoped view are current");
+    assert!(checked == after);
 }
 
 /// Authentic removal may preserve a text-free place, but an alternate version
@@ -180,14 +180,13 @@ async fn refresh_accepts_observed_removal_but_rejects_changed_prefix_or_world() 
         .expect("initial fixed prefix");
     let removed = verified_fixture(&audience, AUTHOR, LATER, vec![second.clone()]).await;
     let author = ingest(&mut writer, &mut audience, &removed).await;
-    check_refresh_author(&pool, &plan, AUTHOR, &author)
+    let current = resolve_refresh_checked(&pool, &plan, &[(AUTHOR, &author)])
         .await
-        .expect("head with removed pin can be checked");
+        .expect("resolve witnessed removal using current author head");
     assert!(matches!(
-        check_refresh_author(&pool, &plan, AUTHOR, &initial).await,
+        resolve_refresh_checked(&pool, &plan, &[(AUTHOR, &initial)]).await,
         Err(RefreshError::Stale)
     ));
-    let current = resolve_refresh(&pool, &plan).await.expect("resolve witnessed removal");
     assert!(matches!(
         current.places.first().map(|place| &place.state),
         Some(RefreshState::Tombstone)

@@ -191,47 +191,23 @@ pub(crate) async fn check_refresh_world(pool: &PgPool, plan: &RefreshPlan) -> Re
     same_scene(plan, &scene)
 }
 
-/// Check an author checkpoint even when a retained body no longer appears in
-/// the prepared view. Limit the check to authors in its selected page.
-pub(crate) async fn check_refresh_author(
-    pool: &PgPool,
-    plan: &RefreshPlan,
-    author: &str,
-    expected: &AuthorCheckpoint,
-) -> Result<(), RefreshError> {
-    if !plan
-        .candidates
-        .iter()
-        .take(PAGE_SIZE)
-        .any(|candidate| candidate.post.author_did == author)
-    {
-        return Err(RefreshError::Unavailable);
-    }
-    let position = i64::try_from(expected.seq).map_err(|_| RefreshError::Unavailable)?;
-    let current: Option<bool> = sqlx::query_scalar(
-        "SELECT (archive_seq,rev,digest)=($4,$5,$6) FROM projection.private_heads
-         WHERE (space,generation,repo)=($1,$2,$3)",
-    )
-    .bind(plan.audience.space.space_ref())
-    .bind(plan.audience.generation.to_string())
-    .bind(author)
-    .bind(position)
-    .bind(&expected.head.rev)
-    .bind(expected.head.digest.as_slice())
-    .fetch_optional(pool)
-    .await
-    .map_err(db)?;
-    match current {
-        Some(true) => Ok(()),
-        Some(false) => Err(RefreshError::Stale),
-        None => Err(RefreshError::Unavailable),
-    }
-}
-
 /// Re-observe exactly the selected prefix in one consistent projection view.
 /// Retaining a body does not advance its author head; compare the resulting
 /// retention positions and locators, not just the head, before release.
 pub(crate) async fn resolve_refresh(pool: &PgPool, plan: &RefreshPlan) -> Result<RefreshView, RefreshError> {
+    resolve_refresh_checked(pool, plan, &[]).await
+}
+
+/// Recheck touched authors, including text-free places, in the same SQL
+/// snapshot as the World and the page. The lookahead does not grant an author check.
+pub(crate) async fn resolve_refresh_checked(
+    pool: &PgPool,
+    plan: &RefreshPlan,
+    touched: &[(&str, &AuthorCheckpoint)],
+) -> Result<RefreshView, RefreshError> {
+    if touched.len() > PAGE_SIZE {
+        return Err(RefreshError::Budget);
+    }
     let mut tx = read_snapshot(pool).await?;
     let scene = projected_world(&mut *tx, &plan.audience, plan.world_seq, &plan.world_head).await?;
     same_scene(plan, &scene)?;
@@ -242,6 +218,17 @@ pub(crate) async fn resolve_refresh(pool: &PgPool, plan: &RefreshPlan) -> Result
         &plan.candidates,
     )
     .await?;
+    let selected = plan.candidates.iter().zip(&observations).take(PAGE_SIZE);
+    for &(author, expected) in touched {
+        let (_, observed) = selected
+            .clone()
+            .find(|(candidate, _)| candidate.post.author_did == author)
+            .ok_or(RefreshError::Unavailable)?;
+        let (seq, rev, digest) = observed.author_head()?;
+        if seq != expected.seq || rev != expected.head.rev.as_str() || digest != &expected.head.digest {
+            return Err(RefreshError::Stale);
+        }
+    }
     let places = plan
         .candidates
         .iter()
@@ -559,7 +546,7 @@ struct PostObservation {
 }
 
 impl PostObservation {
-    fn place(self, audience: &SpaceGeneration, candidate: &Candidate) -> Result<Option<RefreshPlace>, RefreshError> {
+    fn place(&self, audience: &SpaceGeneration, candidate: &Candidate) -> Result<Option<RefreshPlace>, RefreshError> {
         let place = candidate.admission.place;
         if candidate.closed || self.removed {
             return Ok(Some(RefreshPlace {
@@ -580,19 +567,20 @@ impl PostObservation {
         Ok(Some(RefreshPlace { place, state }))
     }
 
-    fn current_state(self, audience: &SpaceGeneration, candidate: &Candidate) -> Result<RefreshState, RefreshError> {
-        let author = AuthorCheckpoint {
-            seq: checked_seq(self.author_seq)?,
-            head: SnapshotHead {
-                rev: self.author_rev.ok_or(RefreshError::Unavailable)?,
-                digest: self
-                    .author_digest
-                    .ok_or(RefreshError::Unavailable)?
-                    .try_into()
-                    .map_err(|_| RefreshError::Unavailable)?,
-            },
-        };
-        match (self.retention.as_deref(), self.locator, self.retained_seq) {
+    fn author_head(&self) -> Result<(u64, &str, &[u8; 32]), RefreshError> {
+        let seq = checked_seq(self.author_seq)?;
+        let rev = self.author_rev.as_deref().ok_or(RefreshError::Unavailable)?;
+        let digest = self
+            .author_digest
+            .as_deref()
+            .and_then(|digest| digest.try_into().ok())
+            .ok_or(RefreshError::Unavailable)?;
+        Ok((seq, rev, digest))
+    }
+
+    fn current_state(&self, audience: &SpaceGeneration, candidate: &Candidate) -> Result<RefreshState, RefreshError> {
+        let (seq, rev, digest) = self.author_head()?;
+        match (self.retention.as_deref(), self.locator.as_deref(), self.retained_seq) {
             (Some("never"), None, None) => Ok(RefreshState::NeedsRetention(candidate.exact_post())),
             (Some("retained"), Some(locator), Some(retained_seq)) => Ok(RefreshState::Retained {
                 body: BodyRef::new(
@@ -601,9 +589,15 @@ impl PostObservation {
                     Post::NSID,
                     candidate.post.rkey.clone(),
                     candidate.cid.clone(),
-                    &locator,
+                    locator,
                 )?,
-                author,
+                author: AuthorCheckpoint {
+                    seq,
+                    head: SnapshotHead {
+                        rev: rev.into(),
+                        digest: *digest,
+                    },
+                },
                 retained_seq: checked_seq(Some(retained_seq))?,
             }),
             // Legacy evidence cannot authorize serving or rehydrating a body.
