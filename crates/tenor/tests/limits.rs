@@ -256,28 +256,45 @@ async fn timed_out_world_mutation_commits_and_a_fresh_token_recovers_its_origina
 #[tokio::test]
 async fn ordinary_requests_share_one_budget_across_routes() {
     let fixture = Fixture::new().await;
-    let request = fixture.request(&json!({}));
-    let (entered, started) = oneshot::channel();
+    // Keep cold DID resolution outside this admission test. Drive two public
+    // routes with the real router and prevent wall-clock load from aging the permit.
+    tokio::time::pause();
+    let (entered, mut started) = oneshot::channel();
     let body = Body::from_stream(futures::stream::once(async move {
         entered.send(()).unwrap();
         std::future::pending::<Result<bytes::Bytes, std::io::Error>>().await
     }));
-    let (parts, _) = request.into_parts();
-    let router = fixture.router.clone();
-    let held = tokio::spawn(async move { router.oneshot(Request::from_parts(parts, body)).await.unwrap() });
-    started.await.unwrap();
-    let response = fixture
-        .router
-        .clone()
-        .oneshot(
-            Request::get("/xrpc/com.atproto.server.describeServer")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let request = Request::get("/xrpc/com.atproto.identity.resolveHandle?handle=fixture.motet.test")
+        .body(body)
         .unwrap();
+    let entered_at = tokio::time::Instant::now();
+    let mut held = std::pin::pin!(fixture.router.clone().oneshot(request));
+    assert!(futures::poll!(&mut held).is_pending());
+    started.try_recv().expect("the first route waits on the request body");
+
+    let overload = fixture.router.clone().oneshot(
+        Request::get("/xrpc/com.atproto.server.describeServer")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let std::task::Poll::Ready(Ok(response)) = futures::poll!(std::pin::pin!(overload)) else {
+        panic!("the other route must reject overload without waiting");
+    };
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(held.await.unwrap().status(), StatusCode::GATEWAY_TIMEOUT);
+
+    let deadline = entered_at + DEADLINE;
+    let tick = Duration::from_millis(1);
+    tokio::time::sleep_until(deadline - tick).await;
+    assert!(
+        futures::poll!(&mut held).is_pending(),
+        "the request cannot expire early"
+    );
+    // Tokio rounds a deadline to a millisecond tick.
+    let response = tokio::time::timeout_at(deadline + tick, held)
+        .await
+        .expect("the held request expires at the configured deadline")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     let response = fixture
         .router
         .oneshot(Request::get("/.well-known/did.json").body(Body::empty()).unwrap())

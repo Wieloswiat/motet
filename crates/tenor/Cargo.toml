@@ -59,6 +59,7 @@ motet-testkit = { workspace = true, features = ["services"] }
 futures.workspace = true
 p256 = "0.14"
 proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 
 [lints]
