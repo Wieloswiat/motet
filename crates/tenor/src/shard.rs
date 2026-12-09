@@ -33,6 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use atproto_dasl::{BlockStorage, Cid, StorageError};
@@ -148,9 +149,13 @@ pub enum ShardError {
     Publication(#[from] crate::publication::QueueError),
 }
 
+fn is_state_fenced(error: &slatedb::Error) -> bool {
+    error.kind() == ErrorKind::Closed(CloseReason::Fenced)
+}
+
 impl From<slatedb::Error> for ShardError {
     fn from(e: slatedb::Error) -> Self {
-        if e.kind() == ErrorKind::Closed(CloseReason::Fenced) {
+        if is_state_fenced(&e) {
             Self::StateFenced
         } else {
             Self::State(e)
@@ -271,6 +276,7 @@ pub struct Txn<'a> {
     base: &'a BTreeMap<Did, World>,
     batch: &'a Staged,
     scope: Scope,
+    state_fenced: AtomicBool,
 }
 
 impl std::fmt::Debug for Txn<'_> {
@@ -287,11 +293,20 @@ impl Txn<'_> {
         self.scope.writes.get(key).or_else(|| self.batch.writes.get(key))
     }
 
+    fn read_db<T>(&self, result: Result<T, slatedb::Error>) -> Result<T, TxnError> {
+        result.map_err(|error| {
+            if is_state_fenced(&error) {
+                self.state_fenced.store(true, Ordering::Relaxed);
+            }
+            error.into()
+        })
+    }
+
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, TxnError> {
         if let Some(value) = self.staged(key) {
             return Ok(value.clone());
         }
-        Ok(self.db.get(key).await?)
+        self.read_db(self.db.get(key).await)
     }
 
     /// Up to `limit` entries under `prefix`, in key order, as this operation
@@ -308,8 +323,8 @@ impl Txn<'_> {
         overlay.extend(in_prefix(&self.scope.writes));
         let mut overlay = overlay.into_iter().peekable();
 
-        let mut db = self.db.scan_prefix(prefix, ..).await?;
-        let mut pending = db.next().await?;
+        let mut db = self.read_db(self.db.scan_prefix(prefix, ..).await)?;
+        let mut pending = self.read_db(db.next().await)?;
         let mut out = Vec::new();
         loop {
             if out.len() >= limit {
@@ -323,14 +338,14 @@ impl Txn<'_> {
             };
             if from_overlay && let Some((key, value)) = overlay.next() {
                 if pending.as_ref().is_some_and(|kv| kv.key.as_ref() == key.as_slice()) {
-                    pending = db.next().await?; // the overlay replaces it
+                    pending = self.read_db(db.next().await)?; // the overlay replaces it
                 }
                 if let Some(value) = value {
                     out.push((Bytes::from(key), value));
                 }
             } else if let Some(kv) = pending.take() {
                 out.push((kv.key, kv.value));
-                pending = db.next().await?;
+                pending = self.read_db(db.next().await)?;
             }
         }
         Ok(out)
@@ -734,6 +749,7 @@ impl Shard {
             base: &self.worlds,
             batch,
             scope: Scope::default(),
+            state_fenced: AtomicBool::new(false),
         }
     }
 
@@ -783,11 +799,18 @@ impl Shard {
         for job in jobs {
             let mut txn = self.txn(&staged);
             let (keep, reply) = job.run(&mut txn).await;
-            let scope = txn.scope;
-            if keep {
-                staged.adopt(scope);
-            }
             replies.push(reply);
+            // An operation may catch a read error, but cannot undo a fence.
+            if txn.state_fenced.load(Ordering::Relaxed) {
+                let error = Arc::new(ShardError::StateFenced);
+                for reply in replies {
+                    reply(Err(Arc::clone(&error)));
+                }
+                return Err(error);
+            }
+            if keep {
+                staged.adopt(txn.scope);
+            }
         }
         if staged.entries.is_empty() {
             // Nothing to make durable: every operation failed or only read.

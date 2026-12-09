@@ -3,7 +3,6 @@
 //! operation that fails leaves nothing; and a second writer can't
 //! acknowledge anything over the first.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,11 +12,15 @@ use motet_rules::world::{Command, Outcome, ReadBack};
 use motet_rules::{Cid, Did, OperationId, RecordUri, SceneId, StrongRef};
 use motet_tenor::event::{Event, Sequenced};
 use motet_tenor::keys::MasterKey;
-use motet_tenor::shard::{Entry, Handle, Mutation, Op, Options, Rejected, Shard, ShardError, Txn, Write, spawn};
+use motet_tenor::shard::{
+    Entry, Handle, Mutation, Op, Options, Rejected, Shard, ShardError, SubmitError, Txn, Write, spawn,
+};
+use motet_tenor::store::ReadError;
 use motet_tenor::store::keys::EVENTS;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use proptest::prelude::*;
+use slatedb::{CloseReason, ErrorKind};
 
 const WORLDS: [&str; 2] = ["did:plc:world-a", "did:plc:world-b"];
 const MEMBERS: [&str; 3] = ["did:plc:alice", "did:plc:bob", "did:plc:carol"];
@@ -317,14 +320,13 @@ async fn a_second_writer_fences_the_first() {
     let mut new = open(&store).await;
     new.commit(&[begin(WORLDS[1])]).await.expect("new writer commits");
 
-    let open_scene = Command::OpenScene {
-        scene: SceneId::new("s1"),
-        cast: BTreeSet::new(),
-    };
     let late = Entry::Apply {
         world: did(WORLDS[0]),
         op: OperationId::new("late"),
-        command: open_scene,
+        // A pure rules mutation leaves the log's create-only append to detect the takeover.
+        command: Command::Suspend {
+            member: did(MEMBERS[0]),
+        },
     };
     let fenced = old.commit(&[late]).await.expect_err("the old writer is fenced");
     assert!(matches!(*fenced, ShardError::Fenced(1)), "{fenced}");
@@ -337,6 +339,104 @@ async fn a_second_writer_fences_the_first() {
             .map(motet_rules::world::World::authority_rev),
         Some(0)
     );
+}
+
+const FENCED_WRITE: &[u8] = b"test/fenced-read";
+
+struct CatchFencedRead {
+    scan: bool,
+}
+
+impl Op for CatchFencedRead {
+    type Output = ();
+    type Error = std::convert::Infallible;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), Self::Error> {
+        txn.put(FENCED_WRITE.to_vec(), Bytes::from_static(b"must not publish"));
+        let result = if self.scan {
+            txn.scan(b"test/", 10).await.map(|_| ())
+        } else {
+            txn.get(b"test/unstaged").await.map(|_| ())
+        };
+        assert!(matches!(result, Err(motet_tenor::shard::TxnError::Db(error))
+            if error.kind() == ErrorKind::Closed(CloseReason::Fenced)));
+        Ok(())
+    }
+}
+
+async fn caught_fence_stops_writer(scan: bool) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut old = open(&store).await;
+    old.commit(&[Entry::Begin {
+        world: did(WORLDS[0]),
+        epoch: 0,
+    }])
+    .await
+    .expect("first world begins");
+    old.checkpoint().await.expect("nothing dirty when the runner starts");
+    let mut replacement = open(&store).await;
+    replacement
+        .commit(&[Entry::Begin {
+            world: did(WORLDS[1]),
+            epoch: 0,
+        }])
+        .await
+        .expect("replacement owns the log");
+    let handle = spawn(
+        old,
+        Options {
+            max_batch: 2,
+            checkpoint_every: Duration::from_secs(3600),
+        },
+    );
+    let mut ticks = tokio::time::interval(Duration::from_millis(10));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            ticks.tick().await;
+            match handle.reader().get(b"test/unstaged").await {
+                Err(ReadError::Db(error)) if error.kind() == ErrorKind::Closed(CloseReason::Fenced) => break,
+                Ok(_) => {}
+                Err(error) => panic!("expected a state fence, not: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("SlateDB observes the replacement writer");
+    let prior = Entry::Write(Write {
+        mutations: vec![Mutation {
+            key: Bytes::from_static(b"test/staged-first"),
+            value: Some(Bytes::from_static(b"must not publish")),
+        }],
+        events: Vec::new(),
+    });
+    // Both sends enter the queue before the current-thread receiver is next polled.
+    let (prior, caught) = tokio::join!(handle.submit(prior), handle.run(CatchFencedRead { scan }));
+    for error in [
+        prior.expect_err("earlier staged success cannot be acknowledged"),
+        caught.expect_err("caught fence is terminal"),
+    ] {
+        assert!(matches!(error, SubmitError::Shard(error) if matches!(*error, ShardError::StateFenced)));
+    }
+    assert!(matches!(
+        handle.run(CatchFencedRead { scan }).await,
+        Err(SubmitError::Stopped)
+    ));
+    for key in [FENCED_WRITE, b"test/staged-first"] {
+        assert!(
+            replacement
+                .reader()
+                .get(key)
+                .await
+                .expect("replacement reader")
+                .is_none()
+        );
+    }
+}
+
+/// Returning success after catching a state fence must not acknowledge or commit stale writes.
+#[tokio::test]
+async fn a_fenced_state_read_stops_the_runner_even_when_caught() {
+    tokio::join!(caught_fence_stops_writer(false), caught_fence_stops_writer(true));
 }
 
 /// Group commit hands every waiter its own entry's outcome. If it paired
