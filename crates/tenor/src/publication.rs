@@ -101,6 +101,12 @@ fn sequence(value: &[u8]) -> Result<u64, QueueError> {
     ))
 }
 
+pub(crate) async fn next_sequence(txn: &Txn<'_>) -> Result<u64, QueueError> {
+    txn.get(keys::PUBLICATION_SEQ)
+        .await?
+        .map_or(Ok(0), |raw| sequence(&raw))
+}
+
 /// Capture the decision identity and audience while the command owns the writer.
 /// The operation's effects are logged, so replay never re-resolves the audience.
 pub(crate) async fn enqueue(
@@ -140,10 +146,7 @@ pub(crate) async fn enqueue(
     } else {
         destination(txn, world, admission.scene.as_str()).await?
     };
-    let next = txn
-        .get(keys::PUBLICATION_SEQ)
-        .await?
-        .map_or(Ok(0), |raw| sequence(&raw))?;
+    let next = next_sequence(txn).await?;
     let following = next
         .checked_add(1)
         .ok_or(QueueError::State("decision sequence exhausted"))?;
@@ -247,6 +250,15 @@ impl Op for Publish {
             return Ok(false);
         };
         let intent: Intent = serde_json::from_slice(&value)?;
+        if self.key.as_ref() != keys::publication_queue(intent.sequence) {
+            return Err(QueueError::State("intent does not match its publication position").into());
+        }
+        if let crate::world::SceneReadPolicy::Closing(cutoff) =
+            crate::world::scene_read_policy(txn, &intent.world).await?
+            && (intent.sequence >= cutoff.publication_before || next_sequence(txn).await? < cutoff.publication_before)
+        {
+            return Err(QueueError::State("intent is outside the frozen publication horizon").into());
+        }
         let index = keys::publication(intent.sequence);
         if txn.get(&index).await?.is_some() {
             txn.delete(self.key.to_vec());

@@ -1,5 +1,11 @@
 //! A hosted World's account metadata and the atomic creation transition.
 
+mod privacy;
+
+use privacy::MEMBERS_ONLY_V1;
+pub use privacy::{START_CLOSING, StartClosing, StartedClosing};
+pub(crate) use privacy::{SceneReadPolicy, scene_read_policy};
+
 use atproto_identity::model::Document;
 use atproto_identity::plc;
 use atproto_record::datetime::Datetime;
@@ -42,14 +48,11 @@ pub async fn get(reader: &Reader, did: &Did) -> Result<Option<WorldInfo>, Identi
         .transpose()
 }
 
-const MEMBERS_ONLY_V1: &[u8] = b"v1";
-
 pub(crate) async fn members_only_scenes(txn: &Txn<'_>, world: &Did) -> Result<bool, SpaceError> {
-    match txn.get(&keys::members_only_scenes(world)).await?.as_deref() {
-        None => Ok(false),
-        Some(MEMBERS_ONLY_V1) => Ok(true),
-        Some(_) => Err(SpaceError::Invalid("unknown World scene policy version".into())),
-    }
+    Ok(matches!(
+        scene_read_policy(txn, world).await?,
+        SceneReadPolicy::MembersOnly
+    ))
 }
 
 fn store_identity(txn: &mut Txn<'_>, info: &WorldInfo) -> Result<(), serde_json::Error> {

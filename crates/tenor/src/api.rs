@@ -202,6 +202,11 @@ async fn submit_admission<R: Records>(
         admission::AdmitError::Rejected(Rejected::OperationReused(_)) => {
             XrpcError::InvalidRequest("operation ID reused for a different request".into())
         }
+        admission::AdmitError::SceneWritesClosing => XrpcError::Protocol {
+            status: StatusCode::FORBIDDEN,
+            name: "Forbidden",
+            message: "the World is not accepting new scene decisions".into(),
+        },
         admission::AdmitError::Space(crate::spaces::SpaceError::NotAuthorized) => XrpcError::Protocol {
             status: StatusCode::FORBIDDEN,
             name: "Forbidden",
@@ -230,7 +235,9 @@ async fn submit_admission<R: Records>(
             tracing::error!(?other, "admission produced an unexpected outcome");
             return Err(XrpcError::Internal);
         }
-        Decision::Decided(Err(Rejected::AlreadyBegun(_))) => return Err(XrpcError::Internal),
+        Decision::Decided(Err(Rejected::AlreadyBegun(_) | Rejected::SceneWritesClosing(_))) => {
+            return Err(XrpcError::Internal);
+        }
         Decision::NotFound | Decision::Unreachable => Submitted::Pending,
     };
     Ok(Json(submitted).into_response())

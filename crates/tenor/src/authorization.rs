@@ -173,6 +173,16 @@ impl Actor {
         Ok(())
     }
 
+    /// Read the current role in this World without broadening it to a repo scope.
+    pub(crate) async fn require_role(&self, txn: &Txn<'_>, role: &str) -> Result<(), SpaceError> {
+        require_active_world(txn, &self.world).await?;
+        let roles = spaces::access::roles_txn(txn, &self.world, self.member.as_str()).await?;
+        if !roles.iter().any(|id| id == role) {
+            return Err(SpaceError::NotAuthorized);
+        }
+        Ok(())
+    }
+
     /// Recheck expiry at the shard without requiring or spending a token ID.
     pub(crate) async fn check_fresh(&self, txn: &Txn<'_>) -> Result<(), SpaceError> {
         fresh_time(txn, self.expires_at).await.map(|_| ())

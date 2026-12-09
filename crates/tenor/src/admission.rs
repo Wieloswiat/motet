@@ -79,6 +79,8 @@ pub enum Decision {
 pub enum AdmitError {
     #[error("the authenticated actor does not match the requested World or post author")]
     ActorMismatch,
+    #[error("the World is not accepting new scene decisions during its public cutoff")]
+    SceneWritesClosing,
     #[error("invalid private post reference")]
     InvalidPrivatePost,
     #[error("private admission read invariant failed")]
@@ -126,6 +128,11 @@ async fn admit_inner(
     }
     if actor.as_ref().is_some_and(|actor| actor.world != request.world) {
         return Err(AdmitError::ActorMismatch);
+    }
+    if actor.is_none()
+        && let Some(receipt) = shard.run(CheckAutomatic(request.clone())).await??
+    {
+        return Ok(Decision::Decided(Ok(receipt)));
     }
     let fetched = match records.fetch(&request.post).await {
         Ok(Some(fetched)) => fetched,
@@ -183,20 +190,50 @@ async fn pending(
     request: Request,
     decision: Decision,
 ) -> Result<Decision, AdmitError> {
-    if let Some(actor) = actor
-        && let Some(receipt) = shard.run(CheckRequest { actor, request }).await??
-    {
-        return Ok(Decision::Decided(Ok(receipt)));
-    }
-    Ok(decision)
+    let receipt = if let Some(actor) = actor {
+        shard.run(CheckRequest { actor, request }).await??
+    } else {
+        shard.run(CheckAutomatic(request)).await??
+    };
+    Ok(receipt.map_or(decision, |outcome| Decision::Decided(Ok(outcome))))
 }
 
 // These paths verify only a public author repo, not a record in the scene's Space.
 async fn require_public_readback(txn: &Txn<'_>, world: &Did) -> Result<(), AdmitError> {
-    if crate::world::members_only_scenes(txn, world).await? {
-        return Err(SpaceError::NotAuthorized.into());
+    use crate::world::SceneReadPolicy::{Closing, MembersOnly, Public};
+    match crate::world::scene_read_policy(txn, world).await? {
+        Public => Ok(()),
+        Closing(_) => Err(AdmitError::SceneWritesClosing),
+        MembersOnly => Err(SpaceError::NotAuthorized.into()),
     }
-    Ok(())
+}
+
+struct CheckAutomatic(Request);
+
+impl Op for CheckAutomatic {
+    type Output = Option<Outcome>;
+    type Error = AdmitError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, Self::Error> {
+        let Request {
+            op,
+            world,
+            post,
+            replaces,
+        } = self.0;
+        match require_public_readback(txn, &world).await {
+            Ok(()) => Ok(None),
+            Err(AdmitError::SceneWritesClosing) => {
+                if let Some((did, _, _)) = crate::pds::split_at_uri(post.uri.as_str())
+                    && let Some(prior) = recorded_admission(txn, &world, &Did::new(did), &op, &post, replaces.as_ref())?
+                {
+                    return Ok(Some(prior));
+                }
+                Err(AdmitError::SceneWritesClosing)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 struct AdmitPublic {
@@ -211,7 +248,22 @@ impl Op for AdmitPublic {
     type Error = AdmitError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Applied, AdmitError> {
-        require_public_readback(txn, &self.world).await?;
+        match require_public_readback(txn, &self.world).await {
+            Ok(()) => {}
+            Err(AdmitError::SceneWritesClosing) => {
+                return recorded_admission(
+                    txn,
+                    &self.world,
+                    &self.post.author,
+                    &self.op,
+                    &self.post.post,
+                    self.replaces.as_ref(),
+                )?
+                .map(Ok)
+                .ok_or(AdmitError::SceneWritesClosing);
+            }
+            Err(error) => return Err(error),
+        }
         Ok(txn
             .command(
                 self.world,
@@ -241,8 +293,19 @@ fn receipt(
     if txn.operation_in_other_world(&actor.world, op) {
         return Err(AdmitError::Rejected(Rejected::OperationReused(op.clone())));
     }
-    txn.world(&actor.world)
-        .and_then(|world| world.admission_receipt(op, &actor.member, post, replaces))
+    recorded_admission(txn, &actor.world, &actor.member, op, post, replaces)
+}
+
+fn recorded_admission(
+    txn: &Txn<'_>,
+    world: &Did,
+    author: &Did,
+    op: &OperationId,
+    post: &StrongRef,
+    replaces: Option<&Cid>,
+) -> Result<Option<Outcome>, AdmitError> {
+    txn.world(world)
+        .and_then(|state| state.admission_receipt(op, author, post, replaces))
         .map(|result| {
             result
                 .cloned()
@@ -257,7 +320,6 @@ impl Op for CheckRequest {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, AdmitError> {
         self.actor.check_unused(txn).await?;
-        require_public_readback(txn, &self.actor.world).await?;
         if let Some(outcome) = receipt(
             txn,
             &self.actor,
@@ -268,6 +330,7 @@ impl Op for CheckRequest {
             self.actor.consume(txn).await?;
             return Ok(Some(outcome));
         }
+        require_public_readback(txn, &self.actor.world).await?;
         self.actor.policy(txn).await?;
         Ok(None)
     }
@@ -286,11 +349,11 @@ impl Op for AdmitAs {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Applied, AdmitError> {
         self.actor.check_unused(txn).await?;
-        require_public_readback(txn, &self.actor.world).await?;
         if let Some(outcome) = receipt(txn, &self.actor, &self.op, &self.post.post, self.replaces.as_ref())? {
             self.actor.consume(txn).await?;
             return Ok(Ok(outcome));
         }
+        require_public_readback(txn, &self.actor.world).await?;
         self.actor.policy(txn).await?;
         self.actor.consume(txn).await?;
         let seen = txn

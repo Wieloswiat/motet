@@ -32,6 +32,20 @@ posts. Repeat after rebuilding from the same public records: replay must not
 make the scene public on Motet again. New members-only posts must never be
 written to a public repository.
 
+The tenor’s internal start operation freezes new scene changes and admission
+decisions, including deletion decisions that would create a new public closing.
+Earlier decisions can still publish to their original destinations. The cutoff
+records the initial public repo head and the first publication position outside
+that drain; the initial head is not the final head. The World is **Closing**, not
+members-only. Its profile and public records remain readable as before, and the
+operation is not exposed as a World setting.
+
+Before Motet can confirm a switch, it must finish the drain, enforce the new
+read audience on old links and rebuilds, and preserve authenticated deletion
+or suppression evidence for the frozen history. The start operation does not
+provide that restricted evidence path, and it must not write new public metadata
+to stand in for it. Previously published external copies cannot be recalled.
+
 ## 1. Bind a reader lease to its audience and invalidation generation
 
 **Size:** about one agent-day (pure `ReaderLease` and `PrivateResponse` now

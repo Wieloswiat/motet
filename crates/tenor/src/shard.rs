@@ -116,6 +116,8 @@ pub enum Rejected {
     AlreadyBegun(Did),
     #[error("operation {0} was already used for a different command")]
     OperationReused(OperationId),
+    #[error("{0} is not accepting new scene decisions during its public cutoff")]
+    SceneWritesClosing(Did),
 }
 
 #[derive(Debug, Error)]
@@ -409,6 +411,25 @@ impl Txn<'_> {
         op: OperationId,
         command: Command,
     ) -> Result<Applied, crate::publication::QueueError> {
+        if matches!(
+            &command,
+            Command::OpenScene { .. }
+                | Command::CloseScene { .. }
+                | Command::SetSceneCast { .. }
+                | Command::JoinCast { .. }
+                | Command::LeaveCast { .. }
+                | Command::Admit { .. }
+                | Command::ObserveDeletion { .. }
+        ) && let crate::world::SceneReadPolicy::Closing(_) = crate::world::scene_read_policy(self, &world).await?
+        {
+            return Ok(self
+                .world(&world)
+                .and_then(|state| state.command_receipt(&op, &command))
+                .map_or_else(
+                    || Err(Rejected::SceneWritesClosing(world)),
+                    |receipt| receipt.cloned().map_err(|_| Rejected::OperationReused(op)),
+                ));
+        }
         let applied = self.rules(Entry::Apply {
             world: world.clone(),
             op: op.clone(),

@@ -22,6 +22,7 @@ use crate::repo::{self, RepoError, Write};
 use crate::shard::{Handle, Op, Rejected, Txn};
 use crate::spaces::{self, SpaceError, SpaceWrite};
 use crate::store::keys;
+use crate::world::SceneReadPolicy::{Closing, MembersOnly, Public};
 
 const SCENE: &str = "at.motet.pilot.scene";
 const OPEN: &str = "at.motet.pilot.play.openScene";
@@ -528,6 +529,14 @@ async fn write_members(
     ))
 }
 
+fn scene_write_forbidden() -> XrpcError {
+    XrpcError::Protocol {
+        status: StatusCode::FORBIDDEN,
+        name: "Forbidden",
+        message: "the World does not allow this kind of scene write".into(),
+    }
+}
+
 impl Op for Mutate {
     type Output = Changed;
     type Error = XrpcError;
@@ -544,16 +553,12 @@ impl Op for Mutate {
         if txn.world(world).is_none() {
             return Err(internal("hosted World has no rules state"));
         }
-        if crate::world::members_only_scenes(txn, world)
-            .await
-            .map_err(space_error)?
-            != self.members_only
-        {
-            return Err(XrpcError::Protocol {
-                status: StatusCode::FORBIDDEN,
-                name: "Forbidden",
-                message: "the World does not allow this kind of scene write".into(),
-            });
+        let mode = crate::world::scene_read_policy(txn, world).await.map_err(space_error)?;
+        if !matches!(
+            (&mode, self.members_only),
+            (Public | Closing(_), false) | (MembersOnly, true)
+        ) {
+            return Err(scene_write_forbidden());
         }
         let intent = if self.members_only {
             OPEN_MEMBERS_INTENT
@@ -567,6 +572,9 @@ impl Op for Mutate {
                 return Err(invalid("operation ID was already used for a different request"));
             }
             return Ok(receipt.result);
+        }
+        if matches!(mode, Closing(_)) {
+            return Err(scene_write_forbidden());
         }
         let (scene, record, command, swap) = prepare(self.change, &self.actor, txn).await?;
         let encoded = repo::record_from_json(&record).map_err(repo_error)?;

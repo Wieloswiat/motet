@@ -135,6 +135,8 @@ pub enum RepoError {
     UnknownCollection(String),
     #[error("invalid record: {0}")]
     InvalidRecord(String),
+    #[error("the World is not accepting raw public scene writes")]
+    SceneWritesClosing,
     #[error("commit exceeds the firehose CAR limit of two million bytes")]
     CommitTooLarge,
     #[error("the compiled lexicon catalog is invalid: {0}")]
@@ -175,6 +177,17 @@ impl Op for ApplyWrites {
     type Error = RepoError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, Self::Error> {
+        if self.writes.iter().any(|write| {
+            matches!(
+                write.address().0,
+                "at.motet.pilot.scene" | "at.motet.pilot.admission" | "at.motet.pilot.closing"
+            )
+        }) && !matches!(
+            crate::world::scene_read_policy(txn, &self.world).await,
+            Ok(crate::world::SceneReadPolicy::Public | crate::world::SceneReadPolicy::MembersOnly)
+        ) {
+            return Err(RepoError::SceneWritesClosing);
+        }
         commit(txn, &self.world, self.writes, self.swap_commit).await
     }
 }
@@ -353,6 +366,13 @@ async fn prepare(
     Ok(prepared)
 }
 
+pub(crate) async fn head_txn(txn: &Txn<'_>, world: &Did) -> Result<Option<Head>, RepoError> {
+    txn.get(&keys::repo_head(world))
+        .await?
+        .map(|raw| serde_json::from_slice(&raw).map_err(Into::into))
+        .transpose()
+}
+
 /// Validates and applies a batch against the current signed head. A failed
 /// swap, invalid record or storage error stages no effects, even if the caller
 /// catches the error inside a larger operation.
@@ -362,11 +382,9 @@ pub async fn commit(
     writes: Vec<Write>,
     swap_commit: Option<Cid>,
 ) -> Result<Committed, RepoError> {
-    let prior: Head = txn
-        .get(&keys::repo_head(world))
+    let prior = head_txn(txn, world)
         .await?
-        .ok_or_else(|| RepoError::UnknownWorld(world.clone()))
-        .and_then(|v| serde_json::from_slice(&v).map_err(Into::into))?;
+        .ok_or_else(|| RepoError::UnknownWorld(world.clone()))?;
     if swap_commit.is_some_and(|swap| swap != prior.cid) {
         return Err(RepoError::InvalidSwap);
     }

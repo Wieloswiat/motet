@@ -37,6 +37,9 @@ mod audit_space;
 
 use audit_space::MarkAuditSpaceDeleted;
 
+#[path = "fixtures/cutoff.rs"]
+mod cutoff;
+
 #[path = "fixtures/private_admission.rs"]
 mod private_admission;
 
@@ -278,10 +281,14 @@ impl Fixture {
     }
 
     fn router(&self) -> axum::Router {
+        self.router_for(self.repos.clone())
+    }
+
+    fn router_for(&self, records: impl Records + 'static) -> axum::Router {
         let resolver = Arc::new(DidResolver::new(self.fetcher.clone(), self.plc.origin()));
         let state = Arc::new(api::State {
             shard: self.handle().clone(),
-            records: self.repos.clone(),
+            records,
             hosting: Arc::clone(&self.hosting),
         });
         let audience = self.hosting.audience().to_owned();
@@ -297,10 +304,14 @@ impl Fixture {
 
     fn token(&self, issuer: &str, audience: &str, method: &str) -> String {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs();
+        self.token_at(issuer, audience, method, now)
+    }
+
+    fn token_at(&self, issuer: &str, audience: &str, method: &str, issued_at: u64) -> String {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256K","typ":"JWT"}"#);
         let claims = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({
-                "iss": issuer, "aud": audience, "lxm": method, "iat": now, "exp": now + 60,
+                "iss": issuer, "aud": audience, "lxm": method, "iat": issued_at, "exp": issued_at + 60,
                 "jti": atproto_record::tid::Tid::new().to_string(),
             }))
             .expect("claims"),

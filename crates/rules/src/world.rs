@@ -228,15 +228,23 @@ impl World {
         self.admitted.values()
     }
 
+    /// Read an exact command receipt without reopening its decision.
+    #[must_use]
+    pub fn command_receipt(&self, op: &OperationId, command: &Command) -> Option<Result<&Outcome, CommandError>> {
+        self.operations.get(op).map(|recorded| {
+            if &recorded.command == command {
+                Ok(&recorded.outcome)
+            } else {
+                Err(CommandError::OperationReused(op.clone()))
+            }
+        })
+    }
+
     /// Applies one command. Retrying with the same operation ID and command
     /// returns the recorded outcome without changing anything.
     pub fn apply(&mut self, op: OperationId, command: Command) -> Result<Outcome, CommandError> {
-        if let Some(recorded) = self.operations.get(&op) {
-            return if recorded.command == command {
-                Ok(recorded.outcome.clone())
-            } else {
-                Err(CommandError::OperationReused(op))
-            };
+        if let Some(receipt) = self.command_receipt(&op, &command) {
+            return receipt.cloned();
         }
         let outcome = self.decide(&command);
         self.operations.insert(

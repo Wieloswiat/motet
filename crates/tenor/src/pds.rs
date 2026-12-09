@@ -237,7 +237,7 @@ impl Records for Pds {
 /// `at://did/collection/rkey` into its three parts. Validation proper (DID
 /// and NSID syntax) is `atproto-record`'s job at ingest; this only refuses
 /// anything that isn't the three-part shape.
-fn split_at_uri(uri: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn split_at_uri(uri: &str) -> Option<(&str, &str, &str)> {
     let mut parts = uri.strip_prefix("at://")?.split('/');
     let did = parts.next().filter(|d| d.starts_with("did:"))?;
     let collection = parts.next().filter(|c| !c.is_empty())?;
