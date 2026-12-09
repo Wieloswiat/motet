@@ -95,7 +95,7 @@ pub fn served_router<R: Records + 'static>(
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
 ) -> Result<axum::Router, RouterError> {
-    Ok(routes(state, authenticate)?
+    Ok(routes(state, authenticate, false)?
         .layer(axum::middleware::from_fn_with_state(
             limits,
             motet_xrpc::limits::enforce,
@@ -107,19 +107,33 @@ pub fn router<R: Records + 'static>(
     state: Arc<State<R>>,
     authenticate: Authenticate,
 ) -> Result<axum::Router, RouterError> {
-    Ok(routes(state, authenticate)?.layer(axum::middleware::from_fn(response_headers)))
+    Ok(routes(state, authenticate, false)?.layer(axum::middleware::from_fn(response_headers)))
+}
+
+/// Register the hosted reader verdict for a controlled private-play router.
+/// The default server and the separate write opt-in do not expose it.
+pub fn router_with_members_scene_reader<R: Records + 'static>(
+    state: Arc<State<R>>,
+    authenticate: Authenticate,
+) -> Result<axum::Router, RouterError> {
+    Ok(routes(state, authenticate, true)?.layer(axum::middleware::from_fn(response_headers)))
 }
 
 // Match the decoded NSID used by dispatch, even if admission or auth rejects it first.
 async fn response_headers(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     if let Ok(Path(nsid)) = path {
-        crate::spaces::http::apply_read_headers(&nsid, nsid == receipt::METHOD.nsid, response.headers_mut());
+        let private = nsid == receipt::METHOD.nsid || crate::reader_access::is_credential_method(&nsid);
+        crate::spaces::http::apply_read_headers(&nsid, private, response.headers_mut());
     }
     response
 }
 
-fn routes<R: Records + 'static>(state: Arc<State<R>>, authenticate: Authenticate) -> Result<axum::Router, RouterError> {
+fn routes<R: Records + 'static>(
+    state: Arc<State<R>>,
+    authenticate: Authenticate,
+    members_scene_reader: bool,
+) -> Result<axum::Router, RouterError> {
     let spaces = Arc::new(crate::spaces::http::State {
         shard: state.shard.clone(),
         resolver: Arc::new(motet_net::identity::DidResolver::new(
@@ -154,6 +168,11 @@ fn routes<R: Records + 'static>(state: Arc<State<R>>, authenticate: Authenticate
     let service = crate::repo_writes::register(service, &state.shard);
     let service = crate::scenes::register(service, &state.shard);
     let service = crate::reader_access::register(service, &state.shard);
+    let service = if members_scene_reader {
+        crate::reader_access::register_credential(service, &state.shard)
+    } else {
+        service
+    };
     let service = if state.hosting.members_world_writes() {
         let service = service
             .method(RESERVE_MEMBERS_WORLD, |state, caller, input| {

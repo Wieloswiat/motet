@@ -1142,6 +1142,31 @@ fn check_issued(issued: &IssuedCredential, state: &SpaceInfo, claims: &SpaceCred
 
 /// Recheck a previously authenticated request against the operation's overlay.
 pub async fn recheck(txn: &Txn<'_>, verified: &VerifiedCredential) -> Result<(), CredentialError> {
+    let (_, issued) = checked_issued(txn, verified).await?;
+    if !access_txn(txn, &verified.space, issued.member.as_deref()).await?.read {
+        return Err(CredentialError::CredentialRevoked);
+    }
+    Ok(())
+}
+
+/// Recheck issuance and app policy without falling back to anonymous read.
+/// The caller checks the explicit member grant in this same transaction.
+pub(crate) async fn recheck_direct_app_reader(
+    txn: &Txn<'_>,
+    verified: &VerifiedCredential,
+    reader: &Did,
+) -> Result<Option<SpaceInfo>, CredentialError> {
+    let (state, issued) = checked_issued(txn, verified).await?;
+    Ok((issued.member.as_deref() == Some(reader.as_str())
+        && issued.origin.is_none()
+        && issued.claims.client_id.is_some())
+    .then_some(state))
+}
+
+async fn checked_issued(
+    txn: &Txn<'_>,
+    verified: &VerifiedCredential,
+) -> Result<(SpaceInfo, IssuedCredential), CredentialError> {
     let state = info_txn(txn, &verified.space).await?;
     if state.generation != verified.generation {
         return Err(CredentialError::CredentialRevoked);
@@ -1161,11 +1186,10 @@ pub async fn recheck(txn: &Txn<'_>, verified: &VerifiedCredential) -> Result<(),
     if issued.admission.is_some()
         || notify::is_revoked_txn(txn, &verified.space, &verified.claims.jti).await?
         || !provenance_current(txn, &issued).await?
-        || !access_txn(txn, &verified.space, issued.member.as_deref()).await?.read
     {
         return Err(CredentialError::CredentialRevoked);
     }
-    Ok(())
+    Ok((state, issued))
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, CredentialError> {

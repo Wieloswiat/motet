@@ -33,6 +33,9 @@ use object_store::memory::InMemory;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+#[path = "fixtures/scene_reader_access.rs"]
+mod scene_reader_access;
+
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_WORLD: &str = "did:plc:dddddddddddddddddddddddd";
 const ALICE: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -76,7 +79,9 @@ impl IdentityResolver for Directory {
     }
 }
 
-struct Bootstrap;
+struct Bootstrap {
+    members_only: bool,
+}
 
 impl Op for Bootstrap {
     type Error = SpaceError;
@@ -85,7 +90,9 @@ impl Op for Bootstrap {
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, SpaceError> {
         let world = Did::new(WORLD);
         let owner = Did::new(BOB);
-        txn.begin_world(world.clone(), 1).expect("fixture World is new");
+        if !self.members_only {
+            txn.begin_world(world.clone(), 1).expect("fixture World is new");
+        }
         let signing = txn
             .generate_key(&world, Purpose::Signing)
             .expect("fixture generates a World signing key");
@@ -106,9 +113,15 @@ impl Op for Bootstrap {
             created: Datetime::now().into_string(),
             document: world_doc.clone(),
         };
-        txn.put(keys::world_info(&world), serde_json::to_vec(&info)?.into());
-        motet_tenor::repo::genesis(txn, &world).await?;
-        spaces::bootstrap(txn, &world, &owner, ProfileInput::default()).await?;
+        let role = if self.members_only {
+            motet_tenor::world::bootstrap_members_only(txn, &info, ProfileInput::default()).await?;
+            spaces::WORLD_MEMBER_ROLE
+        } else {
+            txn.put(keys::world_info(&world), serde_json::to_vec(&info)?.into());
+            motet_tenor::repo::genesis(txn, &world).await?;
+            spaces::bootstrap(txn, &world, &owner, ProfileInput::default()).await?;
+            spaces::GM_ROLE
+        };
         let members = spaces::world_space(&world, spaces::MEMBERS)?;
         let writes = [ALICE, OTHER_WORLD]
             .into_iter()
@@ -118,7 +131,7 @@ impl Op for Bootstrap {
                     member,
                     &Membership {
                         member: member.into(),
-                        roles: vec![spaces::GM_ROLE.into()],
+                        roles: vec![role.into()],
                         created_at: Datetime::now().into_string(),
                         extra: serde_json::Map::new(),
                     },
@@ -126,6 +139,9 @@ impl Op for Bootstrap {
             })
             .collect::<Result<Vec<_>, _>>()?;
         spaces::write_as_world(txn, &members, writes).await?;
+        if self.members_only {
+            return Ok((world_doc, other_doc));
+        }
         for (key, public) in [
             ("private", false),
             ("public", true),
@@ -205,6 +221,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::configured(false, false).await
+    }
+
+    async fn configured(members_only: bool, scene_reader: bool) -> Self {
         let shard = spawn(
             Shard::open(
                 Arc::new(InMemory::new()),
@@ -219,7 +239,7 @@ impl Fixture {
             },
         );
         let (world, other) = shard
-            .run(Bootstrap)
+            .run(Bootstrap { members_only })
             .await
             .expect("shard is running")
             .expect("fixture World boots");
@@ -256,19 +276,23 @@ impl Fixture {
             fetcher.clone(),
             Vec::new(),
         )
-        .expect("fixture tenor configuration is valid");
+        .expect("fixture tenor configuration is valid")
+        .with_members_world_writes(members_only);
         let audience = hosting.audience().to_owned();
-        let router = api::router(
-            Arc::new(api::State {
-                shard: shard.clone(),
-                hosting: Arc::new(hosting),
-                records: Pds::new(fetcher.clone(), Arc::new(DidResolver::new(fetcher, plc))),
-            }),
-            authenticate(
-                Arc::new(Directory(docs)),
-                Arc::new(move |aud| api::accepts_audience(aud, &audience)),
-            ),
-        )
+        let state = Arc::new(api::State {
+            shard: shard.clone(),
+            hosting: Arc::new(hosting),
+            records: Pds::new(fetcher.clone(), Arc::new(DidResolver::new(fetcher, plc))),
+        });
+        let auth = authenticate(
+            Arc::new(Directory(docs)),
+            Arc::new(move |aud| api::accepts_audience(aud, &audience)),
+        );
+        let router = if scene_reader {
+            api::router_with_members_scene_reader(state, auth)
+        } else {
+            api::router(state, auth)
+        }
         .expect("tenor serves its registered methods");
         Self { shard, router, keys }
     }

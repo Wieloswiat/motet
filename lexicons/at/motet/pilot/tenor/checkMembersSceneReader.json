@@ -1,0 +1,50 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.tenor.checkMembersSceneReader",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check the current explicit read grant of the member bound to an app-attested Space credential. This read-only procedure returns only the current incarnation of the requested members-only scene Space.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["space", "reader"],
+					"properties": {
+						"space": {
+							"type": "string",
+							"maxLength": 1024,
+							"description": "Canonical members-only scene Space URI."
+						},
+						"reader": {
+							"type": "string",
+							"format": "did",
+							"maxLength": 2048,
+							"description": "Expected member, compared to the credential's issued member."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["generation"],
+					"properties": {
+						"generation": {
+							"type": "string",
+							"format": "tid",
+							"description": "Current incarnation of the requested Space."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound",
+					"description": "The requested reader and Space do not have a current explicit grant matching the credential."
+				}
+			]
+		}
+	}
+}

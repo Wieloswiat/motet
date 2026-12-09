@@ -15,9 +15,13 @@ use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use crate::authorization::Actor;
 use crate::keys::Purpose;
 use crate::shard::{Handle, Op, Txn};
-use crate::spaces::{self, SpaceError};
+use crate::spaces::{self, SpaceError, SpaceInfo};
 use crate::store::keys;
 use crate::world::{Status, WorldInfo};
+
+mod credential;
+
+pub(crate) use credential::{is_method as is_credential_method, register as register_credential};
 
 const MAX_SPACE_URI_BYTES: usize = 1024;
 const METHOD: Method = Method {
@@ -81,21 +85,7 @@ struct Check {
 
 impl Check {
     async fn current_generation(&self, txn: &Txn<'_>) -> Result<Option<String>, SpaceError> {
-        let Some(raw) = txn.get(&keys::world_info(&self.actor.world)).await? else {
-            return Ok(None);
-        };
-        let world: WorldInfo = serde_json::from_slice(&raw)?;
-        if world.did != self.actor.world {
-            return Err(SpaceError::Invalid("World identity does not match stored key".into()));
-        }
-        if world.status != Status::Active
-            || self.actor.member == self.actor.world
-            || txn.get(&keys::world_info(&self.actor.member)).await?.is_some()
-            || txn
-                .get(&keys::sealed_key(&self.actor.member, Purpose::Signing))
-                .await?
-                .is_some()
-        {
+        if !eligible_reader(txn, &self.actor.world, &self.actor.member).await? {
             return Ok(None);
         }
         let info = match spaces::info_txn(txn, &self.space).await {
@@ -103,19 +93,42 @@ impl Check {
             Err(SpaceError::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if info.space != self.space || Tid::decode(&info.generation).is_err() {
-            return Err(SpaceError::Invalid(
-                "stored Space identity or generation is invalid".into(),
-            ));
-        }
+        check_space_info(&self.space, &info)?;
         // A service token proves the member, not the client. Never turn a
         // private read grant into an app-policy bypass or an anonymous grant.
         if info.deleted || info.allowed_clients.is_some() {
             return Ok(None);
         }
-        let access = spaces::access::granted_access_txn(txn, &self.space, self.actor.member.as_str()).await?;
-        Ok(access.read.then_some(info.generation))
+        explicit_generation(txn, info, &self.actor.member).await
     }
+}
+
+async fn eligible_reader(txn: &Txn<'_>, world: &Did, member: &Did) -> Result<bool, SpaceError> {
+    let Some(raw) = txn.get(&keys::world_info(world)).await? else {
+        return Ok(false);
+    };
+    let info: WorldInfo = serde_json::from_slice(&raw)?;
+    if info.did != *world {
+        return Err(SpaceError::Invalid("World identity does not match stored key".into()));
+    }
+    Ok(info.status == Status::Active
+        && member != world
+        && txn.get(&keys::world_info(member)).await?.is_none()
+        && txn.get(&keys::sealed_key(member, Purpose::Signing)).await?.is_none())
+}
+
+fn check_space_info(space: &SpaceUri, info: &SpaceInfo) -> Result<(), SpaceError> {
+    if info.space != *space || Tid::decode(&info.generation).is_err() {
+        return Err(SpaceError::Invalid(
+            "stored Space identity or generation is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn explicit_generation(txn: &Txn<'_>, info: SpaceInfo, member: &Did) -> Result<Option<String>, SpaceError> {
+    let access = spaces::access::granted_access_txn(txn, &info.space, member.as_str()).await?;
+    Ok(access.read.then_some(info.generation))
 }
 
 impl Op for Check {
