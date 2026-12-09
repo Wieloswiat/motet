@@ -287,46 +287,18 @@ async fn a_legacy_admission_can_only_gain_publication_at_its_original_place() {
         serde_json::to_value(loaded.progress).expect("wire")
     };
     assert_eq!(view().await, legacy);
-    let omitted = Progress::Admitted {
-        epoch: 2,
-        seq: 3,
-        published: false,
-    };
-    assert!(
-        !right
-            .advance(&browser, id, &claim, omitted)
+    for (published, final_result) in [(false, false), (true, true), (false, true)] {
+        let same_place = Progress::Admitted {
+            epoch: 2,
+            seq: 3,
+            published,
+        };
+        let saved = right
+            .advance(&browser, id, &claim, same_place)
             .await
-            .expect("supported legacy outcome")
-            .final_result()
-    );
-    let confirmed = Progress::Admitted {
-        epoch: 2,
-        seq: 3,
-        published: true,
-    };
-    assert!(
-        right
-            .advance(&browser, id, &claim, confirmed)
-            .await
-            .expect("affirmed same place")
-            .final_result()
-    );
-    assert!(
-        right
-            .advance(
-                &browser,
-                id,
-                &claim,
-                Progress::Admitted {
-                    epoch: 2,
-                    seq: 3,
-                    published: false
-                }
-            )
-            .await
-            .expect("same old claim sees persisted evidence")
-            .final_result()
-    );
+            .expect("same place on the original claim");
+        assert_eq!(saved.final_result(), final_result);
+    }
     right.release(&browser, id, claim).await.expect("release claim");
     assert_eq!(
         view().await,
