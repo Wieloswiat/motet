@@ -258,7 +258,7 @@ async fn open_fixture_scene(shard: &Handle) -> SpaceUri {
     let open = OpenMembersScene::new(
         Caller::Service {
             did: BOB.into(),
-            lxm: "at.motet.pilot.play.openScene".into(),
+            lxm: motet_lexicons::at_motet_pilot_play_openmembersscene::NSID.into(),
             audience: WORLD.into(),
             jti: Some(op.into()),
             expires_at: u64::try_from(Utc::now().timestamp() + 55).expect("Unix expiry"),
