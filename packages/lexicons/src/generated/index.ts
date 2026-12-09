@@ -19,6 +19,7 @@ export * as at_motet_pilot_getscene from './at_motet_pilot_getscene.js';
 export * as at_motet_pilot_getscenecontrols from './at_motet_pilot_getscenecontrols.js';
 export * as at_motet_pilot_getworld from './at_motet_pilot_getworld.js';
 export * as at_motet_pilot_listscenes from './at_motet_pilot_listscenes.js';
+export * as at_motet_pilot_openmembersscene from './at_motet_pilot_openmembersscene.js';
 export * as at_motet_pilot_openscene from './at_motet_pilot_openscene.js';
 export * as at_motet_pilot_play_closescene from './at_motet_pilot_play_closescene.js';
 export * as at_motet_pilot_play_getscenecontrols from './at_motet_pilot_play_getscenecontrols.js';

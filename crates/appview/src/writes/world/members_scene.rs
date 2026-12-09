@@ -1,0 +1,262 @@
+//! Stage an immutable private open; the tenor decides and owns the receipt.
+
+use std::sync::Arc;
+
+use atproto_dasl::Cid;
+use atproto_identity::resolve::{InputType, parse_input};
+use atproto_record::tid::Tid;
+use atproto_space::{RecordUri, SpaceUri};
+use axum::Json;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use motet_lexicons::at_motet_pilot_play_openmembersscene as tenor;
+use motet_xrpc::server::Input;
+use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::api::State;
+use crate::auth::private_consent::ConsentError;
+use crate::writes::client::{ClientError, Target};
+
+use self::store::{Binding, Draft, Journal};
+use super::{forbidden, invalid, upstream};
+
+mod store;
+#[cfg(test)]
+mod tests;
+
+const MEMBERS_SCENE: &str = motet_lexicons::at_motet_pilot_space_membersscene::NSID;
+const SCENE_COLLECTION: &str = "at.motet.pilot.scene";
+const MAX_TITLE_BYTES: usize = 1200;
+const MAX_CAST: usize = 99;
+
+pub(super) const OPEN: Method = Method {
+    nsid: motet_lexicons::at_motet_pilot_openmembersscene::NSID,
+    kind: Kind::Procedure,
+    access: Access::AppviewSession,
+    max_body: 16 * 1024,
+};
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum Action {
+    Stage {
+        world: String,
+        title: String,
+        cast: Vec<String>,
+    },
+    Open {
+        attempt: Uuid,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Opened {
+    scene: String,
+    space: String,
+    generation: String,
+    uri: String,
+    cid: String,
+}
+
+pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let mut response = match perform(&state, &caller, &input).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
+}
+
+async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Response, XrpcError> {
+    let action: Action =
+        serde_json::from_slice(&input.body).map_err(|_| invalid("invalid members-only scene action"))?;
+    let Caller::AppviewSession { did, .. } = caller else {
+        return Err(XrpcError::AuthRequired);
+    };
+    let (session, provider) = state
+        .auth
+        .private_creation_binding(&input.headers)
+        .await
+        .map_err(|error| consent_error(&error))?;
+    let binding = Binding {
+        actor: did,
+        session,
+        provider,
+    };
+    let journal = Journal {
+        pool: &state.pool,
+        seal: state.auth.members_world_seal(),
+    };
+    match action {
+        Action::Stage { world, title, cast } => {
+            let draft = validate_draft(Draft { world, title, cast })?;
+            let target = controlled_target(state, &draft.world).await?;
+            state
+                .client
+                .require_hosted_world(&target, &draft.world)
+                .await
+                .map_err(|error| authority_error(&error))?;
+            let attempt = journal
+                .stage(&binding, draft, target.endpoint().into())
+                .await
+                .map_err(journal_error)?;
+            Ok(Json(json!({"attempt":attempt})).into_response())
+        }
+        Action::Open { attempt } => dispatch(state, &input.headers, &binding, &journal, attempt)
+            .await
+            .map(|opened| Json(opened).into_response()),
+    }
+}
+
+fn validate_draft(mut draft: Draft) -> Result<Draft, XrpcError> {
+    if !matches!(parse_input(&draft.world), Ok(InputType::Plc(did)) if did == draft.world) {
+        return Err(invalid("a canonical World DID is required"));
+    }
+    let title = draft.title.trim();
+    if title.is_empty() || title.len() > MAX_TITLE_BYTES {
+        return Err(invalid("the scene title must contain 1 to 1200 bytes"));
+    }
+    if title.len() != draft.title.len() {
+        draft.title = title.into();
+    }
+    if draft.cast.len() > MAX_CAST
+        || draft.cast.iter().any(
+            |did| !matches!(parse_input(did), Ok(InputType::Plc(parsed) | InputType::Web(parsed)) if parsed == *did),
+        )
+    {
+        return Err(invalid("select at most 99 cast accounts using their DIDs"));
+    }
+    // The writer treats cast as a set. No handle or identity lookup runs on replay.
+    draft.cast.sort_unstable();
+    draft.cast.dedup();
+    Ok(draft)
+}
+
+async fn controlled_target(state: &State, world: &str) -> Result<Target, XrpcError> {
+    let target = state
+        .client
+        .world_target(world)
+        .await
+        .map_err(|error| authority_error(&error))?;
+    if target.endpoint() != state.client.default_target().endpoint() {
+        return Err(XrpcError::NotFound);
+    }
+    Ok(target)
+}
+
+async fn dispatch(
+    state: &State,
+    headers: &HeaderMap,
+    binding: &Binding<'_>,
+    journal: &Journal<'_>,
+    attempt: Uuid,
+) -> Result<Opened, XrpcError> {
+    let intent = journal.load(binding, attempt).await.map_err(journal_error)?;
+    let world = &intent.draft.world;
+    let target = controlled_target(state, world).await?;
+    if target.endpoint() != intent.endpoint {
+        return Err(XrpcError::NotFound);
+    }
+    let token = state
+        .auth
+        .private_scene_open_token(headers, binding.session, binding.actor, world)
+        .await
+        .map_err(|error| consent_error(&error))?
+        .ok_or_else(consent_required)?;
+    journal
+        .begin_dispatch(binding.session, attempt)
+        .await
+        .map_err(journal_error)?;
+    let token = state
+        .auth
+        .release_scene_open_token(headers, binding.session, token)
+        .await
+        .map_err(|error| consent_error(&error))?
+        .ok_or_else(consent_required)?;
+    let request = json!({"op":attempt,"world":world,"title":intent.draft.title,"cast":intent.draft.cast});
+    let response = state
+        .client
+        .post(&target, &token, tenor::NSID, &request)
+        .await
+        .map_err(|error| authority_error(&error))?;
+    let opened: Opened = serde_json::from_value(response).map_err(|_| upstream())?;
+    opened.validate(world)?;
+    // The receipt is private even if the actor logged out during the network call.
+    state
+        .auth
+        .private_creation_binding(headers)
+        .await
+        .map_err(|error| consent_error(&error))?;
+    Ok(opened)
+}
+
+impl Opened {
+    fn validate(&self, world: &str) -> Result<(), XrpcError> {
+        for tid in [&self.scene, &self.generation] {
+            if !Tid::decode(tid).is_ok_and(|parsed| parsed.encode() == *tid) {
+                return Err(upstream());
+            }
+        }
+        let space: SpaceUri = self.space.parse().map_err(|_| upstream())?;
+        let uri = RecordUri::parse(&self.uri).map_err(|_| upstream())?;
+        if space.space_did != world
+            || space.space_type.as_str() != MEMBERS_SCENE
+            || space.space_key.as_str() != self.scene
+            || space.to_string() != self.space
+            || uri.space != space
+            || uri.author_did != world
+            || uri.collection != SCENE_COLLECTION
+            || uri.rkey != self.scene
+            || uri.to_string() != self.uri
+            || !self.cid.parse::<Cid>().is_ok_and(|cid| cid.to_string() == self.cid)
+        {
+            return Err(upstream());
+        }
+        Ok(())
+    }
+}
+
+fn consent_required() -> XrpcError {
+    XrpcError::Protocol {
+        status: StatusCode::FORBIDDEN,
+        name: "WorldSceneOpenConsentRequired",
+        message: "Approve scene opening for this World with your account provider before trying again.".into(),
+    }
+}
+
+fn consent_error(error: &ConsentError) -> XrpcError {
+    match error {
+        ConsentError::Session => XrpcError::AuthRequired,
+        ConsentError::Unsupported => forbidden(),
+        ConsentError::Unavailable => upstream(),
+    }
+}
+
+fn authority_error(error: &ClientError) -> XrpcError {
+    match error {
+        ClientError::NotFound => XrpcError::NotFound,
+        ClientError::Forbidden | ClientError::Unauthorized => forbidden(),
+        ClientError::InvalidRequest(_) => invalid("the World host refused the exact scene-opening request"),
+        _ => upstream(),
+    }
+}
+
+fn journal_error(error: store::Error) -> XrpcError {
+    match error {
+        store::Error::Unavailable => XrpcError::NotFound,
+        store::Error::Quota => XrpcError::Protocol {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            name: "WorldSceneOpenQuota",
+            message: "This browser session has too many staged or previously sent scene openings.".into(),
+        },
+        store::Error::Size => invalid("the scene-opening title and cast exceed the secure draft size"),
+        store::Error::Store => XrpcError::Internal,
+    }
+}

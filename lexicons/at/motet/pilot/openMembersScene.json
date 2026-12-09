@@ -1,0 +1,99 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.openMembersScene",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Stage or explicitly open a private scene on the controlled World host. Staging never opens a scene. An open retry uses the same opaque attempt and must still be authorized by the World.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": [
+						"action"
+					],
+					"properties": {
+						"action": {
+							"type": "string",
+							"enum": [
+								"stage",
+								"open"
+							]
+						},
+						"world": {
+							"type": "string",
+							"format": "did",
+							"description": "Required for stage, prohibited for open."
+						},
+						"title": {
+							"type": "string",
+							"maxLength": 1200,
+							"description": "Required for stage, prohibited for open."
+						},
+						"cast": {
+							"type": "array",
+							"maxLength": 99,
+							"items": {
+								"type": "string",
+								"format": "did"
+							},
+							"description": "Required for stage, prohibited for open. The World adds the opener."
+						},
+						"attempt": {
+							"type": "string",
+							"description": "The opaque stage result. Required for open, prohibited for stage."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"attempt": {
+							"type": "string",
+							"description": "Opaque attempt ID, returned only by stage."
+						},
+						"scene": {
+							"type": "string",
+							"format": "tid",
+							"description": "Returned only by open."
+						},
+						"space": {
+							"type": "string",
+							"format": "space-ref",
+							"description": "Returned only by open; not a reader grant."
+						},
+						"generation": {
+							"type": "string",
+							"format": "tid"
+						},
+						"uri": {
+							"type": "string",
+							"format": "at-uri"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "WorldSceneOpenConsentRequired",
+					"description": "A current approved World opening scope is required."
+				},
+				{
+					"name": "WorldSceneOpenQuota",
+					"description": "The original browser session has too many live attempts."
+				},
+				{
+					"name": "Forbidden",
+					"description": "The current actor cannot open a scene in the World."
+				}
+			]
+		}
+	}
+}

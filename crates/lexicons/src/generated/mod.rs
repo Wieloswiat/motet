@@ -19,6 +19,7 @@ pub mod at_motet_pilot_getscene;
 pub mod at_motet_pilot_getscenecontrols;
 pub mod at_motet_pilot_getworld;
 pub mod at_motet_pilot_listscenes;
+pub mod at_motet_pilot_openmembersscene;
 pub mod at_motet_pilot_openscene;
 pub mod at_motet_pilot_play_closescene;
 pub mod at_motet_pilot_play_getscenecontrols;
@@ -139,6 +140,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/getSceneControls.json")),
     ("at.motet.pilot.getWorld", include_str!("../../../../lexicons/at/motet/pilot/getWorld.json")),
     ("at.motet.pilot.listScenes", include_str!("../../../../lexicons/at/motet/pilot/listScenes.json")),
+    ("at.motet.pilot.openMembersScene", include_str!("../../../../lexicons/at/motet/pilot/openMembersScene.json")),
     ("at.motet.pilot.openScene", include_str!("../../../../lexicons/at/motet/pilot/openScene.json")),
     ("at.motet.pilot.play.closeScene", include_str!("../../../../lexicons/at/motet/pilot/play/closeScene.json")),
     ("at.motet.pilot.play.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/play/getSceneControls.json")),

@@ -45,7 +45,7 @@ const POST: &str = "at.motet.pilot.post";
 // Leave room for modest clock skew within the service's one-minute cap.
 const SERVICE_TOKEN_LIFETIME_SECS: i64 = 55;
 // Refresh before a token expires while a request is in flight.
-const REFRESH_MARGIN_SECS: i64 = 30;
+pub(super) const REFRESH_MARGIN_SECS: i64 = 30;
 
 /// One OAuth grant. The entire value, including the `DPoP` key, must be sealed.
 #[derive(Serialize, Deserialize)]
@@ -522,7 +522,7 @@ impl PdsClient {
         Ok(Revocation::Remote)
     }
 
-    async fn fresh_grant(&self, session: &SessionRef) -> Result<Grant, PdsError> {
+    pub(super) async fn fresh_grant(&self, session: &SessionRef) -> Result<Grant, PdsError> {
         let stored = self
             .store
             .get_session_by_ref::<Grant>(session)

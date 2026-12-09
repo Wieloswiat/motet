@@ -141,6 +141,28 @@ impl Client {
         })
     }
 
+    /// Confirm hosting at the already-verified tenor without fetching records or projections.
+    pub(super) async fn require_hosted_world(&self, target: &Target, world: &str) -> Result<(), ClientError> {
+        let mut url = method_url(target, "com.atproto.sync.getRepoStatus")?;
+        url.query_pairs_mut().append_pair("did", world);
+        let reply = self
+            .fetcher
+            .get(url.as_str())
+            .await
+            .map_err(|_| ClientError::Upstream)?;
+        let value: Value = serde_json::from_slice(&reply.body).map_err(|_| ClientError::Upstream)?;
+        if reply.status == StatusCode::NOT_FOUND && value.get("error").and_then(Value::as_str) == Some("RepoNotFound") {
+            return Err(ClientError::NotFound);
+        }
+        if reply.status != StatusCode::OK
+            || value.get("did").and_then(Value::as_str) != Some(world)
+            || value.get("active").and_then(Value::as_bool) != Some(true)
+        {
+            return Err(ClientError::Upstream);
+        }
+        Ok(())
+    }
+
     /// Check the exact scene in the World's current public repository. This
     /// is an audience check only while a public scene can never become private.
     pub(crate) async fn is_public_scene(&self, world: &str, scene: &str) -> Result<bool, ClientError> {

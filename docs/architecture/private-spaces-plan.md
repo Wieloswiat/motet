@@ -42,6 +42,23 @@ created receipt followed by successful owner reentry with a current member
 grant returns a member receipt. Neither receipt grants management rights or
 makes the World discoverable via the public World page.
 
+The controlled AppView can stage an opening with a title and up to 99 cast
+account DIDs, then open it explicitly by opaque attempt ID. It stores only the
+sealed request, not a second copy of the tenor receipt. A staged draft expires
+in 30 minutes or with its original browser session, whichever comes first.
+Once it may have been sent, its exact request can be retried under that session
+until the session expires. The same operation ID goes to the same World each
+time, and the tenor checks the actor’s current opening role before returning a
+receipt. A receipt names the new Space and generation; it gives no reader or
+posting permissions.
+
+The limits are per browser session, not per account: eight unsent drafts, 128
+live attempts, and 8 KiB of sealed data per attempt. A full session rejects new
+staging without evicting an uncertain send. Each stage request removes at most
+64 expired rows; expired rows cannot be replayed, and cleanup makes progress
+only while new stages arrive. A new login cannot take over an earlier attempt.
+An expired or missing attempt is not evidence that no scene was opened.
+
 Scene readership is fixed by the reservation and is separate from profile
 visibility. Only the original owner can finish with the unchanged signed PLC
 operation. The owner’s private rotation key stays on their device. The create

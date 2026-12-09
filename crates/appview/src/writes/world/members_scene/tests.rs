@@ -1,0 +1,198 @@
+use chrono::{Duration, Utc};
+use futures::future::join_all;
+use sqlx::PgPool;
+
+use super::store::Error;
+use super::*;
+use crate::auth::store::{SessionRef, SessionStore};
+
+const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+const ACTOR: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+const CAST: &str = "did:plc:cccccccccccccccccccccccc";
+const ENDPOINT: &str = "https://tenor.example.com/";
+const PROVIDER: &str = "https://pds.example.com";
+const SCENE: &str = "3k5c5oqqa2222";
+const GENERATION: &str = "3k5c5oqqa2224";
+const TITLE: &str = "Private fixture opening";
+
+fn draft() -> Draft {
+    validate_draft(Draft {
+        world: WORLD.into(),
+        title: TITLE.into(),
+        cast: vec![CAST.into()],
+    })
+    .expect("fixture draft")
+}
+
+fn binding(session: SessionRef) -> Binding<'static> {
+    Binding {
+        actor: ACTOR,
+        provider: PROVIDER,
+        session,
+    }
+}
+
+async fn session(vault: &SessionStore, expiry: chrono::DateTime<Utc>) -> SessionRef {
+    let cookie = vault
+        .create_session(&json!({"did":ACTOR}), expiry)
+        .await
+        .expect("test browser session");
+    SessionRef::from_cookie(&cookie).expect("sealed fixture cookie")
+}
+
+async fn peer(pool: &PgPool) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("peer AppView pool")
+}
+
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn concurrent_staging_cannot_overrun_one_sessions_quota() {
+    let pool = motet_testkit::services::database().await;
+    crate::MIGRATOR.run(&pool).await.expect("migrations");
+    let replica = peer(&pool).await;
+    let vault = SessionStore::new(pool.clone(), [17; 32]);
+    let original = binding(session(&vault, Utc::now() + Duration::hours(2)).await);
+    let results = join_all((0..16).map(|index| {
+        let pool = if index % 2 == 0 { &pool } else { &replica };
+        let store = Journal { pool, seal: &vault };
+        let original = &original;
+        async move { store.stage(original, draft(), ENDPOINT.into()).await }
+    }))
+    .await;
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 8);
+    assert!(
+        results
+            .into_iter()
+            .filter_map(Result::err)
+            .all(|error| matches!(error, Error::Quota))
+    );
+    let other = binding(session(&vault, Utc::now() + Duration::hours(2)).await);
+    let other_store = Journal {
+        pool: &replica,
+        seal: &vault,
+    };
+    other_store
+        .stage(&other, draft(), ENDPOINT.into())
+        .await
+        .expect("limits are per cookie, not per actor");
+}
+
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original_session_expires() {
+    let pool = motet_testkit::services::database().await;
+    crate::MIGRATOR.run(&pool).await.expect("migrations");
+    let replica = peer(&pool).await;
+    let vault = SessionStore::new(pool.clone(), [23; 32]);
+    let source = Journal {
+        pool: &pool,
+        seal: &vault,
+    };
+    let observer = Journal {
+        pool: &replica,
+        seal: &vault,
+    };
+    let expiry = Utc::now() + Duration::hours(2);
+    let original = binding(session(&vault, expiry).await);
+    let replacement = binding(session(&vault, expiry).await);
+    let attempt = source
+        .stage(&original, draft(), ENDPOINT.into())
+        .await
+        .expect("stage immutable scene intent");
+    assert!(matches!(
+        observer.load(&replacement, attempt).await,
+        Err(Error::Unavailable)
+    ));
+    source
+        .begin_dispatch(original.session, attempt)
+        .await
+        .expect("possible write");
+    observer
+        .begin_dispatch(original.session, attempt)
+        .await
+        .expect("replay after losing response");
+    let restored = observer
+        .load(&original, attempt)
+        .await
+        .expect("the exact draft survives a different AppView");
+    assert_eq!(restored.draft.world, WORLD);
+    assert_eq!(restored.draft.title, TITLE);
+    assert_eq!(restored.draft.cast, vec![CAST]);
+    assert!(matches!(
+        observer.begin_dispatch(replacement.session, attempt).await,
+        Err(Error::Unavailable)
+    ));
+    let (preserved, sealed): (bool, Vec<u8>) = sqlx::query_as(
+        "SELECT attempted AND expires_at = session_expires_at, sealed FROM service.members_scene_open_attempts WHERE id = $1",
+    ).bind(attempt).fetch_one(&pool).await.expect("retained attempt");
+    assert!(preserved);
+    assert!(!sealed.windows(TITLE.len()).any(|window| window == TITLE.as_bytes()));
+    let abandoned = source
+        .stage(&original, draft(), ENDPOINT.into())
+        .await
+        .expect("separate unsubmitted stage");
+    sqlx::query("UPDATE service.members_scene_open_attempts SET expires_at = clock_timestamp() - interval '1 minute' WHERE id = $1")
+        .bind(abandoned).execute(&pool).await.expect("expire unsubmitted stage");
+    assert!(matches!(
+        observer.begin_dispatch(original.session, abandoned).await,
+        Err(Error::Unavailable)
+    ));
+    observer
+        .stage(&original, draft(), ENDPOINT.into())
+        .await
+        .expect("trigger bounded expiry cleanup");
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM service.members_scene_open_attempts WHERE id = $1)")
+            .bind(abandoned)
+            .fetch_one(&pool)
+            .await
+            .expect("expired row lookup");
+    assert!(!exists);
+    assert!(
+        observer.load(&original, attempt).await.is_ok(),
+        "cleanup cannot discard the still-live attempt"
+    );
+    sqlx::query("UPDATE service.members_scene_open_attempts SET expires_at = clock_timestamp() - interval '1 minute' WHERE id = $1")
+        .bind(attempt).execute(&pool).await.expect("advance beyond original session deadline");
+    assert!(matches!(
+        observer.begin_dispatch(original.session, attempt).await,
+        Err(Error::Unavailable)
+    ));
+}
+
+#[test]
+fn a_receipt_cannot_substitute_a_public_or_differently_scoped_record() {
+    let raw = format!("at:space/{WORLD}/{MEMBERS_SCENE}/{SCENE}");
+    let expected = format!("{raw}/{WORLD}/{SCENE_COLLECTION}/{SCENE}");
+    let cid = atproto_dasl::compute_cid_from_json(&json!({"title": TITLE})).expect("fixture CID");
+    let mut opened = Opened {
+        scene: SCENE.into(),
+        space: raw,
+        generation: GENERATION.into(),
+        uri: expected.clone(),
+        cid: cid.to_string(),
+    };
+    assert!(opened.validate(WORLD).is_ok());
+    for wrong in [
+        format!("at://{WORLD}/{SCENE_COLLECTION}/{SCENE}"),
+        expected.replace(WORLD, CAST),
+        expected.replace(
+            &format!("/{WORLD}/{SCENE_COLLECTION}/"),
+            &format!("/{CAST}/{SCENE_COLLECTION}/"),
+        ),
+        expected.replace(SCENE_COLLECTION, "at.motet.pilot.post"),
+        format!("{expected}extra"),
+    ] {
+        opened.uri = wrong;
+        assert!(opened.validate(WORLD).is_err());
+    }
+    opened.uri = expected;
+    opened.generation = "self".into();
+    assert!(opened.validate(WORLD).is_err());
+    opened.generation = GENERATION.into();
+    opened.cid = "wrong".into();
+    assert!(opened.validate(WORLD).is_err());
+}

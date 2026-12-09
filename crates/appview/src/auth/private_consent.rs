@@ -31,6 +31,8 @@ use super::{
     trusted_origin, unique_cookie,
 };
 
+#[path = "private_consent/open_scene.rs"]
+mod open_scene;
 #[path = "private_consent/receipt.rs"]
 mod receipt;
 

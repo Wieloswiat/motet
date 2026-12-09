@@ -18,6 +18,7 @@ use crate::writes::client::{ClientError, Target};
 
 mod creation;
 mod creation_capability;
+mod members_scene;
 
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
 const CREATE_WORLD: &str = "at.motet.pilot.tenor.createWorld";
@@ -69,7 +70,7 @@ const CONTROLS: Method = Method {
 #[must_use]
 pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service<Arc<State>> {
     let service = if members_creation {
-        creation::register(service)
+        creation::register(service).method(members_scene::OPEN, members_scene::handle)
     } else {
         service
     };
