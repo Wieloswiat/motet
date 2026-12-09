@@ -1,0 +1,42 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.startMemberSceneConsent",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Explicitly request read-only consent for the known World’s roster in the current browser session.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did",
+							"description": "The known hosted World DID. This is a selector, not permission."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"authorizeUrl": {
+							"type": "string",
+							"format": "uri",
+							"description": "Continue at the approved provider if present. An omitted URL is not a membership verdict."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Unavailable"
+				}
+			]
+		}
+	}
+}

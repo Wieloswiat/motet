@@ -10,6 +10,7 @@ pub mod at_motet_pilot_closing;
 pub mod at_motet_pilot_createpost;
 pub mod at_motet_pilot_finishmembersworld;
 pub mod at_motet_pilot_finishworld;
+pub mod at_motet_pilot_getmemberscenes;
 pub mod at_motet_pilot_getmembersworldattempt;
 pub mod at_motet_pilot_getmembersworldcreationcapability;
 pub mod at_motet_pilot_getpoststatus;
@@ -36,6 +37,7 @@ pub mod at_motet_pilot_setscenecast;
 pub mod at_motet_pilot_space_gms;
 pub mod at_motet_pilot_space_membersscene;
 pub mod at_motet_pilot_stagemembersworld;
+pub mod at_motet_pilot_startmembersceneconsent;
 pub mod at_motet_pilot_tenor_checkreaderaccess;
 pub mod at_motet_pilot_tenor_createmembersworld;
 pub mod at_motet_pilot_tenor_createworld;
@@ -127,6 +129,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.createPost", include_str!("../../../../lexicons/at/motet/pilot/createPost.json")),
     ("at.motet.pilot.finishMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/finishMembersWorld.json")),
     ("at.motet.pilot.finishWorld", include_str!("../../../../lexicons/at/motet/pilot/finishWorld.json")),
+    ("at.motet.pilot.getMemberScenes", include_str!("../../../../lexicons/at/motet/pilot/getMemberScenes.json")),
     ("at.motet.pilot.getMembersWorldAttempt", include_str!("../../../../lexicons/at/motet/pilot/getMembersWorldAttempt.json")),
     ("at.motet.pilot.getMembersWorldCreationCapability", include_str!("../../../../lexicons/at/motet/pilot/getMembersWorldCreationCapability.json")),
     ("at.motet.pilot.getPostStatus", include_str!("../../../../lexicons/at/motet/pilot/getPostStatus.json")),
@@ -153,6 +156,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.space.gms", include_str!("../../../../lexicons/at/motet/pilot/space/gms.json")),
     ("at.motet.pilot.space.membersScene", include_str!("../../../../lexicons/at/motet/pilot/space/membersScene.json")),
     ("at.motet.pilot.stageMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/stageMembersWorld.json")),
+    ("at.motet.pilot.startMemberSceneConsent", include_str!("../../../../lexicons/at/motet/pilot/startMemberSceneConsent.json")),
     ("at.motet.pilot.tenor.checkReaderAccess", include_str!("../../../../lexicons/at/motet/pilot/tenor/checkReaderAccess.json")),
     ("at.motet.pilot.tenor.createMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/createMembersWorld.json")),
     ("at.motet.pilot.tenor.createWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/createWorld.json")),

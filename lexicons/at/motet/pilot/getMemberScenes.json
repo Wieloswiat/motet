@@ -1,0 +1,51 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getMemberScenes",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Read one bounded, current member roster directory. This is not a World mode or permission to read any particular scene.",
+			"parameters": {
+				"type": "params",
+				"required": ["world"],
+				"properties": {
+					"world": {
+						"type": "string",
+						"format": "did",
+						"description": "The known hosted World DID. This is a selector, not permission."
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["sceneKeys", "complete"],
+					"properties": {
+						"sceneKeys": {
+							"type": "array",
+							"maxLength": 16,
+							"items": {
+								"type": "string",
+								"format": "tid"
+							},
+							"description": "Scene hints only. Each scene still requires separate current read authorization."
+						},
+						"complete": {
+							"type": "boolean",
+							"description": "The bounded read reached the end of the hosted roster directory. This does not certify the existence or absence of any particular scene."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "ConsentRequired"
+				},
+				{
+					"name": "Unavailable"
+				}
+			]
+		}
+	}
+}

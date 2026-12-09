@@ -2,8 +2,8 @@
 //! anyone else may call them too. Every method is declared here with who may
 //! call it (see `motet-xrpc`).
 //!
-//! Reads come from archive-derived public projections. Private Spaces are not
-//! indexed or served by these methods.
+//! Public reads come from archive-derived projections. The controlled member
+//! directory verifies a live roster separately and does not serve scene contents.
 
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use motet_xrpc::{Access, Caller, Kind, Method, RegistryError, XrpcError};
 use serde::Serialize;
 use sqlx::PgPool;
 
+use crate::private_spaces::entry;
 use crate::{auth, writes};
 
 #[derive(Debug)]
@@ -75,16 +76,21 @@ pub fn served_router(
     limits: motet_xrpc::limits::Limits,
 ) -> Result<axum::Router, RegistryError> {
     let oauth = state.auth.router();
-    Ok(router(state, authenticate)?
+    Ok(router_inner(state, authenticate)?
         .merge(oauth)
         .route("/_health", axum::routing::get(|| async { "ok" }))
         .layer(axum::middleware::from_fn_with_state(
             limits,
             motet_xrpc::limits::enforce,
-        )))
+        ))
+        .layer(axum::middleware::from_fn(entry::no_store)))
 }
 
 pub fn router(state: Arc<State>, authenticate: Authenticate) -> Result<axum::Router, RegistryError> {
+    Ok(router_inner(state, authenticate)?.layer(axum::middleware::from_fn(entry::no_store)))
+}
+
+fn router_inner(state: Arc<State>, authenticate: Authenticate) -> Result<axum::Router, RegistryError> {
     let service = Service::new(authenticate)
         .method(GET_RECORD_VERSION, get_record_version)
         .method(GET_WORLD, get_world)
@@ -92,7 +98,9 @@ pub fn router(state: Arc<State>, authenticate: Authenticate) -> Result<axum::Rou
         .method(GET_SCENE, get_scene)
         .method(GET_SESSION, get_session)
         .method(GET_POST_STATUS, get_post_status);
-    writes::world::register(service, state.auth.private_consent_enabled())
+    let controlled = state.auth.private_consent_enabled();
+    let service = if controlled { entry::register(service) } else { service };
+    writes::world::register(service, controlled)
         .method(writes::post::CREATE_POST, writes::post::create_post)
         .into_router(state)
 }

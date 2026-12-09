@@ -1,0 +1,137 @@
+//! The hosted member directory. It does not disclose World-wide policy or scene contents.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use motet_lexicons::{at_motet_pilot_getmemberscenes, at_motet_pilot_startmembersceneconsent};
+use motet_xrpc::server::{Input, Service};
+use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
+
+use super::credential::RosterError;
+use crate::api::State;
+use crate::auth::{
+    private_consent::{ConsentError, Intent},
+    store::SessionRef,
+};
+
+const READ: Method = Method {
+    nsid: at_motet_pilot_getmemberscenes::NSID,
+    kind: Kind::Query,
+    access: Access::AppviewSession,
+    max_body: 0,
+};
+const CONSENT: Method = Method {
+    nsid: at_motet_pilot_startmembersceneconsent::NSID,
+    kind: Kind::Procedure,
+    access: Access::AppviewSession,
+    max_body: 256,
+};
+
+pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
+    service.method(READ, read).method(CONSENT, consent)
+}
+
+pub(crate) async fn no_store(request: Request, next: Next) -> Response {
+    let private = request
+        .uri()
+        .path()
+        .strip_prefix("/xrpc/")
+        .is_some_and(|nsid| nsid == READ.nsid || nsid == CONSENT.nsid);
+    let mut response = next.run(request).await;
+    if private {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    response
+}
+
+async fn session(state: &State, caller: Caller, headers: &HeaderMap) -> Result<SessionRef, XrpcError> {
+    let Caller::AppviewSession { did, .. } = caller else {
+        return Err(XrpcError::AuthRequired);
+    };
+    state
+        .auth
+        .private_roster_session(headers, &did)
+        .await
+        .map_err(|error| consent_error(&error))
+}
+
+async fn read(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let viewer = session(&state, caller, &input.headers).await?;
+    let [(key, world)] = input.params.as_slice() else {
+        return Err(missing_world());
+    };
+    if key != "world" {
+        return Err(missing_world());
+    }
+    let client = state
+        .client
+        .roster_client(state.auth.pds())
+        .map_err(|_| unavailable())?;
+    let result = client
+        .member_scenes(&viewer, world)
+        .await
+        .map_err(|error| roster_error(&error))?;
+    Ok(Json(result).into_response())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsentInput {
+    world: String,
+}
+
+async fn consent(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let viewer = session(&state, caller, &input.headers).await?;
+    let ConsentInput { world } = serde_json::from_slice(&input.body).map_err(|_| missing_world())?;
+    let intent = Intent::for_member_roster(viewer, &world).ok_or_else(missing_world)?;
+    let client = state
+        .client
+        .roster_client(state.auth.pds())
+        .map_err(|_| unavailable())?;
+    client
+        .check_roster_host(&world)
+        .await
+        .map_err(|error| roster_error(&error))?;
+    state
+        .auth
+        .start_private_consent(&input.headers, intent)
+        .await
+        .map_err(|error| consent_error(&error))
+}
+
+fn consent_error(error: &ConsentError) -> XrpcError {
+    match error {
+        ConsentError::Unavailable => unavailable(),
+        ConsentError::Session | ConsentError::Unsupported => XrpcError::AuthRequired,
+    }
+}
+
+fn missing_world() -> XrpcError {
+    XrpcError::InvalidRequest("expected one known World DID".into())
+}
+
+fn roster_error(error: &RosterError) -> XrpcError {
+    match error {
+        RosterError::ConsentRequired => XrpcError::Protocol {
+            status: StatusCode::FORBIDDEN,
+            name: "ConsentRequired",
+            message: "Roster read consent is required.".into(),
+        },
+        RosterError::Refused => XrpcError::NotFound,
+        RosterError::Unverified | RosterError::Unavailable => unavailable(),
+    }
+}
+
+fn unavailable() -> XrpcError {
+    XrpcError::Protocol {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        name: "Unavailable",
+        message: "The member directory is temporarily unavailable.".into(),
+    }
+}

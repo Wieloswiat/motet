@@ -1,5 +1,6 @@
-//! In-process private access, credential acquisition and snapshot verification.
-//! No reader routes or ingestion workers are enabled here.
+//! Private Space authorization, credential acquisition, and snapshot verification.
+//! The controlled directory serves index hints, not scene contents.
 pub mod access;
 pub mod credential;
+pub(crate) mod entry;
 pub mod snapshot;

@@ -104,6 +104,13 @@ impl Client {
         &self.default
     }
 
+    pub(crate) fn roster_client<'a>(
+        &'a self,
+        pds: &'a crate::auth::pds::PdsClient,
+    ) -> Result<crate::private_spaces::credential::Client<'a>, crate::private_spaces::credential::Error> {
+        crate::private_spaces::credential::Client::new(pds, self.resolver.as_ref(), self.default.endpoint.as_str())
+    }
+
     /// Resolve a World's own tenor service, never a service named by a request.
     pub async fn world_target(&self, world: &str) -> Result<Target, ClientError> {
         match parse_input(world) {

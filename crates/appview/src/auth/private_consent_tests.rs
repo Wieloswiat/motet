@@ -485,3 +485,62 @@ async fn only_the_bound_live_receipt_lookup_can_spend_one_proof() {
             .expect("superseded proof")
     );
 }
+
+/// Roster entry does not reuse a creation grant or require a reservation.
+/// A request from a different origin never gets even a consent or directory response.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn member_directory_is_controlled_same_origin_and_requires_exact_read_consent() {
+    use axum::http::StatusCode;
+
+    let fixture = CreationFixture::new().await;
+    let path = format!("at.motet.pilot.getMemberScenes?world={WORLD}");
+    let absent = fixture
+        .call(false, "GET", &path, Some(&fixture.owner), None, None)
+        .await;
+    assert_eq!(absent.0, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(absent.1[header::CACHE_CONTROL], "private, no-store");
+    for (cookie, site) in [
+        (None, None),
+        (Some(fixture.owner.as_str()), Some("https://outside.example.com")),
+    ] {
+        let denied = fixture.call(true, "GET", &path, cookie, site, None).await;
+        assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(denied.1[header::CACHE_CONTROL], "private, no-store");
+        assert!(denied.2.get("sceneKeys").is_none());
+    }
+    let consent = fixture
+        .call(true, "GET", &path, Some(&fixture.owner), Some(CAP_ORIGIN), None)
+        .await;
+    assert_eq!(consent.0, StatusCode::FORBIDDEN);
+    assert_eq!(consent.2["error"], "ConsentRequired");
+    assert_eq!(consent.1[header::CACHE_CONTROL], "private, no-store");
+    assert!(consent.2.get("sceneKeys").is_none());
+}
+
+/// The exact directory grant never covers managing the World or a scene, and
+/// a substituted audience or appended scope cannot install it.
+#[test]
+fn roster_consent_does_not_inherit_owner_or_scene_privileges() {
+    let target = Target::Roster(members(WORLD).expect("World roster"));
+    let requested = target.scope(&config());
+    assert!(
+        requested
+            .split_whitespace()
+            .any(|scope| scope == format!("space:{MEMBERS}?authority={WORLD}&skey=self&action=read"))
+    );
+    let baseline = scope_set(SCOPE);
+    let scopes = scope_set(&requested);
+    assert!(baseline.is_subset(&scopes));
+    assert_eq!(
+        scopes.difference(&baseline).copied().collect::<Vec<_>>(),
+        vec![format!("space:{MEMBERS}?authority={WORLD}&skey=self&action=read")]
+    );
+    assert!(!requested.contains(SCENE));
+    for returned in [
+        requested.replace(WORLD, "*"),
+        format!("{requested} rpc:{OPEN_SCENE}?aud=*"),
+    ] {
+        assert!(!exact_grant(&returned, &requested));
+    }
+}

@@ -1,4 +1,4 @@
-//! Explicit same-owner PDS consent for one new members-only World journey.
+//! Explicit same-account PDS consent for World setup or private play.
 //!
 //! Prepare can request only the reserve RPC because the World DID is not known
 //! yet. Once the owner has signed the reservation, management adds the exact
@@ -25,7 +25,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::login::{self, SCOPE};
-use super::pds::{Grant, space_delegation, validate_endpoint};
+use super::pds::{Grant, exact_space_read_scope, space_delegation, validate_endpoint};
 use super::{
     CallbackQuery, Error, Server, SessionRef, login_cookie_name, no_store, session_cookie, set_cookie, stage_login,
     trusted_origin, unique_cookie,
@@ -97,6 +97,7 @@ enum Target {
     },
     OwnerReentry(SpaceUri),
     Receipt(ReceiptBinding),
+    Roster(SpaceUri),
     Scene {
         space: SpaceUri,
         generation: String,
@@ -106,8 +107,8 @@ enum Target {
 
 /// A server-side private consent continuation.
 ///
-/// The trusted producer must authenticate the owner and verify its reservation
-/// or successful scene receipt before building this non-browser input.
+/// The trusted producer binds the live browser session and a server-selected
+/// target. The roster intent needs no creation or scene receipt.
 pub struct Intent {
     owner: SessionRef,
     attempt: Uuid,
@@ -155,6 +156,16 @@ impl Intent {
             owner,
             attempt,
             target: Target::OwnerReentry(members(world)?),
+        })
+    }
+
+    /// Select a known World for roster-only consent. The DID is not membership.
+    #[must_use]
+    pub(crate) fn for_member_roster(session: SessionRef, world: &str) -> Option<Self> {
+        Some(Self {
+            owner: session,
+            attempt: Uuid::new_v4(),
+            target: Target::Roster(members(world)?),
         })
     }
 
@@ -218,8 +229,16 @@ impl Target {
             Self::Manage { space, .. } => format!("{} {}", management_scope(&space.space_did), config.create),
             Self::OwnerReentry(space) => management_scope(&space.space_did),
             Self::Receipt(_) => format!("{SCOPE} {}", config.receipt),
+            // Installing consent replaces the session grant. Preserve ordinary
+            // login permissions, but add only this roster read. Any scene grant
+            // needs explicit consent again before its next use.
+            Self::Roster(space) => format!("{SCOPE} {}", exact_space_read_scope(space)),
             Self::Scene { space, write, .. } => {
-                let mut scope = format!("{} {}", management_scope(&space.space_did), read_scope(space));
+                let mut scope = format!(
+                    "{} {}",
+                    management_scope(&space.space_did),
+                    exact_space_read_scope(space)
+                );
                 if *write {
                     scope.push(' ');
                     scope.push_str(&Self::write_scope(space));
@@ -232,7 +251,10 @@ impl Target {
     fn space(&self) -> Option<&SpaceUri> {
         match self {
             Self::Prepare | Self::Receipt(_) => None,
-            Self::Manage { space, .. } | Self::OwnerReentry(space) | Self::Scene { space, .. } => Some(space),
+            Self::Manage { space, .. }
+            | Self::OwnerReentry(space)
+            | Self::Roster(space)
+            | Self::Scene { space, .. } => Some(space),
         }
     }
 
@@ -246,7 +268,7 @@ impl Target {
     fn resume(&self) -> &'static str {
         match self {
             Self::Prepare | Self::Manage { .. } | Self::OwnerReentry(_) | Self::Receipt(_) => "/new-world",
-            Self::Scene { .. } => "/play/continue",
+            Self::Scene { .. } | Self::Roster(_) => "/play/continue",
         }
     }
 }
@@ -254,13 +276,6 @@ impl Target {
 fn management_scope(world: &str) -> String {
     format!(
         "{SCOPE} rpc:{OPEN_SCENE}?aud=* rpc:{CHECK_READER}?aud=* space:{MEMBERS}?authority={world}&skey=self&action=read"
-    )
-}
-
-fn read_scope(space: &SpaceUri) -> String {
-    format!(
-        "space:{}?authority={}&skey={}&action=read",
-        space.space_type, space.space_did, space.space_key
     )
 }
 
@@ -409,7 +424,7 @@ impl Server {
         let method = match intent.target {
             Target::Prepare => RESERVE_WORLD,
             Target::Manage { .. } => CREATE_WORLD,
-            Target::OwnerReentry(_) | Target::Scene { .. } | Target::Receipt(_) => return Ok(None),
+            Target::OwnerReentry(_) | Target::Roster(_) | Target::Scene { .. } | Target::Receipt(_) => return Ok(None),
         };
         let Some((config, checked)) = self.checked_owner_grant(headers, intent).await? else {
             return Ok(None);
@@ -458,6 +473,24 @@ impl Server {
     #[must_use]
     pub const fn private_consent_enabled(&self) -> bool {
         self.private_consent.is_some()
+    }
+
+    /// Only the approved same-origin browser account can select a roster.
+    /// A valid cookie and provider do not establish readership by themselves.
+    pub(crate) async fn private_roster_session(
+        &self,
+        headers: &HeaderMap,
+        did: &str,
+    ) -> Result<SessionRef, ConsentError> {
+        if !self.members_world_read_is_same_origin(headers) {
+            return Err(ConsentError::Session);
+        }
+        let config = self.private_consent.as_ref().ok_or(ConsentError::Unsupported)?;
+        let (session, current) = self.stable_owner_grant(headers, None).await?;
+        if current.grant.did != did || !config.accepts(&current.grant) {
+            return Err(ConsentError::Session);
+        }
+        Ok(session)
     }
 
     /// Check the browser owner and return the configured PDS/AS origin pin.

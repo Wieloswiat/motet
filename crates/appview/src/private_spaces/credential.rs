@@ -29,6 +29,9 @@ use super::snapshot::{self, RepoHost, VerifiedSceneRepo};
 #[path = "reader.rs"]
 mod reader;
 pub use reader::{ReaderError, ReaderRequest};
+#[path = "roster.rs"]
+mod roster;
+pub use roster::{MemberScenes, RosterError};
 #[path = "scene.rs"]
 mod scene;
 pub use scene::{SceneError, StagedScene};
@@ -60,6 +63,11 @@ pub enum Error {
     ReadRefused,
     #[error(transparent)]
     Pds(#[from] PdsError),
+}
+
+enum ReadConsent {
+    Covering,
+    Exact,
 }
 
 struct Authority {
@@ -113,8 +121,21 @@ impl<'pds> Client<'pds> {
     /// Exchange two independently signed assertions for one ephemeral credential.
     /// The caller must pass the already-known World's bare DID and Space URI.
     pub async fn acquire(&self, session: &SessionRef, world: &str, space: &str) -> Result<MemberCredential, Error> {
+        self.acquire_checked(session, world, space, ReadConsent::Covering).await
+    }
+
+    async fn acquire_checked(
+        &self,
+        session: &SessionRef,
+        world: &str,
+        space: &str,
+        consent: ReadConsent,
+    ) -> Result<MemberCredential, Error> {
         let space = known_space(world, space)?;
         let sponsor = self.pds.space_read_grant(session, &space).await?;
+        if matches!(consent, ReadConsent::Exact) {
+            sponsor.require_exact_read()?;
+        }
         if sponsor.did() == world {
             return Err(Error::Sponsor);
         }

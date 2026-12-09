@@ -157,6 +157,10 @@ impl SpaceReadGrant<'_> {
         &self.grant.pds
     }
 
+    pub(crate) fn require_exact_read(&self) -> Result<(), PdsError> {
+        require_exact_space_read(&self.grant, self.space)
+    }
+
     pub(crate) async fn delegate(&self) -> Result<String, PdsError> {
         space_delegation(self.fetcher, &self.grant, self.space).await
     }
@@ -206,11 +210,24 @@ impl PdsClient {
         member: &str,
         space: &SpaceUri,
     ) -> Result<(), PdsError> {
+        require_space_read(&self.stored_member_grant(session, member).await?, space)
+    }
+
+    pub(crate) async fn check_live_exact_space_grant(
+        &self,
+        session: &SessionRef,
+        member: &str,
+        space: &SpaceUri,
+    ) -> Result<(), PdsError> {
+        require_exact_space_read(&self.stored_member_grant(session, member).await?, space)
+    }
+
+    async fn stored_member_grant(&self, session: &SessionRef, member: &str) -> Result<Grant, PdsError> {
         let grant = self.stored_grant(session).await?;
         if grant.did != member {
             return Err(PdsError::Session);
         }
-        require_space_read(&grant, space)
+        Ok(grant)
     }
 
     /// Read the authenticated subject of an already-authorized internal session.
@@ -695,6 +712,21 @@ fn require_space_read(grant: &Grant, space: &SpaceUri) -> Result<(), PdsError> {
     ScopesSet::from_scope_string_for(&grant.scope, &grant.did)
         .assert_space(&target)
         .map_err(|_| PdsError::SpaceReadConsent)
+}
+
+pub(super) fn exact_space_read_scope(space: &SpaceUri) -> String {
+    format!(
+        "space:{}?authority={}&skey={}&action=read",
+        space.space_type, space.space_did, space.space_key
+    )
+}
+
+fn require_exact_space_read(grant: &Grant, space: &SpaceUri) -> Result<(), PdsError> {
+    let exact = exact_space_read_scope(space);
+    if grant.expires_at <= Utc::now().timestamp() || !grant.scope.split_ascii_whitespace().any(|scope| scope == exact) {
+        return Err(PdsError::SpaceReadConsent);
+    }
+    require_space_read(grant, space)
 }
 
 fn require_private_post_scopes(grant: &Grant, space: &SpaceUri) -> Result<(), PdsError> {

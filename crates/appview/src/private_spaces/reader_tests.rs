@@ -16,6 +16,7 @@ use axum::response::IntoResponse as _;
 use axum::{Json, Router, routing::get};
 use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_tenor_checkreaderaccess::NSID;
+use motet_lexicons::group_opensocial_access::Access as AccessRecord;
 use motet_lexicons::group_opensocial_membership::Membership;
 use motet_lexicons::{
     at_motet_pilot_admission::Admission, at_motet_pilot_closing::Closing, at_motet_pilot_post::Post,
@@ -30,7 +31,7 @@ use motet_tenor::keys::{MasterKey, Purpose};
 use motet_tenor::pds::Pds;
 use motet_tenor::scenes::{OpenInput, OpenMembersScene};
 use motet_tenor::shard::{Handle, Op, Options, Shard, Txn, spawn};
-use motet_tenor::spaces::credentials::{MintRequest, authorize_sync, prepare_mint};
+use motet_tenor::spaces::credentials::{self, MintRequest, authorize_sync, prepare_mint};
 use motet_tenor::spaces::{self, ProfileInput, SpaceError, SpaceWrite};
 use motet_tenor::world::{Status, WorldInfo, bootstrap_members_only};
 use motet_xrpc::Caller;
@@ -87,6 +88,7 @@ impl IdentityResolver for Directory {
 
 struct JoinWorld {
     endpoint: String,
+    join_alice: bool,
 }
 
 impl Op for JoinWorld {
@@ -97,8 +99,16 @@ impl Op for JoinWorld {
         let world = Did::new(WORLD);
         let bob = Did::new(BOB);
         let signing = txn.generate_key(&world, Purpose::Signing).expect("World signer");
-        txn.generate_key(&world, Purpose::Kem).expect("World KEM");
-        let document = document(WORLD, &signing, &self.endpoint, true);
+        let kem = txn.generate_key(&world, Purpose::Kem).expect("World KEM");
+        let mut document = document(WORLD, &signing, &self.endpoint, true);
+        let public = to_public(&kem).expect("World KEM public key").to_string();
+        document.verification_method.push(
+            serde_json::from_value(json!({
+                "id": format!("{WORLD}#atproto_kem"), "type": "Multikey", "controller": WORLD,
+                "publicKeyMultibase": public.strip_prefix("did:key:").expect("World KEM multikey"),
+            }))
+            .expect("fixture World KEM method"),
+        );
         bootstrap_members_only(
             txn,
             &WorldInfo {
@@ -113,6 +123,21 @@ impl Op for JoinWorld {
             ProfileInput::default(),
         )
         .await?;
+        if self.join_alice {
+            JoinAlice.run(txn).await?;
+        }
+        Ok(document)
+    }
+}
+
+struct JoinAlice;
+
+impl Op for JoinAlice {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        let world = Did::new(WORLD);
         let joined = Membership {
             member: ALICE.into(),
             roles: vec![spaces::WORLD_MEMBER_ROLE.into()],
@@ -125,7 +150,7 @@ impl Op for JoinWorld {
             vec![SpaceWrite::create(Membership::NSID, ALICE, &joined)?],
         )
         .await?;
-        Ok(document)
+        Ok(())
     }
 }
 
@@ -224,6 +249,17 @@ async fn session(store: &SessionStore, did: &str, endpoint: &str, access_token: 
 }
 
 async fn session_cookie(store: &SessionStore, did: &str, endpoint: &str, access_token: &str) -> String {
+    let scope = format!("atproto rpc:{NSID}?aud=* space:{MEMBERS_SCENE}?authority={WORLD}&action=read");
+    session_with_scope(store, did, endpoint, access_token, &scope).await
+}
+
+async fn session_with_scope(
+    store: &SessionStore,
+    did: &str,
+    endpoint: &str,
+    access_token: &str,
+    scope: &str,
+) -> String {
     let grant = Grant {
         did: did.into(),
         handle: "member.example.test".into(),
@@ -234,7 +270,7 @@ async fn session_cookie(store: &SessionStore, did: &str, endpoint: &str, access_
         access_token: access_token.into(),
         refresh_token: "unused".into(),
         expires_at: (Utc::now() + chrono::Duration::minutes(10)).timestamp(),
-        scope: format!("atproto rpc:{NSID}?aud=* space:{MEMBERS_SCENE}?authority={WORLD}&action=read"),
+        scope: scope.into(),
         dpop_private_key: vec![1; 32],
     };
     store
@@ -282,7 +318,7 @@ async fn open_fixture_scene(shard: &Handle) -> SpaceUri {
     known_space(WORLD, &format!("at:space/{WORLD}/{MEMBERS_SCENE}/{scene}")).expect("private scene")
 }
 
-async fn tenor(fetcher: &Fetcher, pds: &PlayerPds, pds_origin: &str) -> TenorFixture {
+async fn tenor(fetcher: &Fetcher, pds: &PlayerPds, pds_origin: &str, join_alice: bool) -> TenorFixture {
     let (tenor_origin, tenor_listener) = listen().await;
     let shard = spawn(
         Shard::open(
@@ -300,6 +336,7 @@ async fn tenor(fetcher: &Fetcher, pds: &PlayerPds, pds_origin: &str) -> TenorFix
     let world_doc = shard
         .run(JoinWorld {
             endpoint: tenor_origin.clone(),
+            join_alice,
         })
         .await
         .expect("shard running")
@@ -359,13 +396,14 @@ async fn tenor(fetcher: &Fetcher, pds: &PlayerPds, pds_origin: &str) -> TenorFix
     }
 }
 
-async fn mint_bob_sync(
+async fn mint_member_sync(
     fixture: &TenorFixture,
     client: &Client<'_>,
     space: &SpaceUri,
-    bob: SessionRef,
-    bob_signer: &KeyData,
-) -> MemberCredential {
+    session: SessionRef,
+    member: &str,
+    signer: &KeyData,
+) -> Result<MemberCredential, credentials::CredentialError> {
     // Use real member delegation and tenor minting; the separate app-assertion
     // acquisition path is not under test here and needs HTTPS client metadata.
     let binding = generate_key(KeyType::P256Private).expect("credential binding key");
@@ -375,26 +413,25 @@ async fn mint_bob_sync(
         client.fetcher(),
         MintRequest {
             space: space.clone(),
-            delegation_token: Some(create_delegation_token(BOB, space, bob_signer, 60).expect("Bob delegation")),
+            delegation_token: Some(create_delegation_token(member, space, signer, 60).expect("member delegation")),
             client_attestation: None,
             credential_key: to_public(&binding).expect("public binding key").to_string(),
             notify: None,
         },
     )
     .await
-    .expect("verify Bob's delegation");
+    .expect("verify the member delegation");
     let minted = authorize_sync(&fixture.shard, client.fetcher(), prepared)
         .await
-        .expect("shard running")
-        .expect("grant Bob sync access");
-    MemberCredential {
+        .expect("shard running")?;
+    Ok(MemberCredential {
         instance: Arc::clone(&client.instance),
-        session: bob,
-        member: BOB.into(),
+        session,
+        member: member.into(),
         space: space.clone(),
         authority: client.authority(WORLD).await.expect("verified host"),
         grant: SpaceCredentialGrant::from_parts(minted.credential, binding).expect("key-bound sync grant"),
-    }
+    })
 }
 
 async fn scene_audience(fixture: &TenorFixture) -> (SpaceGeneration, u64) {
@@ -737,7 +774,7 @@ async fn revoked_reader_cannot_release_staged_bytes_while_bob_still_syncs() {
             .with_state(Arc::clone(&pds_state)),
     );
     let fetcher = Fetcher::new(Policy::default().allow_private()).expect("loopback test policy");
-    let fixture = tenor(&fetcher, &pds_state, &pds_origin).await;
+    let fixture = tenor(&fetcher, &pds_state, &pds_origin, true).await;
     let space = &fixture.space;
     let pool = motet_testkit::services::database().await;
     MIGRATOR.run(&pool).await.expect("AppView migrations");
@@ -757,14 +794,16 @@ async fn revoked_reader_cannot_release_staged_bytes_while_bob_still_syncs() {
         },
     );
     let client = Client::new(&pds, fixture.resolver.as_ref(), &fixture.origin).expect("known private Space host");
-    let sponsor = mint_bob_sync(
+    let sponsor = mint_member_sync(
         &fixture,
         &client,
         space,
         bob,
+        BOB,
         pds_state.signers.get(BOB).expect("Bob signer"),
     )
-    .await;
+    .await
+    .expect("grant Bob sync access");
     let (audience, roster_generation) = scene_audience(&fixture).await;
     let (private, original_page) = joined_page(&pool, &client, &audience, space, &bob, &sponsor).await;
     let key = space.space_key.as_str();
@@ -818,4 +857,155 @@ async fn revoked_reader_cannot_release_staged_bytes_while_bob_still_syncs() {
         .await
         .expect_err("the final outage cannot use the old verdict");
     assert!(matches!(offline, ReaderError::Unavailable), "{offline:?}");
+}
+
+/// The directory does not require the creator receipt or a known scene key.
+/// Real tenor grants, signed repo heads and pins decide what a later join sees.
+#[tokio::test]
+#[ignore = "integration: uses isolated PostgreSQL"]
+async fn roster_discovers_a_scene_after_join_and_refuses_a_removed_member() {
+    let (pds_origin, _listener) = listen().await;
+    let pds_state = PlayerPds {
+        signers: [ALICE, BOB]
+            .into_iter()
+            .map(|did| (did, generate_key(KeyType::K256Private).expect("member key")))
+            .collect(),
+        wrong_issuer: AtomicBool::new(false),
+    };
+    let fetcher = Fetcher::new(Policy::default().allow_private()).expect("loopback test policy");
+    let fixture = tenor(&fetcher, &pds_state, &pds_origin, false).await;
+    let space = known_space(WORLD, &format!("at:space/{WORLD}/{MEMBERS}/self")).expect("canonical roster");
+    let pool = motet_testkit::services::database().await;
+    MIGRATOR.run(&pool).await.expect("AppView migrations");
+    let store = SessionStore::new(pool, [12; 32]);
+    let scope = format!("atproto space:{MEMBERS}?authority={WORLD}&skey=self&action=read");
+    let cookie = session_with_scope(&store, ALICE, &pds_origin, "alice-fixture", &scope).await;
+    let alice = SessionRef::from_cookie(&cookie).expect("same reader session");
+    let bob = session_with_scope(&store, BOB, &pds_origin, "bob-fixture", &scope).await;
+    let bob = SessionRef::from_cookie(&bob).expect("second reader session");
+    let pds = PdsClient::new(
+        fetcher,
+        store,
+        OAuthClient {
+            client_id: "https://app.example.test/oauth/client-metadata.json".into(),
+            redirect_uri: "https://app.example.test/oauth/callback".into(),
+            private_signing_key_data: generate_key(KeyType::P256Private).expect("fixture OAuth signing key"),
+        },
+    );
+    let client = Client::new(&pds, fixture.resolver.as_ref(), &fixture.origin).expect("known private Space host");
+    let signer = pds_state.signers.get(ALICE).expect("Alice signer");
+    assert!(matches!(
+        mint_member_sync(&fixture, &client, &space, alice, ALICE, signer).await,
+        Err(credentials::CredentialError::AccountNotAuthorized)
+    ));
+    fixture
+        .shard
+        .run(JoinAlice)
+        .await
+        .expect("shard running")
+        .expect("member joins after scene open");
+    let reader = mint_member_sync(&fixture, &client, &space, alice, ALICE, signer)
+        .await
+        .expect("member credential");
+    let before = client
+        .read_current_roster(&alice, &reader)
+        .await
+        .expect("read joined roster without knowing any scene key");
+    assert_eq!(
+        json!(before),
+        json!({"sceneKeys": [fixture.space.space_key.as_str()], "complete": true})
+    );
+    assert!(
+        client.read_current_roster(&bob, &reader).await.is_err(),
+        "one member cannot borrow the other's credential"
+    );
+    fixture
+        .shard
+        .run(RemoveAlice)
+        .await
+        .expect("shard running")
+        .expect("remove member");
+    assert!(client.read_current_roster(&alice, &reader).await.is_err());
+    let survivor = mint_member_sync(
+        &fixture,
+        &client,
+        &space,
+        bob,
+        BOB,
+        pds_state.signers.get(BOB).expect("Bob signer"),
+    )
+    .await
+    .expect("survivor's own credential");
+    assert_eq!(
+        client
+            .read_current_roster(&bob, &survivor)
+            .await
+            .expect("survivor still reads"),
+        before
+    );
+
+    check_empty_and_public_roster(&fixture, &client, &bob, &survivor).await;
+}
+
+async fn check_empty_and_public_roster(
+    fixture: &TenorFixture,
+    client: &Client<'_>,
+    bob: &SessionRef,
+    survivor: &MemberCredential,
+) {
+    let scene = spaces::info(fixture.shard.reader(), &fixture.space)
+        .await
+        .expect("opened scene generation");
+    fixture
+        .shard
+        .run(ChangeRosterFixture(SpaceWrite {
+            action: OpAction::Delete,
+            collection: motet_lexicons::group_opensocial_space::Space::NSID.into(),
+            rkey: scene.generation,
+            value: None,
+            swap: None,
+        }))
+        .await
+        .expect("shard running")
+        .expect("retire the only scene hint");
+    let empty = client
+        .read_current_roster(bob, survivor)
+        .await
+        .expect("a genuine eligible empty directory");
+    assert!(empty.complete && empty.scene_keys.is_empty());
+
+    let mut access = SpaceWrite::create(
+        AccessRecord::NSID,
+        "self",
+        &AccessRecord {
+            public: Some(true),
+            grants: vec![],
+            extra: serde_json::Map::new(),
+        },
+    )
+    .expect("fixture open roster policy");
+    access.action = OpAction::Update;
+    fixture
+        .shard
+        .run(ChangeRosterFixture(access))
+        .await
+        .expect("shard running")
+        .expect("make the test roster readable publicly");
+    assert!(matches!(
+        client.read_current_roster(bob, survivor).await,
+        Err(RosterError::Refused)
+    ));
+}
+
+struct ChangeRosterFixture(SpaceWrite);
+
+impl Op for ChangeRosterFixture {
+    type Output = ();
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        let roster = spaces::world_space(&Did::new(WORLD), spaces::MEMBERS)?;
+        spaces::write_as_world(txn, &roster, vec![self.0]).await?;
+        Ok(())
+    }
 }
