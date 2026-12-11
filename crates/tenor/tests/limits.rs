@@ -215,35 +215,96 @@ impl Fixture {
 /// Catches cancellation propagation into the writer and retrying without its durable receipt.
 #[tokio::test]
 async fn timed_out_world_mutation_commits_and_a_fresh_token_recovers_its_original_outcome() {
+    // A blocking task keeps Tokio from auto-advancing the paused clock while
+    // real DID resolution and shard I/O are pending. Its wall-clock watchdog
+    // also bounds the test if a barrier never arrives.
+    let (finished, wait) = std::sync::mpsc::channel();
+    let (expired, watchdog) = oneshot::channel();
+    let clock = tokio::task::spawn_blocking(move || {
+        if wait.recv_timeout(Duration::from_secs(5)).is_err() {
+            let _ = expired.send(());
+        }
+    });
+    tokio::select! {
+        () = exercise_mutation_deadline() => {},
+        _ = watchdog => panic!("the mutation-deadline fixture did not finish"),
+    }
+    finished.send(()).expect("wall-clock watchdog is still running");
+    clock.await.expect("clock guard stopped");
+}
+
+async fn exercise_mutation_deadline() {
     let fixture = Fixture::new().await;
-    // Warm the real DID resolver without changing the World before holding the writer.
-    let response = fixture
-        .router
-        .clone()
-        .oneshot(fixture.request(&json!({})))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let (entered, started) = oneshot::channel();
     let (release, held) = oneshot::channel();
     let handle = fixture.handle.clone();
-    let writer = tokio::spawn(async move { handle.run(Hold { entered, release: held }).await.unwrap().unwrap() });
-    started.await.unwrap();
+    let writer = tokio::spawn(async move {
+        handle
+            .run(Hold { entered, release: held })
+            .await
+            .expect("writer stays available")
+            .expect("hold completes");
+    });
+    started.await.expect("writer reached its hold");
     let body = json!({ "world": WORLD, "op": "lost-response", "title": "Committed after timeout" });
-    let response = fixture.router.clone().oneshot(fixture.request(&body)).await.unwrap();
+    let (parts, request_body) = fixture.request(&body).into_parts();
+    let (entered, authenticated) = oneshot::channel();
+    let body_with_barrier = Body::from_stream(futures::stream::once(async move {
+        let payload = to_bytes(request_body, 4096).await?;
+        entered
+            .send(())
+            .expect("the test is waiting for authenticated body read");
+        Ok::<_, axum::Error>(payload)
+    }));
+    tokio::time::pause();
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let request = Request::from_parts(parts, body_with_barrier);
+    let mut held_request = std::pin::pin!(fixture.router.clone().oneshot(request));
+    tokio::select! {
+        biased;
+        response = &mut held_request => panic!("the held mutation returned {:?}", response.expect("router is infallible").status()),
+        polled = authenticated => polled.expect("the real authenticator admitted the body"),
+    }
+    // Dispatch polls the mutation through to the held writer. Only then drive
+    // the HTTP deadline; the extra tick accounts for Tokio's timer rounding.
+    let tick = Duration::from_millis(1);
+    let bounded = tokio::time::timeout_at(deadline + tick, held_request);
+    tokio::time::advance(DEADLINE + 2 * tick).await;
+    let response = bounded
+        .await
+        .expect("the HTTP deadline fires")
+        .expect("router is infallible");
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    release.send(()).unwrap();
-    writer.await.unwrap();
+    release.send(()).expect("writer is still held");
+    writer.await.expect("writer completed the hold");
     // FIFO acknowledgement establishes that the abandoned call committed before any retry.
-    fixture.handle.run(Fence).await.unwrap().unwrap();
+    fixture
+        .handle
+        .run(Fence)
+        .await
+        .expect("writer reached the fence")
+        .expect("fence is infallible");
     let before = fixture.scenes().await;
-    let records = before["records"].as_array().unwrap();
-    assert_eq!(records.len(), 1, "the timed-out call still creates its scene");
-    let response = fixture.router.clone().oneshot(fixture.request(&body)).await.unwrap();
+    let records = before
+        .get("records")
+        .and_then(Value::as_array)
+        .expect("scene list contains records");
+    let [record] = records.as_slice() else {
+        panic!("the timed-out call still creates exactly one scene")
+    };
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(fixture.request(&body))
+        .await
+        .expect("router is infallible");
     assert_eq!(response.status(), StatusCode::OK);
-    let outcome: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(outcome["uri"], records[0]["uri"]);
-    assert_eq!(outcome["cid"], records[0]["cid"]);
+    let bytes = to_bytes(response.into_body(), 4096)
+        .await
+        .expect("receipt body is readable");
+    let outcome: motet_tenor::scenes::Changed = serde_json::from_slice(&bytes).expect("scene mutation receipt");
+    assert_eq!(Some(outcome.uri.as_str()), record.get("uri").and_then(Value::as_str));
+    assert_eq!(Some(outcome.cid.as_str()), record.get("cid").and_then(Value::as_str));
     assert_eq!(
         fixture.scenes().await,
         before,
