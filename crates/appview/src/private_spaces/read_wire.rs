@@ -76,8 +76,7 @@ async fn read(state: &State, runtime: &SceneRuntime, caller: &Caller, input: Inp
         .client
         .roster_client(state.auth.pds())
         .map_err(|_| unavailable())?;
-    let bytes = runtime
-        .read_play(&client, &session, selection, input_body.after)
+    let bytes = Box::pin(runtime.read_play(&client, &session, selection, input_body.after))
         .await
         .map_err(|error| read_error(&error))?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
