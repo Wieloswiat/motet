@@ -205,10 +205,10 @@ source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454
 dependencies = [
  "anyhow",
  "async-trait",
- "atproto-dasl",
- "atproto-identity",
+ "atproto-dasl 0.15.0",
+ "atproto-identity 0.15.0",
  "atproto-oauth",
- "atproto-record",
+ "atproto-record 0.15.0",
  "bytes",
  "futures",
  "reqwest",
@@ -238,15 +238,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "atproto-dasl"
+version = "0.16.0-rc.1"
+source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=ab7ee659282c82c41f3e777fd7a4c683dba57c45#ab7ee659282c82c41f3e777fd7a4c683dba57c45"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "cid",
+ "idna",
+ "multihash",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "atproto-firehose"
-version = "0.15.0"
-source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454b4a9816963de74c39266bc26b94#4a8b9a4a94454b4a9816963de74c39266bc26b94"
+version = "0.16.0-rc.1"
+source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=ab7ee659282c82c41f3e777fd7a4c683dba57c45#ab7ee659282c82c41f3e777fd7a4c683dba57c45"
 dependencies = [
  "async-trait",
- "atproto-dasl",
- "atproto-identity",
- "atproto-record",
- "atproto-repo",
+ "atproto-dasl 0.16.0-rc.1",
+ "atproto-identity 0.16.0-rc.1",
+ "atproto-record 0.16.0-rc.1",
+ "atproto-repo 0.16.0-rc.1",
  "futures",
  "http",
  "rand 0.10.3",
@@ -265,7 +284,7 @@ source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454
 dependencies = [
  "anyhow",
  "async-trait",
- "atproto-dasl",
+ "atproto-dasl 0.15.0",
  "base64 0.23.1",
  "chrono",
  "data-encoding",
@@ -289,14 +308,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "atproto-identity"
+version = "0.16.0-rc.1"
+source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=ab7ee659282c82c41f3e777fd7a4c683dba57c45#ab7ee659282c82c41f3e777fd7a4c683dba57c45"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "data-encoding",
+ "ecdsa",
+ "ed25519-dalek",
+ "elliptic-curve",
+ "idna",
+ "k256",
+ "multibase",
+ "p256",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "atproto-lexicon"
 version = "0.15.0"
 source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454b4a9816963de74c39266bc26b94#4a8b9a4a94454b4a9816963de74c39266bc26b94"
 dependencies = [
  "anyhow",
- "atproto-dasl",
- "atproto-identity",
- "atproto-record",
+ "atproto-dasl 0.15.0",
+ "atproto-identity 0.15.0",
+ "atproto-record 0.15.0",
  "bitflags",
  "chrono",
  "indexmap",
@@ -315,7 +359,7 @@ source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454
 dependencies = [
  "anyhow",
  "async-trait",
- "atproto-identity",
+ "atproto-identity 0.15.0",
  "base64 0.23.1",
  "chrono",
  "http",
@@ -339,7 +383,23 @@ source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454
 dependencies = [
  "anyhow",
  "async-trait",
- "atproto-identity",
+ "atproto-identity 0.15.0",
+ "base64 0.23.1",
+ "chrono",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "atproto-record"
+version = "0.16.0-rc.1"
+source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=ab7ee659282c82c41f3e777fd7a4c683dba57c45#ab7ee659282c82c41f3e777fd7a4c683dba57c45"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "atproto-identity 0.16.0-rc.1",
  "base64 0.23.1",
  "chrono",
  "rand 0.10.3",
@@ -353,9 +413,25 @@ name = "atproto-repo"
 version = "0.15.0"
 source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454b4a9816963de74c39266bc26b94#4a8b9a4a94454b4a9816963de74c39266bc26b94"
 dependencies = [
- "atproto-dasl",
- "atproto-identity",
- "atproto-record",
+ "atproto-dasl 0.15.0",
+ "atproto-identity 0.15.0",
+ "atproto-record 0.15.0",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "atproto-repo"
+version = "0.16.0-rc.1"
+source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=ab7ee659282c82c41f3e777fd7a4c683dba57c45#ab7ee659282c82c41f3e777fd7a4c683dba57c45"
+dependencies = [
+ "atproto-dasl 0.16.0-rc.1",
+ "atproto-identity 0.16.0-rc.1",
+ "atproto-record 0.16.0-rc.1",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -370,9 +446,9 @@ version = "0.15.0"
 source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454b4a9816963de74c39266bc26b94#4a8b9a4a94454b4a9816963de74c39266bc26b94"
 dependencies = [
  "async-trait",
- "atproto-dasl",
- "atproto-identity",
- "atproto-record",
+ "atproto-dasl 0.15.0",
+ "atproto-identity 0.15.0",
+ "atproto-record 0.15.0",
  "base64 0.23.1",
  "blake3",
  "chrono",
@@ -396,9 +472,9 @@ dependencies = [
  "anyhow",
  "async-trait",
  "atproto-client",
- "atproto-dasl",
- "atproto-identity",
- "atproto-record",
+ "atproto-dasl 0.15.0",
+ "atproto-identity 0.15.0",
+ "atproto-record 0.15.0",
  "atproto-space",
  "base64 0.23.1",
  "bytes",
@@ -422,7 +498,7 @@ name = "atproto-tap"
 version = "0.15.0"
 source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454b4a9816963de74c39266bc26b94#4a8b9a4a94454b4a9816963de74c39266bc26b94"
 dependencies = [
- "atproto-identity",
+ "atproto-identity 0.15.0",
  "base64 0.23.1",
  "compact_str",
  "futures",
@@ -445,8 +521,8 @@ source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454
 dependencies = [
  "anyhow",
  "async-trait",
- "atproto-dasl",
- "atproto-identity",
+ "atproto-dasl 0.15.0",
+ "atproto-identity 0.15.0",
  "atproto-xrpcs",
  "axum",
  "base64 0.23.1",
@@ -467,7 +543,7 @@ version = "0.15.0"
 source = "git+https://tangled.org/ngerakines.me/atproto-crates?rev=4a8b9a4a94454b4a9816963de74c39266bc26b94#4a8b9a4a94454b4a9816963de74c39266bc26b94"
 dependencies = [
  "async-trait",
- "atproto-identity",
+ "atproto-identity 0.15.0",
  "base64 0.23.1",
  "rand 0.10.3",
  "serde",
@@ -3173,11 +3249,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "atproto-client",
- "atproto-dasl",
- "atproto-identity",
+ "atproto-dasl 0.15.0",
+ "atproto-identity 0.15.0",
  "atproto-lexicon",
  "atproto-oauth",
- "atproto-record",
+ "atproto-record 0.15.0",
  "atproto-space",
  "atproto-space-client",
  "atproto-tap",
@@ -3268,7 +3344,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "atproto-identity",
+ "atproto-identity 0.15.0",
  "atproto-oauth",
  "axum",
  "motet-xrpc",
@@ -3321,13 +3397,13 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "atproto-dasl",
+ "atproto-dasl 0.15.0",
  "atproto-firehose",
- "atproto-identity",
+ "atproto-identity 0.15.0",
  "atproto-lexicon",
  "atproto-oauth",
- "atproto-record",
- "atproto-repo",
+ "atproto-record 0.15.0",
+ "atproto-repo 0.15.0",
  "atproto-space",
  "atproto-space-client",
  "atproto-testkit",
@@ -3377,7 +3453,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "atproto-identity",
+ "atproto-identity 0.15.0",
  "atproto-oauth",
  "axum",
  "base64 0.22.1",
