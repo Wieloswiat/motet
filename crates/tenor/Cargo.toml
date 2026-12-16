@@ -53,7 +53,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-atproto-firehose = { git = "https://tangled.org/ngerakines.me/atproto-crates", rev = "4a8b9a4a94454b4a9816963de74c39266bc26b94", default-features = false }
+atproto-firehose = { git = "https://tangled.org/ngerakines.me/atproto-crates", rev = "e9f1154a8d7eb000e6908773123ea0416a0e0318", default-features = false }
 atproto-testkit.workspace = true
 motet-testkit = { workspace = true, features = ["services"] }
 futures.workspace = true
