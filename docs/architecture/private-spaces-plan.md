@@ -340,9 +340,19 @@ AppView session in PostgreSQL. AppView stores the verified choice sealed and
 returns only an opaque ID, purpose and status. Status is read-only. Consent,
 cancel and post permission compare what the browser actually displayed. A
 cancelled or expired choice cannot change a newer grant when its OAuth callback
-arrives. The callback never opens, reads or posts to a scene. A roster choice
-requires the sole hint of a complete directory; an authenticated opener can
-choose its own actual result independently. If storing that choice fails after
+arrives. The callback never opens, reads or posts to a scene.
+
+A complete roster with one scene needs no label. With multiple scenes, the
+reader can select only an unambiguous label explicitly shared by the opener.
+The signed members index can include `motetDirectoryLabel` at scene creation.
+All current World members can read that label, even without scene consent.
+It is separate from the title, never filled from prose, and remains in the
+signed index while the entry exists. Former readers may keep copies. AppView
+returns labels and opaque choices, not scene keys, on this browser path. It
+checks a fresh complete roster before accepting a choice for the same session,
+World, scene and label. Listing requests no scene permissions. A label never
+authorizes content. An authenticated opener can choose its own result
+independently. If storing that choice fails after
 a confirmed open, AppView still reports that the scene opened. Bridge storage
 never renews the original selection window or stores private prose or a holder
 key. Losing a choice requires explicit selection again.

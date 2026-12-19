@@ -46,12 +46,18 @@ decisions live in [the ADRs](../adr/README.md).
   bounded `stdin` cap before reading or parsing the job
   ([ADR 0008](../adr/0008-rendering.md),
   [ADR 0027](../adr/0027-typst-rendering.md)). Image proxying, email and World
-  exports come later.
+  exports come later. Signed-in players can request a prose preview of a public
+  post or draft. The worker and browser accept only text and a short list of
+  semantic elements, without attributes. An unsupported post stays readable as
+  source. The AppView runs one preview at a time; it does not cache drafts.
 - **The web app** (`apps/web`) talks only to the AppView. Home uses the shelves
   design: recent Worlds visited in this browser, a link to create a World,
   and a lookup by handle or DID. Recents are not a list of memberships. The
-  original Your Worlds, Continue and Discover shelves still need account,
-  reading-progress and discovery data. `/design` lists the sample-data screens;
+  Continue shelf rechecks up to six public scenes saved by this account on this
+  browser. It stores places, not titles or posts. Players can explicitly save
+  public drafts on the same device. These copies are not encrypted and survive
+  sign-out. Neither feature stores private scenes. Your Worlds and Discover
+  still need account and discovery data. `/design` lists the sample-data screens;
   it is not a player directory. Real screens use Motet's default appearance
   until World theme records are projected ([ADR 0020](../adr/0020-appview-backed-web-screens.md)).
 - **The Theme Creator** (`apps/theme-creator`) edits a theme record. It remains
@@ -174,19 +180,39 @@ Each implementation contract has one home in the workspace:
   and World repositories, or proof of erasure. No production settings, job, or
   reader route uses this path.
 
+## Joining a World and playing
+
+The owner can invite a specific DID. The invitee accepts or declines from
+that account. The tenor checks the invitation revision, the signed World
+permissions and the caller again before changing membership. The owner can
+remove ordinary members, not edit privileged roles through this interface.
+Invitation, membership, scene cast and OAuth consent are distinct. There is
+no public roster or application inbox.
+
+Players can publish character cards and use their own characters on public
+in-character posts. A post names a character URI. The scene shows its
+current public name, when available, alongside the author's DID. The name
+can change and is not a historical snapshot or a World endorsement.
+
+Public post deletion hides earlier versions on Motet without waiting for a
+World closing. Recreating identical bytes at the same URI has the same CID;
+without a closing the old admission cannot be distinguished by CID alone.
+Neither deletion nor a World visibility change recalls public copies.
+
 ## Still to come
 
 - **Private Spaces in the AppView** ([ADR 0022](../adr/0022-private-space-ingestion.md)):
-  connecting member sync credentials, reader leases, and the private archive to
-  live ingestion and serving; recording erasure and removing payload keys.
-- **Public repo-deletion filtering in SQL** ([ADR 0026](../adr/0026-request-driven-tenor.md)):
-  hiding author-deleted public posts directly in `projection/schema.sql` as
-  soon as Tap clears `records.cid`, without waiting for `at.motet.pilot.closing`.
+  guarded local play uses per-session consent, current membership, reader leases
+  and protected storage. General ingestion, missed notification recovery,
+  production restore and payload-key erasure are not complete. An independent
+  read cutoff can hide public scenes and exact versions after a rebuild. No
+  live switch sets it; converting an existing World still needs a drain,
+  owner disclosure and authorized access to its formerly public history.
 - **Typst output formats** ([ADR 0027](../adr/0027-typst-rendering.md)):
   adding allowlist-filtered semantic HTML + inline SVG (`shiroa` / Typst 0.15
   `typst-html`) for immediate SSR prose and universal fallback alongside
-  `typst.ts` (`reflexo-typst`) preprocessed vector artifacts (today's worker
-  emits static per-page SVG).
+  `typst.ts` (`reflexo-typst`) preprocessed vector artifacts. Explicit prose
+  preview and static SVG output do not implement those automatic layouts.
 - **Live tenor dice and World exports** ([ADR 0024](../adr/0024-durable-dice.md)):
   wiring tenor dice XRPC procedures, `atproto-attestation` inline signatures,
   publication intents, World themes, and encrypted owner export/recovery onto a
