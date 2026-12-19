@@ -1,5 +1,6 @@
 //! Discover one bounded set of scene links through a current member's own roster read.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,39 @@ pub struct MemberScenes {
     pub scene_keys: Vec<String>,
     /// Whether this bounded read reached the end of the hosted roster's directory.
     pub complete: bool,
+    // Never add labels to getMemberScenes. Only the continuation can present them.
+    // A duplicate name stays ambiguous even if a third record repeats it.
+    #[serde(skip)]
+    labels: BTreeMap<String, Option<String>>,
+}
+
+impl MemberScenes {
+    pub(super) fn from_hints(hints: impl Iterator<Item = (String, Option<String>)>, complete: bool) -> Self {
+        let mut scene_keys = Vec::new();
+        let mut labels = BTreeMap::new();
+        for (key, label) in hints {
+            if let Some(label) = label {
+                labels
+                    .entry(label)
+                    .and_modify(|key| *key = None)
+                    .or_insert_with(|| Some(key.clone()));
+            }
+            scene_keys.push(key);
+        }
+        scene_keys.sort_unstable();
+        scene_keys.dedup();
+        Self {
+            scene_keys,
+            complete,
+            labels,
+        }
+    }
+
+    pub(super) fn unique_labels(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.labels
+            .iter()
+            .filter_map(|(label, key)| Some((label.as_str(), key.as_deref()?)))
+    }
 }
 
 impl fmt::Debug for MemberScenes {
@@ -169,7 +203,7 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
     .await
     .map_err(|error| read_error("list_records", &error))?;
     let complete = check_page(&page)?;
-    let scene_keys: Vec<_> = stream::iter(page.records.into_iter().map(|pin| verify_pin(access, space, pin)))
+    let hints: Vec<_> = stream::iter(page.records.into_iter().map(|pin| verify_pin(access, space, pin)))
         .buffered(PARALLEL_READS)
         .try_collect()
         .await?;
@@ -182,10 +216,7 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
     }
     // The list itself has no MAC. "Complete" is the hosted authority's
     // observation, not a proof of absence or the World's global visibility.
-    let mut scene_keys: Vec<_> = scene_keys.into_iter().flatten().collect();
-    scene_keys.sort_unstable();
-    scene_keys.dedup();
-    Ok(MemberScenes { scene_keys, complete })
+    Ok(MemberScenes::from_hints(hints.into_iter().flatten(), complete))
 }
 
 // Tenor has already checked the effective read grant. The signed record
@@ -220,12 +251,12 @@ async fn verify_pin(
     access: SpaceAccess<'_>,
     space: &SpaceUri,
     pin: RecordEntry,
-) -> Result<Option<String>, RosterError> {
+) -> Result<Option<(String, Option<String>)>, RosterError> {
     let value = point(access, space, SpaceIndex::NSID, &pin.rkey, "directory_pin").await?;
     if value.cid != pin.cid {
         return Err(RosterError::failed("directory_pin", "pin_changed"));
     }
-    let reference: SpaceIndex = record(value, "directory_pin")?;
+    let mut reference: SpaceIndex = record(value, "directory_pin")?;
     let target: SpaceUri = reference
         .space
         .parse()
@@ -240,7 +271,11 @@ async fn verify_pin(
     if !valid_tid(key) {
         return Err(RosterError::invalid("directory_pin"));
     }
-    Ok(Some(key.to_owned()))
+    let label = match reference.extra.remove("motetDirectoryLabel") {
+        Some(Value::String(label)) if motet_lexicons::valid_directory_label(&label) => Some(label),
+        _ => None,
+    };
+    Ok(Some((key.to_owned(), label)))
 }
 
 async fn point(

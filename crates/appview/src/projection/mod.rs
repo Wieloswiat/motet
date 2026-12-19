@@ -14,6 +14,7 @@
 //! redelivered event can't roll the display back.
 
 use atproto_space::from_legacy_space_uri;
+use motet_lexicons::{Record as _, at_motet_pilot_post::Post};
 use motet_log::Seq;
 use sqlx::{Connection, PgConnection, PgPool};
 
@@ -31,7 +32,7 @@ pub(crate) mod private_scene;
 pub(crate) use private::selective::{RetentionPermit, RetentionPlan};
 
 /// Bump with any change to `schema.sql` or to what [`apply`] writes.
-pub const PROJECTION_VERSION: i32 = 7;
+pub const PROJECTION_VERSION: i32 = 8;
 
 /// The schema the API reads.
 pub const LIVE: &str = "projection";
@@ -309,7 +310,20 @@ async fn apply_public(conn: &mut PgConnection, seq: Seq, events: &[Event]) -> Re
 async fn apply_record(conn: &mut PgConnection, seq: Seq, e: &RecordEvent) -> Result<(), ProjectionError> {
     let uri = e.uri();
     let (cid, record) = match e.action {
-        Action::Delete => (None, None),
+        Action::Delete => {
+            // Even a late deletion can withdraw versions older than the current post.
+            if e.collection == Post::NSID {
+                sqlx::query(
+                    "INSERT INTO post_deletions AS d (uri, rev) VALUES ($1, $2) \
+                     ON CONFLICT (uri) DO UPDATE SET rev = excluded.rev WHERE d.rev < excluded.rev",
+                )
+                .bind(&uri)
+                .bind(&e.rev)
+                .execute(&mut *conn)
+                .await?;
+            }
+            (None, None)
+        }
         Action::Create | Action::Update => {
             let malformed = |missing| ProjectionError::Malformed {
                 seq,
@@ -319,8 +333,8 @@ async fn apply_record(conn: &mut PgConnection, seq: Seq, e: &RecordEvent) -> Res
             let cid = e.cid.as_deref().ok_or_else(|| malformed("a CID"))?;
             let record = e.record.as_ref().ok_or_else(|| malformed("a record"))?;
             sqlx::query(
-                "INSERT INTO record_versions (uri, cid, rev, record) VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (uri, cid) DO NOTHING",
+                "INSERT INTO observed_versions AS v (uri, cid, rev, record) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (uri, cid) DO UPDATE SET rev = excluded.rev WHERE v.rev < excluded.rev",
             )
             .bind(&uri)
             .bind(cid)
@@ -331,8 +345,7 @@ async fn apply_record(conn: &mut PgConnection, seq: Seq, e: &RecordEvent) -> Res
             (Some(cid), Some(record))
         }
     };
-    // Only a newer revision replaces what is there: a redelivered or late
-    // event changes nothing.
+    // Historical versions and deletions must never roll back the current pointer.
     sqlx::query(
         "INSERT INTO records AS r (uri, did, collection, rkey, rev, cid, record) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \

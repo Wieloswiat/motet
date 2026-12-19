@@ -23,7 +23,7 @@
 //!
 //! Still to come, each behind its own module: private Spaces input,
 //! server-sent events per reader (`LISTEN/NOTIFY` only as a wake-up),
-//! search with ParadeDB, and the render and image workers.
+//! search with ParadeDB, and the image worker.
 
 pub mod api;
 pub mod archive;
@@ -32,6 +32,7 @@ pub mod config;
 pub mod event;
 pub mod indexer;
 pub mod outbox;
+mod preview;
 pub mod private_spaces;
 pub mod projection;
 pub mod public_space;

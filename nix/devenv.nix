@@ -356,7 +356,8 @@ in
         fi
         chmod 600 "$key"
       done
-      cargo build --jobs "''${CARGO_BUILD_JOBS:-2}" -p motet-appview --bin motet-appview
+      cargo build --jobs "''${CARGO_BUILD_JOBS:-2}" -p motet-appview -p motet-render --bins
+      export MOTET_APPVIEW_RENDER_WORKER="$(realpath "''${CARGO_TARGET_DIR:-target}/debug/motet-render-worker")"
       bin="''${CARGO_TARGET_DIR:-target}/debug/motet-appview"
       "$bin" migrate
       exec "$bin" serve

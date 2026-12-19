@@ -17,6 +17,25 @@ pub struct Job {
     pub limits: Limits,
 }
 
+/// Old jobs omit `format` and still expect the paged SVG response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Format {
+    #[default]
+    Svg,
+    Prose,
+}
+
+/// The supervisor borrows the source; the worker owns it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WireJob<S> {
+    pub source: S,
+    pub date: (i32, u8, u8),
+    pub limits: Limits,
+    #[serde(default)]
+    pub format: Format,
+}
+
 /// Starting limits from the backend plan, for all of a post's layouts
 /// together. To be tuned with measurements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +100,44 @@ pub struct Rendered {
     pub warnings: Vec<String>,
 }
 
+/// A semantic preview. Text nodes are plain text, never markup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prose {
+    pub nodes: Vec<Node>,
+}
+
+impl Prose {
+    pub const MAX_BYTES: usize = 256 * 1024;
+    pub const MAX_DEPTH: usize = 16;
+    pub const MAX_NODES: usize = 2048;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Node {
+    Text { text: String },
+    Element { tag: Tag, children: Vec<Self> },
+}
+
+/// No arbitrary element names, attributes, styles or link destinations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tag {
+    P,
+    Strong,
+    Em,
+    Code,
+    Pre,
+    Blockquote,
+    Ul,
+    Ol,
+    Li,
+    Br,
+    H2,
+    H3,
+}
+
 /// Why a render failed. Deterministic failures (the source is wrong) are
 /// cached like successes; the others may succeed on another try.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -118,6 +175,7 @@ pub struct RenderKey {
     pub policy: u32,
 }
 
+#[cfg(feature = "worker")]
 impl RenderKey {
     pub fn new(cid: impl Into<String>) -> Self {
         Self {
@@ -130,6 +188,7 @@ impl RenderKey {
 
 /// The Typst version this worker compiles with.
 #[must_use]
+#[cfg(feature = "worker")]
 pub fn compiler_version() -> String {
     format!("typst {}", typst::utils::version().raw())
 }

@@ -41,6 +41,8 @@ pub const CREATE_POST: Method = Method {
 
 #[derive(Deserialize)]
 struct CreatePost {
+    author: Option<String>,
+    character: Option<String>,
     op: String,
     world: String,
     scene: String,
@@ -151,6 +153,9 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
     let (did, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: CreatePost =
         serde_json::from_slice(&input.body).map_err(|_| XrpcError::InvalidRequest("invalid post request".into()))?;
+    if request.author.as_deref().is_some_and(|expected| expected != did) {
+        return Err(forbidden());
+    }
     if Tid::decode(&request.op).is_err() {
         return Err(XrpcError::InvalidRequest("operation must be a TID".into()));
     }
@@ -164,12 +169,23 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
     if request.body.chars().count() > 65_536 {
         return Err(XrpcError::InvalidRequest("post body is too long".into()));
     }
-    let identity = json!({
+    let mut identity = json!({
         "world": request.world,
         "scene": request.scene,
         "body": request.body,
         "register": request.register,
     });
+    if let Some(character) = &request.character {
+        if request.register != "in-character" {
+            return Err(XrpcError::InvalidRequest(
+                "only in-character posts may name a character".into(),
+            ));
+        }
+        identity
+            .as_object_mut()
+            .ok_or(XrpcError::Internal)?
+            .insert("character".into(), json!(character));
+    }
     let id = match outbox::existing_post(&state.pool, &did, &request.op, &identity)
         .await
         .map_err(internal)?
@@ -244,15 +260,21 @@ async fn enqueue_public(
             None => Err(scene_unavailable()),
         };
     }
-    let record = json!({
-        "$type": POST,
-        "world": request.world,
-        "scene": request.scene,
-        "body": request.body,
-        "register": request.register,
-        "createdAt": Datetime::now().to_string(),
-    });
-    let payload = json!({ "stage": "publish", "world": request.world, "rkey": request.op, "record": record });
+    // A retry of an existing post must not depend on the character still being available.
+    if let Some(uri) = &request.character {
+        let key = uri
+            .strip_prefix(&format!("at://{author}/at.motet.pilot.character/"))
+            .filter(|key| Tid::decode(key).is_ok_and(|tid| tid.encode() == *key))
+            .ok_or_else(|| XrpcError::InvalidRequest("expected your own character URI".into()))?;
+        super::characters::read(state.auth.pds(), session, author, key).await?;
+    }
+    let mut payload = json!({ "stage": "publish", "world": request.world, "rkey": request.op, "record": identity });
+    let record = payload
+        .get_mut("record")
+        .and_then(Value::as_object_mut)
+        .ok_or(XrpcError::Internal)?;
+    record.insert("$type".into(), json!(POST));
+    record.insert("createdAt".into(), json!(Datetime::now().to_string()));
     match outbox::enqueue_public_post(
         &state.pool,
         author,
@@ -651,7 +673,12 @@ async fn record_admission_result(
             outbox::retry_admission(pool, job, owner, pending, "Tenor repeatedly rejected the service token").await?;
             return Ok(());
         }
-        Err(ClientError::InvalidRequest(_) | ClientError::InvalidSwap | ClientError::SceneClosed) => {
+        Err(
+            ClientError::InvalidRequest(_)
+            | ClientError::InvalidSwap
+            | ClientError::SceneClosed
+            | ClientError::Conflict,
+        ) => {
             outbox::finish(pool, job, owner, true, &json!({"error": "upstream"})).await?;
             return Ok(());
         }

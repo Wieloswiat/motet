@@ -1,0 +1,282 @@
+//! Public characters live in the player's own repo. A card names one exact version.
+
+use std::sync::Arc;
+
+use atproto_dasl::compute_cid_from_json;
+use atproto_lexicon::validation::{ValidateFlags, validate_record};
+use atproto_record::tid::Tid;
+use axum::Json;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, SecondsFormat};
+use motet_lexicons::at_motet_pilot_character::Character;
+use motet_lexicons::at_motet_pilot_createcharacter::{self as create_character, CreateCharacterInput};
+use motet_lexicons::at_motet_pilot_listcharacters::{self as list_characters, Card, ListCharactersOutput};
+use motet_lexicons::{Record as _, at_motet_pilot_getcharacter};
+use motet_xrpc::server::{Input, Service};
+use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::api::State;
+use crate::auth::{pds::PdsClient, store::SessionRef};
+
+const PAGE_SIZE: usize = 20;
+const CREATE: Method = Method {
+    nsid: create_character::NSID,
+    kind: Kind::Procedure,
+    access: Access::AppviewSession,
+    // Leave room for JSON escapes, including six bytes per ASCII character.
+    max_body: 64 * 1024,
+};
+const LIST: Method = Method {
+    nsid: list_characters::NSID,
+    kind: Kind::Query,
+    access: Access::AppviewSession,
+    max_body: 0,
+};
+const GET: Method = Method {
+    nsid: at_motet_pilot_getcharacter::NSID,
+    ..LIST
+};
+
+pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
+    service.method(CREATE, create).method(LIST, list).method(GET, get)
+}
+
+fn upstream() -> XrpcError {
+    XrpcError::Protocol {
+        status: StatusCode::BAD_GATEWAY,
+        name: "UpstreamFailure",
+        message: "Could not confirm character records with your account host.".into(),
+    }
+}
+
+fn invalid() -> XrpcError {
+    XrpcError::InvalidRequest("Invalid character request.".into())
+}
+
+fn valid_character(value: &Value) -> Result<bool, XrpcError> {
+    let catalog = motet_lexicons::catalog().map_err(|_| XrpcError::Internal)?;
+    Ok(value.get("$type").and_then(Value::as_str) == Some(Character::NSID)
+        && value
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.trim().is_empty() && !name.contains(char::is_control))
+        && validate_record(Character::NSID, value, catalog, ValidateFlags::empty()).is_ok())
+}
+
+fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value), XrpcError> {
+    let input: CreateCharacterInput = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if input.author != did {
+        return Err(XrpcError::AuthRequired);
+    }
+    if !input.extra.is_empty() {
+        return Err(invalid());
+    }
+    // A retry after a lost response must produce the original CID, including createdAt.
+    let tid = Tid::decode(&input.op).map_err(|_| invalid())?;
+    let micros = i64::try_from(tid.timestamp_micros()).map_err(|_| invalid())?;
+    let created_at = DateTime::from_timestamp_micros(micros)
+        .ok_or_else(invalid)?
+        .to_rfc3339_opts(SecondsFormat::Micros, true);
+    let mut record = json!({"$type": Character::NSID, "name": input.name, "createdAt": created_at});
+    if let Some(summary) = &input.summary {
+        record
+            .as_object_mut()
+            .ok_or(XrpcError::Internal)?
+            .insert("summary".into(), json!(summary));
+    }
+    if !valid_character(&record)? {
+        return Err(invalid());
+    }
+    let card = Card {
+        uri: format!("at://{did}/{}/{}", Character::NSID, input.op),
+        cid: compute_cid_from_json(&record).map_err(|_| invalid())?.to_string(),
+        created_at,
+        rkey: input.op,
+        name: input.name,
+        summary: input.summary,
+        extra: input.extra,
+    };
+    Ok((card, record))
+}
+
+async fn create(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let (did, session) = state.auth.delegated_session(&caller, &input.headers).await?;
+    if !input.params.is_empty() {
+        return Err(invalid());
+    }
+    let (card, record) = prepare(&did, &input.body)?;
+    let pds = state.auth.pds();
+    let written = pds
+        .create_record_by_ref(&session, Character::NSID, Some(&card.rkey), record)
+        .await;
+    if !written.is_ok_and(|reply| {
+        reply.get("uri").and_then(Value::as_str) == Some(&card.uri)
+            && reply.get("cid").and_then(Value::as_str) == Some(&card.cid)
+    }) {
+        // Both a lost reply and a duplicate key require exact read-back, never an update.
+        let existing = read(pds, &session, &did, &card.rkey).await.map_err(|_| upstream())?;
+        if existing.cid != card.cid {
+            return Err(XrpcError::Protocol {
+                status: StatusCode::CONFLICT,
+                name: "CharacterConflict",
+                message: "Another character already uses this record key.".into(),
+            });
+        }
+    }
+    Ok(Json(card).into_response())
+}
+
+#[derive(Deserialize)]
+struct Published {
+    uri: String,
+    cid: String,
+    value: Value,
+}
+
+impl Published {
+    fn card(self, did: &str) -> Result<Card, XrpcError> {
+        let Self { uri, cid, value } = self;
+        let Some((repo, path)) = uri.strip_prefix("at://").and_then(|path| path.split_once('/')) else {
+            return Err(upstream());
+        };
+        let (collection, rkey) = path.split_once('/').ok_or_else(upstream)?;
+        if repo != did
+            || collection != Character::NSID
+            || Tid::decode(rkey).is_err()
+            || !valid_character(&value)?
+            || compute_cid_from_json(&value).map_err(|_| upstream())?.to_string() != cid
+        {
+            return Err(upstream());
+        }
+        let record: Character = serde_json::from_value(value).map_err(|_| upstream())?;
+        Ok(Card {
+            rkey: rkey.to_owned(),
+            uri,
+            cid,
+            created_at: record.created_at,
+            name: record.name,
+            summary: record.summary,
+            extra: Map::new(),
+        })
+    }
+}
+
+/// Resolve the player's own current record before referencing it in a post.
+pub(super) async fn read(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -> Result<Card, XrpcError> {
+    Tid::decode(rkey).map_err(|_| invalid())?;
+    let reply = pds
+        .get_record_by_ref(session, Character::NSID, rkey)
+        .await
+        .map_err(|_| upstream())?
+        .ok_or(XrpcError::NotFound)?;
+    let record: Published = serde_json::from_value(reply).map_err(|_| upstream())?;
+    let card = record.card(did)?;
+    if card.rkey != rkey {
+        return Err(upstream());
+    }
+    Ok(card)
+}
+
+async fn get(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let (did, session) = state.auth.delegated_session(&caller, &input.headers).await?;
+    let rkey = match input.params.as_slice() {
+        [(name, value)] if name == "rkey" => value,
+        _ => return Err(invalid()),
+    };
+    let card = read(state.auth.pds(), &session, &did, rkey).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(card)).into_response())
+}
+
+#[derive(Deserialize)]
+struct Page {
+    cursor: Option<String>,
+    records: Vec<Published>,
+}
+
+fn valid_cursor(cursor: &str) -> bool {
+    (1..=512).contains(&cursor.len()) && !cursor.contains(char::is_control)
+}
+
+async fn list(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let (did, session) = state.auth.delegated_session(&caller, &input.headers).await?;
+    let cursor = match input.params.as_slice() {
+        [] => None,
+        [(name, value)] if name == "cursor" && valid_cursor(value) => Some(value.as_str()),
+        _ => return Err(invalid()),
+    };
+    let reply = state
+        .auth
+        .pds()
+        .list_records_by_ref(&session, Character::NSID, PAGE_SIZE, cursor)
+        .await
+        .map_err(|_| upstream())?;
+    let page: Page = serde_json::from_value(reply).map_err(|_| upstream())?;
+    if page.records.len() > PAGE_SIZE
+        || page
+            .cursor
+            .as_deref()
+            .is_some_and(|next| !valid_cursor(next) || Some(next) == cursor)
+    {
+        return Err(upstream());
+    }
+    let mut characters = Vec::with_capacity(page.records.len());
+    for record in page.records {
+        let card = record.card(&did)?;
+        if characters.iter().any(|other: &Card| other.uri == card.uri) {
+            return Err(upstream());
+        }
+        characters.push(card);
+    }
+    let output = ListCharactersOutput {
+        characters,
+        cursor: page.cursor,
+        extra: Map::new(),
+    };
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(output)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DID: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+    const OTHER: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn draft(name: &str, summary: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({"author": DID, "op": "3jzfcijpj2z2a", "name": name, "summary": summary}))
+            .expect("JSON draft")
+    }
+
+    /// Regenerating `createdAt` after a timeout would make the original record look like a conflict.
+    #[test]
+    fn retry_recovers_only_the_same_version_for_the_same_player() {
+        let input = draft("Tern", "Navigator");
+        let (first, record) = prepare(DID, &input).expect("first attempt");
+        assert_eq!(prepare(OTHER, &input), Err(XrpcError::AuthRequired));
+        let (retry, _) = prepare(DID, &input).expect("retry");
+        let published = || Published {
+            uri: first.uri.clone(),
+            cid: first.cid.clone(),
+            value: record.clone(),
+        };
+        assert_eq!(published().card(DID), Ok(retry));
+        assert!(published().card(OTHER).is_err());
+        let mut changed = published();
+        changed.value["summary"] = json!("Pilot");
+        assert!(changed.card(DID).is_err());
+    }
+
+    /// Counting code points would reject combining accents and undercount summary bytes.
+    #[test]
+    fn a_character_must_fit_both_the_grapheme_and_byte_limits() {
+        let name = "e\u{301}".repeat(64);
+        let summary = "🌊".repeat(2048);
+        assert!(prepare(DID, &draft(&name, &summary)).is_ok());
+        assert!(prepare(DID, &draft(&format!("{name}x"), "")).is_err());
+        assert!(prepare(DID, &draft("A", &format!("{summary}x"))).is_err());
+        assert!(prepare(DID, &draft("   ", "")).is_err());
+    }
+}

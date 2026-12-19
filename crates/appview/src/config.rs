@@ -54,6 +54,14 @@ pub struct Config {
 
 #[derive(Debug, Clone, Args)]
 pub struct Serve {
+    /// Trusted executable for limited, on-demand Typst previews.
+    #[arg(
+        long,
+        env = "MOTET_APPVIEW_RENDER_WORKER",
+        default_value = "/bin/motet-render-worker"
+    )]
+    pub render_worker: PathBuf,
+
     /// Maximum admitted HTTP requests before returning 503.
     #[arg(long, env = "MOTET_APPVIEW_MAX_IN_FLIGHT", default_value_t = 128)]
     pub max_in_flight: usize,
@@ -336,6 +344,7 @@ mod tests {
     #[test]
     fn members_play_rejects_an_incompatible_server_before_startup() {
         let mut args = Serve {
+            render_worker: "/unused".into(),
             max_in_flight: 8,
             request_timeout_secs: 30,
             config: public_config(),

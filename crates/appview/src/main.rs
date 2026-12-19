@@ -195,9 +195,9 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
     let app = if args.members_play {
         let store = protected.context("members play requires the protected archive")?;
         let runtime = Arc::new(SceneRuntime::new(pool.clone(), store, Arc::clone(&indexer)));
-        api::served_router_with_members_play(state, authenticate, limits, runtime)?
+        api::served_router_with_members_play(state, authenticate, limits, runtime, args.render_worker)?
     } else {
-        api::served_router(state, authenticate, limits)?
+        api::served_router(state, authenticate, limits, args.render_worker)?
     };
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;

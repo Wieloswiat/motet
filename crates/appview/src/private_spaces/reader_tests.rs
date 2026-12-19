@@ -291,10 +291,9 @@ struct TenorFixture {
     _server: Running,
 }
 
-async fn open_fixture_scene(shard: &Handle) -> SpaceUri {
+async fn open_fixture_scene(shard: &Handle, op: &str, label: Option<String>) -> SpaceUri {
     // A trusted fixture caller opens the reserved Space through the real scene operation.
-    let op = "fixture-open-scene";
-    let open = OpenMembersScene::new(
+    let open = OpenMembersScene::with_directory_label(
         Caller::Service {
             did: BOB.into(),
             lxm: motet_lexicons::at_motet_pilot_play_openmembersscene::NSID.into(),
@@ -310,6 +309,7 @@ async fn open_fixture_scene(shard: &Handle) -> SpaceUri {
             arc: None,
             cast: vec![BOB.into()],
         },
+        label,
     )
     .expect("trusted scene request");
     let scene = shard
@@ -344,7 +344,7 @@ async fn tenor(fetcher: &Fetcher, pds: &PlayerPds, pds_origin: &str, join_alice:
         .await
         .expect("shard running")
         .expect("join both members");
-    let space = open_fixture_scene(&shard).await;
+    let space = open_fixture_scene(&shard, "fixture-open-scene", None).await;
     let resolver: Arc<dyn IdentityResolver> = Arc::new(Directory(BTreeMap::from([
         (WORLD, world_doc),
         (
@@ -1050,16 +1050,60 @@ async fn roster_discovers_a_scene_after_join_and_refuses_a_removed_member() {
         before
     );
 
-    check_empty_and_public_roster(&fixture, &client, &bob, &survivor).await;
+    check_labeled_roster(&fixture, &client, &bob, &survivor).await;
+    check_empty_and_ambiguous_roster(&fixture, &client, &bob, &survivor).await;
 }
 
-async fn check_empty_and_public_roster(
+// Both scenes have the same title. Only the explicit label belongs in the picker.
+async fn check_labeled_roster(
     fixture: &TenorFixture,
     client: &Client<'_>,
-    bob: &SessionRef,
-    survivor: &MemberCredential,
+    session: &SessionRef,
+    reader: &MemberCredential,
 ) {
-    let scene = spaces::info(fixture.shard.reader(), &fixture.space)
+    let second = open_fixture_scene(&fixture.shard, "fixture-labeled", Some("The quay".into())).await;
+    let directory = client
+        .read_current_roster(session, reader)
+        .await
+        .expect("signed labels");
+    assert!(!json!(directory).to_string().contains("The quay"));
+    let SoleScene::Multiple(choices) = directory.select(session, WORLD, None).expect("member directory") else {
+        panic!("expected a choice, not an automatic selection");
+    };
+    let [entry] = choices.as_slice() else {
+        panic!("only the labeled scene should be offered")
+    };
+    assert_eq!(entry.choice.len(), 64);
+    assert!(
+        entry
+            .choice
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    assert_eq!(json!(entry), json!({"label":"The quay", "choice":entry.choice}));
+    let current = client.read_current_roster(session, reader).await.expect("fresh roster");
+    let choice = Some(entry.choice.as_str());
+    let SoleScene::Selected(selected) = current.select(session, WORLD, choice).expect("unchanged label") else {
+        panic!("the displayed choice should select its exact target");
+    };
+    assert!(matches!(selected.consent_target(), Some((bound, space, None)) if bound == *session && space == &second));
+    remove_hint(fixture, &second).await;
+    let changed = client
+        .read_current_roster(session, reader)
+        .await
+        .expect("recheck hints");
+    assert!(matches!(
+        changed.select(session, WORLD, choice),
+        Err(RosterError::Refused)
+    ));
+    assert!(matches!(
+        changed.select(session, WORLD, None),
+        Ok(SoleScene::Selected(_))
+    ));
+}
+
+async fn remove_hint(fixture: &TenorFixture, space: &SpaceUri) {
+    let scene = spaces::info(fixture.shard.reader(), space)
         .await
         .expect("opened scene generation");
     fixture
@@ -1073,30 +1117,39 @@ async fn check_empty_and_public_roster(
         }))
         .await
         .expect("shard running")
-        .expect("retire the only scene hint");
+        .expect("retire the scene hint");
+}
+
+async fn check_empty_and_ambiguous_roster(
+    fixture: &TenorFixture,
+    client: &Client<'_>,
+    bob: &SessionRef,
+    survivor: &MemberCredential,
+) {
+    remove_hint(fixture, &fixture.space).await;
     let empty = client
         .read_current_roster(bob, survivor)
         .await
         .expect("a genuine eligible empty directory");
     assert!(empty.complete && empty.scene_keys.is_empty());
 
-    let mut access = SpaceWrite::create(
-        AccessRecord::NSID,
-        "self",
-        &AccessRecord {
-            public: Some(true),
-            grants: vec![],
-            extra: serde_json::Map::new(),
-        },
-    )
-    .expect("fixture open roster policy");
+    // The host refuses public rosters. A signed legacy policy without an
+    // explicit privacy flag must still fail closed, even for a current reader.
+    let roster = spaces::world_space(&Did::new(WORLD), spaces::MEMBERS).expect("roster");
+    let row = spaces::record(fixture.shard.reader(), &roster, AccessRecord::NSID, "self")
+        .await
+        .expect("read roster policy")
+        .expect("fixture has a policy");
+    let mut policy: AccessRecord = atproto_dasl::from_slice(&row.value).expect("fixture access");
+    policy.public = None;
+    let mut access = SpaceWrite::create(AccessRecord::NSID, "self", &policy).expect("ambiguous roster policy");
     access.action = OpAction::Update;
     fixture
         .shard
         .run(ChangeRosterFixture(access))
         .await
         .expect("shard running")
-        .expect("make the test roster readable publicly");
+        .expect("leave roster privacy unspecified");
     assert!(matches!(
         client.read_current_roster(bob, survivor).await,
         Err(RosterError::Refused)

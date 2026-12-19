@@ -1,5 +1,7 @@
 //! Public reads must reflect admitted archive records, independently of delivery order.
 
+#[path = "public_reads/cutoff.rs"]
+mod cutoff;
 mod support;
 
 use std::sync::Arc;
@@ -123,6 +125,14 @@ fn post(key: &str, rev: u32, cid: &str, value: Value) -> Event {
     record(AUTHOR, POST, key, rev, cid, value)
 }
 
+fn post_edit(key: &str, rev: u32, cid: &str, value: Value) -> Event {
+    let mut edit = post(key, rev, cid, value);
+    if let Event::Record(r) = &mut edit {
+        r.action = Action::Update;
+    }
+    edit
+}
+
 fn admission(key: &str, post_key: &str, cid: &str, author: &str, scene: &str, epoch: u32, seq: u32) -> Event {
     record(
         WORLD,
@@ -187,6 +197,11 @@ fn scene_path(extra: &str) -> String {
     format!("/xrpc/at.motet.pilot.getScene?actor={WORLD}&scene={SCENE}{extra}")
 }
 
+fn version(did: &str, collection: &str, key: &str, cid: &str) -> String {
+    let uri = uri(did, collection, key);
+    format!("/xrpc/at.motet.pilot.getRecordVersion?uri={uri}&cid={cid}")
+}
+
 async fn domain_views(pool: &PgPool) -> Vec<Vec<Value>> {
     let mut snapshots = Vec::new();
     for view in [
@@ -229,24 +244,29 @@ fn replay_streams() -> Vec<Vec<Event>> {
             "place": {"epoch": 1, "seq": 2}, "createdAt": TIME
         }),
     );
-    let mut edit = post("p", 2, "new-cid", post_value(WORLD, SCENE, "edited"));
-    if let Event::Record(r) = &mut edit {
-        r.action = Action::Update;
-    }
+    let edit = post_edit("p", 2, "new-cid", post_value(WORLD, SCENE, "edited"));
     vec![
         vec![
             world(WORLD),
             scene(SCENE),
+            admission("removed", "q", "removed-cid", AUTHOR, SCENE, 1, 1),
             admission("a", "p", "post-cid", AUTHOR, SCENE, 1, 2),
             edited_admission,
             closing,
         ],
-        vec![post("p", 1, "post-cid", post_value(WORLD, SCENE, "original")), edit],
+        vec![
+            post("p", 1, "post-cid", post_value(WORLD, SCENE, "original")),
+            edit,
+            post("q", 3, "removed-cid", post_value(WORLD, SCENE, "removed")),
+            delete(AUTHOR, POST, "q", 4),
+            post("q", 5, "other-cid", post_value(WORLD, SCENE, "unadmitted replacement")),
+        ],
     ]
 }
 
 // Every legal cross-repository delivery and retry yields the same admitted scene.
-// Joining only when the admission arrives would permanently lose early admissions.
+// Joining only on arrival would lose early admissions. A live URI alone
+// would resurrect the withdrawn version when a different post took its key.
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
     #[test]
@@ -545,10 +565,7 @@ async fn edits_keep_the_admitted_bytes_until_superseded() {
     let (_, _, mut indexer, router) = setup().await;
     let old = post_value(WORLD, SCENE, "old");
     let new = post_value(WORLD, SCENE, "new");
-    let mut update = post("p", 2, "new-cid", new.clone());
-    if let Event::Record(r) = &mut update {
-        r.action = Action::Update;
-    }
+    let update = post_edit("p", 2, "new-cid", new.clone());
     indexer
         .ingest(&[
             world(WORLD),
@@ -573,6 +590,56 @@ async fn edits_keep_the_admitted_bytes_until_superseded() {
         ok(&router, &scene_path("")).await["posts"],
         json!([expected_post("new", "p", "new-cid", 0, 1, &new)])
     );
+}
+
+/// A deletion withdraws even the admitted version before a World closing arrives.
+/// A scene-only filter would still leak the withdrawn body through exact reads.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL and S3 (devenv up)"]
+async fn author_deletion_withdraws_all_post_versions_without_a_closing() {
+    let (pool, archive, mut indexer, router) = setup().await;
+    let original = post_value(WORLD, SCENE, "admitted");
+    let first = post("p", 1, "old", original.clone());
+    let edit = post_edit("p", 2, "edit", post_value(WORLD, SCENE, "unadmitted"));
+    indexer
+        .ingest(&[
+            scene(SCENE),
+            first.clone(),
+            admission("a", "p", "old", AUTHOR, SCENE, 0, 1),
+            edit,
+        ])
+        .await
+        .expect("admitted post and unadmitted edit");
+    let pin = |cid: &str| version(AUTHOR, POST, "p", cid);
+    assert_eq!(ok(&router, &pin("old")).await["value"], original);
+    indexer
+        .ingest(&[delete(AUTHOR, POST, "p", 3), first])
+        .await
+        .expect("delete and stale redelivery");
+    let withdrawn = async || {
+        assert_eq!(ok(&router, &scene_path("")).await["posts"], json!([]));
+        for cid in ["old", "edit"] {
+            assert_eq!(query(&router, &pin(cid)).await.0, StatusCode::NOT_FOUND);
+        }
+    };
+    withdrawn().await;
+    projection::rebuild(&pool, &archive)
+        .await
+        .expect("rebuild after deletion");
+    withdrawn().await;
+
+    let replacement = post_value(WORLD, SCENE, "replacement");
+    indexer
+        .ingest(&[
+            post("p", 6, "new", replacement.clone()),
+            delete(AUTHOR, POST, "p", 5),
+            post("p", 4, "late", post_value(WORLD, SCENE, "also withdrawn")),
+        ])
+        .await
+        .expect("recreation before a late deletion and its post");
+    withdrawn().await;
+    assert_eq!(query(&router, &pin("late")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ok(&router, &pin("new")).await["value"], replacement);
 }
 
 /// A closing survives deletion, byte-identical recreation and stale deliveries.
@@ -867,10 +934,7 @@ async fn missing_new_version_does_not_revive_superseded_admission() {
     }
     indexer.ingest(&[newer]).await.expect("new admission");
     assert_eq!(ok(&router, &scene_path("")).await["posts"], json!([]));
-    let mut update = post("p", 2, "new-cid", new.clone());
-    if let Event::Record(r) = &mut update {
-        r.action = Action::Update;
-    }
+    let update = post_edit("p", 2, "new-cid", new.clone());
     indexer.ingest(&[update]).await.expect("new version");
     assert_eq!(
         ok(&router, &scene_path("")).await["posts"],

@@ -1,10 +1,12 @@
 //! The worker process under its limits: a post that never ends, or eats
 //! memory, is stopped, and the supervisor says so.
 
+#![cfg(feature = "worker")]
+
 use std::path::Path;
 use std::process::{Output, Stdio};
 
-use motet_render::job::{Failure, Job, Limits, Outcome};
+use motet_render::job::{Failure, Job, Limits, Outcome, Prose};
 use motet_render::supervisor::Supervisor;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -49,6 +51,66 @@ async fn a_post_renders_through_the_worker() {
         .await
         .expect("worker starts");
     assert_eq!(outcome.map(|r| r.pages.len()), Ok(1));
+}
+
+/// Preserve Typst semantics and literal angle brackets without handing the
+/// client HTML to interpret. Escaping twice would display entities instead.
+#[tokio::test]
+async fn prose_preserves_emphasis_and_markup_as_literal_text() {
+    let source = "The *door* opens. `</script>`";
+    let prose = supervisor()
+        .render_prose(&job(source))
+        .await
+        .expect("worker starts")
+        .expect("prose");
+    let tree = serde_json::to_value(prose).expect("preview JSON");
+    assert_eq!(
+        tree,
+        serde_json::json!({"nodes": [{"tag": "p", "children": [
+            {"text": "The "}, {"tag": "strong", "children": [{"text": "door"}]},
+            {"text": " opens. "}, {"tag": "code", "children": [{"text": "</script>"}]}
+        ]}]})
+    );
+}
+
+/// The supported prefix must not become a misleading preview if the rest
+/// contains a link, frame, attribute, forbidden file or ignored element.
+#[tokio::test]
+async fn unsupported_prose_refuses_the_whole_preview() {
+    for source in [
+        r#"Hello #link("https://example.com")[here]"#,
+        r#"Hello #html.elem("script")[alert]"#,
+        r#"Hello #html.elem("em", attrs: (style: "color:red"))[there]"#,
+        "Hello #html.frame[there]",
+        "Hello #h(2cm) there",
+        r#"Hello #read("/etc/hostname")"#,
+    ] {
+        let result = supervisor().render_prose(&job(source)).await.expect("worker starts");
+        assert!(matches!(result, Err(Failure::Source(_))), "{source}: {result:?}");
+    }
+}
+
+/// Expansion can consume the whole output budget from a short source. A
+/// text-only byte count misses deep trees, wide trees and JSON escaping.
+#[tokio::test]
+async fn prose_bounds_tree_shape_and_wire_bytes() {
+    let nested = format!("{}x{}", "#strong[".repeat(17), "]".repeat(17));
+    for source in [nested, "*x* ".repeat(1025)] {
+        let result = supervisor().render_prose(&job(&source)).await.expect("worker starts");
+        assert!(result.is_err(), "oversize tree accepted");
+    }
+    let mut expanded = job(r#"#("x" * 262145)"#);
+    expanded.limits.max_output_bytes = usize::MAX;
+    assert_eq!(
+        supervisor().render_prose(&expanded).await.expect("worker starts"),
+        Err(Failure::TooLarge(Prose::MAX_BYTES))
+    );
+    let mut tiny = job(&format!("`{}`", "\"".repeat(32)));
+    tiny.limits.max_output_bytes = 100;
+    assert_eq!(
+        supervisor().render_prose(&tiny).await.expect("worker starts"),
+        Err(Failure::TooLarge(100))
+    );
 }
 
 #[tokio::test]

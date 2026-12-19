@@ -15,7 +15,7 @@ motet-dice = { path = "crates/dice" }
 motet-lexicons = { path = "crates/lexicons" }
 motet-log = { path = "crates/log" }
 motet-net = { path = "crates/net" }
-motet-render = { path = "crates/render" }
+motet-render = { path = "crates/render", default-features = false }
 motet-rules = { path = "crates/rules" }
 motet-spaces = { path = "crates/spaces" }
 motet-tenor = { path = "crates/tenor" }
@@ -88,6 +88,7 @@ uuid = { version = "1", features = ["v7", "serde"] }
 # Typst. The worker's Typst follows typst.ts once the vector renderer lands
 # (docs/adr/0008-rendering.md); until then plain typst for static SVG.
 typst = "0.15.1"
+typst-html = "0.15.1"
 typst-assets = { version = "0.15.1", features = ["fonts"] }
 typst-layout = "0.15.1"
 typst-svg = "0.15.1"

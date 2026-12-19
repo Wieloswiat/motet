@@ -34,6 +34,7 @@ getrandom.workspace = true
 motet-lexicons.workspace = true
 motet-log.workspace = true
 motet-net.workspace = true
+motet-render.workspace = true
 motet-rules.workspace = true
 motet-spaces.workspace = true
 motet-xrpc.workspace = true

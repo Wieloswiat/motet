@@ -34,6 +34,7 @@ fn router(authenticate: Authenticate, timeout: Duration) -> axum::Router {
         }),
         authenticate,
         Limits::new(1, 1, timeout, None),
+        "/unused".into(),
     )
     .expect("served AppView router")
 }

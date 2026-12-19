@@ -3195,6 +3195,7 @@ dependencies = [
  "motet-lexicons",
  "motet-log",
  "motet-net",
+ "motet-render",
  "motet-rules",
  "motet-spaces",
  "motet-tenor",
@@ -3294,6 +3295,7 @@ dependencies = [
  "tokio",
  "typst",
  "typst-assets",
+ "typst-html",
  "typst-layout",
  "typst-svg",
 ]

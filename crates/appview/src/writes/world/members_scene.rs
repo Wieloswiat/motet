@@ -44,14 +44,8 @@ pub(super) const OPEN: Method = Method {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum Action {
-    Stage {
-        world: String,
-        title: String,
-        cast: Vec<String>,
-    },
-    Open {
-        attempt: Uuid,
-    },
+    Stage(Draft),
+    Open { attempt: Uuid },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -128,9 +122,9 @@ async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Respon
     let action: Action =
         serde_json::from_slice(&input.body).map_err(|_| invalid("invalid members-only scene action"))?;
     match action {
-        Action::Stage { world, title, cast } => {
+        Action::Stage(draft) => {
             let binding = session_binding(state, caller, &input.headers).await?;
-            let draft = validate_draft(Draft { world, title, cast })?;
+            let draft = validate_draft(draft)?;
             let target = controlled_target(state, &draft.world).await?;
             state
                 .client
@@ -161,6 +155,15 @@ fn validate_draft(mut draft: Draft) -> Result<Draft, XrpcError> {
     if title.len() != draft.title.len() {
         draft.title = title.into();
     }
+    if draft
+        .directory_label
+        .as_deref()
+        .is_some_and(|label| !motet_lexicons::valid_directory_label(label))
+    {
+        return Err(invalid(
+            "a directory label must be 1 to 80 characters without controls or surrounding whitespace",
+        ));
+    }
     if draft.cast.len() > MAX_CAST
         || draft.cast.iter().any(
             |did| !matches!(parse_input(did), Ok(InputType::Plc(parsed) | InputType::Web(parsed)) if parsed == *did),
@@ -184,6 +187,13 @@ async fn controlled_target(state: &State, world: &str) -> Result<Target, XrpcErr
         return Err(XrpcError::NotFound);
     }
     Ok(target)
+}
+
+#[derive(Serialize)]
+struct OpenRequest<'a> {
+    op: Uuid,
+    #[serde(flatten)]
+    draft: &'a Draft,
 }
 
 /// Run one staged open under the authenticated caller and the original session.
@@ -217,7 +227,11 @@ pub(crate) async fn open(
         .await
         .map_err(|error| consent_error(&error))?
         .ok_or_else(consent_required)?;
-    let request = json!({"op":attempt,"world":world,"title":intent.draft.title,"cast":intent.draft.cast});
+    let request = serde_json::to_value(OpenRequest {
+        op: attempt,
+        draft: &intent.draft,
+    })
+    .map_err(|_| XrpcError::Internal)?;
     let response = state
         .client
         .post(&target, &token, tenor::NSID, &request)
@@ -304,7 +318,7 @@ fn journal_error(error: store::Error) -> XrpcError {
             name: "WorldSceneOpenQuota",
             message: "This browser session has too many staged or previously sent scene openings.".into(),
         },
-        store::Error::Size => invalid("the scene-opening title and cast exceed the secure draft size"),
+        store::Error::Size => invalid("the scene-opening request exceeds the secure draft size"),
         store::Error::Store => XrpcError::Internal,
     }
 }

@@ -10,17 +10,23 @@ publish.workspace = true
 [[bin]]
 name = "motet-render-worker"
 path = "src/bin/worker.rs"
+required-features = ["worker"]
+
+[features]
+default = ["worker"]
+worker = ["dep:rlimit", "dep:typst", "dep:typst-assets", "dep:typst-html", "dep:typst-layout", "dep:typst-svg"]
 
 [dependencies]
-rlimit.workspace = true
+rlimit = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
-typst.workspace = true
-typst-assets.workspace = true
-typst-layout.workspace = true
-typst-svg.workspace = true
+typst = { workspace = true, optional = true }
+typst-assets = { workspace = true, optional = true }
+typst-html = { workspace = true, optional = true }
+typst-layout = { workspace = true, optional = true }
+typst-svg = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

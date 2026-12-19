@@ -39,6 +39,7 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.setSceneCast?aud=* ",
     "rpc:at.motet.pilot.play.closeScene?aud=* ",
     "rpc:at.motet.pilot.play.getSceneControls?aud=* ",
+    "rpc:at.motet.pilot.play.membership?aud=* ",
     "rpc:at.motet.pilot.play.submitAdmission?aud=*",
 );
 
@@ -565,7 +566,7 @@ pub(super) fn has_required_scope(scope: &str) -> bool {
         "at.motet.pilot.profile",
         "at.motet.pilot.character",
     ];
-    // Discovery is optional for older sessions; its PDS checks that grant when called.
+    // Discovery and invitations are optional for older sessions; the PDS checks them on use.
     let methods = [
         "at.motet.pilot.tenor.reserveWorld",
         "at.motet.pilot.tenor.createWorld",

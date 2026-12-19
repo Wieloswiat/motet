@@ -1,5 +1,7 @@
 //! What a post can and can't reach, compiled in-process.
 
+#![cfg(feature = "worker")]
+
 use motet_render::job::{Failure, Job, Limits};
 use motet_render::worker::render;
 

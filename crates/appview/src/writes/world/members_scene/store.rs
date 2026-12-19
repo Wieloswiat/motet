@@ -12,9 +12,12 @@ const MAX_STAGED: i64 = 8;
 const MAX_LIVE: i64 = 128;
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Draft {
     pub world: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_label: Option<String>,
     pub cast: Vec<String>,
 }
 

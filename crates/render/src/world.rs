@@ -8,7 +8,7 @@ use typst::foundations::{Bytes, Datetime, Duration};
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
-use typst::{Library, LibraryExt, World};
+use typst::{Feature, Library, LibraryExt, World};
 
 struct Fonts {
     book: LazyHash<FontBook>,
@@ -31,6 +31,7 @@ static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| LazyHash::new(Lib
 
 /// One post's compilation environment.
 pub struct Sandbox {
+    library: &'static LazyHash<Library>,
     main: Source,
     date: Option<Datetime>,
     /// Read-only package mirror: `{namespace}/{name}/{version}/…`, filled
@@ -60,9 +61,21 @@ impl Sandbox {
         )
         .intern();
         Self {
+            library: &LIBRARY,
             main: Source::new(main, source),
             date: Datetime::from_ymd(date.0, date.1, date.2),
             packages,
+        }
+    }
+
+    pub(crate) fn prose(source: String, date: (i32, u8, u8)) -> Self {
+        static HTML: LazyLock<LazyHash<Library>> = LazyLock::new(|| {
+            let features = std::iter::once(Feature::Html).collect();
+            LazyHash::new(Library::builder().with_features(features).build())
+        });
+        Self {
+            library: &HTML,
+            ..Self::new(source, date, None)
         }
     }
 
@@ -90,7 +103,7 @@ impl Sandbox {
 
 impl World for Sandbox {
     fn library(&self) -> &LazyHash<Library> {
-        &LIBRARY
+        self.library
     }
 
     fn book(&self) -> &LazyHash<FontBook> {

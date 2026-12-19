@@ -76,8 +76,9 @@ pub fn served_router(
     state: Arc<State>,
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
+    worker: std::path::PathBuf,
 ) -> Result<axum::Router, RegistryError> {
-    served_routes(state, authenticate, limits, None)
+    served_routes(state, authenticate, limits, None, worker)
 }
 
 /// The controlled play methods require the shared protected runtime and continuation guard.
@@ -86,12 +87,13 @@ pub fn served_router_with_members_play(
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
     runtime: Arc<SceneRuntime>,
+    worker: std::path::PathBuf,
 ) -> anyhow::Result<axum::Router> {
     anyhow::ensure!(
         state.auth.member_scene_continuation_enabled(),
         "members play requires the scene continuation guard"
     );
-    Ok(served_routes(state, authenticate, limits, Some(runtime))?)
+    Ok(served_routes(state, authenticate, limits, Some(runtime), worker)?)
 }
 
 fn served_routes(
@@ -99,8 +101,10 @@ fn served_routes(
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
     runtime: Option<Arc<SceneRuntime>>,
+    worker: std::path::PathBuf,
 ) -> Result<axum::Router, RegistryError> {
     let (service, posting) = register(&state, authenticate, runtime);
+    let service = crate::preview::register(service, worker);
     let oauth = state.auth.router_with_scene_posting(posting);
     Ok(service
         .into_router(state)?
@@ -132,6 +136,7 @@ fn register(
         .method(GET_SCENE, get_scene)
         .method(GET_SESSION, get_session)
         .method(GET_POST_STATUS, get_post_status);
+    let service = writes::characters::register(service);
     let controlled = state.auth.private_consent_enabled();
     let service = if controlled { entry::register(service) } else { service };
     let (service, posting) = match runtime {
@@ -235,12 +240,26 @@ fn param<'a>(input: &'a Input, name: &str) -> Result<&'a str, XrpcError> {
         .ok_or_else(|| XrpcError::InvalidRequest(format!("{name} is required")))
 }
 
+// A shared cache must not keep serving a scene after its World restricts access.
+fn scene_response(value: impl Serialize) -> Response {
+    ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(value)).into_response()
+}
+
 async fn get_record_version(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
     let (uri, cid) = (param(&input, "uri")?, param(&input, "cid")?);
+    // A personal record can change Worlds between edits. Check this version,
+    // not the latest record or an admission that might never arrive.
     let row: Option<(serde_json::Value, bool)> = sqlx::query_as(
         "SELECT v.record, r.cid IS NOT DISTINCT FROM v.cid \
          FROM projection.record_versions v JOIN projection.records r USING (uri) \
-         WHERE v.uri = $1 AND v.cid = $2",
+         WHERE v.uri = $1 AND v.cid = $2 AND CASE \
+           WHEN r.collection IN ('at.motet.pilot.post', 'at.motet.pilot.roll.request') THEN \
+               jsonb_typeof(v.record->'world') = 'string' AND NOT EXISTS ( \
+                   SELECT 1 FROM service.public_post_cutoff WHERE world = v.record->>'world' AND reads_restricted) \
+           WHEN r.collection IN ('at.motet.pilot.scene', 'at.motet.pilot.admission', \
+                                 'at.motet.pilot.closing', 'at.motet.pilot.roll.result') THEN \
+               NOT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world = r.did AND reads_restricted) \
+           ELSE true END",
     )
     .bind(uri)
     .bind(cid)
@@ -250,16 +269,14 @@ async fn get_record_version(state: Arc<State>, _caller: Caller, input: Input) ->
         tracing::error!(error = %e, "getRecordVersion");
         XrpcError::Internal
     })?;
-    // Never seen is "this version isn't available", never the current text
-    // in its place.
+    // A restricted version and a missing version give the same response.
     let (value, current) = row.ok_or(XrpcError::NotFound)?;
-    Ok(Json(RecordVersion {
+    Ok(scene_response(RecordVersion {
         uri: uri.to_owned(),
         cid: cid.to_owned(),
         current,
         value,
-    })
-    .into_response())
+    }))
 }
 
 #[derive(Serialize)]
@@ -293,6 +310,8 @@ struct Place {
 
 #[derive(Serialize)]
 struct AdmittedPost {
+    #[serde(rename = "characterName", skip_serializing_if = "Option::is_none")]
+    character_name: Option<String>,
     admission: StrongRef,
     uri: String,
     cid: String,
@@ -303,6 +322,7 @@ struct AdmittedPost {
 
 #[derive(sqlx::FromRow)]
 struct PostRow {
+    character_name: Option<String>,
     admission_uri: String,
     admission_cid: String,
     post_uri: String,
@@ -487,6 +507,7 @@ async fn list_scenes(state: Arc<State>, _caller: Caller, input: Input) -> Result
     let mut rows: Vec<(String, String, String, serde_json::Value)> = sqlx::query_as(
         "SELECT rkey, uri, cid, record FROM projection.scenes \
          WHERE world_did = $1 AND ($2::text IS NULL OR rkey COLLATE \"C\" > $2 COLLATE \"C\") \
+           AND NOT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world = $1 AND reads_restricted) \
          ORDER BY rkey COLLATE \"C\" LIMIT $3",
     )
     .bind(&world.did)
@@ -508,7 +529,7 @@ async fn list_scenes(state: Arc<State>, _caller: Caller, input: Input) -> Result
         .into_iter()
         .map(|(_, uri, cid, value)| Record { uri, cid, value })
         .collect();
-    Ok(Json(Scenes { scenes, cursor }).into_response())
+    Ok(scene_response(Scenes { scenes, cursor }))
 }
 
 async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
@@ -520,18 +541,33 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
     }
     let cursor = optional_param(&input, "cursor").map(page_cursor).transpose()?;
     let world = world(&state.pool, param(&input, "actor")?).await?;
-    let row: Option<(String, String, serde_json::Value)> =
-        sqlx::query_as("SELECT uri, cid, record FROM projection.scenes WHERE world_did = $1 AND rkey = $2")
-            .bind(&world.did)
-            .bind(scene)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|error| database_error(&error))?;
+    // Read the gate, scene and posts at one point in time. A cutoff between
+    // queries must not let later posts through an earlier scene check.
+    let mut snapshot = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(|error| database_error(&error))?;
+    let row: Option<(String, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT uri, cid, record FROM projection.scenes WHERE world_did = $1 AND rkey = $2 \
+           AND NOT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world = $1 AND reads_restricted)",
+    )
+    .bind(&world.did)
+    .bind(scene)
+    .fetch_optional(&mut *snapshot)
+    .await
+    .map_err(|error| database_error(&error))?;
     let (uri, cid, value) = row.ok_or(XrpcError::NotFound)?;
     let scene_record = Record { uri, cid, value };
     let mut rows: Vec<PostRow> = sqlx::query_as(
-        "SELECT admission_uri, admission_cid, post_uri, post_cid, author, epoch, place_seq, record \
-         FROM projection.admitted_posts WHERE world_did = $1 AND scene = $2 \
+        "SELECT admission_uri, admission_cid, post_uri, post_cid, author, epoch, place_seq, p.record, \
+            CASE WHEN jsonb_typeof(c.record->'name') = 'string' AND octet_length(c.record->>'name') <= 640 \
+                 THEN c.record->>'name' END AS character_name \
+         FROM projection.admitted_posts p \
+         LEFT JOIN projection.records c ON c.uri = p.record->>'character' \
+            AND p.record->>'register' = 'in-character' AND c.did = p.author \
+            AND c.collection = 'at.motet.pilot.character' AND c.record->>'$type' = c.collection AND c.cid IS NOT NULL \
+         WHERE world_did = $1 AND scene = $2 \
          AND ($3::bigint IS NULL OR (epoch, place_seq) > ($3, $4)) \
          ORDER BY epoch, place_seq LIMIT $5",
     )
@@ -540,9 +576,10 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
     .bind(cursor.map(|c| c.0))
     .bind(cursor.map(|c| c.1))
     .bind(i64::try_from(limit + 1).map_err(|_| XrpcError::Internal)?)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *snapshot)
     .await
     .map_err(|error| database_error(&error))?;
+    snapshot.commit().await.map_err(|error| database_error(&error))?;
     let more = rows.len() > limit;
     if more {
         rows.pop();
@@ -561,6 +598,9 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
             },
             uri: row.post_uri,
             cid: row.post_cid,
+            character_name: row
+                .character_name
+                .filter(|name| !name.trim().is_empty() && !name.contains(char::is_control)),
             author: row.author,
             place: Place {
                 epoch: row.epoch,
@@ -569,11 +609,10 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
             value: row.record,
         })
         .collect();
-    Ok(Json(ScenePage {
+    Ok(scene_response(ScenePage {
         world,
         scene: scene_record,
         posts,
         cursor,
-    })
-    .into_response())
+    }))
 }

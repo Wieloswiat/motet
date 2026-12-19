@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 use typst_layout::PagedDocument;
 
-use crate::job::{Failure, Job, Limits, Outcome, Rendered};
+use crate::job::{Failure, Format, Job, Limits, Outcome, Rendered, WireJob};
 use crate::world::Sandbox;
+
+mod prose;
 
 /// Runs one job from stdin and writes its outcome to stdout as JSON.
 ///
@@ -18,11 +20,18 @@ use crate::world::Sandbox;
 pub fn run(packages: Option<PathBuf>) -> std::io::Result<()> {
     apply_ceiling_limits()?;
     let input = read_bounded_input(std::io::stdin().lock(), Limits::MAX_INPUT_BYTES)?;
-    let job: Job = serde_json::from_slice(&input).map_err(std::io::Error::other)?;
+    let wire: WireJob<String> = serde_json::from_slice(&input).map_err(std::io::Error::other)?;
+    let job = Job {
+        source: wire.source,
+        date: wire.date,
+        limits: wire.limits.clamp_to_ceiling(),
+    };
     apply_job_limits(job.limits)?;
-    let outcome = render(&job, packages);
     let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer(&mut stdout, &outcome).map_err(std::io::Error::other)?;
+    match wire.format {
+        Format::Svg => serde_json::to_writer(&mut stdout, &render(&job, packages)).map_err(std::io::Error::other)?,
+        Format::Prose => prose::write(&mut stdout, job)?,
+    }
     stdout.flush()
 }
 

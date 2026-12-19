@@ -38,6 +38,7 @@ const GET_SERVICE_AUTH: &str = "com.atproto.server.getServiceAuth";
 const GET_SPACE_DELEGATION: &str = "com.atproto.space.getDelegationToken";
 const CREATE_RECORD: &str = "com.atproto.repo.createRecord";
 const GET_RECORD: &str = "com.atproto.repo.getRecord";
+const LIST_RECORDS: &str = "com.atproto.repo.listRecords";
 const MEMBERS_SCENE: &str = "at.motet.pilot.space.membersScene";
 const CREATE_SPACE_RECORD: &str = "com.atproto.space.createRecord";
 const GET_SPACE_RECORD: &str = "com.atproto.space.getRecord";
@@ -412,6 +413,29 @@ impl PdsClient {
             return Err(PdsError::Endpoint);
         }
         self.get_record_with_grant(&grant, POST, rkey).await
+    }
+
+    /// Read one page from the signed-in member's public repo, never a caller-named account.
+    pub(crate) async fn list_records_by_ref(
+        &self,
+        session: &SessionRef,
+        collection: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value, PdsError> {
+        if !atproto_record::nsid::is_valid_nsid(collection) || !(1..=100).contains(&limit) {
+            return Err(PdsError::InvalidRequest);
+        }
+        let grant = self.fresh_grant(session).await?;
+        let mut url = method_url(&self.fetcher, &grant.pds, LIST_RECORDS)?;
+        url.query_pairs_mut()
+            .append_pair("repo", &grant.did)
+            .append_pair("collection", collection)
+            .append_pair("limit", &limit.to_string());
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        successful_body(resource_call(&self.fetcher, &grant, Method::GET, &url, None).await?)
     }
 
     /// Read a record from the authorized member's repo after an uncertain write.

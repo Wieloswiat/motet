@@ -58,6 +58,7 @@ pub(crate) fn is_method(method: &str) -> bool {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum Action {
     SelectRoster { world: String },
+    SelectLabel { world: String, choice: String },
     Consent { id: Uuid, purpose: Purpose, status: Phase },
     Cancel { id: Uuid, purpose: Purpose, status: Phase },
     PreparePost { id: Uuid, purpose: Purpose, status: Phase },
@@ -93,7 +94,8 @@ async fn choice(state: &State, input: Input, posting: Posting) -> Result<Respons
     let action = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
     let headers = &input.headers;
     match action {
-        Action::SelectRoster { world } => select_roster(state, &input, &world).await,
+        Action::SelectRoster { world } => select_roster(state, &input, &world, None).await,
+        Action::SelectLabel { world, choice } => select_roster(state, &input, &world, Some(&choice)).await,
         Action::Consent { id, purpose, status } => {
             let started = state
                 .auth
@@ -130,7 +132,7 @@ async fn choice(state: &State, input: Input, posting: Posting) -> Result<Respons
     }
 }
 
-async fn select_roster(state: &State, input: &Input, world: &str) -> Result<Response, XrpcError> {
+async fn select_roster(state: &State, input: &Input, world: &str, choice: Option<&str>) -> Result<Response, XrpcError> {
     let viewer = state
         .auth
         .scene_continuation_session(&input.headers)
@@ -141,7 +143,7 @@ async fn select_roster(state: &State, input: &Input, world: &str) -> Result<Resp
         .roster_client(state.auth.pds())
         .map_err(|_| error(&ContinuationError::Unavailable))?;
     let result = client
-        .select_sole_member_scene(&viewer, world)
+        .select_directory_scene(&viewer, world, choice)
         .await
         .map_err(|cause| match cause {
             RosterError::ConsentRequired => error(&ContinuationError::ConsentRequired),
@@ -150,7 +152,8 @@ async fn select_roster(state: &State, input: &Input, world: &str) -> Result<Resp
         })?;
     let body = match result {
         SoleScene::Empty => json!({"directory":"empty"}),
-        SoleScene::Multiple => json!({"directory":"multiple"}),
+        SoleScene::Multiple(choices) if choices.is_empty() => json!({"directory":"multiple"}),
+        SoleScene::Multiple(choices) => json!({"directory":"multiple", "choices":choices}),
         SoleScene::Incomplete => json!({"directory":"incomplete"}),
         SoleScene::Selected(selection) => {
             let pending = state

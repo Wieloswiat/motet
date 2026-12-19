@@ -19,9 +19,41 @@ fn draft() -> Draft {
     validate_draft(Draft {
         world: WORLD.into(),
         title: TITLE.into(),
+        directory_label: None,
         cast: vec![CAST.into()],
     })
     .expect("fixture draft")
+}
+
+/// Resuming a private opening cannot silently publish the title as a label,
+/// accept hidden controls, or add a new label after staging.
+#[test]
+fn only_an_explicit_valid_label_reaches_the_host() {
+    let attempt = Uuid::now_v7();
+    let stage = json!({"action":"stage", "world": WORLD, "title": TITLE, "cast": []});
+    let request = |body| -> Result<_, XrpcError> {
+        let Action::Stage(draft) = serde_json::from_value(body).unwrap() else {
+            panic!("expected a stage");
+        };
+        let draft = validate_draft(draft)?;
+        let wire = OpenRequest {
+            op: attempt,
+            draft: &draft,
+        };
+        Ok(serde_json::to_value(wire).unwrap())
+    };
+    assert!(request(stage.clone()).unwrap().get("directoryLabel").is_none());
+    for invalid in [String::new(), " padded".into(), "new\nline".into(), "a".repeat(81)] {
+        let mut bad = stage.clone();
+        bad["directoryLabel"] = invalid.into();
+        assert!(request(bad).is_err());
+    }
+    let mut valid = stage;
+    let label = "🌙".repeat(80);
+    valid["directoryLabel"] = json!(label);
+    assert_eq!(request(valid).unwrap()["directoryLabel"], label);
+    let replay = json!({"action":"open", "attempt":attempt, "directoryLabel": "new"});
+    assert!(serde_json::from_value::<Action>(replay).is_err());
 }
 
 fn binding(session: SessionRef) -> Binding<'static> {
@@ -98,8 +130,11 @@ async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original
     let expiry = Utc::now() + Duration::hours(2);
     let original = binding(session(&vault, expiry).await);
     let replacement = binding(session(&vault, expiry).await);
+    let label = "The midnight train";
+    let mut labeled = draft();
+    labeled.directory_label = Some(label.into());
     let attempt = source
-        .stage(&original, draft(), ENDPOINT.into())
+        .stage(&original, labeled, ENDPOINT.into())
         .await
         .expect("stage immutable scene intent");
     assert!(matches!(
@@ -118,9 +153,14 @@ async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original
         .load(&original, attempt)
         .await
         .expect("the exact draft survives a different AppView");
-    assert_eq!(restored.draft.world, WORLD);
-    assert_eq!(restored.draft.title, TITLE);
-    assert_eq!(restored.draft.cast, vec![CAST]);
+    let request = OpenRequest {
+        op: attempt,
+        draft: &restored.draft,
+    };
+    assert_eq!(
+        serde_json::to_value(request).expect("wire request"),
+        json!({"world": WORLD, "title": TITLE, "cast": [CAST], "directoryLabel": label, "op": attempt})
+    );
     assert!(matches!(
         observer.begin_dispatch(replacement.session, attempt).await,
         Err(Error::Unavailable)
@@ -129,7 +169,9 @@ async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original
         "SELECT attempted AND expires_at = session_expires_at, sealed FROM service.members_scene_open_attempts WHERE id = $1",
     ).bind(attempt).fetch_one(&pool).await.expect("retained attempt");
     assert!(preserved);
-    assert!(!sealed.windows(TITLE.len()).any(|window| window == TITLE.as_bytes()));
+    for text in [TITLE, label] {
+        assert!(!sealed.windows(text.len()).any(|window| window == text.as_bytes()));
+    }
     let abandoned = source
         .stage(&original, draft(), ENDPOINT.into())
         .await

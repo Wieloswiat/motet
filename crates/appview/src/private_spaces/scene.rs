@@ -1,6 +1,6 @@
 //! An internal scene page; no HTTP method exposes it.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -8,10 +8,12 @@ use atproto_dasl::{DecodeConfig, from_slice_to_json_with_config};
 use atproto_identity::resolve::{InputType, parse_input};
 use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
+use motet_lexicons::at_motet_pilot_memberscenecontinuation::DirectoryEntry;
 use motet_lexicons::{Record, at_motet_pilot_scene::Scene};
 use motet_rules::world::Place;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 
 use super::reader::CheckedReader;
@@ -85,7 +87,7 @@ fn is_members_scene(space: &SpaceUri) -> bool {
 pub(crate) enum SoleScene {
     Empty,
     Incomplete,
-    Multiple,
+    Multiple(Vec<DirectoryEntry>),
     Selected(SceneSelection),
 }
 
@@ -172,28 +174,14 @@ impl<'pds> Client<'pds> {
         select_hint(*session, space, &directory)
     }
 
-    /// Select only the sole verified scene of a complete directory. No keys leave this check.
-    pub(crate) async fn select_sole_member_scene(
+    /// Both listing and choosing use a fresh, complete roster for the current session.
+    pub(crate) async fn select_directory_scene(
         &self,
         session: &SessionRef,
         world: &str,
+        choice: Option<&str>,
     ) -> Result<SoleScene, RosterError> {
-        let directory = self.member_scenes(session, world).await?;
-        if !directory.complete {
-            return Ok(SoleScene::Incomplete);
-        }
-        let key = match directory.scene_keys.as_slice() {
-            [] => return Ok(SoleScene::Empty),
-            [key] => key,
-            _ => return Ok(SoleScene::Multiple),
-        };
-        let space =
-            known_space(world, &format!("at:space/{world}/{MEMBERS_SCENE}/{key}")).map_err(|_| RosterError::Refused)?;
-        if !is_members_scene(&space) {
-            return Err(RosterError::Refused);
-        }
-        let selection = select_hint(*session, space, &directory).map_err(|_| RosterError::Refused)?;
-        Ok(SoleScene::Selected(selection))
+        self.member_scenes(session, world).await?.select(session, world, choice)
     }
 
     /// Stage already admitted material using only the selected reader's exact scene consent.
@@ -292,6 +280,62 @@ impl<'pds> Client<'pds> {
         .await
         .map_err(|_| SceneError::Unavailable)?
     }
+}
+
+impl MemberScenes {
+    pub(super) fn select(
+        &self,
+        session: &SessionRef,
+        world: &str,
+        choice: Option<&str>,
+    ) -> Result<SoleScene, RosterError> {
+        // Never reinterpret a stale selection as a request for the last remaining scene.
+        let key = match (self.complete, self.scene_keys.as_slice(), choice) {
+            (false, _, None) => return Ok(SoleScene::Incomplete),
+            (true, [], None) => return Ok(SoleScene::Empty),
+            (true, [key], None) => key.as_str(),
+            (true, _, None) => {
+                let choices = self
+                    .unique_labels()
+                    .map(|(label, key)| DirectoryEntry {
+                        choice: directory_choice(session, world, key, label),
+                        label: label.to_owned(),
+                        extra: serde_json::Map::new(),
+                    })
+                    .collect();
+                return Ok(SoleScene::Multiple(choices));
+            }
+            (true, [_, _, ..], Some(requested)) => self
+                .unique_labels()
+                .find_map(|(label, key)| (directory_choice(session, world, key, label) == requested).then_some(key))
+                .ok_or(RosterError::Refused)?,
+            (_, _, Some(_)) => return Err(RosterError::Refused),
+        };
+        let space =
+            known_space(world, &format!("at:space/{world}/{MEMBERS_SCENE}/{key}")).map_err(|_| RosterError::Refused)?;
+        if !is_members_scene(&space) {
+            return Err(RosterError::Refused);
+        }
+        let selection = select_hint(*session, space, self).map_err(|_| RosterError::Refused)?;
+        Ok(SoleScene::Selected(selection))
+    }
+}
+
+// A choice identifies a displayed row, not a credential. Bind the browser session
+// so a second account in the same tab cannot reuse the previous reader's list.
+fn directory_choice(session: &SessionRef, world: &str, scene: &str, label: &str) -> String {
+    let mut digest = Sha256::new_with_prefix(b"motet/member-scene-choice/v1\0");
+    digest.update(session.as_bytes());
+    digest.update(world);
+    digest.update([0]);
+    digest.update(scene);
+    digest.update([0]);
+    digest.update(label);
+    let mut choice = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(choice, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    choice
 }
 
 fn select_hint(
@@ -588,6 +632,76 @@ mod tests {
         assert!(matches!(PlayPlace::from_placed(placed), Err(SceneError::Unavailable)));
     }
 
+    /// A displayed choice must still name the same unique row. A positional
+    /// choice or a fallback to the sole remaining scene could select a different consent target.
+    #[test]
+    fn directory_choice_cannot_follow_a_reassigned_label_or_changed_account() {
+        let session = SessionRef::from_db(&[15; 32]).expect("fixture session");
+        let other = SessionRef::from_db(&[16; 32]).expect("other session");
+        let world = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_world = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        let first = "3k5c5oqqa2222";
+        let second = "3k5c5oqqa2223";
+        let third = "3k5c5oqqa2224";
+        let roster = |rows: &[(&str, Option<&str>)]| {
+            MemberScenes::from_hints(
+                rows.iter()
+                    .map(|(key, label)| ((*key).to_owned(), label.map(str::to_owned))),
+                true,
+            )
+        };
+        let directory = roster(&[(first, None), (second, Some("Harbor"))]);
+        let SoleScene::Multiple(choices) = directory.select(&session, world, None).expect("complete roster") else {
+            panic!("a single labeled option must not auto-select among several scenes");
+        };
+        let [entry] = choices.as_slice() else {
+            panic!("only the labeled scene should be offered")
+        };
+        let choice = Some(entry.choice.as_str());
+        assert_eq!(entry.label, "Harbor");
+        assert!(
+            matches!(directory.select(&session, world, choice), Ok(SoleScene::Selected(selection))
+            if matches!(selection.consent_target(), Some((bound, space, None))
+                if bound == session && space.space_did == world && space.space_key.as_str() == second))
+        );
+        assert!(matches!(
+            directory.select(&other, world, choice),
+            Err(RosterError::Refused)
+        ));
+        assert!(matches!(
+            directory.select(&session, other_world, choice),
+            Err(RosterError::Refused)
+        ));
+        assert!(matches!(
+            directory.select(&session, world, Some(second)),
+            Err(RosterError::Refused)
+        ));
+
+        let duplicate = roster(&[(first, Some("Harbor")), (second, Some("Harbor")), (third, Some("Gate"))]);
+        assert!(
+            matches!(duplicate.select(&session, world, None), Ok(SoleScene::Multiple(rows))
+            if matches!(rows.as_slice(), [row] if row.label == "Gate"))
+        );
+        let mut partial = directory;
+        partial.complete = false;
+        assert!(matches!(
+            partial.select(&session, world, None),
+            Ok(SoleScene::Incomplete)
+        ));
+        for changed in [
+            partial,
+            duplicate,
+            roster(&[(first, None)]),
+            roster(&[(first, Some("Harbor")), (second, None)]),
+            roster(&[(first, None), (second, Some("Quay"))]),
+        ] {
+            assert!(matches!(
+                changed.select(&session, world, choice),
+                Err(RosterError::Refused)
+            ));
+        }
+    }
+
     /// A bounded roster can omit a scene still in the unread suffix; a positive hint is usable either way.
     #[test]
     fn omitted_scene_is_not_a_complete_miss_in_a_partial_roster() {
@@ -595,10 +709,7 @@ mod tests {
         let world = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
         let key = "3k5c5oqqa2222";
         let space = known_space(world, &format!("at:space/{world}/{MEMBERS_SCENE}/{key}")).expect("scene");
-        let mut directory = MemberScenes {
-            scene_keys: vec![],
-            complete: false,
-        };
+        let mut directory = MemberScenes::from_hints(std::iter::empty(), false);
         assert!(matches!(
             select_hint(session, space.clone(), &directory),
             Err(SelectionError::Incomplete)

@@ -19,6 +19,7 @@ use crate::writes::client::{ClientError, Target};
 mod creation;
 mod creation_capability;
 pub(crate) mod members_scene;
+mod membership;
 
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
 const CREATE_WORLD: &str = "at.motet.pilot.tenor.createWorld";
@@ -75,6 +76,7 @@ pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service
         service
     };
     creation_capability::register(service)
+        .method(membership::METHOD, membership::handle)
         .method(BEGIN, begin_world)
         .method(FINISH, finish_world)
         .method(OPEN, open_scene)
@@ -426,6 +428,11 @@ fn client_error(error: ClientError) -> XrpcError {
         ClientError::NotFound => XrpcError::NotFound,
         ClientError::Forbidden => forbidden(),
         ClientError::InvalidRequest(message) => XrpcError::InvalidRequest(message),
+        ClientError::Conflict => XrpcError::Protocol {
+            status: StatusCode::CONFLICT,
+            name: "Conflict",
+            message: "The World changed. Refresh before making another change.".into(),
+        },
         ClientError::InvalidSwap => XrpcError::Protocol {
             status: StatusCode::BAD_REQUEST,
             name: "InvalidSwap",

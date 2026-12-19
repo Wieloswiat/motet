@@ -47,6 +47,8 @@ pub enum ClientError {
     Forbidden,
     #[error("{0}")]
     InvalidRequest(String),
+    #[error("the World rejected a conflicting mutation")]
+    Conflict,
     #[error("the scene changed since the supplied swapRecord")]
     InvalidSwap,
     #[error("the scene is already closed")]
@@ -402,6 +404,11 @@ fn response_error(status: StatusCode, body: Option<&Value>) -> ClientError {
         StatusCode::UNAUTHORIZED => ClientError::Unauthorized,
         StatusCode::FORBIDDEN => ClientError::Forbidden,
         StatusCode::NOT_FOUND => ClientError::NotFound,
+        StatusCode::CONFLICT
+            if body.and_then(|value| value.get("error")).and_then(Value::as_str) == Some("Conflict") =>
+        {
+            ClientError::Conflict
+        }
         StatusCode::BAD_REQUEST => {
             let code = body.and_then(|value| value.get("error")).and_then(Value::as_str);
             match code {

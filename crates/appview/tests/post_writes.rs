@@ -795,13 +795,17 @@ async fn wait_for(pool: &PgPool, state: &str, require_paused: bool) -> (String, 
     .expect("outbox reached its expected state")
 }
 
-/// Missing or non-TID operations must be rejected before contacting the PDS.
-/// Accepting a generic record key would defer failure to the real PDS.
+/// A stale tab must not publish as a replacement account or speak as another
+/// player's character. Reject invalid operations before contacting either host.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
 async fn invalid_post_operations_are_rejected_before_publication() {
     let fixture = Fixture::new(false).await;
+    let op = atproto_record::tid::Tid::new().to_string();
+    let foreign = format!("at://{OTHER_AUTHOR}/at.motet.pilot.character/{op}");
     for input in [
+        json!({"op":op,"author":OTHER_AUTHOR,"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character"}),
+        json!({"op":op,"character":foreign,"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character"}),
         json!({"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character"}),
         json!({"op":uuid::Uuid::now_v7().to_string(),"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character"}),
     ] {
@@ -817,8 +821,12 @@ async fn invalid_post_operations_are_rejected_before_publication() {
         let status = response.status();
         let body = to_bytes(response.into_body(), 64 * 1024).await.expect("response body");
         let answer: Value = serde_json::from_slice(&body).expect("response JSON");
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
-        assert_eq!(answer["error"], "InvalidRequest");
+        if input.get("author").is_some() {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            assert_eq!(answer["error"], "InvalidRequest");
+        }
     }
     assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.network.tokens.load(Ordering::SeqCst), 0);

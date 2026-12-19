@@ -26,15 +26,28 @@ CREATE TABLE records (
 );
 CREATE INDEX records_by_collection ON records (collection, did);
 
--- Every version seen, current or not: replies, admissions and reports pin
--- exact versions, and show "this version isn't available" only when it was
--- never seen.
-CREATE TABLE record_versions (
+-- Keep the latest revision that carried each pin. Recreating the same
+-- bytes after a deletion gives that pin a newer revision, not a new CID.
+CREATE TABLE observed_versions (
     uri text NOT NULL,
     cid text NOT NULL,
     rev text COLLATE "C" NOT NULL,
     record jsonb NOT NULL,
     PRIMARY KEY (uri, cid)
+);
+
+-- A post deletion withdraws every earlier version, even if the author
+-- later writes a different post at the same address.
+CREATE TABLE post_deletions (
+    uri text PRIMARY KEY,
+    rev text COLLATE "C" NOT NULL
+);
+
+-- Replies and scene admissions must agree on which versions are available.
+CREATE VIEW record_versions AS
+SELECT v.* FROM observed_versions v
+WHERE NOT EXISTS (
+    SELECT 1 FROM post_deletions d WHERE d.uri = v.uri AND d.rev >= v.rev
 );
 
 -- A Space repository has its own revision history, separate from the
@@ -105,13 +118,13 @@ FROM records
 WHERE collection = 'at.motet.pilot.scene' AND cid IS NOT NULL
     AND jsonb_typeof(record) = 'object';
 
--- A World admits a version, not the author's current record. Historical
--- versions remain available even after an edit or a delete.
+-- An unadmitted edit must not displace the admitted version. Require a
+-- live record, not a match against its current CID.
 CREATE VIEW posts AS
 SELECT r.did AS author, v.uri, v.cid, v.record
 FROM records r
 JOIN record_versions v ON v.uri = r.uri
-WHERE r.collection = 'at.motet.pilot.post';
+WHERE r.collection = 'at.motet.pilot.post' AND r.cid IS NOT NULL;
 
 -- Lexicon validation is a separate ingestion stage. A bad place must not
 -- make every read of a scene fail or turn an invalid value into a position.
@@ -153,8 +166,8 @@ WHERE r.collection = 'at.motet.pilot.closing' AND r.cid IS NOT NULL;
 
 -- Select the newest admission before joining the post: an edit whose new
 -- version has not arrived must not expose the superseded version again.
--- Closings pin the admission itself, so identical bytes admitted later at a
--- different place remain visible.
+-- An admission pins a CID, not an author revision. Only a World closing
+-- distinguishes a closed place from a byte-identical recreation.
 CREATE VIEW admitted_posts AS
 WITH ranked AS (
     SELECT a.*,

@@ -46,6 +46,7 @@ pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request:
     let method = path.ok().map(|Path(nsid)| nsid);
     let read = method.as_deref().is_some_and(read_wire::is_method);
     let private = read
+        || method.as_deref() == Some(motet_lexicons::at_motet_pilot_membership::NSID)
         || method
             .as_deref()
             .is_some_and(|nsid| is_method(nsid) || continuation_wire::is_method(nsid) || members_post::is_method(nsid));
