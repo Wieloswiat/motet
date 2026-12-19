@@ -82,6 +82,7 @@ class Recovery(unittest.TestCase):
         result = subprocess.run(
             [
                 sys.executable,
+                "-B",
                 recovery.__file__,
                 "--output",
                 self.output,
