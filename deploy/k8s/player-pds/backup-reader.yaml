@@ -1,0 +1,41 @@
+# Create only while the PDS writer is stopped. Not part of either overlay.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: motet-player-pds-backup
+  namespace: motet
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 3600
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: reader
+      image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      command: [sleep, '3600']
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: state
+          mountPath: /state
+          readOnly: true
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          memory: 64Mi
+  volumes:
+    - name: state
+      persistentVolumeClaim:
+        claimName: motet-player-pds
+        readOnly: true
