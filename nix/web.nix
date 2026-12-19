@@ -37,7 +37,7 @@ let
       pname = "motet-web";
       src = source manifests;
       fetcherVersion = 4;
-      hash = "sha256-5C/8m/xqQeEXMyn59xwtPxO9fDmMBb1/3wjLTBumD5o=";
+      hash = "sha256-hv3kbETCPW/aaMVv7+aBJ7fIP0r3lisUPShXrRWojdg=";
     };
     nativeBuildInputs = [
       node
