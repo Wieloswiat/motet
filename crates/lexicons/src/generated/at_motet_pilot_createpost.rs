@@ -10,8 +10,14 @@ pub const NSID: &str = "at.motet.pilot.createPost";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePostInput {
+    /// Refuse a changed session before publishing a saved draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     /// Typst source.
     pub body: String,
+    /// An in-character post may name a character from this author's public repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<String>,
     /// An author-chosen TID, reused for retries of the same post and used as its record key.
     pub op: String,
     pub register: String,

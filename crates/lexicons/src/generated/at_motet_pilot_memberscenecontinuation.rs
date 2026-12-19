@@ -4,13 +4,27 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Choose the sole scene of a complete verified roster, explicitly request consent, prepare post permission, or cancel the displayed choice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryEntry {
+    pub choice: String,
+    /// Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title.
+    pub label: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Select a sole scene or an explicit directory label from a complete verified roster, request consent, prepare post permission, or cancel the displayed choice.
 pub const NSID: &str = "at.motet.pilot.memberSceneContinuation";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemberSceneContinuationInput {
     pub action: String,
+    /// Opaque selection from the current roster. Not an access grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,6 +43,8 @@ pub struct MemberSceneContinuationInput {
 pub struct MemberSceneContinuationOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorize_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<DirectoryEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

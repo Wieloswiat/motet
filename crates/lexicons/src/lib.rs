@@ -29,6 +29,17 @@ pub fn catalog() -> Result<&'static BaseCatalog, &'static str> {
     CATALOG.as_ref().map_err(String::as_str)
 }
 
+/// A scene directory label is shared with all members. Accept only its
+/// canonical form so the choice a reader sees binds the exact signed text.
+#[must_use]
+pub fn valid_directory_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 320
+        && label.trim() == label
+        && label.chars().count() <= 80
+        && !label.chars().any(char::is_control)
+}
+
 /// A record type: its collection NSID and record-key kind.
 pub trait Record {
     const NSID: &'static str;

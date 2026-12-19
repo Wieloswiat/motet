@@ -1,0 +1,38 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getCharacter",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Read the current version of one public character from the signed-in player's repository.",
+			"parameters": {
+				"type": "params",
+				"required": ["rkey"],
+				"properties": {
+					"rkey": {
+						"type": "string",
+						"format": "tid"
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.listCharacters#card"
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

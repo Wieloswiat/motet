@@ -14,6 +14,9 @@ pub struct OpenMembersSceneInput {
     pub arc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast: Option<Vec<String>>,
+    /// Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     /// A caller-chosen operation ID, unique to this World and actor.

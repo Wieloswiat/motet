@@ -40,6 +40,13 @@
 								"type": "string",
 								"format": "did"
 							}
+						},
+						"directoryLabel": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 320,
+							"maxGraphemes": 80,
+							"description": "Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title."
 						}
 					}
 				}

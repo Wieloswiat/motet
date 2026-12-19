@@ -1,0 +1,115 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.membership",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Use the signed-in account to manage World invitations. Only owners may invite, cancel or remove ordinary members. Only the intended player may accept or decline. Returns the current relationship; only owners see pending invitations and ordinary memberships.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "action", "actor"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "invite", "accept", "decline", "cancel", "remove"]
+						},
+						"member": {
+							"type": "string",
+							"format": "did",
+							"description": "Target account. Required only for invite, cancel and remove."
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Exact invitation for accept, decline or cancel; current membership CID for remove."
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key",
+							"description": "Unique operation key. Required except for status. Keep it unchanged on retry."
+						},
+						"actor": {
+							"type": "string",
+							"format": "did",
+							"description": "Expected signed-in account. Not an authority claim."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["status"],
+					"properties": {
+						"status": {
+							"type": "string",
+							"enum": ["owner", "member", "invited", "outside"]
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Present only for an invited player."
+						},
+						"invitations": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "ref",
+								"ref": "#entry"
+							}
+						},
+						"members": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "ref",
+								"ref": "#entry"
+							}
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		},
+		"entry": {
+			"type": "object",
+			"required": ["member", "revision"],
+			"properties": {
+				"member": {
+					"type": "string",
+					"format": "did"
+				},
+				"revision": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 512
+				}
+			}
+		}
+	}
+}

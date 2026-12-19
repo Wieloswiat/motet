@@ -9,6 +9,8 @@ export interface OpenMembersSceneInput {
   attempt?: string;
   /** Required for stage, prohibited for open. The World adds the opener. */
   cast?: string[];
+  /** Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title. */
+  directoryLabel?: string;
   /** Required for stage, prohibited for open. */
   title?: string;
   /** Required for stage, prohibited for open. */

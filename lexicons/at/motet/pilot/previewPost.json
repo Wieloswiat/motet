@@ -1,0 +1,52 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.previewPost",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Render a signed-in reader’s explicit Typst preview in a restricted worker. Nothing is published or retained.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["source"],
+					"properties": {
+						"source": {
+							"type": "string",
+							"maxLength": 65536
+						},
+						"createdAt": {
+							"type": "string",
+							"format": "datetime"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["nodes"],
+					"properties": {
+						"nodes": {
+							"type": "array",
+							"maxLength": 2048,
+							"items": {
+								"type": "unknown"
+							},
+							"description": "Inert text or allowlisted semantic elements with children. No attributes, links or markup strings."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidSource"
+				},
+				{
+					"name": "Unavailable"
+				}
+			]
+		}
+	}
+}

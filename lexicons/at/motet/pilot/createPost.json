@@ -16,6 +16,16 @@
 							"format": "tid",
 							"description": "An author-chosen TID, reused for retries of the same post and used as its record key."
 						},
+						"author": {
+							"type": "string",
+							"format": "did",
+							"description": "Refuse a changed session before publishing a saved draft."
+						},
+						"character": {
+							"type": "string",
+							"format": "at-uri",
+							"description": "An in-character post may name a character from this author's public repo."
+						},
 						"world": { "type": "string", "format": "did" },
 						"scene": { "type": "string", "format": "record-key" },
 						"body": { "type": "string", "maxLength": 65536, "description": "Typst source." },

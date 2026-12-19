@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub struct AdmittedPost {
     pub admission: StrongRef,
     pub author: String,
+    /// Current public name, only for a character record in this author’s own repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_name: Option<String>,
     pub cid: String,
     pub place: Place,
     pub uri: String,

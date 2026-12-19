@@ -4,6 +4,8 @@
 export interface AdmittedPost {
   admission: StrongRef;
   author: string;
+  /** Current public name, only for a character record in this author’s own repository. */
+  characterName?: string;
   cid: string;
   place: Place;
   uri: string;

@@ -1,0 +1,57 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.createCharacter",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Create a public character in the signed-in player's repository. Retry the same operation with the same text. Never replaces an existing record.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["author", "op", "name"],
+					"properties": {
+						"author": {
+							"type": "string",
+							"format": "did",
+							"description": "Must match the signed-in player."
+						},
+						"op": {
+							"type": "string",
+							"format": "tid",
+							"description": "Record key. Its timestamp supplies createdAt so retries produce the same record."
+						},
+						"name": {
+							"type": "string",
+							"maxGraphemes": 64,
+							"maxLength": 640
+						},
+						"summary": {
+							"type": "string",
+							"maxLength": 8192,
+							"description": "Typst source."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.listCharacters#card"
+				}
+			},
+			"errors": [
+				{
+					"name": "CharacterConflict"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

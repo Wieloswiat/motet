@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Choose the sole scene of a complete verified roster, explicitly request consent, prepare post permission, or cancel the displayed choice.",
+			"description": "Select a sole scene or an explicit directory label from a complete verified roster, request consent, prepare post permission, or cancel the displayed choice.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
@@ -13,7 +13,7 @@
 					"properties": {
 						"action": {
 							"type": "string",
-							"enum": ["selectRoster", "consent", "cancel", "preparePost"]
+							"enum": ["selectRoster", "consent", "cancel", "preparePost", "selectLabel"]
 						},
 						"world": {
 							"type": "string",
@@ -29,6 +29,11 @@
 						"status": {
 							"type": "string",
 							"enum": ["opening", "selected", "authorizing", "ready", "denied", "retry"]
+						},
+						"choice": {
+							"type": "string",
+							"maxLength": 128,
+							"description": "Opaque selection from the current roster. Not an access grant."
 						}
 					}
 				}
@@ -49,6 +54,14 @@
 						"authorizeUrl": {
 							"type": "string",
 							"format": "uri"
+						},
+						"choices": {
+							"type": "array",
+							"maxLength": 16,
+							"items": {
+								"type": "ref",
+								"ref": "#directoryEntry"
+							}
 						}
 					},
 					"nullable": ["pending"]
@@ -83,6 +96,23 @@
 				"status": {
 					"type": "string",
 					"enum": ["opening", "selected", "authorizing", "ready", "denied", "retry"]
+				}
+			}
+		},
+		"directoryEntry": {
+			"type": "object",
+			"required": ["label", "choice"],
+			"properties": {
+				"label": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 320,
+					"maxGraphemes": 80,
+					"description": "Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title."
+				},
+				"choice": {
+					"type": "string",
+					"maxLength": 128
 				}
 			}
 		}

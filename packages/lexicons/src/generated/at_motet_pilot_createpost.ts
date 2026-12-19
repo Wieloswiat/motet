@@ -4,8 +4,12 @@
 export const CreatePostNsid = 'at.motet.pilot.createPost' as const;
 
 export interface CreatePostInput {
+  /** Refuse a changed session before publishing a saved draft. */
+  author?: string;
   /** Typst source. */
   body: string;
+  /** An in-character post may name a character from this author's public repo. */
+  character?: string;
   /** An author-chosen TID, reused for retries of the same post and used as its record key. */
   op: string;
   register: string;

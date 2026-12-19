@@ -17,6 +17,9 @@ pub struct OpenMembersSceneInput {
     /// Required for stage, prohibited for open. The World adds the opener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast: Option<Vec<String>>,
+    /// Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_label: Option<String>,
     /// Required for stage, prohibited for open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,

@@ -6,6 +6,8 @@ export const OpenMembersSceneNsid = 'at.motet.pilot.play.openMembersScene' as co
 export interface OpenMembersSceneInput {
   arc?: string;
   cast?: string[];
+  /** Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title. */
+  directoryLabel?: string;
   location?: string;
   /** A caller-chosen operation ID, unique to this World and actor. */
   op: string;

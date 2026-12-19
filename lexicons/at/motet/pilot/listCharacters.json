@@ -1,0 +1,81 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.listCharacters",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Read one page of public characters from the signed-in player's repository.",
+			"parameters": {
+				"type": "params",
+				"properties": {
+					"cursor": {
+						"type": "string",
+						"maxLength": 512
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["characters"],
+					"properties": {
+						"characters": {
+							"type": "array",
+							"maxLength": 20,
+							"items": {
+								"type": "ref",
+								"ref": "#card"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"maxLength": 512
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		},
+		"card": {
+			"type": "object",
+			"description": "The text of one public character and the exact record version it came from.",
+			"required": ["uri", "cid", "rkey", "name", "createdAt"],
+			"properties": {
+				"uri": {
+					"type": "string",
+					"format": "at-uri"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"rkey": {
+					"type": "string",
+					"format": "tid"
+				},
+				"name": {
+					"type": "string",
+					"maxGraphemes": 64,
+					"maxLength": 640
+				},
+				"summary": {
+					"type": "string",
+					"maxLength": 8192,
+					"description": "Typst source."
+				},
+				"createdAt": {
+					"type": "string",
+					"format": "datetime"
+				}
+			}
+		}
+	}
+}
