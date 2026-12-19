@@ -243,7 +243,8 @@ fn service_caller(lxm: &str) -> Caller {
 
 /// The verifier must see the actual verb and unmodified URI, not headers
 /// claiming them. Losing that context would permit proof reuse on another
-/// method or resource. This exercises transport binding, not `DPoP` cryptography.
+/// method or resource. Handlers must receive every signed item in order, even
+/// when keys repeat. This tests transport binding, not `DPoP` cryptography.
 #[tokio::test]
 async fn authentication_binds_credentials_to_the_http_context() {
     let authenticate: Authenticate = Arc::new(|request| {
@@ -271,9 +272,13 @@ async fn authentication_binds_credentials_to_the_http_context() {
                 access: Access::Service,
                 max_body: 0,
             },
-            |calls: Arc<AtomicUsize>, caller: Caller, _: Input| async move {
+            |calls: Arc<AtomicUsize>, caller: Caller, input: Input| async move {
                 calls.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(caller.did(), Some("did:plc:alice"));
+                assert_eq!(
+                    input.params,
+                    [("item".into(), "a/b".into()), ("item".into(), "c".into())]
+                );
                 Ok("invoked".into_response())
             },
         );
@@ -286,6 +291,13 @@ async fn authentication_binds_credentials_to_the_http_context() {
             "GET",
             "/xrpc/test.readProtected?item=a%2Fb&item=c",
             StatusCode::OK,
+        ),
+        (
+            "GET",
+            "/xrpc/test.readProtected?item=c&item=a%2Fb",
+            "GET",
+            "/xrpc/test.readProtected?item=a%2Fb&item=c",
+            StatusCode::UNAUTHORIZED,
         ),
         (
             "GET",
@@ -452,6 +464,11 @@ fn assert_preflight_headers(
     requested_headers: Option<&str>,
 ) {
     assert_public_cors(response);
+    // A cached approval must not apply to a different verb or header set.
+    assert_varies_on(
+        response,
+        &["access-control-request-method", "access-control-request-headers"],
+    );
     if response.status().is_success() {
         assert_eq!(
             response.headers()["access-control-allow-methods"],
@@ -564,6 +581,29 @@ async fn browser_preflights_validate_the_declaration_without_authentication_or_b
         assert_eq!(authentications.load(Ordering::SeqCst), 0);
         assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// An empty or ambiguous Origin must not grant a preflight. Looking only at
+/// the first header would silently accept conflicting client origins.
+#[tokio::test]
+async fn preflight_requires_one_nonempty_origin() {
+    let router = router(Arc::new(AtomicUsize::new(0)));
+    for origins in [&[][..], &[""], &["https://client.test", "https://other.test"]] {
+        let mut request = Request::builder()
+            .method("OPTIONS")
+            .uri("/xrpc/test.putThing")
+            .header("access-control-request-method", "POST");
+        for &origin in origins {
+            request = request.header("origin", origin);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{origins:?}");
+        assert_preflight_headers(&response, Some("POST"), None);
     }
 }
 
@@ -689,7 +729,11 @@ fn assert_no_cors(response: &axum::response::Response) {
 }
 
 fn assert_varies_on_credentials(response: &axum::response::Response) {
-    for header in ["cookie", "authorization"] {
+    assert_varies_on(response, &["cookie", "authorization"]);
+}
+
+fn assert_varies_on(response: &axum::response::Response, headers: &[&str]) {
+    for header in headers {
         assert!(response.headers().get_all("vary").iter().any(|value| {
             value
                 .to_str()

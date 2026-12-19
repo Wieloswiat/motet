@@ -71,26 +71,17 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
         /// Readers receive content exactly within a nonrevoked verification's clock window.
-        /// Catches future timestamps accepted by saturating subtraction and exclusive deadlines.
+        /// Catches stale checks masking a revocation and future times treated as zero age.
         #[test]
-        fn serving_never_outlives_access(
-            (at, now, bound) in clock_cases(),
-            revoked: bool,
-            present: bool,
-        ) {
-            let verified = present.then_some(Verified { at_millis: at, revoked });
-            let decision = decide(verified, now, bound);
-            let now = u128::from(now);
-            let at = u128::from(at);
-            let deadline = at + u128::from(bound);
-            let expected = if !present || revoked {
-                Decision::Refuse
-            } else if (at..=deadline).contains(&now) {
-                Decision::Serve
-            } else {
-                Decision::Stale
-            };
-            prop_assert_eq!(decision, expected);
+        fn serving_never_outlives_access((at_millis, now, bound) in clock_cases()) {
+            let start = u128::from(at_millis);
+            let window = start..=start + u128::from(bound);
+            let expected = if window.contains(&u128::from(now)) { Decision::Serve } else { Decision::Stale };
+            let active = Verified { at_millis, revoked: false };
+            let revoked = Verified { at_millis, revoked: true };
+            prop_assert_eq!(decide(Some(active), now, bound), expected);
+            prop_assert_eq!(decide(Some(revoked), now, bound), Decision::Refuse);
+            prop_assert_eq!(decide(None, now, bound), Decision::Refuse);
         }
     }
 

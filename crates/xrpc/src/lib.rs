@@ -280,19 +280,36 @@ mod tests {
                 access: Access::AppviewSession,
                 max_body: 0,
             },
+            Method {
+                nsid: "test.space",
+                kind: Kind::Query,
+                access: Access::SpaceCredential,
+                max_body: 0,
+            },
         ])
         .expect("no duplicates")
     }
 
-    fn caller() -> impl Strategy<Value = Caller> {
+    fn service_token() -> impl Strategy<Value = Caller> {
         let nsid = prop_oneof![
             Just("at.motet.pilot.getScene".to_owned()),
             Just("at.motet.pilot.submitPost".to_owned()),
             Just("at.motet.pilot.play.submitAdmission".to_owned()),
             Just("test.session".to_owned()),
+            Just("test.space".to_owned()),
             "[a-z.]{1,30}",
         ];
         let issuer = prop_oneof![Just("did:plc:a".to_owned()), Just("did:plc:a#atproto_pds".to_owned()),];
+        (issuer, nsid).prop_map(|(did, lxm)| Caller::Service {
+            did,
+            lxm,
+            audience: "did:web:motet.test".into(),
+            jti: None,
+            expires_at: u64::MAX,
+        })
+    }
+
+    fn caller() -> impl Strategy<Value = Caller> {
         prop_oneof![
             Just(Caller::Anonymous),
             Just(Caller::Account {
@@ -306,17 +323,13 @@ mod tests {
                 space: "at:space/did:plc:world/group.opensocial.meta/self".into(),
                 audience: "did:plc:world".into(),
             }),
-            (issuer, nsid).prop_map(|(did, lxm)| Caller::Service {
-                did,
-                lxm,
-                audience: "did:web:motet.test".into(),
-                jti: None,
-                expires_at: u64::MAX,
-            }),
+            service_token(),
         ]
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
         /// Fail closed: whatever the caller, an undeclared method is never reached.
         #[test]
         fn undeclared_methods_are_never_reachable(nsid in "[a-zA-Z.]{1,40}", caller in caller()) {
@@ -326,16 +339,22 @@ mod tests {
             prop_assert_eq!(r.authorize(&nsid, Kind::Procedure, &caller).err(), Some(XrpcError::MethodNotImplemented));
         }
 
-        /// A service token opens only the exact method it names, and fragment issuers cannot act as accounts.
+        /// A service token opens at most its named method. Catches method checks
+        /// skipped on public reads and fragment issuers treated as accounts.
         #[test]
-        fn service_tokens_open_only_their_own_method(caller in caller()) {
+        fn service_tokens_open_only_their_own_method(caller in service_token()) {
             let r = registry();
+            let mut allowed = r.methods()
+                .filter(|m| r.authorize(m.nsid, m.kind, &caller).is_ok())
+                .map(|m| m.nsid);
             if let Caller::Service { did, lxm, .. } = &caller {
-                for m in r.methods().filter(|m| matches!(m.access, Access::Account | Access::AppviewSession | Access::Service)) {
-                    let ok = r.authorize(m.nsid, m.kind, &caller).is_ok();
-                    let expected = lxm == m.nsid && (m.access == Access::Service || !did.contains('#'));
-                    prop_assert_eq!(ok, expected, "{} with token for {} from {}", m.nsid, lxm, did);
-                }
+                let expected = match lxm.as_str() {
+                    "at.motet.pilot.getScene" | "at.motet.pilot.play.submitAdmission" => Some(lxm.as_str()),
+                    "at.motet.pilot.submitPost" | "test.session" if !did.contains('#') => Some(lxm.as_str()),
+                    _ => None,
+                };
+                prop_assert_eq!(allowed.next(), expected);
+                prop_assert_eq!(allowed.next(), None);
             }
         }
 
