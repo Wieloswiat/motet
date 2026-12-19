@@ -6,6 +6,10 @@
 //! evaluation runs deterministically from the unsealed 32-byte seed through
 //! [`SeededSource`].
 
+mod issuance;
+
+pub use issuance::{REQUEST_PUBLIC, RequestError, record_public};
+
 use motet_dice::{Expr, Limits, Roll, RollError, SEED_LEN, SeededSource};
 use motet_rules::Did;
 use motet_rules::dice::{Failure, RequestKey};

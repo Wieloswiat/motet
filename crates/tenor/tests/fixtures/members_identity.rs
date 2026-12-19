@@ -231,6 +231,64 @@ async fn check_first_private_scene(f: &Fixture, did: &Did) {
     assert_eq!(missing.get("error"), Some(&json!("RecordNotFound")));
 }
 
+/// Only the opener’s explicit label belongs in the members index. Neither a
+/// receipt replay with a changed label nor a generic Space write can opt in
+/// an unlabeled scene, rename it, or copy its private title into the index.
+#[tokio::test]
+async fn only_an_explicit_label_at_open_reaches_the_members_index() {
+    let mut f = Fixture::with_members_world_writes(true).await;
+    let (reserved, _) = reserve(&f, reservation(&f, "directory", "directory.motet.test", false)).await;
+    let (did, request) = signed_request(&f, &reserved);
+    assert_eq!(account_call(&f, FINISH, request).await.0, StatusCode::OK);
+    let members = spaces::world_space(&did, spaces::MEMBERS).unwrap();
+    let title = "Secret meeting at dawn";
+    let open = |op| json!({"op": op, "world": did.as_str(), "title": title});
+    let mut labeled = open("listed");
+    for invalid in [json!(""), json!(" "), json!("a\tb"), json!("x".repeat(81))] {
+        labeled["directoryLabel"] = invalid;
+        assert_eq!(
+            f.post(OPEN_MEMBERS, labeled.clone(), OWNER, did.as_str()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let name = "The Raven";
+    labeled["directoryLabel"] = name.into();
+    for (mut request, expected) in [(open("unlisted"), None), (labeled, Some(name))] {
+        let (status, reply) = f.post(OPEN_MEMBERS, request.clone(), OWNER, did.as_str()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let opened: OpenMembersSceneOutput = serde_json::from_value(reply.clone()).unwrap();
+        f.reopen().await;
+        assert_eq!(
+            f.post(OPEN_MEMBERS, request.clone(), OWNER, did.as_str()).await,
+            (status, reply)
+        );
+        request["directoryLabel"] = "Changed".into();
+        assert_eq!(
+            f.post(OPEN_MEMBERS, request, OWNER, did.as_str()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let collection = "group.opensocial.space";
+        let row = spaces::record(f.shard.reader(), &members, collection, &opened.generation)
+            .await
+            .unwrap()
+            .expect("World index entry");
+        let mut record = atproto_dasl::from_slice_to_json(&row.value).unwrap();
+        assert_eq!(record["space"], opened.space);
+        assert_eq!(record.get("motetDirectoryLabel"), expected.map(Value::from).as_ref());
+        assert!(!record.to_string().contains(title));
+        record["motetDirectoryLabel"] = title.into();
+        let overwrite = json!({"space":members.to_string(), "repo":did.as_str(), "collection": collection,
+            "rkey":opened.generation, "record":record });
+        assert_eq!(
+            f.post("com.atproto.space.putRecord", overwrite, OWNER, did.as_str())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
 /// Default deployments do not register the experimental operations, even for signed callers.
 #[tokio::test]
 async fn private_routes_require_operator_opt_in() {

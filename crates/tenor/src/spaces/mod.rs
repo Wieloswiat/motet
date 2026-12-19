@@ -213,6 +213,13 @@ pub async fn write_as_world(
 ) -> Result<SpaceCommitted, SpaceError> {
     require_live(&info_txn(txn, space).await?)?;
     validate_authority_records(txn, space, &writes).await?;
+    // A grant or removal through a generic Space write also supersedes any
+    // pending invitation. Otherwise an ejected member could accept it later.
+    for write in &writes {
+        if write.collection == Membership::NSID {
+            txn.delete(keys::invitation(&Did::new(&space.space_did), &write.rkey));
+        }
+    }
     let access_changes = notify::AccessChanges::from_writes(&writes);
     let committed = commit_records(txn, space, writes).await?;
     if access_changes.affects_access() {
@@ -377,6 +384,12 @@ async fn validate_authority_records(txn: &Txn<'_>, space: &SpaceUri, writes: &[S
         if write.collection == AccessRecord::NSID {
             let access: AccessRecord =
                 atproto_dasl::from_slice(value).map_err(|e| SpaceError::Invalid(e.to_string()))?;
+            if access.public == Some(true)
+                && space.space_key.as_str() == "self"
+                && matches!(space.space_type.as_str(), MEMBERS | GMS)
+            {
+                return Err(SpaceError::Invalid("the roster and audit log must stay private".into()));
+            }
             if space.space_type.as_str() == MEMBERS_SCENE
                 && (access.public != Some(false)
                     || access.grants != members_scene_access(space).grants
@@ -456,14 +469,18 @@ async fn insert_info(txn: &mut Txn<'_>, space: &SpaceUri, indexed: bool) -> Resu
     Ok(info)
 }
 
-fn index_write(info: &SpaceInfo) -> Result<SpaceWrite, SpaceError> {
+fn index_write(info: &SpaceInfo, directory_label: Option<String>) -> Result<SpaceWrite, SpaceError> {
+    let mut extra = serde_json::Map::new();
+    if let Some(label) = directory_label {
+        extra.insert("motetDirectoryLabel".into(), label.into());
+    }
     SpaceWrite::create(
         SpaceIndex::NSID,
         &info.generation,
         &SpaceIndex {
             space: info.space.to_string(),
             created_at: Datetime::now().into_string(),
-            extra: serde_json::Map::new(),
+            extra,
         },
     )
 }
@@ -479,12 +496,12 @@ pub async fn create(
     if matches!(space.space_type.as_str(), META | MEMBERS | MEMBERS_SCENE) {
         return Err(SpaceError::Invalid("reserved Space".into()));
     }
-    create_space(txn, space, access, indexed)
+    create_space(txn, space, access, indexed, None)
         .await
         .map(|(_, written)| written)
 }
 
-fn member_read_grant(space: &SpaceUri) -> SpaceGrant {
+pub(crate) fn member_read_grant(space: &SpaceUri) -> SpaceGrant {
     SpaceGrant {
         role: WORLD_MEMBER_ROLE.into(),
         scopes: vec![format!(
@@ -503,9 +520,21 @@ fn members_scene_access(space: &SpaceUri) -> AccessRecord {
     }
 }
 
-pub(crate) async fn create_members_scene(txn: &mut Txn<'_>, world: &Did, scene: &Tid) -> Result<SpaceInfo, SpaceError> {
+pub(crate) async fn create_members_scene(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    scene: &Tid,
+    directory_label: Option<String>,
+) -> Result<SpaceInfo, SpaceError> {
+    // Older Worlds could make either Space public. Opening writes the
+    // directory entry to the roster and the scene URI to the audit log.
+    for kind in [MEMBERS, GMS] {
+        if access_txn(txn, &world_space(world, kind)?, None).await?.read {
+            return Err(SpaceError::NotAuthorized);
+        }
+    }
     let space: SpaceUri = format!("at:space/{world}/{MEMBERS_SCENE}/{scene}").parse()?;
-    create_space(txn, &space, members_scene_access(&space), true)
+    create_space(txn, &space, members_scene_access(&space), true, directory_label)
         .await
         .map(|(info, _)| info)
 }
@@ -515,6 +544,7 @@ async fn create_space(
     space: &SpaceUri,
     access: AccessRecord,
     indexed: bool,
+    directory_label: Option<String>,
 ) -> Result<(SpaceInfo, SpaceCommitted), SpaceError> {
     let info = insert_info(txn, space, indexed).await?;
     let written = write_as_world(
@@ -525,7 +555,7 @@ async fn create_space(
     .await?;
     if indexed {
         let members = world_space(&Did::new(&space.space_did), MEMBERS)?;
-        write_as_world(txn, &members, vec![index_write(&info)?]).await?;
+        write_as_world(txn, &members, vec![index_write(&info, directory_label)?]).await?;
     }
     Ok((info, written))
 }
@@ -593,11 +623,29 @@ fn owner_access(public: bool) -> AccessRecord {
     }
 }
 
-fn bootstrap_role(display_name: &str, default: bool) -> Role {
+pub(crate) fn bootstrap_role(display_name: &str, default: bool) -> Role {
     Role {
         default: Some(default),
         description: None,
         display_name: display_name.into(),
+        extra: serde_json::Map::new(),
+    }
+}
+
+pub(crate) fn owner_grant() -> GroupGrant {
+    GroupGrant {
+        role: OWNER_ROLE.into(),
+        assignable: vec![OWNER_ROLE.into(), GM_ROLE.into()],
+        scopes: vec![
+            "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete".into(),
+            "repo:*".into(),
+            "rpc:*".into(),
+            "blob:*/*".into(),
+            "identity:*".into(),
+            "account:email?action=manage".into(),
+            "account:repo?action=manage".into(),
+            "account:status?action=manage".into(),
+        ],
         extra: serde_json::Map::new(),
     }
 }
@@ -612,7 +660,7 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
     let members_info = insert_info(txn, &members, true).await?;
     let gms_info = insert_info(txn, &gms, true).await?;
     let members_only = crate::world::members_only_scenes(txn, world).await?;
-    let mut assignable = vec![OWNER_ROLE.into(), GM_ROLE.into()];
+    let mut owner_grant = owner_grant();
     let mut owner_roles = vec![OWNER_ROLE.into()];
     let mut members_access = owner_access(false);
     let mut writes = vec![
@@ -620,7 +668,7 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
         SpaceWrite::create(Role::NSID, GM_ROLE, &bootstrap_role("GM", false))?,
     ];
     if members_only {
-        assignable.push(WORLD_MEMBER_ROLE.into());
+        owner_grant.assignable.push(WORLD_MEMBER_ROLE.into());
         owner_roles.push(WORLD_MEMBER_ROLE.into());
         members_access.grants.push(member_read_grant(&members));
         writes.push(SpaceWrite::create(
@@ -631,21 +679,7 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
     }
     let mut permissions = Permissions {
         grants: vec![
-            GroupGrant {
-                role: OWNER_ROLE.into(),
-                assignable,
-                scopes: vec![
-                    "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete".into(),
-                    "repo:*".into(),
-                    "rpc:*".into(),
-                    "blob:*/*".into(),
-                    "identity:*".into(),
-                    "account:email?action=manage".into(),
-                    "account:repo?action=manage".into(),
-                    "account:status?action=manage".into(),
-                ],
-                extra: serde_json::Map::new(),
-            },
+            owner_grant,
             GroupGrant {
                 role: GM_ROLE.into(),
                 assignable: Vec::new(),
@@ -674,9 +708,9 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
         SpaceWrite::create(Permissions::NSID, "self", &permissions)?,
         SpaceWrite::create(Membership::NSID, owner.as_str(), &membership)?,
         SpaceWrite::create(AccessRecord::NSID, "self", &members_access)?,
-        index_write(&meta_info)?,
-        index_write(&members_info)?,
-        index_write(&gms_info)?,
+        index_write(&meta_info, None)?,
+        index_write(&members_info, None)?,
+        index_write(&gms_info, None)?,
     ]);
     write_as_world(txn, &members, writes).await?;
     let public = profile.public;

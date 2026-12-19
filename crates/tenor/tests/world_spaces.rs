@@ -321,6 +321,45 @@ impl Op for CreateModality {
     }
 }
 
+/// A generic edit must not expose roster labels or audit subjects. Checking
+/// only the Space type would also block unrelated Spaces with a custom key.
+#[tokio::test]
+async fn reserved_roster_and_audit_spaces_refuse_public_access() {
+    let handle = start(Arc::new(InMemory::new()), true).await;
+    let world = Did::new(WORLD);
+    let custom: SpaceUri = format!("at:space/{world}/{GMS}/custom").parse().unwrap();
+    handle.run(CreateModality(custom.clone())).await.unwrap().unwrap();
+    let mut publish =
+        SpaceWrite::create("group.opensocial.access", "self", &json!({"public":true,"grants":[]})).unwrap();
+    publish.action = OpAction::Update;
+    for kind in [MEMBERS, GMS] {
+        let space = spaces::world_space(&world, kind).unwrap();
+        let before = json_record(handle.reader(), &space, "group.opensocial.access", "self").await;
+        let result = handle
+            .run(WriteRecords {
+                space: space.clone(),
+                writes: vec![publish.clone()],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(SpaceError::Invalid(_))));
+        assert_eq!(
+            json_record(handle.reader(), &space, "group.opensocial.access", "self").await,
+            before
+        );
+        assert!(!spaces::access(handle.reader(), &space, None).await.unwrap().read);
+    }
+    handle
+        .run(WriteRecords {
+            space: custom.clone(),
+            writes: vec![publish],
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(spaces::access(handle.reader(), &custom, None).await.unwrap().read);
+}
+
 struct DeleteSpace(SpaceUri);
 
 impl Op for DeleteSpace {

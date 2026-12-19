@@ -85,9 +85,9 @@ pub(crate) fn register_members<S: Clone + Send + Sync + 'static>(service: Servic
     service.method(method, move |_, caller, input| {
         let shard = shard.clone();
         async move {
-            let input = serde_json::from_slice(&input.body).map_err(invalid)?;
+            let input = serde_json::from_slice(&input.body).map_err(|_| invalid("invalid members scene request"))?;
             let changed = shard
-                .run(OpenMembersScene::new(caller, input)?)
+                .run(OpenMembersScene::from_request(caller, input)?)
                 .await
                 .map_err(internal)??;
             Ok(crate::api::no_store(changed))
@@ -107,23 +107,56 @@ pub struct OpenInput {
     pub cast: Vec<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct MembersOpenInput {
+    #[serde(flatten)]
+    scene: OpenInput,
+    // Keep requests without a label identical to pre-label operation receipts.
+    #[serde(rename = "directoryLabel", skip_serializing_if = "Option::is_none")]
+    directory_label: Option<String>,
+}
+
 /// The explicit private open operation, registered only when opted in.
 /// The trusted caller supplies the verified member and request, not the Space URI.
 #[expect(
     missing_debug_implementations,
     reason = "the staged request can contain private prose"
 )]
-pub struct OpenMembersScene(Mutate);
+pub struct OpenMembersScene {
+    request: MutationRequest,
+    change: Change,
+    directory_label: Option<String>,
+}
 
 impl OpenMembersScene {
     pub fn new(caller: Caller, input: OpenInput) -> Result<Self, XrpcError> {
+        Self::with_directory_label(caller, input, None)
+    }
+
+    /// Only a separate, explicit label may appear in the World members' directory.
+    pub fn with_directory_label(
+        caller: Caller,
+        scene: OpenInput,
+        directory_label: Option<String>,
+    ) -> Result<Self, XrpcError> {
+        Self::from_request(caller, MembersOpenInput { scene, directory_label })
+    }
+
+    fn from_request(caller: Caller, input: MembersOpenInput) -> Result<Self, XrpcError> {
         if !matches!(&caller, Caller::Service { lxm, .. } if lxm == OPEN_MEMBERS) {
             return Err(XrpcError::AuthRequired);
         }
+        if input
+            .directory_label
+            .as_deref()
+            .is_some_and(|label| !motet_lexicons::valid_directory_label(label))
+        {
+            return Err(invalid("invalid members scene directory label"));
+        }
         let request = serde_json::to_value(&input).map_err(internal)?;
-        let (world, op, change) = parse_open(input)?;
+        let (world, op, change) = parse_open(input.scene)?;
         let actor = Actor::from_caller(caller, world).map_err(space_error)?;
-        Ok(Self(Mutate {
+        Ok(Self {
             request: MutationRequest {
                 actor,
                 method: OPEN_MEMBERS,
@@ -131,7 +164,8 @@ impl OpenMembersScene {
                 request,
             },
             change,
-        }))
+            directory_label: input.directory_label,
+        })
     }
 }
 
@@ -140,7 +174,11 @@ impl Op for OpenMembersScene {
     type Error = XrpcError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, Self::Error> {
-        let Mutate { request, change } = self.0;
+        let Self {
+            request,
+            change,
+            directory_label,
+        } = self;
         let mode = request.authorize(txn).await?;
         if !matches!(mode, MembersOnly) {
             return Err(scene_write_forbidden());
@@ -150,7 +188,7 @@ impl Op for OpenMembersScene {
             return Ok(result);
         }
         let (scene, encoded, _) = request.prepare(change, txn).await?;
-        let result = write_members(txn, &request.actor.world, scene, encoded).await?;
+        let result = write_members(txn, &request.actor.world, scene, encoded, directory_label).await?;
         request.finish(txn, receipt_key, &result.uri, &result).await?;
         Ok(result)
     }
@@ -541,6 +579,7 @@ async fn write_members(
     world: &Did,
     scene: String,
     record: Bytes,
+    directory_label: Option<String>,
 ) -> Result<MembersChanged, XrpcError> {
     if txn
         .get(&keys::repo_record(world, SCENE, &scene))
@@ -551,7 +590,7 @@ async fn write_members(
         return Err(internal("members scene key already exists in the public repo"));
     }
     let tid = scene.parse().map_err(internal)?;
-    let info = spaces::create_members_scene(txn, world, &tid)
+    let info = spaces::create_members_scene(txn, world, &tid, directory_label)
         .await
         .map_err(space_error)?;
     let committed = spaces::write_as_world(

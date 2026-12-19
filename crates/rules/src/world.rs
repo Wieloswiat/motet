@@ -185,6 +185,12 @@ impl World {
         }
     }
 
+    /// Current provenance for new decisions. A retry retains its original epoch.
+    #[must_use]
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
     #[must_use]
     pub fn authority_rev(&self) -> u64 {
         self.authority_rev
@@ -257,19 +263,25 @@ impl World {
         Ok(outcome)
     }
 
-    /// Would this post be admitted now? The same check `apply` makes, without
-    /// changing anything: the AppView uses it to warn an author before sending.
-    pub fn check(&self, post: &ReadBack, replaces: Option<&Cid>) -> Result<(), Refusal> {
-        let scene = self.scenes.get(&post.scene).ok_or(Refusal::UnknownScene)?;
+    /// Posts and free-form rolls both require an open scene and an unsuspended cast member.
+    pub fn check_cast(&self, scene: &SceneId, member: &Did) -> Result<(), Refusal> {
+        let scene = self.scenes.get(scene).ok_or(Refusal::UnknownScene)?;
         if !scene.open {
             return Err(Refusal::SceneClosed);
         }
-        if !scene.cast.contains(&post.author) {
+        if !scene.cast.contains(member) {
             return Err(Refusal::NotInCast);
         }
-        if self.suspended.contains(&post.author) {
+        if self.suspended.contains(member) {
             return Err(Refusal::Suspended);
         }
+        Ok(())
+    }
+
+    /// Would this post be admitted now? The same check `apply` makes, without
+    /// changing anything: the AppView uses it to warn an author before sending.
+    pub fn check(&self, post: &ReadBack, replaces: Option<&Cid>) -> Result<(), Refusal> {
+        self.check_cast(&post.scene, &post.author)?;
         let current = self.admitted.get(&post.post.uri);
         if let Some(current) = current {
             if current.scene != post.scene {

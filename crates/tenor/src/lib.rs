@@ -38,6 +38,7 @@ pub mod dice;
 pub mod event;
 pub mod identity;
 pub mod keys;
+mod membership;
 pub mod pds;
 mod plc_genesis;
 pub mod publication;

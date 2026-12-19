@@ -15,7 +15,9 @@
 //! | `o/`        | owner-scoped reservation operations                     |
 //! | `s/`        | Spaces (the spaces module)                             |
 //! | `p/`        | admission publication queue and receipts               |
-//! | `c/`        | typed scene operation receipts                         |
+//! | `c/`        | typed scene and membership operation receipts          |
+//! | `d/`        | public rolls, their operation aliases and result TIDs  |
+//! | `m/`        | pending World invitations by recipient                 |
 //! | `t/`        | spent member service tokens and their expiry order     |
 //!
 //! DIDs contain no `/`, so they can be a path component as they are. A
@@ -159,6 +161,26 @@ pub fn publication_operation(world: &Did, operation: &motet_rules::OperationId) 
     ])
 }
 
+/// Only the public roll.request collection uses this prefix. Never key by CID.
+pub(crate) fn public_roll(world: &Did, author: &Did, rkey: &str) -> Vec<u8> {
+    join(&[
+        b"d/public/",
+        world.as_str().as_bytes(),
+        b"/",
+        author.as_str().as_bytes(),
+        b"/",
+        rkey.as_bytes(),
+    ])
+}
+
+pub(crate) fn roll_operation(world: &Did, op: &motet_rules::OperationId) -> Vec<u8> {
+    join(&[b"d/operation/", world.as_str().as_bytes(), b"/", op.as_str().as_bytes()])
+}
+
+pub(crate) fn last_roll_tid(world: &Did) -> Vec<u8> {
+    join(&[b"d/last/", world.as_str().as_bytes()])
+}
+
 /// Idempotency receipts are isolated by World and verified actor.
 #[must_use]
 pub fn scene_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
@@ -170,6 +192,14 @@ pub fn scene_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
         b"/",
         operation.as_bytes(),
     ])
+}
+
+pub(crate) fn membership_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
+    format!("c/membership/{world}/{actor}/{operation}").into_bytes()
+}
+
+pub(crate) fn invitation(world: &Did, member: &str) -> Vec<u8> {
+    format!("m/{world}/{member}").into_bytes()
 }
 
 /// The last publication decision for a post, including closings.

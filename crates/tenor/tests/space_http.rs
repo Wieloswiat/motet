@@ -1620,29 +1620,24 @@ impl Op for SetListingPolicy {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
         let world = Did::new(WORLD);
-        for (kind, public, scopes) in [
-            (spaces::MEMBERS, true, None),
-            (
-                spaces::GMS,
-                false,
-                Some("space:*?collection=*&action=read_self&manage=update"),
-            ),
+        for (kind, scope) in [
+            (spaces::MEMBERS, "space:*?collection=*&action=read"),
+            (spaces::GMS, "space:*?collection=*&action=read_self&manage=update"),
         ] {
-            let mut grants = vec![SpaceGrant {
-                role: spaces::OWNER_ROLE.into(),
-                scopes: vec!["space:*?collection=*".into()],
-                extra: serde_json::Map::new(),
-            }];
-            if let Some(scope) = scopes {
-                grants.push(SpaceGrant {
-                    role: spaces::GM_ROLE.into(),
-                    scopes: vec![scope.into()],
-                    extra: serde_json::Map::new(),
-                });
-            }
             let access = AccessRecord {
-                public: Some(public),
-                grants,
+                public: Some(false),
+                grants: vec![
+                    SpaceGrant {
+                        role: spaces::OWNER_ROLE.into(),
+                        scopes: vec!["space:*?collection=*".into()],
+                        extra: serde_json::Map::new(),
+                    },
+                    SpaceGrant {
+                        role: spaces::GM_ROLE.into(),
+                        scopes: vec![scope.into()],
+                        extra: serde_json::Map::new(),
+                    },
+                ],
                 extra: serde_json::Map::new(),
             };
             let mut write = SpaceWrite::create(AccessRecord::NSID, "self", &access)?;

@@ -141,7 +141,9 @@ pub fn router_with_members_scene_reader<R: Records + 'static>(
 async fn response_headers(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     if let Ok(Path(nsid)) = path {
-        let private = nsid == receipt::METHOD.nsid || crate::reader_access::is_credential_method(&nsid);
+        let private = nsid == receipt::METHOD.nsid
+            || nsid == crate::membership::METHOD.nsid
+            || crate::reader_access::is_credential_method(&nsid);
         crate::spaces::http::apply_read_headers(&nsid, private, response.headers_mut());
     }
     response
@@ -185,6 +187,7 @@ fn routes<R: Records + 'static>(
     let service = crate::spaces::http::register(crate::sync::methods(service), &spaces);
     let service = crate::repo_writes::register(service, &state.shard);
     let service = crate::scenes::register(service, &state.shard);
+    let service = crate::membership::register(service, &state.shard, members_scene_reader);
     let service = crate::reader_access::register(service, &state.shard);
     let service = if members_scene_reader {
         crate::reader_access::register_credential(service, &state.shard)

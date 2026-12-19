@@ -40,6 +40,9 @@ use audit_space::MarkAuditSpaceDeleted;
 #[path = "fixtures/cutoff.rs"]
 mod cutoff;
 
+#[path = "fixtures/membership.rs"]
+mod memberships;
+
 #[path = "fixtures/private_admission.rs"]
 mod private_admission;
 
@@ -198,6 +201,7 @@ struct Fixture {
     fetcher: Fetcher,
     signing: KeyData,
     repos: AuthorRepos,
+    members_play: bool,
 }
 
 impl Fixture {
@@ -260,6 +264,7 @@ impl Fixture {
             fetcher,
             signing,
             repos: AuthorRepos::default(),
+            members_play: false,
         }
     }
 
@@ -292,13 +297,15 @@ impl Fixture {
             hosting: Arc::clone(&self.hosting),
         });
         let audience = self.hosting.audience().to_owned();
-        api::router(
-            state,
-            motet_xrpc::service_auth::authenticate(
-                resolver,
-                Arc::new(move |aud| api::accepts_audience(aud, &audience)),
-            ),
-        )
+        let authenticate = motet_xrpc::service_auth::authenticate(
+            resolver,
+            Arc::new(move |aud| api::accepts_audience(aud, &audience)),
+        );
+        if self.members_play {
+            api::router_with_members_scene_reader(state, authenticate)
+        } else {
+            api::router(state, authenticate)
+        }
         .expect("the scene registry builds")
     }
 
@@ -402,7 +409,7 @@ impl Fixture {
             .expect("authority records validate");
     }
 
-    async fn grant_player_open(&self) {
+    async fn grant_open(&self, role: &str) {
         let members = spaces::world_space(&Did::new(WORLD), spaces::MEMBERS).expect("members Space URI");
         let row = spaces::record(self.handle().reader(), &members, "group.opensocial.permissions", "self")
             .await
@@ -414,7 +421,7 @@ impl Fixture {
             .and_then(Value::as_array_mut)
             .expect("grants array")
             .push(json!({
-                "role":"player", "assignable":[], "scopes":["rpc:at.motet.pilot.play.openScene"]
+                "role":role, "assignable":[], "scopes":["rpc:at.motet.pilot.play.openScene"]
             }));
         let mut updated = write("group.opensocial.permissions", "self", &permissions);
         updated.action = OpAction::Update;
@@ -949,7 +956,7 @@ async fn scene_open_uses_verified_issuer_current_exact_grant_and_adds_the_opener
     assert_eq!(f.post(OPEN, body.clone(), PLAYER).await.0, StatusCode::FORBIDDEN);
     assert_eq!(f.audit().await, [] as [Value; 0]);
 
-    f.grant_player_open().await;
+    f.grant_open("player").await;
     let token = f.token(PLAYER, &format!("{WORLD}#motet_tenor"), OPEN);
     let (status, opened) = f.post_token(OPEN, body.clone(), &token).await;
     assert_eq!(status, StatusCode::OK, "{opened}");

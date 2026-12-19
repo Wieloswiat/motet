@@ -458,6 +458,26 @@ impl Txn<'_> {
         Ok(Some(self.master.unseal(world, purpose, &sealed)?))
     }
 
+    pub(crate) fn seal_roll_seed(&self, world: &Did, key: &motet_rules::dice::RequestKey) -> Result<Vec<u8>, KeyError> {
+        crate::dice::seal_fresh_seed(self.master, world, key)
+    }
+
+    pub(crate) fn evaluate_roll(
+        &self,
+        request: &motet_rules::dice::Request,
+        expr: &motet_dice::Expr,
+        limits: motet_dice::Limits,
+    ) -> Result<Result<motet_dice::Roll, motet_dice::RollError>, KeyError> {
+        crate::dice::evaluate_sealed(
+            self.master,
+            &request.world,
+            &request.key,
+            &request.sealed_seed,
+            expr,
+            limits,
+        )
+    }
+
     /// Generates a key before the owner's signature determines the World DID.
     /// Its ciphertext is bound to this reservation, not to a provisional DID.
     pub fn generate_reserved_key(&mut self, reservation: &str, purpose: Purpose) -> Result<KeyData, KeyError> {

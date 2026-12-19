@@ -17,6 +17,7 @@ use motet_lexicons::group_opensocial_defs::GroupGrant;
 use motet_lexicons::group_opensocial_membership::Membership;
 use motet_lexicons::group_opensocial_permissions::Permissions;
 use motet_lexicons::group_opensocial_role::Role;
+use motet_lexicons::group_opensocial_space::Space as SpaceIndex;
 use motet_rules::Did;
 use motet_xrpc::Caller;
 
@@ -29,7 +30,7 @@ pub(crate) const AUDIT: &str = Audit::NSID;
 const MAX_SERVICE_TOKEN_ID_BYTES: usize = 256;
 const TOKEN_CLEANUP_LIMIT: usize = 64;
 
-async fn require_active_world(txn: &Txn<'_>, world: &Did) -> Result<(), SpaceError> {
+pub(crate) async fn require_active_world(txn: &Txn<'_>, world: &Did) -> Result<crate::world::WorldInfo, SpaceError> {
     let raw = txn
         .get(&keys::world_info(world))
         .await?
@@ -38,7 +39,7 @@ async fn require_active_world(txn: &Txn<'_>, world: &Did) -> Result<(), SpaceErr
     if info.did != *world || info.status != crate::world::Status::Active {
         return Err(SpaceError::NotAuthorized);
     }
-    Ok(())
+    Ok(info)
 }
 
 async fn current(txn: &Txn<'_>, world: &Did, actor: &Did) -> Result<Policy, SpaceError> {
@@ -352,6 +353,24 @@ impl Policy {
         })
     }
 
+    /// Invitations rely on the current owner's own group grant, not any other
+    /// roles the owner or recipient also happens to hold.
+    pub(crate) async fn owner(
+        txn: &Txn<'_>,
+        info: &crate::world::WorldInfo,
+        permissions: &Permissions,
+    ) -> Result<Self, SpaceError> {
+        let roles = spaces::access::roles_txn(txn, &info.did, info.owner.as_str()).await?;
+        let role = roles
+            .iter()
+            .find(|role| *role == spaces::OWNER_ROLE)
+            .ok_or(SpaceError::NotAuthorized)?;
+        let owner = std::slice::from_ref(role);
+        let mut policy = Self::member(&info.did, owner)?;
+        policy.permissions(permissions, owner)?;
+        Ok(policy)
+    }
+
     fn permissions(&mut self, permissions: &Permissions, roles: &[String]) -> Result<(), SpaceError> {
         for grant in &permissions.grants {
             if roles.contains(&grant.role) {
@@ -474,6 +493,19 @@ impl Policy {
                     let new: Option<Permissions> = write.value.as_deref().map(decode).transpose()?;
                     self.permission_change(old.as_ref(), new.as_ref())?;
                 }
+                SpaceIndex::NSID => {
+                    // A generic index edit must not add, replace or remove a label
+                    // that only the scene-opening operation may publish.
+                    let old: Option<SpaceIndex> = previous.as_ref().map(spaces::record_value).transpose()?;
+                    let new: Option<SpaceIndex> = write.value.as_deref().map(decode).transpose()?;
+                    if old
+                        .iter()
+                        .chain(&new)
+                        .any(|entry| entry.extra.contains_key("motetDirectoryLabel"))
+                    {
+                        return Err(SpaceError::NotAuthorized);
+                    }
+                }
                 Role::NSID if write.action == OpAction::Delete => self.assign(&write.rkey)?,
                 // A fresh role has no privileges. Reusing a referenced ID
                 // restores membership and grants, so it requires assignment.
@@ -559,7 +591,7 @@ impl Policy {
         }
     }
 
-    fn assign(&self, role: &str) -> Result<(), SpaceError> {
+    pub(crate) fn assign(&self, role: &str) -> Result<(), SpaceError> {
         if self.assignable.contains(role) {
             Ok(())
         } else {

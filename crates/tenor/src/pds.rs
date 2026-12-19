@@ -1,4 +1,4 @@
-//! Reading posts back from their authors' PDSes.
+//! Reading records back from their authors' PDSes.
 //!
 //! Every request goes through `motet-net`'s hardened fetcher: the PDS
 //! endpoint comes from a DID document someone else controls, so it is
@@ -191,16 +191,18 @@ struct XrpcError {
     error: String,
 }
 
-impl Records for Pds {
-    async fn fetch(&self, post: &StrongRef) -> Result<Option<Fetched>, FetchError> {
-        let Some((did, collection, rkey)) = split_at_uri(post.uri.as_str()) else {
-            return Ok(None);
-        };
-        if collection != "at.motet.pilot.post" {
-            return Ok(None);
-        }
+impl Pds {
+    pub(crate) async fn public_record(
+        &self,
+        did: &str,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
         let unavailable = |e: &dyn std::fmt::Display| FetchError::Unavailable(e.to_string());
         let document = self.resolver.resolve(did).await.map_err(|e| unavailable(&e))?;
+        if document.id != did {
+            return Err(unavailable(&"the DID document names another account"));
+        }
         let pds = document
             .pds_endpoints()
             .first()
@@ -224,7 +226,22 @@ impl Records for Pds {
                 Err(unavailable(&response.status))
             };
         }
-        let record: GetRecord = serde_json::from_slice(&response.body).map_err(|e| unavailable(&e))?;
+        Ok(Some(response.body))
+    }
+}
+
+impl Records for Pds {
+    async fn fetch(&self, post: &StrongRef) -> Result<Option<Fetched>, FetchError> {
+        let Some((did, collection, rkey)) = split_at_uri(post.uri.as_str()) else {
+            return Ok(None);
+        };
+        if collection != "at.motet.pilot.post" {
+            return Ok(None);
+        }
+        let Some(body) = self.public_record(did, collection, rkey).await? else {
+            return Ok(None);
+        };
+        let record: GetRecord = serde_json::from_slice(&body).map_err(|e| FetchError::Unavailable(e.to_string()))?;
         Ok(Some(Fetched {
             cid: Cid::new(record.cid),
             author: Did::new(did),
