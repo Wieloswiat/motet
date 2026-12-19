@@ -6,6 +6,7 @@ import {
 } from '@motet/lexicons';
 import { XrpcError } from '#lib/api.js';
 import { serverQuery } from '#lib/server/appview.js';
+import { cursorBefore, parsePlace } from '../reading.js';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ request, params, url, parent }) => {
@@ -39,15 +40,18 @@ export const load: PageServerLoad = async ({ request, params, url, parent }) => 
 		}
 	}
 
+	const from = parsePlace(url.searchParams.get('from'));
+
 	try {
 		const scenePage = await serverQuery<at_motet_pilot_getscene.GetSceneOutput>(
 			request,
 			at_motet_pilot_getscene.GetSceneNsid,
-			{ actor: world.did, scene: params.scene, limit: 100 }
+			{ actor: world.did, scene: params.scene, limit: 100, cursor: cursorBefore(from) }
 		);
 
 		return {
 			world,
+			...(from && { from }),
 			scenePage,
 			sceneControls,
 			sceneControlsUnavailable,
@@ -59,6 +63,7 @@ export const load: PageServerLoad = async ({ request, params, url, parent }) => 
 			// A just-opened scene can reach the tenor before its public projection.
 			return {
 				world,
+				...(from && { from }),
 				scenePage: null,
 				sceneControls,
 				sceneControlsUnavailable,

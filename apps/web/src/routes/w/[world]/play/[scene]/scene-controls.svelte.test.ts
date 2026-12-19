@@ -1,6 +1,10 @@
+import type { at_motet_pilot_createpost } from '@motet/lexicons';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { afterEach, expect, it, vi } from 'vitest';
+import AccountBar from '#lib/components/AccountBar.svelte';
+import { nextTid } from '#lib/tid.js';
+import { changeDraft, draftKey, readDraft } from './public-draft.js';
 import ScenePage from './+page.svelte';
 import type { PageProps } from './$types';
 
@@ -148,40 +152,34 @@ it('requires confirmation before closing a scene and sends no request when cance
 
 // Clearing the composer while admission is still pending would destroy the writer's prose
 // if the outbox later refuses the post; drafts must also survive a page reload.
-it('persists drafts across reloads and keeps composer text when a pending post is refused', async () => {
+it('only saves on request and keeps resumed prose when pending admission is refused', async () => {
+	vi.stubGlobal('fetch', () => Promise.resolve(Response.json(member)));
 	const draftText = 'Lady Maren folded the letter twice before answering.';
 	const first = await render(ScenePage, props({ setCast: false, close: false }));
 	const box = first.getByRole('textbox', { name: 'Write a post' });
 	await userEvent.fill(box, draftText);
+	expect(JSON.stringify(localStorage)).not.toContain(draftText);
+	await first.getByRole('button', { name: 'Save draft' }).click();
+	await expect.element(first.getByText('Draft saved in this browser.')).toBeVisible();
 	first.unmount();
 
-	vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+	let uri = '';
+
+	vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
 
+		if (url.includes('auth.getSession')) return Promise.resolve(Response.json(member));
+
 		if (url.includes('at.motet.pilot.createPost')) {
-			return Promise.resolve(
-				new Response(
-					JSON.stringify({
-						uri: 'at://did:plc:opener/at.motet.pilot.post/1',
-						cid: 'bafy-post',
-						status: 'pending'
-					}),
-					{ status: 200, headers: { 'content-type': 'application/json' } }
-				)
-			);
+			const post: at_motet_pilot_createpost.CreatePostInput = JSON.parse(String(init?.body));
+			uri = `at://${member.did}/at.motet.pilot.post/${post.op}`;
+
+			return Promise.resolve(Response.json({ uri, cid: 'bafy-post', status: 'pending' }));
 		}
 
 		if (url.includes('at.motet.pilot.getPostStatus')) {
 			return Promise.resolve(
-				new Response(
-					JSON.stringify({
-						uri: 'at://did:plc:opener/at.motet.pilot.post/1',
-						cid: 'bafy-post',
-						status: 'refused',
-						reason: 'Forbidden'
-					}),
-					{ status: 200, headers: { 'content-type': 'application/json' } }
-				)
+				Response.json({ uri, cid: 'bafy-post', status: 'refused', reason: 'Forbidden' })
 			);
 		}
 
@@ -190,10 +188,194 @@ it('persists drafts across reloads and keeps composer text when a pending post i
 
 	const second = await render(ScenePage, props({ setCast: false, close: false }));
 	const restored = second.getByRole('textbox', { name: 'Write a post' });
+	await expect.element(restored, localUpdate).toHaveValue('');
+	await second.getByRole('button', { name: 'Resume draft' }).click();
 	await expect.element(restored, localUpdate).toHaveValue(draftText);
 	await second.getByRole('button', { name: 'Post', exact: true }).click();
 	await expect
 		.element(second.getByRole('status').filter({ hasText: 'Refused: Forbidden' }), localUpdate)
 		.toBeVisible();
 	await expect.element(restored, localUpdate).toHaveValue(draftText);
+});
+
+const destination = { author: member.did, world: world.did, scene: 'scene1' };
+const savedText = 'Beside the windmill.';
+
+async function saveCopy(body: string): Promise<void> {
+	await changeDraft(
+		destination,
+		readDraft(destination),
+		{
+			op: nextTid(),
+			body,
+			register: 'in-character'
+		},
+		new AbortController().signal
+	);
+}
+
+// A world-only key would expose the draft to another writer; even a correct
+// key cannot detect sign-out in another tab without checking the active account.
+it('only resumes a draft for its author in the same World and scene', async () => {
+	await saveCopy(savedText);
+	const other = { ...member, did: 'did:plc:another' };
+	const different = props(null);
+	different.data.session = other;
+	const another = await render(ScenePage, different);
+	await expect
+		.element(another.getByRole('button', { name: 'Resume draft' }))
+		.not.toBeInTheDocument();
+	another.unmount();
+	expect(readDraft({ ...destination, world: 'did:plc:other' })).toBeNull();
+	expect(readDraft({ ...destination, scene: 'scene2' })).toBeNull();
+	vi.stubGlobal('fetch', () => Promise.resolve(Response.json(other)));
+	const stale = await render(ScenePage, props(null));
+	await stale.getByRole('button', { name: 'Resume draft' }).click();
+	await expect.element(stale.getByText(/Your account changed/)).toBeVisible();
+	await expect.element(stale.getByRole('textbox', { name: 'Write a post' })).toHaveValue('');
+	expect(readDraft(destination)?.draft.body).toBe(savedText);
+});
+
+// An unconditional delete after admission would erase a second tab's newer draft.
+it('admission clears only the submitted version, not a later saved copy', async () => {
+	await saveCopy(savedText);
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+		if (String(input).includes('auth.getSession')) return Response.json(member);
+
+		if (String(input).includes('createPost')) {
+			const request: at_motet_pilot_createpost.CreatePostInput = JSON.parse(String(init?.body));
+			await saveCopy('Another chapter.');
+
+			return Response.json({
+				uri: `at://${member.did}/at.motet.pilot.post/${request.op}`,
+				cid: 'first',
+				status: 'admitted'
+			});
+		}
+
+		return Response.json(props(null).data.scenePage);
+	});
+
+	const screen = await render(ScenePage, props(null));
+	await screen.getByRole('button', { name: 'Resume draft' }).click();
+	await screen.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.element(screen.getByText(/Your post was admitted/)).toBeVisible();
+	await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toHaveValue('');
+	expect(readDraft(destination)?.draft.body).toBe('Another chapter.');
+});
+
+// On reload a fresh TID would duplicate a post with a lost response. Reusing the
+// original after switching to OOC would instead publish under a stale character.
+it('resumes the same operation and character after a lost response, but not after changing lane', async () => {
+	const uri = `at://${member.did}/at.motet.pilot.character/${nextTid()}`;
+	const attempts: at_motet_pilot_createpost.CreatePostInput[] = [];
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+		if (String(input).includes('auth.getSession')) return Response.json(member);
+
+		if (String(input).includes('listCharacters'))
+			return Response.json({ characters: [{ name: 'Maren', uri }] });
+
+		attempts.push(JSON.parse(String(init?.body)));
+		throw new Error('Lost response');
+	});
+
+	const first = await render(ScenePage, props(null));
+	await first.getByRole('button', { name: 'Choose character' }).click();
+	await first.getByRole('combobox', { name: 'Character', exact: true }).selectOptions(uri);
+	await first.getByRole('textbox', { name: 'Write a post' }).fill(savedText);
+	await first.getByRole('button', { name: 'Save draft' }).click();
+	await first.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.element(first.getByText(/Lost response/)).toBeVisible();
+	first.unmount();
+
+	const second = await render(ScenePage, props(null));
+	await second.getByRole('button', { name: 'Resume draft' }).click();
+	await second.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.element(second.getByText(/Lost response/)).toBeVisible();
+	expect(attempts[0]).toMatchObject({ ...destination, body: savedText, character: uri });
+	expect(attempts[1]).toEqual(attempts[0]);
+	await second.getByRole('combobox', { name: 'Posting as' }).selectOptions('out-of-character');
+	await second.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.poll(() => attempts.length).toBe(3);
+	expect(attempts[2].character).toBeUndefined();
+	expect(attempts[2].op).not.toBe(attempts[0].op);
+	await second.getByRole('button', { name: 'Discard saved copy' }).click();
+	await expect
+		.element(second.getByRole('button', { name: 'Discard saved copy' }))
+		.not.toBeInTheDocument();
+	expect(readDraft(destination)).toBeNull();
+	await expect
+		.element(second.getByRole('textbox', { name: 'Write a post' }))
+		.toHaveValue(savedText);
+});
+
+// A navigation guard alone runs too late: revoking the session first would
+// unmount the signed-in composer, even if the player then cancelled navigation.
+it('cancelling sign-out preserves unsaved prose before any session request', async () => {
+	const requests: string[] = [];
+	vi.stubGlobal('confirm', () => false);
+	vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+		requests.push(String(input));
+
+		return Promise.reject(new TypeError('network down'));
+	});
+
+	const account = await render(AccountBar, { session: member });
+	const scene = await render(ScenePage, props(null));
+	const editor = scene.getByRole('textbox', { name: 'Write a post' });
+	await editor.fill(savedText);
+	await account.getByRole('button', { name: 'Account menu' }).click();
+	const signOut = account.getByRole('button', { name: 'Sign out', exact: true });
+	await signOut.click();
+	expect(requests).toEqual([]);
+	await expect.element(editor).toHaveValue(savedText);
+	scene.unmount();
+	await signOut.click();
+	await expect.element(account.getByRole('alert')).toBeVisible();
+	expect(requests).toEqual(['/oauth/sign-out']);
+});
+
+// Hiding every draft control after closure strands the only copy of a writer's
+// work. Restoring the normal composer would incorrectly let them post it.
+it('shows a saved draft on request after closure without offering to publish it', async () => {
+	await saveCopy(savedText);
+	vi.stubGlobal('fetch', () => Promise.resolve(Response.json(member)));
+	vi.stubGlobal('confirm', () => true);
+	const screen = await render(ScenePage, props(null, 'closed'));
+	await expect.element(screen.getByText(savedText)).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'View saved draft' }).click();
+	await expect.element(screen.getByText(savedText)).toBeVisible();
+	await expect
+		.element(screen.getByRole('button', { name: 'Post', exact: true }))
+		.not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Discard saved copy' }).click();
+	await expect.element(screen.getByText(savedText)).not.toBeInTheDocument();
+	expect(readDraft(destination)).toBeNull();
+});
+
+// Removing a corrupt copy by key alone would also delete a later repair by
+// another tab. The user must confirm deletion of the exact bad version.
+it('a broken saved draft can be discarded but a newer repair survives', async () => {
+	await saveCopy(savedText);
+	const key = draftKey(destination);
+	const repaired = localStorage.getItem(key);
+
+	if (!repaired) throw new Error('Missing saved draft.');
+	localStorage.setItem(key, '{');
+	vi.stubGlobal('fetch', () => Promise.resolve(Response.json(member)));
+	vi.stubGlobal('confirm', () => true);
+	const screen = await render(ScenePage, props(null));
+	const resume = screen.getByRole('button', { name: 'Resume draft' });
+	const discard = screen.getByRole('button', { name: 'Discard saved copy' });
+	await resume.click();
+	await expect.element(discard).toBeVisible();
+	localStorage.setItem(key, repaired);
+	await discard.click();
+	await expect.element(screen.getByText(/changed in another tab/)).toBeVisible();
+	expect(readDraft(destination)?.draft.body).toBe(savedText);
+	localStorage.setItem(key, '{');
+	await resume.click();
+	await discard.click();
+	await expect.element(screen.getByRole('button', { name: 'Save draft' })).toBeVisible();
+	expect(localStorage.getItem(key)).toBeNull();
 });

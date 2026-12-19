@@ -6,7 +6,7 @@
 </script>
 
 <StartWorld
-	signedIn={data.session !== null}
+	actor={data.session?.did ?? null}
 	worldHandleDomain={data.worldHandleDomain}
 	membersCapability={data.membersCapability}
 	memberPlay={data.memberPlay}

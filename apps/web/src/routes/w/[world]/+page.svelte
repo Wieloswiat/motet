@@ -27,6 +27,12 @@
 			<h1>{data.world.displayName ?? data.world.handle ?? data.world.did}</h1>
 			{#if data.world.handle}<p class="identity">@{data.world.handle}</p>{/if}
 			<p class="identity did">{data.world.did}</p>
+			<a
+				class="m-button m-button--variant_outline m-button--size_sm"
+				href={resolve('/w/[world]/members', { world: worldPath })}
+			>
+				<span class="m-icon" aria-hidden="true">groups</span>Members
+			</a>
 		</header>
 
 		<section aria-labelledby="scenes-heading" class="scenes">

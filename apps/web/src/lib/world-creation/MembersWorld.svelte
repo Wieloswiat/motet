@@ -2,6 +2,7 @@
 	import { beforeNavigate } from '$app/navigation';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
+	import Membership from '#lib/components/Membership.svelte';
 	import WorldOwnerBackup from '#lib/components/WorldOwnerBackup.svelte';
 	import { followMemberConsent } from '#lib/member-play/api.js';
 	import MemberSceneOpen from '#lib/member-play/MemberSceneOpen.svelte';
@@ -17,6 +18,7 @@
 	} from './members-world-api.js';
 
 	let {
+		actor,
 		worldHandleDomain,
 		memberPlay,
 		resumeAttempt,
@@ -24,6 +26,7 @@
 		oncompletion,
 		ondiscarded
 	}: {
+		actor: string;
 		worldHandleDomain: string | null;
 		memberPlay: 'off' | 'unavailable' | 'available';
 		resumeAttempt: string | null;
@@ -61,6 +64,8 @@
 	let verified = $state.raw<Signed | null>(null);
 	let memberHandle = $state('');
 	let memberDid = $state('');
+	let invitationActor = $state('');
+	const invitations = $derived(invitationActor === actor);
 	let busy = $state(false);
 	let message = $state('');
 	let heading = $state<HTMLHeadingElement | null>(null);
@@ -379,6 +384,7 @@
 		if (event.persisted && view === 'member') {
 			memberHandle = '';
 			memberDid = '';
+			invitationActor = '';
 			show('created');
 		}
 	}}
@@ -501,6 +507,17 @@
 		<p>Who can read scenes: World members.</p>
 		{#if memberPlay === 'available'}
 			<MemberSceneOpen world={memberDid} onrecheck={() => run(enter)} />
+			<button
+				class="m-button m-button--variant_outline"
+				type="button"
+				aria-expanded={invitations}
+				onclick={() => (invitationActor = invitations ? '' : actor)}
+			>
+				{invitations ? 'Hide invitations' : 'Manage invitations'}
+			</button>
+			{#if invitations}
+				<Membership world={memberDid} {actor} />
+			{/if}
 		{:else if memberPlay === 'unavailable'}
 			<p>Scene access checks are unavailable. Try again later.</p>
 		{/if}

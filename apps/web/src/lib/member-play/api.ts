@@ -1,4 +1,5 @@
 import {
+	at_motet_pilot_memberscenecontinuation as continuation,
 	at_motet_pilot_openmembersscene as open,
 	at_motet_pilot_readmemberscene as read,
 	at_motet_pilot_startmembersceneconsent as rosterConsent
@@ -9,7 +10,7 @@ import { decodeMemberScenePage, type JsonValue, type Place } from './page.js';
 export type { MemberPlace, MemberScenePage, Place } from './page.js';
 
 export const memberSceneStatusMethod = 'at.motet.pilot.getMemberSceneContinuation';
-const continuationMethod = 'at.motet.pilot.memberSceneContinuation';
+const continuationMethod = continuation.MemberSceneContinuationNsid;
 const openMethod = 'at.motet.pilot.openAndSelectMemberScene';
 
 const phases = ['opening', 'selected', 'authorizing', 'ready', 'denied', 'retry'] as const;
@@ -51,14 +52,54 @@ export function decodeMemberSceneStatus({
 	return { pending: { id, purpose, status }, postingAvailable: available };
 }
 
-export function selectMemberRoster(world: string) {
+export type DirectoryEntry = continuation.DirectoryEntry;
+
+export function validDirectoryLabel(label: string): boolean {
+	return (
+		label.length > 0 &&
+		label.length <= 160 &&
+		label.trim() === label &&
+		Array.from(label).length <= 80 &&
+		!/\p{Cc}/u.test(label)
+	);
+}
+
+export function directoryEntries(entries: DirectoryEntry[]): DirectoryEntry[] {
+	if (entries.length > 16) throw new Error('Unconfirmed directory');
+
+	const labels = new Set<string>();
+	const choices = new Set<string>();
+
+	return entries.map(({ label, choice }) => {
+		if (
+			!validDirectoryLabel(label) ||
+			!/^[a-f0-9]{64}$/.test(choice) ||
+			labels.has(label) ||
+			choices.has(choice)
+		)
+			throw new Error('Unconfirmed label');
+
+		labels.add(label);
+		choices.add(choice);
+
+		return { label, choice };
+	});
+}
+
+export function selectMemberRoster(world: string, choice?: string) {
 	return procedure<
-		{ action: 'selectRoster'; world: string },
+		continuation.MemberSceneContinuationInput,
 		{
 			directory: MemberDirectory;
 			pending?: MemberSceneChoice;
+			choices?: DirectoryEntry[];
 		}
-	>(continuationMethod, { action: 'selectRoster', world });
+	>(
+		continuationMethod,
+		choice === undefined
+			? { action: 'selectRoster', world }
+			: { action: 'selectLabel', world, choice }
+	);
 }
 
 export function changeMemberChoice(
@@ -83,10 +124,15 @@ export function startRosterConsent(world: string) {
 	>(rosterConsent.StartMemberSceneConsentNsid, { world });
 }
 
-export function stageMemberScene(world: string, title: string, cast: string[]) {
+export function stageMemberScene(
+	world: string,
+	title: string,
+	cast: string[],
+	directoryLabel?: string
+) {
 	return procedure<open.OpenMembersSceneInput, open.OpenMembersSceneOutput>(
 		open.OpenMembersSceneNsid,
-		{ action: 'stage', world, title, cast }
+		{ action: 'stage', world, title, cast, directoryLabel }
 	);
 }
 

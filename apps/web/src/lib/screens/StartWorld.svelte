@@ -17,12 +17,12 @@
 	import { consentHint, storedAttempt, type ConsentHint } from '#lib/world-creation/attempt.js';
 
 	let {
-		signedIn,
+		actor,
 		worldHandleDomain,
 		membersCapability,
 		memberPlay = 'off'
 	}: {
-		signedIn: boolean;
+		actor: string | null;
 		worldHandleDomain: string | null;
 		membersCapability: 'off' | 'unavailable' | 'available';
 		memberPlay?: 'off' | 'unavailable' | 'available';
@@ -33,7 +33,7 @@
 	let membersCreated = $state(false);
 
 	const title = $derived(
-		signedIn && membersCapability === 'available' && members !== null && membersCreated
+		actor && membersCapability === 'available' && members !== null && membersCreated
 			? 'World created'
 			: 'Start a World'
 	);
@@ -42,7 +42,7 @@
 		const url = new URL(location.href);
 		const attempt = storedAttempt();
 
-		if (signedIn && membersCapability === 'available' && attempt !== null) {
+		if (actor && membersCapability === 'available' && attempt !== null) {
 			members = { attempt, hint: consentHint(url, attempt) };
 		}
 
@@ -208,7 +208,7 @@
 		event.preventDefault();
 
 		if (audience === 'members') {
-			if (signedIn && membersCapability === 'available') members = { attempt: null, hint: null };
+			if (actor && membersCapability === 'available') members = { attempt: null, hint: null };
 
 			return;
 		}
@@ -322,8 +322,9 @@
 		<div class="cw-main" bind:this={stepCard}>
 			<h1>{title}</h1>
 
-			{#if signedIn && membersCapability === 'available' && members !== null}
+			{#if actor && membersCapability === 'available' && members !== null}
 				<MembersWorld
+					{actor}
 					{worldHandleDomain}
 					{memberPlay}
 					resumeAttempt={members.attempt}
@@ -335,7 +336,7 @@
 						focusPhaseHeading();
 					}}
 				/>
-			{:else if !signedIn && phase === 'details'}
+			{:else if !actor && phase === 'details'}
 				<section class="cw-card" aria-labelledby="sign-in-heading">
 					<h2 class="cw-h" id="sign-in-heading">Sign in to start a World</h2>
 					<p class="cw-note">Your account will be the World’s first owner.</p>

@@ -6,7 +6,7 @@ import {
 	checkKnownWorld,
 	createMembersWorld,
 	reviewScene,
-	addMemberToRoster,
+	joinByInvitation,
 	assertMemberPlayAvailable,
 	memberPlayStage,
 	observeMemberPlay
@@ -102,9 +102,8 @@ test('a cast member explicitly posts and a different member reads the exact admi
 			if (request.url() === `${app}${postMethod}`) actions.push(request.postDataJSON().action);
 		});
 
-		memberPlayStage(info, 'Write signed membership and open the exact scene');
-		await addMemberToRoster(alice, aliceAccount, world, bobAccount.did);
-		await alice.getByRole('button', { name: 'Open World', exact: true }).click();
+		memberPlayStage(info, 'Invite a player and accept with their own account');
+		await joinByInvitation(alice, bob, world, bobAccount.did);
 		await reviewScene(alice, title, bobAccount.did);
 		await alice.getByRole('button', { name: 'Open scene', exact: true }).click();
 		await alice

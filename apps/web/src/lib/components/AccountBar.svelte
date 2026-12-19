@@ -19,6 +19,9 @@
 	let panelTitle = $derived(session ? 'Account' : 'Reading and appearance');
 
 	async function signOut(): Promise<void> {
+		// Revocation invalidates the page before navigation guards can protect unsaved work.
+		if (!window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))) return;
+
 		signingOut = true;
 		signOutError = '';
 
@@ -81,6 +84,10 @@
 				<div class="m-popover__body">
 					{#if session}
 						<p class="account-handle">{session.handle}</p>
+						<p class="account-did">{session.did}</p>
+						<a class="m-page__navItem" href={resolve('/characters')} onclick={() => (open = false)}>
+							<span class="m-icon" aria-hidden="true">person</span> Characters
+						</a>
 						<details class="account-appearance">
 							<summary>Appearance</summary>
 							<ReaderMenu />
@@ -127,8 +134,14 @@
 	:global(.account-panel) {
 		--popover-w: 340px;
 	}
-	.account-handle {
+	.account-handle,
+	.account-did {
+		margin: 0;
 		overflow-wrap: anywhere;
+	}
+	.account-did {
+		font-size: 13px;
+		color: var(--ink-muted);
 	}
 	.account-appearance {
 		padding-block: 4px 8px;

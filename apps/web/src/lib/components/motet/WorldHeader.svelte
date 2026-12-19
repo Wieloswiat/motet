@@ -38,7 +38,7 @@
 		{ icon: 'forum', label: 'Play', href: resolve('/w/[world]/play', { world }) },
 		{ icon: 'group', label: 'Characters', href: resolve('/w/[world]/characters', { world }) },
 		{ icon: 'menu_book', label: 'Lore', href: resolve('/w/[world]/lore', { world }) },
-		{ icon: 'groups', label: 'Members', href: resolve('/w/[world]/members', { world }) },
+		{ icon: 'groups', label: 'Members', href: resolve('/design/members') },
 		...(role === 'gm'
 			? [{ icon: 'shield_person', label: 'Manage', href: resolve('/w/[world]/manage', { world }) }]
 			: [])

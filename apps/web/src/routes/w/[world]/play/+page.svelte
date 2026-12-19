@@ -1,12 +1,26 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { world } from '#lib/motet/world.js';
+	import { readPlaces } from './reading.js';
 	import { decodeScene } from './records.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 	let worldParam = $derived(encodeURIComponent(data.world.did));
 	const pageRef = { world: 'motet' };
+	let mounted = $state(false);
+
+	let places = $derived(
+		mounted && data.session
+			? readPlaces(data.session.did).filter((entry) => entry.world === data.world.did)
+			: []
+	);
+
+	// Keep server-rendered links unchanged until hydration completes.
+	onMount(() => {
+		mounted = true;
+	});
 </script>
 
 <svelte:head>
@@ -50,18 +64,24 @@
 					{@const scene = decodeScene(record, data.world.did)}
 					<li>
 						{#if scene}
+							{@const saved = places.find((entry) => entry.scene === scene.key)}
+							{@const target = { world: worldParam, scene: encodeURIComponent(scene.key) }}
 							<a
 								class="m-scene-row__root m-scene-row__root--unread_false scene-row"
-								href={resolve('/w/[world]/play/[scene]', {
-									world: worldParam,
-									scene: encodeURIComponent(scene.key)
-								})}
+								href={saved
+									? resolve(`/w/[world]/play/[scene]?from=${saved.epoch}:${saved.seq}`, target)
+									: resolve('/w/[world]/play/[scene]', target)}
 							>
 								<span class="m-scene-row__marker" aria-hidden="true"></span>
 								<span class="m-scene-row__main m-scene-row__main--unread_false">
 									<span class="m-scene-row__title m-scene-row__title--unread_false"
 										>{scene.title}</span
 									>
+									{#if saved}
+										<span class="m-scene-row__where"
+											>Resume at place {saved.seq + 1} · epoch {saved.epoch} on this device</span
+										>
+									{/if}
 								</span>
 								<span class="scene-state">{scene.state}</span>
 							</a>

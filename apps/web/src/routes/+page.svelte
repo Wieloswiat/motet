@@ -4,10 +4,11 @@
 	import { resolve } from '$app/paths';
 	import { readRecentWorlds, type RecentWorld } from '#lib/motet/recent-worlds.js';
 	import { world } from '#lib/motet/world.js';
+	import Continue from './Continue.svelte';
 	import { parseWorldTarget } from './world-target.js';
 	import type { PageProps } from './$types';
 
-	let { data }: { data?: Pick<PageProps['data'], 'memberPlay'> } = $props();
+	let { data }: { data?: Pick<PageProps['data'], 'memberPlay' | 'session'> } = $props();
 	let lookupOpen = $state(false);
 	let lookupInput: HTMLInputElement;
 	let actor = $state('');
@@ -135,6 +136,9 @@
 				</div>
 			{/if}
 		</section>
+		{#if data?.session}
+			{#key data.session.did}<Continue account={data.session.did} />{/key}
+		{/if}
 	</main>
 </div>
 

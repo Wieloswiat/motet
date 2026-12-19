@@ -1,11 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { expect, type Page, type TestInfo } from '@playwright/test';
-import { app, interactionTimeout, pds, uniqueLabel, type Account } from './journey-support.js';
+import { app, interactionTimeout, uniqueLabel, type Account } from './journey-support.js';
 import { consent, toBackup, toDetails } from './members-world-support.js';
-
-const putSpaceRecord = 'com.atproto.space.putRecord';
-const tenor = 'https://tenor.motet.test';
 
 export async function createMembersWorld(page: Page, account: Account): Promise<string> {
 	await toDetails(page, account);
@@ -35,57 +32,40 @@ export async function createMembersWorld(page: Page, account: Account): Promise<
 	return worldDid;
 }
 
-export async function addMemberToRoster(
-	page: Page,
-	owner: Account,
+export async function joinByInvitation(
+	owner: Page,
+	player: Page,
 	world: string,
 	member: string
 ): Promise<void> {
-	// Use the owner's real PDS service signature and the hosted Space's writer, not a row fixture.
-	const session = await page.request.post(`${pds}/xrpc/com.atproto.server.createSession`, {
-		data: { identifier: owner.handle, password: owner.password }
+	await owner.getByRole('button', { name: 'Open World', exact: true }).click();
+	await owner.getByRole('button', { name: 'Manage invitations' }).click();
+	await owner.getByLabel('Player DID', { exact: true }).fill(member);
+	await owner.getByRole('button', { name: 'Invite player', exact: true }).click();
+	await expect(owner.getByRole('button', { name: 'Cancel invitation' })).toBeVisible({
+		timeout: interactionTimeout
 	});
-
-	expect(session.status()).toBe(200);
-	const { accessJwt }: { accessJwt: string } = await session.json();
-
-	const auth = await page.request.get(`${pds}/xrpc/com.atproto.server.getServiceAuth`, {
-		headers: { authorization: `Bearer ${accessJwt}` },
-		params: {
-			aud: `${world}#motet_tenor`,
-			lxm: putSpaceRecord,
-			exp: Math.floor(Date.now() / 1000) + 45
-		}
+	await player.goto('/play/continue');
+	await player.getByLabel('World DID', { exact: true }).fill(world);
+	await player.getByRole('button', { name: 'Check invitations' }).click();
+	await player.getByRole('button', { name: 'Accept invitation' }).click();
+	await expect(player.getByText('You’re a member of this World.', { exact: true })).toBeVisible({
+		timeout: interactionTimeout
 	});
-
-	expect(auth.status()).toBe(200);
-	const { token }: { token: string } = await auth.json();
-	const collection = 'group.opensocial.membership';
-
-	const result = await page.request.post(`${tenor}/xrpc/${putSpaceRecord}`, {
-		headers: { authorization: `Bearer ${token}` },
-		data: {
-			repo: world,
-			space: `at:space/${world}/group.opensocial.members/self`,
-			collection,
-			rkey: member,
-			record: {
-				$type: collection,
-				member,
-				roles: ['motet-world-member'],
-				createdAt: new Date().toISOString()
-			}
-		}
-	});
-
-	expect(result.status(), 'the real host must admit the signed membership change').toBe(200);
 }
 
-export async function reviewScene(page: Page, title: string, cast: string): Promise<void> {
+export async function reviewScene(
+	page: Page,
+	title: string,
+	cast: string,
+	label?: string
+): Promise<void> {
 	await page
 		.getByRole('button', { name: 'Open a scene', exact: true })
 		.click({ timeout: interactionTimeout });
 	await page.getByLabel('Scene title').fill(title);
+
+	if (label) await page.getByLabel('Directory label (optional)').fill(label);
 	await page.getByLabel('Cast members (optional)').fill(cast);
 	await page.getByRole('button', { name: 'Review scene' }).click();
 	await expect(page.getByRole('heading', { name: 'Review your scene' })).toBeFocused({
@@ -131,6 +111,7 @@ export async function approveSceneRead(page: Page, account: Account): Promise<vo
 const statusPath = '/xrpc/at.motet.pilot.getMemberSceneContinuation';
 
 const memberMethods = new Set([
+	'at.motet.pilot.membership',
 	'at.motet.pilot.memberSceneContinuation',
 	'at.motet.pilot.openAndSelectMemberScene',
 	'at.motet.pilot.readMemberScene',
@@ -157,6 +138,9 @@ const phases = new Set(['opening', 'selected', 'authorizing', 'ready', 'denied',
 
 const actions = new Set([
 	'selectRoster',
+	'selectLabel',
+	'invite',
+	'accept',
 	'consent',
 	'cancel',
 	'preparePost',

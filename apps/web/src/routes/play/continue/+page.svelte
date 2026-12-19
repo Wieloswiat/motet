@@ -2,6 +2,7 @@
 	import { invalidateAll, replaceState } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { flushSync, onDestroy, onMount, tick } from 'svelte';
+	import Membership from '#lib/components/Membership.svelte';
 	import { XrpcError } from '#lib/api.js';
 	import {
 		changeMemberChoice,
@@ -10,6 +11,8 @@
 		readMemberScene,
 		selectMemberRoster,
 		startRosterConsent,
+		directoryEntries,
+		type DirectoryEntry,
 		type MemberDirectory,
 		type MemberSceneChoice,
 		type MemberScenePage,
@@ -25,6 +28,8 @@
 	let choice = $state.raw<MemberSceneChoice | null>(null);
 	let directory = $state<MemberDirectory | null>(null);
 	let worldInput = $state('');
+	let invitationActor = $state('');
+	let labels = $state.raw<DirectoryEntry[]>([]);
 	let rosterApproval = $state('');
 	let sceneApproval = $state(false);
 	let scene = $state.raw<MemberScenePage | null>(null);
@@ -53,6 +58,8 @@
 	function forgetWorld(): void {
 		forgetScene();
 		worldInput = '';
+		invitationActor = '';
+		labels = [];
 		rosterApproval = '';
 		directory = null;
 	}
@@ -108,8 +115,8 @@
 		}
 	}
 
-	async function checkWorld(selectedWorld: string): Promise<void> {
-		const did = selectedWorld.trim();
+	async function enterWorld(checkInvitations: boolean): Promise<void> {
+		const did = worldInput.trim();
 
 		if (!/^did:plc:[2-7a-z]{24}$/.test(did)) {
 			issue = 'Enter the World DID you were given.';
@@ -117,26 +124,49 @@
 			return;
 		}
 
-		try {
-			const result = await selectMemberRoster(did);
+		if (checkInvitations) {
+			worldInput = did;
+			invitationActor = data.session?.did ?? '';
+			focusHeading();
 
-			if (!active) return;
+			return;
+		}
+
+		await checkWorld(did);
+	}
+
+	async function checkWorld(did: string, labelChoice?: string): Promise<void> {
+		const actor = data.session?.did;
+
+		if (labelChoice !== undefined) forgetWorld();
+
+		try {
+			const result = await selectMemberRoster(did, labelChoice);
+
+			if (!active || actor !== data.session?.did) return;
 
 			const pending = decodeMemberSceneStatus({ pending: result.pending ?? null })?.pending;
 
 			if (
 				!Object.hasOwn(directoryNote, result.directory) ||
+				(labelChoice !== undefined && result.directory !== 'sole') ||
 				(result.directory === 'sole' && !pending)
 			)
 				throw new Error('Unconfirmed directory');
 
 			forgetWorld();
+
+			if (result.directory === 'multiple' && result.choices?.length) {
+				labels = directoryEntries(result.choices);
+				worldInput = did;
+			}
+
 			directory = result.directory;
 
 			if (result.directory === 'sole' && pending) choice = pending;
 			focusHeading();
 		} catch (error) {
-			if (!active) return;
+			if (!active || actor !== data.session?.did) return;
 
 			const fault = error instanceof XrpcError ? error : null;
 
@@ -144,7 +174,9 @@
 				rosterApproval = did;
 				focusHeading();
 			} else if (fault?.status === 404 && fault.error === 'NotFound') {
-				issue = 'Member access could not be confirmed for that World.';
+				issue = labelChoice
+					? 'This scene is no longer available. Check member access again.'
+					: 'Member access could not be confirmed for that World.';
 			} else if (fault?.status === 409 && fault.error === 'ContinuationInUse') {
 				issue = 'Finish or cancel your other member access request before trying again.';
 			} else {
@@ -356,7 +388,21 @@
 				{/if}
 			{:else if directory !== null}
 				<p>Member access confirmed.</p>
-				{#if directoryNote[directory]}<p>{directoryNote[directory]}</p>{/if}
+				{#if labels.length}
+					<section class="scene-directory" aria-labelledby="shared-scenes">
+						<h2 id="shared-scenes">Shared scenes</h2>
+						<p class="m-field__help">Only scenes with distinct directory labels are listed.</p>
+						{#each labels as entry (entry.choice)}
+							<button
+								class="m-button m-button--variant_outline"
+								type="button"
+								disabled={busy}
+								onclick={() => run(() => checkWorld(worldInput, entry.choice))}
+								>{entry.label}</button
+							>
+						{/each}
+					</section>
+				{:else if directoryNote[directory]}<p>{directoryNote[directory]}</p>{/if}
 				<button
 					class="m-button m-button--variant_text"
 					type="button"
@@ -384,12 +430,27 @@
 					}}
 					disabled={busy}>Cancel request</button
 				>
+			{:else if invitationActor === data.session.did}
+				<Membership world={worldInput} actor={data.session.did} />
+				<button
+					class="m-button m-button--variant_outline"
+					type="button"
+					onclick={() => {
+						invitationActor = '';
+						focusHeading();
+					}}>Back to member access</button
+				>
 			{:else}
+				<p class="m-field__help">
+					For an invitation, share your player DID with the owner:<br /><strong
+						>{data.session.did}</strong
+					>
+				</p>
 				<form
 					method="post"
 					onsubmit={(event) => {
 						event.preventDefault();
-						void run(() => checkWorld(worldInput));
+						void run(() => enterWorld(event.submitter?.getAttribute('value') === 'invitations'));
 					}}
 				>
 					<div class="m-field__root">
@@ -415,6 +476,12 @@
 					<button class="m-button m-button--variant_filled" type="submit" disabled={busy}
 						>Check member access</button
 					>
+					<button
+						class="m-button m-button--variant_outline"
+						type="submit"
+						value="invitations"
+						disabled={busy}>Check invitations</button
+					>
 				</form>
 			{/if}
 		{/if}
@@ -439,6 +506,8 @@
 		display: grid;
 		gap: 16px;
 		justify-items: start;
+		grid-template-columns: minmax(0, 1fr);
+		overflow-wrap: anywhere;
 		max-width: 760px;
 		padding-top: 28px;
 	}
@@ -454,6 +523,21 @@
 	}
 	form > .m-field__root {
 		width: 100%;
+	}
+	.scene-directory {
+		display: grid;
+		width: 100%;
+		gap: 8px;
+	}
+	.scene-directory h2 {
+		font: 600 18px/24px var(--font-ui);
+	}
+	.scene-directory button {
+		text-align: start;
+		justify-content: flex-start;
+		white-space: normal;
+		height: auto;
+		padding-block: 12px;
 	}
 	.issue {
 		color: var(--danger-ink);

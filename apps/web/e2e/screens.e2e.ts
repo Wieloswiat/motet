@@ -16,7 +16,7 @@ const screens = [
 	'/w/gilded-reach/characters',
 	'/w/gilded-reach/characters/lady-maren',
 	'/w/gilded-reach/lore',
-	'/w/gilded-reach/members',
+	'/design/members',
 	'/w/gilded-reach/settings',
 	'/w/gilded-reach/manage'
 ];

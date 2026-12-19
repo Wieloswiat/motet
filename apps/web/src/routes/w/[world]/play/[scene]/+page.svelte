@@ -1,29 +1,11 @@
-<script module lang="ts">
-	let lastPostMicros = 0;
-
-	function nextPostTid(): string {
-		// Keep timestamps distinct across drafts even within one millisecond or after clock rollback.
-		lastPostMicros = Math.max(Date.now() * 1_000, lastPostMicros + 1);
-		const clock = crypto.getRandomValues(new Uint16Array(1))[0] & 1023;
-		let value = (BigInt(lastPostMicros) << 10n) | BigInt(clock);
-		let tid = '';
-		const alphabet = '234567abcdefghijklmnopqrstuvwxyz';
-
-		for (let i = 0; i < 13; i += 1) {
-			tid = alphabet.charAt(Number(value & 31n)) + tid;
-			value >>= 5n;
-		}
-
-		return tid;
-	}
-</script>
-
 <script lang="ts">
+	import ProsePreview from '#lib/components/ProsePreview.svelte';
 	import { Dialog } from '@ark-ui/svelte/dialog';
 	import { resolve } from '$app/paths';
 	import { onMount, tick, untrack } from 'svelte';
 	import {
 		at_motet_pilot_createpost,
+		at_motet_pilot_post,
 		at_motet_pilot_setscenecast,
 		at_motet_pilot_closescene,
 		at_motet_pilot_getscene,
@@ -38,7 +20,9 @@
 	} from '#lib/motet/preferences.js';
 	import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
 	import { world } from '#lib/motet/world.js';
+	import { cursorBefore, readPlaces, setPlace, type Place } from '../reading.js';
 	import { decodePost, decodeScene } from '../records.js';
+	import PublicComposer from './PublicComposer.svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -55,16 +39,16 @@
 
 	let cursor = $state<string | undefined>(untrack(() => data.scenePage?.cursor));
 	let scene = $derived(scenePage ? decodeScene(scenePage.scene, data.world.did) : null);
+	let saved = $state<Place>();
+	let saveFailed = $state<Place>();
 	let sceneLoading = $state(false);
 	let sceneError = $state('');
 	let moreLoading = $state(false);
 	let moreError = $state('');
-	let body = $state('');
-	let register = $state('in-character');
+	let composer = $state<PublicComposer>();
 	let laneFilter = $state<'both' | 'ic' | 'ooc'>('both');
 	let focusMode = $state(false);
 	let closeDialogOpen = $state(false);
-	let operation: { op: string; body: string; register: string } | undefined;
 	let submitting = $state(false);
 	let postStatus = $state('');
 	let sceneController: AbortController | null = null;
@@ -90,63 +74,6 @@
 	const pollBudget = 20_000;
 	const pollInterval = 1_000;
 
-	function draftKey(actor: string, sceneKey: string): string {
-		return `motet.draft.v1:${actor}:${sceneKey}`;
-	}
-
-	function loadDraft(actor: string, sceneKey: string): { body: string; register: string } | null {
-		if (typeof window === 'undefined') return null;
-
-		try {
-			const raw = window.localStorage.getItem(draftKey(actor, sceneKey));
-
-			if (!raw) return null;
-
-			const parsed: { body?: string; register?: string } = JSON.parse(raw);
-
-			if (!parsed || !parsed.body) return null;
-
-			return {
-				body: parsed.body,
-				register: parsed.register === 'out-of-character' ? 'out-of-character' : 'in-character'
-			};
-		} catch {
-			return null;
-		}
-	}
-
-	function saveDraft(
-		actor: string,
-		sceneKey: string,
-		nextBody: string,
-		nextRegister: string
-	): void {
-		if (typeof window === 'undefined') return;
-
-		try {
-			if (!nextBody.trim()) {
-				window.localStorage.removeItem(draftKey(actor, sceneKey));
-			} else {
-				window.localStorage.setItem(
-					draftKey(actor, sceneKey),
-					JSON.stringify({ body: nextBody, register: nextRegister })
-				);
-			}
-		} catch {
-			// Ignore storage quota or private-mode errors.
-		}
-	}
-
-	function clearDraft(actor: string, sceneKey: string): void {
-		if (typeof window === 'undefined') return;
-
-		try {
-			window.localStorage.removeItem(draftKey(actor, sceneKey));
-		} catch {
-			// Ignore storage errors.
-		}
-	}
-
 	onMount(() => {
 		focusMode = getPreferences().focus;
 		recordRecentWorld(
@@ -163,16 +90,19 @@
 		const initialPage = data.scenePage;
 		const actor = data.world.did;
 		const sceneKey = data.sceneKey;
-		const saved = loadDraft(actor, sceneKey);
+		saved = data.session
+			? readPlaces(data.session.did).find(
+					(entry) => entry.world === actor && entry.scene === sceneKey
+				)
+			: undefined;
+		saveFailed = undefined;
+		laneFilter = 'both';
 		scenePage = initialPage;
 		posts = initialPage?.posts ?? [];
 		cursor = initialPage?.cursor;
 		sceneError = '';
 		moreError = '';
 		postStatus = '';
-		body = saved?.body ?? '';
-		register = saved?.register ?? 'in-character';
-		operation = undefined;
 		submitting = false;
 		moreLoading = false;
 		editingCast = false;
@@ -194,15 +124,22 @@
 		};
 	});
 
-	$effect(() => {
-		saveDraft(data.world.did, data.sceneKey, body, register);
-	});
+	function atPlace(mark: Place | undefined, place: Place): boolean {
+		return mark?.epoch === place.epoch && mark.seq === place.seq;
+	}
 
-	function warnBeforeUnload(event: BeforeUnloadEvent): void {
-		if (body.trim() && !submitting && !closed) {
-			event.preventDefault();
-			event.returnValue = '';
+	function togglePlace(place: Place): void {
+		if (!data.session) return;
+		const next = atPlace(saved, place) ? null : place;
+
+		if (!setPlace(data.session.did, data.world.did, data.sceneKey, next)) {
+			saveFailed = place;
+
+			return;
 		}
+
+		saveFailed = undefined;
+		saved = next ?? undefined;
 	}
 
 	function pause(ms: number, signal: AbortSignal): Promise<void> {
@@ -241,7 +178,7 @@
 		return query<at_motet_pilot_getscene.GetSceneOutput>(
 			boundedFetch,
 			at_motet_pilot_getscene.GetSceneNsid,
-			{ actor, scene: sceneKey, limit: 100, cursor: pageCursor }
+			{ actor, scene: sceneKey, limit: 100, cursor: pageCursor ?? cursorBefore(data.from) }
 		);
 	}
 
@@ -325,6 +262,7 @@
 		uri: string,
 		cid: string,
 		admitted: boolean,
+		onadmitted: () => void,
 		signal: AbortSignal
 	): Promise<void> {
 		const deadline = Date.now() + pollBudget;
@@ -350,7 +288,8 @@
 
 					if (signal.aborted) return;
 
-					if (status.cid !== cid) throw new Error('Post status refers to a different version.');
+					if (status.uri !== uri || status.cid !== cid)
+						throw new Error('Post status refers to a different version.');
 
 					if (status.status === 'refused') {
 						postStatus = `Refused: ${status.reason ?? 'No reason was provided.'}`;
@@ -366,8 +305,7 @@
 
 					if (status.status === 'admitted') {
 						admitted = true;
-						body = '';
-						clearDraft(actor, sceneKey);
+						onadmitted();
 						postStatus = 'Admitted. Waiting for the post to appear in the scene.';
 					}
 				}
@@ -393,8 +331,7 @@
 				cursor = pageCursor;
 
 				if (found) {
-					body = '';
-					clearDraft(actor, sceneKey);
+					if (!admitted) onadmitted();
 					postStatus = 'Admitted. Your post is now in the scene.';
 
 					return;
@@ -448,6 +385,12 @@
 
 	function confirmCloseScene(): void {
 		closeDialogOpen = false;
+
+		if (
+			composer?.hasText() &&
+			!window.confirm('Closing the scene will remove the text in your editor. Close anyway?')
+		)
+			return;
 
 		if (!scenePage || !data.sceneControls?.close || closed || controlOperation || controlPending)
 			return;
@@ -564,25 +507,24 @@
 		}
 	}
 
-	async function createPost(event: SubmitEvent): Promise<void> {
-		event.preventDefault();
-
+	async function createPost(
+		draft: at_motet_pilot_createpost.CreatePostInput,
+		onadmitted: () => void
+	): Promise<void> {
 		if (
 			!data.session ||
+			draft.author !== data.session.did ||
+			draft.world !== data.world.did ||
+			draft.scene !== data.sceneKey ||
 			!scene ||
 			closed ||
 			controlPending ||
 			submitting ||
 			moreLoading ||
-			!body.trim()
+			!draft.body.trim()
 		)
 			return;
 
-		if (!operation || operation.body !== body || operation.register !== register) {
-			operation = { op: nextPostTid(), body, register };
-		}
-
-		const draft = operation;
 		postController?.abort();
 		const controller = new AbortController();
 		postController = controller;
@@ -593,13 +535,7 @@
 			const result = await procedure<
 				at_motet_pilot_createpost.CreatePostInput,
 				at_motet_pilot_createpost.CreatePostOutput
-			>(at_motet_pilot_createpost.CreatePostNsid, {
-				world: data.world.did,
-				scene: data.sceneKey,
-				body: draft.body,
-				register: draft.register,
-				op: draft.op
-			});
+			>(at_motet_pilot_createpost.CreatePostNsid, draft);
 
 			if (controller.signal.aborted) return;
 
@@ -622,12 +558,13 @@
 				return;
 			}
 
-			operation = undefined;
+			if (
+				result.uri !== `at://${draft.author}/${at_motet_pilot_post.PostNsid}/${draft.op}` ||
+				!result.cid
+			)
+				throw new Error('Post receipt refers to a different operation.');
 
-			if (result.status === 'admitted') {
-				body = '';
-				clearDraft(data.world.did, data.sceneKey);
-			}
+			if (result.status === 'admitted') onadmitted();
 
 			postStatus =
 				result.status === 'admitted'
@@ -639,6 +576,7 @@
 				result.uri,
 				result.cid,
 				result.status === 'admitted',
+				onadmitted,
 				controller.signal
 			);
 		} catch (cause) {
@@ -650,21 +588,11 @@
 		}
 	}
 
-	function composerKeydown(event: KeyboardEvent): void {
-		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-			const form =
-				event.currentTarget instanceof HTMLElement ? event.currentTarget.closest('form') : null;
-
-			form?.requestSubmit();
-		}
-	}
-
 	function toggleFocusMode(): void {
 		focusMode = updatePreferences({ focus: !focusMode }).focus;
 	}
 </script>
 
-<svelte:window onbeforeunload={warnBeforeUnload} />
 <svelte:head>
 	<title>{scene ? `${scene.title} · Motet` : 'Scene · Motet'}</title>
 </svelte:head>
@@ -680,7 +608,7 @@
 				<div class="scene-tools">
 					{#if posts.length > 1}
 						<a class="m-button m-button--variant_text m-button--size_sm" href="#latest-post">
-							Jump to latest
+							{cursor ? 'Jump to last loaded post' : 'Jump to latest'}
 						</a>
 					{/if}
 					<button
@@ -764,13 +692,46 @@
 						</button>
 					</div>
 				</div>
+				{#if data.from || (data.session && posts.length)}
+					<div class="reading-tools">
+						{#if data.from}
+							<a
+								class="m-button m-button--variant_text m-button--size_sm"
+								href={resolve('/w/[world]/play/[scene]', {
+									world: worldParam,
+									scene: encodeURIComponent(scene.key)
+								})}>From the beginning</a
+							>
+						{/if}
+						{#if data.session && saved && !atPlace(data.from, saved)}
+							<a
+								class="m-button m-button--variant_text m-button--size_sm"
+								href={resolve(`/w/[world]/play/[scene]?from=${saved.epoch}:${saved.seq}`, {
+									world: worldParam,
+									scene: encodeURIComponent(scene.key)
+								})}>Resume at place {saved.seq + 1} · epoch {saved.epoch}</a
+							>
+						{/if}
+						{#if data.session && posts.length}
+							<p class="empty-note">
+								Save a place in up to six public scenes for this account on this device only.
+							</p>
+						{/if}
+					</div>
+				{/if}
 			</header>
 
 			<div class="m-world__layout scene-layout">
 				<div class="m-world__stream scene-stream" data-show={laneFilter}>
 					<section aria-labelledby="posts-heading" class="posts-section">
 						<h2 id="posts-heading" class="m-visually-hidden">Admitted posts</h2>
-						{#if posts.length === 0}
+						{#if data.from && (!posts.length || !atPlace(data.from, posts[0].place))}
+							<p class="empty-note">
+								That place is no longer visible. {posts.length
+									? 'Showing the next post.'
+									: 'There are no later posts.'}
+							</p>
+						{:else if posts.length === 0}
 							<p class="empty-note">No posts have been admitted yet.</p>
 						{/if}
 						{#each posts as post, index (`${post.uri}:${post.cid}:${index}`)}
@@ -783,7 +744,12 @@
 							>
 								<header class="post-head">
 									<div class="post-identity">
-										<strong class="post-author">{post.author}</strong>
+										{#if post.characterName}
+											<strong class="post-author"><bdi>{post.characterName}</bdi></strong>
+											<span class="post-register">by {post.author}</span>
+										{:else}
+											<strong class="post-author">{post.author}</strong>
+										{/if}
 										{#if content}
 											<span class="post-register">
 												{content.register === 'out-of-character'
@@ -807,10 +773,30 @@
 										class={isOoc
 											? 'm-prose m-prose--ui post-body'
 											: 'm-prose post-body'}>{content.body}</pre>
+									{#if data.session}
+										<ProsePreview source={content.body} createdAt={content.createdAt} />
+									{/if}
 								{:else}
 									<p class="empty-note">
 										This admitted post cannot be displayed because its record is invalid.
 									</p>
+								{/if}
+								{#if data.session && content}
+									{@const marked = atPlace(saved, post.place)}
+									<button
+										class="m-button m-button--variant_text m-button--size_sm place-button"
+										type="button"
+										aria-pressed={marked}
+										onclick={() => togglePlace(post.place)}
+									>
+										<span class="m-icon" aria-hidden="true"
+											>{marked ? 'bookmark_added' : 'bookmark_add'}</span
+										>
+										{marked ? 'Place saved' : 'Save place'}
+									</button>
+									{#if atPlace(saveFailed, post.place)}<p role="alert" class="status-note">
+											Could not update your saved place on this device.
+										</p>{/if}
 								{/if}
 							</article>
 						{/each}
@@ -845,56 +831,24 @@
 							<p class="empty-note" role="status">
 								This scene is closed. New posts are not accepted.
 							</p>
-						{:else if controlOperation?.kind === 'close'}
+						{/if}
+						{#if !closed && controlOperation?.kind === 'close'}
 							<p class="empty-note" role="status">
 								A close request is unresolved. Retry the scene change before posting.
 							</p>
 						{:else if data.session}
-							<form
-								class={`m-composer__root live-composer ${register === 'out-of-character' ? 'live-composer--ooc' : ''}`}
-								onsubmit={createPost}
-							>
-								<div class="m-composer__head composer-head">
-									<label class="m-field__label" for="post-register">Posting as</label>
-									<select
-										id="post-register"
-										class="m-field__control register-select"
-										bind:value={register}
-										disabled={submitting}
-									>
-										<option value="in-character">In character</option>
-										<option value="out-of-character">Out of character</option>
-									</select>
-								</div>
-								<div class="composer-body">
-									<label class="m-visually-hidden" for="post-body">Write a post</label>
-									<textarea
-										id="post-body"
-										class="m-composer__editor"
-										bind:value={body}
-										maxlength="65536"
-										rows="8"
-										required
-										aria-describedby="post-format-help"
-										onkeydown={composerKeydown}
-										disabled={submitting}></textarea>
-								</div>
-								<div class="m-composer__foot composer-foot">
-									<p class="m-field__help" id="post-format-help">
-										Posts are shown as Typst source.
-									</p>
-									<div class="m-composer__submit">
-										<button
-											type="submit"
-											class="m-button m-button--variant_filled"
-											disabled={submitting || moreLoading || controlPending}
-										>
-											{submitting ? 'Posting…' : 'Post'}
-										</button>
-									</div>
-								</div>
-							</form>
-						{:else}
+							{#key JSON.stringify([data.session.did, data.world.did, data.sceneKey])}
+								<PublicComposer
+									bind:this={composer}
+									{closed}
+									author={data.session.did}
+									world={data.world.did}
+									scene={data.sceneKey}
+									blocked={submitting || moreLoading || controlPending}
+									onpost={createPost}
+								/>
+							{/key}
+						{:else if !closed}
 							<div class="anon-box">
 								<p class="empty-note">Sign in to write a post.</p>
 								<a
@@ -1086,6 +1040,16 @@
 		gap: 6px;
 		margin-inline-start: auto;
 	}
+	.reading-tools {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 4px 12px;
+		margin-block-start: 12px;
+	}
+	.place-button {
+		justify-self: start;
+	}
 	.scene-layout {
 		align-items: start;
 		row-gap: 32px;
@@ -1157,28 +1121,6 @@
 		margin: 0;
 		font: 600 15px/20px var(--font-ui);
 		color: var(--ink);
-	}
-	.live-composer--ooc {
-		background-color: var(--surface-quiet);
-	}
-	.composer-head {
-		justify-content: space-between;
-		flex-wrap: wrap;
-		padding-inline: 14px;
-		padding-block: 10px;
-	}
-	.register-select {
-		width: auto;
-		min-height: 34px;
-		padding-block: 4px;
-	}
-	.composer-body {
-		min-width: 0;
-	}
-	.composer-foot {
-		flex-wrap: wrap;
-		padding-inline: 14px;
-		padding-block: 10px;
 	}
 	.anon-box {
 		display: flex;

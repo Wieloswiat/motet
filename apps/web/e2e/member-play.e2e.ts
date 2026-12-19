@@ -6,7 +6,7 @@ import {
 	checkKnownWorld,
 	createMembersWorld,
 	reviewScene,
-	addMemberToRoster,
+	joinByInvitation,
 	assertMemberPlayAvailable,
 	memberPlayStage,
 	observeMemberPlay
@@ -92,9 +92,8 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await assertMemberPlayAvailable(bob, info, process.env.MOTET_E2E_MEMBERS_POST === 'enabled');
 		const title = `A scene for members ${uniqueLabel('s')}`;
 
-		memberPlayStage(info, 'Write signed membership and open the exact scene');
-		await addMemberToRoster(alice, aliceAccount, world, bobAccount.did);
-		await alice.getByRole('button', { name: 'Open World', exact: true }).click();
+		memberPlayStage(info, 'Invite a player and accept with their own account');
+		await joinByInvitation(alice, bob, world, bobAccount.did);
 		await reviewScene(alice, title, bobAccount.did);
 		await alice.reload();
 		await expect(alice.getByRole('button', { name: 'Open World', exact: true })).toBeVisible();
@@ -182,32 +181,13 @@ test('an owner opens a scene and a different member can find and explicitly read
 		expect(bobRequests.count(open)).toBe(0);
 		expect(await bob.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 
-		const saved = await bob.evaluate(() => ({
-			local: Object.entries(localStorage),
-			tab: Object.entries(sessionStorage)
-		}));
-
-		for (const secret of [world, title]) {
-			expect(JSON.stringify(saved).includes(secret)).toBe(false);
-			expect(
-				bobRequests.urls.some(
-					(url) => url.href.includes(secret) || url.href.includes(encodeURIComponent(secret))
-				)
-			).toBe(false);
-		}
-
-		expect(
-			bobRequests.urls.some((url) =>
-				/\/w\/|\/xrpc\/at\.motet\.pilot\.(getWorld|listScenes|getScene|createPost)$/.test(
-					url.pathname
-				)
-			)
-		).toBe(false);
 		// A second Scene prevents an unnamed single choice, not World entry.
 		memberPlayStage(info, 'Open the second scene');
 		await alice.goto('/new-world');
 		await alice.getByRole('button', { name: 'Open World', exact: true }).click();
-		await reviewScene(alice, `A second scene ${uniqueLabel('s')}`, bobAccount.did);
+		const secondTitle = `A second scene ${uniqueLabel('s')}`;
+		const label = `Thursday ${uniqueLabel('l')}`;
+		await reviewScene(alice, secondTitle, bobAccount.did, label);
 		await alice.getByRole('button', { name: 'Open scene', exact: true }).click();
 		await expect(alice.getByRole('link', { name: 'Continue to scene' })).toBeVisible({
 			timeout: interactionTimeout
@@ -226,12 +206,41 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await expect(bob.getByText('Member access confirmed.', { exact: true })).toBeVisible({
 			timeout: interactionTimeout
 		});
-		await expect(
-			bob.getByText(
-				'This directory found more than one scene. They can’t be selected individually here.'
-			)
-		).toBeVisible();
+		const choices = bob.getByRole('region', { name: 'Shared scenes' });
+		await expect(choices.getByRole('button')).toHaveCount(1);
+		await expect(bob.getByText(secondTitle, { exact: true })).toHaveCount(0);
 		await expect(bob.getByRole('button', { name: 'View scene', exact: true })).toHaveCount(0);
+		await choices.getByRole('button', { name: label, exact: true }).click();
+		await approveSceneRead(bob, bobAccount);
+		await bob.getByRole('button', { name: 'View scene', exact: true }).click();
+		await expect(bob.getByRole('heading', { name: secondTitle, exact: true })).toBeVisible({
+			timeout: interactionTimeout
+		});
+		await bob.getByRole('button', { name: 'Back to scenes' }).click();
+		await bob.getByRole('button', { name: 'Cancel request' }).click();
+		await expect(bob.getByLabel('World DID', { exact: true })).toBeVisible();
+
+		const saved = await bob.evaluate(() => ({
+			local: Object.entries(localStorage),
+			tab: Object.entries(sessionStorage)
+		}));
+
+		for (const secret of [world, title, secondTitle, label]) {
+			expect(JSON.stringify(saved).includes(secret)).toBe(false);
+			expect(
+				bobRequests.urls.some(
+					(url) => url.href.includes(secret) || url.href.includes(encodeURIComponent(secret))
+				)
+			).toBe(false);
+		}
+
+		expect(
+			bobRequests.urls.some((url) =>
+				/\/w\/|\/xrpc\/at\.motet\.pilot\.(getWorld|listScenes|getScene|createPost)$/.test(
+					url.pathname
+				)
+			)
+		).toBe(false);
 		await bob.getByRole('link', { name: 'Back to Home' }).click();
 		await expect(bob.getByText('No recent Worlds yet.')).toBeVisible();
 	} finally {

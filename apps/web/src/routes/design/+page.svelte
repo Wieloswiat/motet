@@ -27,7 +27,7 @@
 			label: 'Character sheet'
 		},
 		{ href: resolve('/w/[world]/lore', { world }), label: 'Lore' },
-		{ href: resolve('/w/[world]/members', { world }), label: 'Members' },
+		{ href: resolve('/design/members'), label: 'Members' },
 		{ href: resolve('/w/[world]/settings', { world }), label: 'Your settings in this World' },
 		{ href: resolve('/w/[world]/manage', { world }), label: 'GM view and World settings' }
 	];
