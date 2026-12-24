@@ -157,7 +157,11 @@
 							{#if description}<span class="prose" dir="auto">{@render highlight(description)}</span
 								>{/if}
 							<span class="meta">
-								{#if entry.joinPolicy}<span class="m-meta"
+								{#if entry.config?.archived}
+									<span class="m-meta"
+										><span class="m-icon m-icon--sm" aria-hidden="true">archive</span>Archived</span
+									>
+								{:else if entry.joinPolicy}<span class="m-meta"
 										><span class="m-icon m-icon--sm" aria-hidden="true">how_to_reg</span
 										>{entry.joinPolicy === 'open'
 											? 'Open'

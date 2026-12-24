@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::api::{self, State};
-use crate::auth::pds::{PdsClient, supports_portrait};
+use crate::auth::pds::{AccountRepo, PdsClient, PdsError, supports_portrait};
 use crate::auth::store::SessionRef;
 
 const PAGE_SIZE: usize = 20;
@@ -126,26 +126,58 @@ fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value, Option<String>), Xrpc
     Ok((card, record, input.portrait_jpeg))
 }
 
+fn pds_error(error: &PdsError) -> XrpcError {
+    match error {
+        PdsError::Session | PdsError::Refresh | PdsError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+            XrpcError::Protocol {
+                status: StatusCode::FORBIDDEN,
+                name: "OAuthSessionRequired",
+                message: "Sign in again to access your cards at your current account host.".into(),
+            }
+        }
+        _ => upstream(),
+    }
+}
+
+async fn repository<'a>(
+    state: &'a State,
+    caller: &Caller,
+    input: &'a Input,
+    session: SessionRef,
+    did: &str,
+) -> Result<AccountRepo<'a>, XrpcError> {
+    match caller {
+        Caller::AppviewSession { .. } => state.auth.account_repo(&input.headers, did).await,
+        Caller::Service { .. } => state.auth.service_repo(session, did).await,
+        _ => return Err(XrpcError::AuthRequired),
+    }
+    .map_err(|error| pds_error(&error))
+}
+
 async fn create(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     let (did, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     if !input.params.is_empty() {
         return Err(invalid());
     }
     let (mut card, mut record, jpeg) = prepare(&did, &input.body)?;
-    let pds = state.auth.pds();
-    if let Some(edit) = portrait::Edit::parse(&caller, &input.headers, &did, jpeg, false)? {
-        card.cid = edit.apply(&state, &caller, &input.headers, &mut record).await?;
+    let edit = portrait::Edit::parse(&caller, &input.headers, &did, jpeg, false)?;
+    let repo = repository(&state, &caller, &input, session, &did).await?;
+    if let Some(edit) = edit {
+        card.cid = edit.apply(&repo, &mut record).await?;
         card.has_portrait = Some(true);
     }
-    let written = pds
-        .create_record_by_ref(&session, Character::NSID, Some(&card.rkey), record)
-        .await;
+    repo.ensure_current().await.map_err(|error| pds_error(&error))?;
+    let written = repo.create(Character::NSID, &card.rkey, record).await;
+    // Once dispatched, a lost confirmation must not look like permission to
+    // discard the original operation and publish a new card without the portrait.
+    repo.ensure_current().await.map_err(|_| upstream())?;
     if !written.is_ok_and(|reply| {
         reply.get("uri").and_then(Value::as_str) == Some(&card.uri)
             && reply.get("cid").and_then(Value::as_str) == Some(&card.cid)
     }) {
         // Both a lost reply and a duplicate key require exact read-back, never an update.
-        let existing = read(pds, &session, &did, &card.rkey).await.map_err(|_| upstream())?;
+        let reply = current(&repo, &card.rkey).await.map_err(|_| upstream())?;
+        let existing = confirmed_card(reply, &did, &card.rkey)?;
         if existing.cid != card.cid {
             return Err(XrpcError::Protocol {
                 status: StatusCode::CONFLICT,
@@ -209,23 +241,34 @@ impl Published {
     }
 }
 
-async fn current(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -> Result<Published, XrpcError> {
+fn confirmed_card(reply: Value, did: &str, rkey: &str) -> Result<Card, XrpcError> {
+    let record: Published = serde_json::from_value(reply).map_err(|_| upstream())?;
+    let card = record.own_card(did)?;
+    if card.rkey != rkey {
+        return Err(upstream());
+    }
+    Ok(card)
+}
+
+/// Resolve the player's own current record before referencing it in a post.
+pub(super) async fn read(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -> Result<Card, XrpcError> {
     Tid::decode(rkey).map_err(|_| invalid())?;
     let reply = pds
         .get_current_record_by_ref(session, did, Character::NSID, rkey)
         .await
         .map_err(|_| upstream())?
         .ok_or(XrpcError::NotFound)?;
-    serde_json::from_value(reply).map_err(|_| upstream())
+    confirmed_card(reply, did, rkey)
 }
 
-/// Resolve the player's own current record before referencing it in a post.
-pub(super) async fn read(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -> Result<Card, XrpcError> {
-    let card = current(pds, session, did, rkey).await?.own_card(did)?;
-    if card.rkey != rkey {
-        return Err(upstream());
-    }
-    Ok(card)
+async fn current(repo: &AccountRepo<'_>, rkey: &str) -> Result<Value, XrpcError> {
+    let reply = repo
+        .read(Character::NSID, rkey)
+        .await
+        .map_err(|error| pds_error(&error))?;
+    // The former host cannot establish absence or a version conflict after a move.
+    repo.ensure_current().await.map_err(|error| pds_error(&error))?;
+    reply.ok_or(XrpcError::NotFound)
 }
 
 async fn get(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
@@ -234,7 +277,9 @@ async fn get(state: Arc<State>, caller: Caller, input: Input) -> Result<Response
         [(name, value)] if name == "rkey" => value,
         _ => return Err(invalid()),
     };
-    let card = read(state.auth.pds(), &session, &did, rkey).await?;
+    Tid::decode(rkey).map_err(|_| invalid())?;
+    let repo = repository(&state, &caller, &input, session, &did).await?;
+    let card = confirmed_card(current(&repo, rkey).await?, &did, rkey)?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(card)).into_response())
 }
 
@@ -292,12 +337,11 @@ async fn list(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
         [(name, value)] if name == "cursor" && valid_cursor(value) => Some(value.as_str()),
         _ => return Err(invalid()),
     };
-    let reply = state
-        .auth
-        .pds()
-        .list_records_by_ref(&session, Character::NSID, PAGE_SIZE, cursor)
+    let repo = repository(&state, &caller, &input, session, &did).await?;
+    let reply = repo
+        .list(Character::NSID, PAGE_SIZE, cursor)
         .await
-        .map_err(|_| upstream())?;
+        .map_err(|error| pds_error(&error))?;
     let page: Page = serde_json::from_value(reply).map_err(|_| upstream())?;
     if page.records.len() > PAGE_SIZE
         || page

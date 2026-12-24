@@ -21,6 +21,7 @@ import {
 	sceneProjection,
 	openPublicScene,
 	post,
+	postFeedback,
 	admitFirstPost,
 	type Account,
 	type World
@@ -254,10 +255,10 @@ test('a lost post response admits one post and the next draft gets a new operati
 
 	await page.getByRole('textbox', { name: 'Write a post' }).fill(text);
 	await page.getByRole('button', { name: 'Post', exact: true }).click();
-	await expect(page.getByRole('status')).toContainText('Could not post:');
+	await expect(postFeedback(page)).toContainText('Could not post:');
 	await expect(page.getByRole('textbox', { name: 'Write a post' })).toHaveValue(text);
 	await page.getByRole('button', { name: 'Post', exact: true }).click();
-	await expect(page.getByRole('status')).toContainText('Admitted. Your post is now in the scene.', {
+	await expect(postFeedback(page)).toContainText('Admitted. Your post is now in the scene.', {
 		timeout: projectionTimeout
 	});
 	const projection = await sceneProjection(page, world, scene);
@@ -270,7 +271,7 @@ test('a lost post response admits one post and the next draft gets a new operati
 	await expect(page.getByRole('button', { name: 'Post', exact: true })).toBeEnabled();
 	const next = await post(page, nextText);
 	expect(next.uri).not.toBe(firstUri);
-	await expect(page.getByRole('status')).toContainText('Admitted. Your post is now in the scene.', {
+	await expect(postFeedback(page)).toContainText('Admitted. Your post is now in the scene.', {
 		timeout: projectionTimeout
 	});
 	await expect(posts.getByRole('article')).toHaveCount(2);
@@ -327,12 +328,12 @@ test('failed admission reports its reason and edited drafts get new operations',
 
 	await page.getByRole('textbox', { name: 'Write a post' }).fill(text);
 	await page.getByRole('button', { name: 'Post', exact: true }).click();
-	await expect(page.getByRole('status')).toHaveText('Admission failed: Admission unavailable');
+	await expect(postFeedback(page)).toHaveText('Admission failed: Admission unavailable');
 	await page.getByLabel('Posting as').selectOption('out-of-character');
 	await page.getByRole('button', { name: 'Post', exact: true }).click();
-	await expect(page.getByRole('status')).toHaveText('Admission failed: Admission unavailable');
+	await expect(postFeedback(page)).toHaveText('Admission failed: Admission unavailable');
 	await post(page, edited);
-	await expect(page.getByRole('status')).toContainText('Admitted. Your post is now in the scene.', {
+	await expect(postFeedback(page)).toContainText('Admitted. Your post is now in the scene.', {
 		timeout: projectionTimeout
 	});
 	expect(attempts.map(({ body, register }) => [body, register])).toEqual([

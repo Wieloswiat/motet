@@ -33,6 +33,10 @@
 							"type": "string",
 							"description": "Title from the authorized scene record."
 						},
+						"archived": {
+							"type": "boolean",
+							"description": "True when the World was archived at the reader check. Omitted otherwise. Posting requires a separate check."
+						},
 						"places": {
 							"type": "array",
 							"maxLength": 16,

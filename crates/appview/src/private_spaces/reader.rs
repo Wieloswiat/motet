@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use crate::archive::private::SnapshotHead;
 use crate::auth::pds::PdsError;
+use crate::auth::scene_continuation::SceneUse;
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::{PrivateResponse, ReaderLease, SpaceGeneration, VerificationResult};
 use crate::private_spaces::snapshot::{self, RepoHost, VerifiedSceneRepo};
@@ -61,13 +62,15 @@ pub(super) struct CheckedReader<'client, 'pds> {
     started: Instant,
     lease: ReaderLease,
     audience: SpaceGeneration,
+    // The next read refreshes this marker. An archive during staging does not revoke access to history.
+    pub(super) archived: bool,
     proof: ReaderProof,
 }
 
 // A reader's holder is private to this request. A sync sponsor never enters this proof.
 enum ReaderProof {
     ServiceToken,
-    SceneCredential(Box<MemberCredential>),
+    SceneCredential(Box<MemberCredential>, SceneUse),
 }
 
 enum ReleaseCheck<'a> {
@@ -109,8 +112,8 @@ impl<'pds> Client<'pds> {
     ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
         let started = Instant::now();
         let reader = self.pds.live_session_did(session).await?;
-        let generation = self.verify_reader(session, &reader, &space).await?;
-        self.checked_reader(session, space, reader, started, generation, ReaderProof::ServiceToken)
+        let verdict = self.verify_reader(session, &reader, &space).await?;
+        self.checked_reader(session, space, reader, started, verdict, ReaderProof::ServiceToken)
     }
 
     pub(super) async fn begin_scene_reader(
@@ -118,6 +121,7 @@ impl<'pds> Client<'pds> {
         session: &SessionRef,
         space: SpaceUri,
         expected_generation: Option<u64>,
+        usage: SceneUse,
     ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
         let started = Instant::now();
         let credential = self
@@ -125,8 +129,10 @@ impl<'pds> Client<'pds> {
             .await
             .map_err(acquisition_error)?;
         let reader = credential.member.clone();
-        let generation = self.verify_scene_reader(session, &reader, &space, &credential).await?;
-        if expected_generation.is_some_and(|expected| expected != generation) {
+        let verdict = self
+            .verify_scene_reader(session, &reader, &space, &credential, usage)
+            .await?;
+        if expected_generation.is_some_and(|expected| expected != verdict.generation) {
             return Err(ReaderError::Audience);
         }
         self.checked_reader(
@@ -134,8 +140,8 @@ impl<'pds> Client<'pds> {
             space,
             reader,
             started,
-            generation,
-            ReaderProof::SceneCredential(Box::new(credential)),
+            verdict,
+            ReaderProof::SceneCredential(Box::new(credential), usage),
         )
     }
 
@@ -145,7 +151,7 @@ impl<'pds> Client<'pds> {
         space: SpaceUri,
         reader: String,
         started: Instant,
-        generation: u64,
+        verdict: ReaderVerdict,
         proof: ReaderProof,
     ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
         let audience = SpaceGeneration {
@@ -154,7 +160,7 @@ impl<'pds> Client<'pds> {
                 kind: space.space_type.as_str().into(),
                 key: space.space_key.as_str().into(),
             },
-            generation,
+            generation: verdict.generation,
         };
         let mut lease = ReaderLease::new(reader.clone(), audience.clone());
         let check = lease.start_verification(0);
@@ -175,11 +181,17 @@ impl<'pds> Client<'pds> {
             started,
             lease,
             audience,
+            archived: verdict.archived,
             proof,
         })
     }
 
-    async fn verify_reader(&self, session: &SessionRef, reader: &str, space: &SpaceUri) -> Result<u64, ReaderError> {
+    async fn verify_reader(
+        &self,
+        session: &SessionRef,
+        reader: &str,
+        space: &SpaceUri,
+    ) -> Result<ReaderVerdict, ReaderError> {
         let authority = self.authority(&space.space_did).await.map_err(|error| match error {
             super::Error::Unavailable => ReaderError::Unavailable,
             _ => ReaderError::Authority,
@@ -232,13 +244,11 @@ impl<'pds> Client<'pds> {
         if verdict.status != StatusCode::OK {
             return Err(ReaderError::Unavailable);
         }
-        let verdict: Verdict = serde_json::from_value(verdict.body.ok_or(ReaderError::Unavailable)?)
-            .map_err(|_| ReaderError::Unavailable)?;
-        let generation = canonical_generation(&verdict.generation)?;
+        let verdict = checked_verdict(verdict.body, SceneUse::Read)?;
         if self.pds.live_session_did(session).await? != reader {
             return Err(ReaderError::Session);
         }
-        Ok(generation)
+        Ok(verdict)
     }
 
     async fn verify_scene_reader(
@@ -247,7 +257,8 @@ impl<'pds> Client<'pds> {
         reader: &str,
         space: &SpaceUri,
         credential: &MemberCredential,
-    ) -> Result<u64, ReaderError> {
+        usage: SceneUse,
+    ) -> Result<ReaderVerdict, ReaderError> {
         if credential.member != reader || credential.grant.claims.client_id.as_deref() != Some(self.pds.client_id()) {
             return Err(ReaderError::Session);
         }
@@ -302,12 +313,9 @@ impl<'pds> Client<'pds> {
                 ReaderError::Unavailable
             });
         }
-        let verdict: Verdict = serde_json::from_value(response.body.ok_or(ReaderError::Unavailable)?)
-            .map_err(|_| ReaderError::Unavailable)?;
-        let generation = canonical_generation(&verdict.generation)?;
         self.require_live_scene_grant(session, reader, space, credential.grant_generation)
             .await?;
-        Ok(generation)
+        checked_verdict(response.body, usage)
     }
 
     async fn require_live_scene_grant(
@@ -335,7 +343,7 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
 
     fn scene_holder(&self) -> Result<&MemberCredential, ReaderError> {
         match &self.proof {
-            ReaderProof::SceneCredential(credential) => Ok(credential),
+            ReaderProof::SceneCredential(credential, _) => Ok(credential),
             ReaderProof::ServiceToken => Err(ReaderError::Sponsor),
         }
     }
@@ -438,19 +446,19 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
     }
 
     async fn recheck_reader(&self) -> Result<(), ReaderError> {
-        let generation = match &self.proof {
+        let verdict = match &self.proof {
             ReaderProof::ServiceToken => {
                 self.client
                     .verify_reader(&self.session, &self.reader, &self.space)
                     .await?
             }
-            ReaderProof::SceneCredential(credential) => {
+            ReaderProof::SceneCredential(credential, usage) => {
                 self.client
-                    .verify_scene_reader(&self.session, &self.reader, &self.space, credential)
+                    .verify_scene_reader(&self.session, &self.reader, &self.space, credential, *usage)
                     .await?
             }
         };
-        if generation != self.audience.generation {
+        if verdict.generation != self.audience.generation {
             return Err(ReaderError::Audience);
         }
         if self.lease.decision(elapsed_millis(self.started)) != Decision::Serve {
@@ -531,9 +539,10 @@ impl ReaderRequest<'_, '_> {
     }
 }
 
-#[derive(Deserialize)]
-struct Verdict {
-    generation: String,
+#[derive(Clone, Copy)]
+struct ReaderVerdict {
+    generation: u64,
+    archived: bool,
 }
 
 impl From<PdsError> for ReaderError {
@@ -567,12 +576,27 @@ fn acquisition_error(error: CredentialError) -> ReaderError {
     }
 }
 
-fn canonical_generation(value: &str) -> Result<u64, ReaderError> {
-    let generation = Tid::decode(value).map_err(|_| ReaderError::Unavailable)?;
-    if generation.encode() != value {
+fn checked_verdict(body: Option<Value>, usage: SceneUse) -> Result<ReaderVerdict, ReaderError> {
+    #[derive(Deserialize)]
+    struct Verdict {
+        generation: String,
+        #[serde(default)]
+        archived: bool,
+    }
+
+    let verdict: Verdict =
+        serde_json::from_value(body.ok_or(ReaderError::Unavailable)?).map_err(|_| ReaderError::Unavailable)?;
+    let generation = Tid::decode(&verdict.generation).map_err(|_| ReaderError::Unavailable)?;
+    if generation.encode() != verdict.generation {
         return Err(ReaderError::Unavailable);
     }
-    Ok(generation.as_u64())
+    if verdict.archived && matches!(usage, SceneUse::Post) {
+        return Err(ReaderError::NotFound);
+    }
+    Ok(ReaderVerdict {
+        generation: generation.as_u64(),
+        archived: verdict.archived,
+    })
 }
 
 fn elapsed_millis(started: Instant) -> u64 {
@@ -580,4 +604,28 @@ fn elapsed_millis(started: Instant) -> u64 {
         .checked_duration_since(started)
         .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(u64::MAX)
+}
+
+/// Ignoring the archive field could send new prose to the PDS. Treating it as a
+/// revoked grant would instead break both reading and post recovery.
+#[test]
+fn archive_preserves_the_reader_generation_but_refuses_a_new_author_write() {
+    let tid = "3k5c5oqqa2222";
+    let live = Some(json!({"generation":tid}));
+    let marked = |value: Value| Some(json!({"generation":tid,"archived":value}));
+    let active = checked_verdict(live, SceneUse::Post).expect("live scene");
+    let history = checked_verdict(marked(json!(true)), SceneUse::Read).expect("readable history");
+    assert_eq!(history.generation, active.generation);
+    assert!(!active.archived);
+    assert!(history.archived);
+    assert!(matches!(
+        checked_verdict(marked(json!(true)), SceneUse::Post),
+        Err(ReaderError::NotFound)
+    ));
+    for invalid in [Value::Null, json!(1), json!("true")] {
+        assert!(matches!(
+            checked_verdict(marked(invalid), SceneUse::Post),
+            Err(ReaderError::Unavailable)
+        ));
+    }
 }

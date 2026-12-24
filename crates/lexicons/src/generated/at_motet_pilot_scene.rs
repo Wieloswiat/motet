@@ -20,6 +20,9 @@ pub struct Scene {
     pub opened_by: String,
     pub state: String,
     pub title: String,
+    /// Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_days: Option<i64>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

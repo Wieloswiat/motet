@@ -8,6 +8,7 @@ pub mod at_motet_pilot_admission;
 pub mod at_motet_pilot_applications;
 pub mod at_motet_pilot_audit;
 pub mod at_motet_pilot_auth_getsession;
+pub mod at_motet_pilot_away;
 pub mod at_motet_pilot_beginworld;
 pub mod at_motet_pilot_character;
 pub mod at_motet_pilot_closescene;
@@ -54,6 +55,7 @@ pub mod at_motet_pilot_openmembersscene;
 pub mod at_motet_pilot_openscene;
 pub mod at_motet_pilot_page;
 pub mod at_motet_pilot_play_applications;
+pub mod at_motet_pilot_play_away;
 pub mod at_motet_pilot_play_closescene;
 pub mod at_motet_pilot_play_editlore;
 pub mod at_motet_pilot_play_getscenecontrols;
@@ -62,6 +64,7 @@ pub mod at_motet_pilot_play_manageworld;
 pub mod at_motet_pilot_play_membership;
 pub mod at_motet_pilot_play_openmembersscene;
 pub mod at_motet_pilot_play_openscene;
+pub mod at_motet_pilot_play_sceneturn;
 pub mod at_motet_pilot_play_setscenecast;
 pub mod at_motet_pilot_play_submitadmission;
 pub mod at_motet_pilot_post;
@@ -74,6 +77,7 @@ pub mod at_motet_pilot_removeaccountrecord;
 pub mod at_motet_pilot_roll_request;
 pub mod at_motet_pilot_roll_result;
 pub mod at_motet_pilot_scene;
+pub mod at_motet_pilot_sceneturn;
 pub mod at_motet_pilot_search;
 pub mod at_motet_pilot_searchworlds;
 pub mod at_motet_pilot_setscenecast;
@@ -177,6 +181,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.applications", include_str!("../../../../lexicons/at/motet/pilot/applications.json")),
     ("at.motet.pilot.audit", include_str!("../../../../lexicons/at/motet/pilot/audit.json")),
     ("at.motet.pilot.auth.getSession", include_str!("../../../../lexicons/at/motet/pilot/auth/getSession.json")),
+    ("at.motet.pilot.away", include_str!("../../../../lexicons/at/motet/pilot/away.json")),
     ("at.motet.pilot.beginWorld", include_str!("../../../../lexicons/at/motet/pilot/beginWorld.json")),
     ("at.motet.pilot.character", include_str!("../../../../lexicons/at/motet/pilot/character.json")),
     ("at.motet.pilot.closeScene", include_str!("../../../../lexicons/at/motet/pilot/closeScene.json")),
@@ -223,6 +228,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.openScene", include_str!("../../../../lexicons/at/motet/pilot/openScene.json")),
     ("at.motet.pilot.page", include_str!("../../../../lexicons/at/motet/pilot/page.json")),
     ("at.motet.pilot.play.applications", include_str!("../../../../lexicons/at/motet/pilot/play/applications.json")),
+    ("at.motet.pilot.play.away", include_str!("../../../../lexicons/at/motet/pilot/play/away.json")),
     ("at.motet.pilot.play.closeScene", include_str!("../../../../lexicons/at/motet/pilot/play/closeScene.json")),
     ("at.motet.pilot.play.editLore", include_str!("../../../../lexicons/at/motet/pilot/play/editLore.json")),
     ("at.motet.pilot.play.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/play/getSceneControls.json")),
@@ -231,6 +237,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.play.membership", include_str!("../../../../lexicons/at/motet/pilot/play/membership.json")),
     ("at.motet.pilot.play.openMembersScene", include_str!("../../../../lexicons/at/motet/pilot/play/openMembersScene.json")),
     ("at.motet.pilot.play.openScene", include_str!("../../../../lexicons/at/motet/pilot/play/openScene.json")),
+    ("at.motet.pilot.play.sceneTurn", include_str!("../../../../lexicons/at/motet/pilot/play/sceneTurn.json")),
     ("at.motet.pilot.play.setSceneCast", include_str!("../../../../lexicons/at/motet/pilot/play/setSceneCast.json")),
     ("at.motet.pilot.play.submitAdmission", include_str!("../../../../lexicons/at/motet/pilot/play/submitAdmission.json")),
     ("at.motet.pilot.post", include_str!("../../../../lexicons/at/motet/pilot/post.json")),
@@ -243,6 +250,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.roll.request", include_str!("../../../../lexicons/at/motet/pilot/roll/request.json")),
     ("at.motet.pilot.roll.result", include_str!("../../../../lexicons/at/motet/pilot/roll/result.json")),
     ("at.motet.pilot.scene", include_str!("../../../../lexicons/at/motet/pilot/scene.json")),
+    ("at.motet.pilot.sceneTurn", include_str!("../../../../lexicons/at/motet/pilot/sceneTurn.json")),
     ("at.motet.pilot.search", include_str!("../../../../lexicons/at/motet/pilot/search.json")),
     ("at.motet.pilot.searchWorlds", include_str!("../../../../lexicons/at/motet/pilot/searchWorlds.json")),
     ("at.motet.pilot.setSceneCast", include_str!("../../../../lexicons/at/motet/pilot/setSceneCast.json")),

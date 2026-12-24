@@ -11,6 +11,8 @@ export interface OpenSceneInput {
   /** A caller-chosen operation ID, unique to this World and actor. Reuse it when retrying the same request. */
   op: string;
   title: string;
+  /** Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post. */
+  turnDays?: number;
   world: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;

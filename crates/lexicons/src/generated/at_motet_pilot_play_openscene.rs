@@ -19,6 +19,9 @@ pub struct OpenSceneInput {
     /// A caller-chosen operation ID, unique to this World and actor.
     pub op: String,
     pub title: String,
+    /// Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_days: Option<i64>,
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

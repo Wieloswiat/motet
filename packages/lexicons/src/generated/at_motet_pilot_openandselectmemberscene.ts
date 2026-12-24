@@ -5,6 +5,8 @@ export const OpenAndSelectMemberSceneNsid = 'at.motet.pilot.openAndSelectMemberS
 
 export interface OpenAndSelectMemberSceneInput {
   attempt: string;
+  /** To recover an opening, include the ID of the displayed request. Only its original attempt can resume. An expired request cannot start a new opening. */
+  continuationId?: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }

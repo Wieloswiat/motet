@@ -120,6 +120,7 @@ fn terms(settings: &Settings) -> Result<String, SpaceError> {
             off_screen,
             never,
             recruiting,
+            archived: _,
             announcement: _,
             locations: _,
             arcs: _,
@@ -180,7 +181,10 @@ impl Recruitment {
         let review = matches!(action, "list" | "accept" | "decline" | "revise");
         let invited_back = details.join_policy == "approval" && application.is_some_and(|app| app.status == "revise");
         // A legacy profile alone never opted in to automatic membership.
-        details.config.is_none()
+        details
+            .config
+            .as_ref()
+            .is_none_or(|config| config.archived == Some(true))
             || details.join_policy == "invite"
             || self.available == 0
             || (self.expired && !review && !invited_back)
@@ -314,6 +318,9 @@ impl Recruitment {
         }
         if !visible {
             return Err(SpaceError::NotAuthorized);
+        }
+        if !matches!(request.action.as_str(), "withdraw" | "decline" | "revoke") {
+            crate::world::require_writable(txn, &actor.world).await?;
         }
         if matches!(request.action.as_str(), "appoint" | "revoke") {
             reviewers.change(txn, actor, request, target).await?;

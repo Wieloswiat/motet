@@ -1,7 +1,11 @@
+import { page as appPage } from '$app/state';
+import { tick } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import '../../app.css';
+import { notifyAccounts } from '#lib/components/accounts.js';
+import InboxLink from '#lib/inbox/InboxLink.svelte';
 import SceneNotifications from '#lib/inbox/SceneNotifications.svelte';
 import WorldNotifications from '#lib/inbox/WorldNotifications.svelte';
 import Notifications from '../settings/Notifications.svelte';
@@ -51,6 +55,149 @@ const settings = {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
+});
+
+const safety = {
+	actor: did,
+	revision: '1',
+	blocked: [],
+	muted: [],
+	words: [],
+	content: 'warn',
+	spoilers: 'warn'
+};
+
+function replies(unread: number) {
+	return Response.json({
+		actor: did,
+		counts: { all: unread, needs: unread, player: unread, watching: 0, unread },
+		items: unread ? [item] : [],
+		cursor: unread > 1 ? id : undefined
+	});
+}
+
+// A mute can hide a title or a word beyond the excerpt, including the cursor itself.
+// A late page must not restore the rows, their counts or a way to mark them read.
+it('hides the old Inbox while rechecking a remote mute and drops the stale page', async () => {
+	const remote = new BroadcastChannel('motet:safety');
+	const later = Promise.withResolvers<Response>();
+	const checked = Promise.withResolvers<Response>();
+	let muted = false;
+	const writes: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url.endsWith('moderationSafety')) return Response.json(safety);
+
+		if (init.method === 'POST') writes.push(String(init.body));
+
+		if (new Headers(init.headers).get('X-Motet-Account') !== did) return Response.error();
+
+		if (url.includes('cursor=')) return later.promise;
+
+		return muted ? checked.promise : replies(2);
+	});
+
+	try {
+		const screen = await render(Inbox, { did });
+		const link = screen.getByRole('link', { name: /Arrival/ });
+		const all = screen.getByRole('button', { name: 'Mark all as read' });
+		const filters = screen.getByRole('navigation', { name: 'Inbox filters' });
+		await expect.element(link).toHaveTextContent(item.excerpt);
+		await expect.element(filters).toHaveTextContent('2');
+		await screen.getByRole('button', { name: 'Next' }).click();
+		muted = true;
+		remote.postMessage('changed');
+		await expect.element(link).not.toBeInTheDocument();
+		await expect.element(filters).not.toHaveTextContent('2');
+		await expect.element(all).toBeDisabled();
+		checked.resolve(replies(0));
+		await expect.element(screen.getByText('Nothing here.')).toBeVisible();
+		later.resolve(replies(1));
+		await new Promise(requestAnimationFrame);
+		await expect.element(link).not.toBeInTheDocument();
+		await expect.element(screen.getByRole('button', { name: 'Previous' })).not.toBeInTheDocument();
+		await expect.element(all).toBeDisabled();
+		expect(writes).toEqual([]);
+	} finally {
+		remote.close();
+	}
+});
+
+// A safety change must neither replay a pending mark-all nor conceal a lost response.
+it('keeps an uncertain read mark explicit when safety settings change', async () => {
+	const pending = Promise.withResolvers<Response>();
+	const writes: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url.endsWith('moderationSafety')) return Response.json(safety);
+
+		if (init.method !== 'POST') return replies(1);
+		writes.push(String(init.body));
+
+		return pending.promise;
+	});
+	const screen = await render(Inbox, { did });
+	await screen.getByRole('button', { name: 'Mark all as read' }).click();
+	window.dispatchEvent(new Event('motet:safety-changed'));
+	await expect.element(screen.getByRole('link', { name: /Arrival/ })).not.toBeInTheDocument();
+	pending.resolve(Response.error());
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/Could not confirm/);
+	expect(writes.map((body) => JSON.parse(body))).toEqual([{ actor: did, all: true, read: true }]);
+});
+
+// The badge also appears outside the Inbox. A broadcast after sign-out must not
+// reload the old reader's count, even if the request would still succeed.
+it('rechecks the badge on a remote safety change but not after account departure', async () => {
+	const remote = new BroadcastChannel('motet:safety');
+	const checked = Promise.withResolvers<Response>();
+	let reads = 0;
+	vi.stubGlobal('fetch', async () => (++reads === 2 ? checked.promise : replies(2)));
+
+	try {
+		const screen = await render(InboxLink, { did });
+		const badge = screen.getByRole('link');
+		await expect.element(badge).toHaveAccessibleName('Inbox, 2 unread replies');
+		remote.postMessage('changed');
+		await expect.element(badge).toHaveAccessibleName('Inbox');
+		checked.resolve(replies(1));
+		await expect.element(badge).toHaveAccessibleName('Inbox, 1 unread reply');
+		window.dispatchEvent(new Event('motet:stale-account'));
+		window.dispatchEvent(new Event('motet:safety-changed'));
+		await expect.element(badge).toHaveAccessibleName('Inbox');
+		expect(reads).toBe(2);
+	} finally {
+		remote.close();
+	}
+});
+
+// The layout stays mounted across account switches. Reopening on a saved account
+// would show the wrong count; never reopening would miss the feed's fresh reply.
+it('accepts fresh Inbox counts after the same reader returns, not while merely saved', async () => {
+	vi.spyOn(appPage, 'route', 'get').mockReturnValue({ id: '/inbox' });
+	const reader = { did, handle: 'reader.test' };
+	const other = { did: 'did:plc:other', handle: 'other.test' };
+	let unread = 2;
+	vi.stubGlobal('fetch', async (url: string) =>
+		url.endsWith('moderationSafety') ? Response.json(safety) : replies(unread)
+	);
+	const header = await render(InboxLink, { did });
+	const badge = header.getByRole('link', { name: /^Inbox/ });
+	const feed = await render(Inbox, { did });
+	await expect.element(badge).toHaveAccessibleName('Inbox, 2 unread replies');
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await expect.element(badge).toHaveAccessibleName('Inbox');
+	notifyAccounts([other, reader]);
+	await tick();
+	window.dispatchEvent(
+		new CustomEvent('motet:inbox', { detail: { actor: did, counts: { needs: 2 } } })
+	);
+	await tick();
+	await expect.element(badge).toHaveAccessibleName('Inbox');
+	unread = 1;
+	notifyAccounts([reader]);
+	await feed.getByRole('button', { name: 'Refresh' }).click();
+	await expect.element(badge).toHaveAccessibleName('Inbox, 1 unread reply');
+	window.dispatchEvent(new Event('pagehide'));
+	await expect.element(badge).toHaveAccessibleName('Inbox');
 });
 
 // A deep link without a place would strand readers on page one. Reading must not close a task.
@@ -59,16 +206,7 @@ it('opens the exact page and marks only the selected reply, keeping it under Nee
 	const writes: string[] = [];
 
 	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-		if (url.endsWith('moderationSafety'))
-			return Response.json({
-				actor: did,
-				revision: '1',
-				blocked: [],
-				muted: [],
-				words: ['shipwreck'],
-				content: 'warn',
-				spoilers: 'warn'
-			});
+		if (url.endsWith('moderationSafety')) return Response.json({ ...safety, words: ['shipwreck'] });
 
 		if (new Headers(init.headers).get('X-Motet-Account') !== did || init.cache !== 'no-store')
 			return new Response(null, { status: 401 });

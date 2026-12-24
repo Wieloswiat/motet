@@ -1,10 +1,12 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { DEFAULT_PREFERENCES } from '#lib/motet/preferences.js';
 import { setPlace } from './play/reading.js';
 import '../../../app.css';
+import { replies } from '../../../../test/member-requests.js';
 import Overview from './+page.svelte';
+import Manage from './manage/+page.svelte';
 
 const alice = { did: 'did:plc:alice', handle: 'alice.example.net' };
 const bob = { did: 'did:plc:bob', handle: 'bob.example.net' };
@@ -44,6 +46,7 @@ const data = {
 const props = { params: { world: world.did }, form: null, data };
 
 afterEach(() => {
+	vi.unstubAllGlobals();
 	localStorage.removeItem(`motet.publicPlaces.v1:${alice.did}`);
 	localStorage.removeItem('motet.recentWorlds.v1');
 });
@@ -73,6 +76,85 @@ it('separates the active cast from the rest of the World and resumes only this a
 		.toHaveAttribute('href', '/w/did%3Aplc%3Aharbour/play/pier');
 	await expect.element(screen.getByText('Sailor')).not.toBeInTheDocument();
 });
+
+// A saved recruitment policy must not advertise openings until the World reopens.
+it('keeps archive reading and application status available instead of inviting new play', async () => {
+	const config = { ...world.config, recruiting: { title: 'Crew wanted' }, archived: true };
+
+	const screen = await render(Overview, {
+		...props,
+		data: { ...data, world: { ...world, config } }
+	});
+
+	const open = screen.getByRole('link', { name: 'Open scene' });
+	const apply = screen.getByRole('link', { name: 'Apply to join' });
+	await expect.element(screen.getByText('Archived', { exact: true })).toBeVisible();
+	await expect.element(screen.getByRole('link', { name: /At the pier/ })).toBeVisible();
+	await expect
+		.element(screen.getByRole('link', { name: 'Application status' }))
+		.toHaveAttribute('href', '/w/did%3Aplc%3Aharbour/apply');
+	await expect.element(open).not.toBeInTheDocument();
+	await expect.element(apply).not.toBeInTheDocument();
+	await expect.element(screen.getByText('Crew wanted')).not.toBeInTheDocument();
+	await screen.rerender({ data });
+	await expect.element(open).toBeVisible();
+	await expect.element(apply).toBeVisible();
+});
+
+// The public projection can lag both transitions. A non-owner still needs the public link.
+it.each([true, false])(
+	'uses confirmed owner status over the public header (archived: %s)',
+	async (archived) => {
+		await page.viewport(390, 844);
+
+		const settings = (paused: boolean) => ({
+			world: world.did,
+			public: true,
+			membersOnly: false,
+			details: {
+				displayName: world.displayName,
+				joinPolicy: 'open',
+				config: paused ? { archived: true } : {}
+			},
+			revision: paused ? 'paused' : 'active'
+		});
+
+		const original = settings(!archived);
+		const updated = settings(archived);
+		replies(
+			Response.json(original),
+			Response.json(updated),
+			Response.json(updated),
+			Response.json({ error: 'Forbidden' }, { status: 403 })
+		);
+
+		const initial = {
+			...data,
+			world: { did: world.did, ...original.details },
+			returnTo: '/manage'
+		};
+
+		const screen = await render(Manage, { ...props, data: initial });
+		const button = (name: string) => screen.getByRole('button', { name, exact: true });
+		const action = archived ? 'Archive' : 'Reopen';
+		await button(`${action} World`).click();
+		await button(action).click();
+		await button(`Confirm ${action.toLowerCase()}`).click();
+		await expect
+			.element(screen.getByText(archived ? 'World archived.' : 'World reopened.'))
+			.toBeVisible();
+		const badge = screen.getByText('Archived', { exact: true });
+
+		if (archived) await expect.element(badge).toBeVisible();
+		else await expect.element(badge).not.toBeInTheDocument();
+		const join = screen.getByRole('link', { name: 'Join World' });
+		await expect.element(join).not.toBeInTheDocument();
+		await screen.rerender({ data: { ...initial, session: bob } });
+		await expect.element(screen.getByRole('alert')).toBeVisible();
+		const name = archived ? 'Join World' : 'Application status';
+		await expect.element(screen.getByRole('link', { name })).toBeVisible();
+	}
+);
 
 // Losing the first page must not imply an empty World or withhold the terms from visitors.
 it('keeps public announcements, rules and a way to apply when scene discovery fails', async () => {

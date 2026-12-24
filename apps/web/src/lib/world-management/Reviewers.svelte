@@ -12,12 +12,14 @@
 		world,
 		members,
 		labels,
+		archived,
 		disabled
 	}: {
 		actor: string;
 		world: string;
 		members: membership.Entry[];
 		labels: Map<string, string>;
+		archived: boolean;
 		disabled: boolean;
 	} = $props();
 
@@ -32,6 +34,7 @@
 	let renew = $state(false);
 	let selected = $state('');
 	let revoking = $state('');
+	let intakeClosed = $state(false);
 
 	const appointed = $derived(new Set(reviewers?.map(({ member }) => member)));
 
@@ -78,6 +81,7 @@
 
 			// A retry can return a newer appointment than the one the owner revoked.
 			reviewers = reply.reviewers;
+			intakeClosed = reply.details?.config?.archived === true;
 		} catch (error) {
 			if (signal.aborted) return;
 			const code = error instanceof XrpcError ? error.error : '';
@@ -147,7 +151,7 @@
 				{/if}
 			</div>
 		{/each}
-		{#if candidates.length && !revoking}
+		{#if !archived && !intakeClosed && candidates.length && !revoking}
 			<label class="m-field__root"
 				><span class="m-field__label">Appoint a reviewer</span>
 				<select bind:value={selected} {disabled}>

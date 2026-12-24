@@ -99,6 +99,8 @@ impl PrivateRequest {
         let known = receipt(txn, &self.actor, &self.request.op, &self.request.post, None)?;
         if known.is_some() {
             self.actor.consume(txn).await?;
+        } else {
+            super::require_new_admission(txn, &self.actor.world).await?;
         }
         Ok(known)
     }
@@ -327,11 +329,12 @@ impl Op for Decide {
         private.actor.consume(txn).await?;
         let post = private.read_back();
         let outcome = txn
-            .command_with_roll(
+            .command_with_post(
                 private.actor.world.clone(),
                 private.request.op,
                 Command::Admit { post, replaces: None },
                 self.roll.as_ref(),
+                None,
             )
             .await?
             .map_err(AdmitError::Rejected)?;

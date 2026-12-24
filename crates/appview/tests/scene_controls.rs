@@ -54,6 +54,7 @@ const SCENE_COLLECTION: &str = "at.motet.pilot.scene";
 const POST_COLLECTION: &str = "at.motet.pilot.post";
 const SUBMIT: &str = "at.motet.pilot.play.submitAdmission";
 const MEMBERSHIP: &str = "at.motet.pilot.play.membership";
+const CONTROLS: &str = "at.motet.pilot.play.getSceneControls";
 const LEGACY_SCOPE: &str = concat!(
     "atproto repo:at.motet.pilot.post repo:at.motet.pilot.profile repo:at.motet.pilot.character ",
     "rpc:at.motet.pilot.tenor.reserveWorld?aud=* rpc:at.motet.pilot.tenor.createWorld?aud=* ",
@@ -163,7 +164,7 @@ async fn service_token(
             "at.motet.pilot.play.openScene",
             "at.motet.pilot.play.setSceneCast",
             "at.motet.pilot.play.closeScene",
-            "at.motet.pilot.play.getSceneControls"
+            CONTROLS,
         ]
         .contains(&method.as_str())
     );
@@ -173,8 +174,8 @@ async fn service_token(
         .to_str()
         .expect("authorization is text");
     let access = authorization.strip_prefix("DPoP ").expect("authenticated PDS request");
-    if (access == "legacy-author" && method == "at.motet.pilot.play.getSceneControls")
-        || (access == "narrowed-owner" && method == MEMBERSHIP)
+    if (access == "legacy-author" && method == CONTROLS)
+        || (access == "narrowed-owner" && matches!(method.as_str(), MEMBERSHIP | CONTROLS))
     {
         let mut response = (StatusCode::FORBIDDEN, Json(json!({"error":"InsufficientScope"}))).into_response();
         response
@@ -324,6 +325,46 @@ async fn json_response(response: Response) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&body).expect("JSON response"))
 }
 
+#[derive(Clone, Copy)]
+enum HostReply {
+    Current,
+    Legacy,
+    Disabled,
+    HideReceipt,
+}
+
+// Change only the HTTP reply. Authorization, publication and replay still run
+// on the real tenor, including when a conflict replaces a committed receipt.
+async fn host_reply(
+    State(mode): State<Arc<Mutex<HostReply>>>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let mode = *mode.lock().await;
+    let controls = request.uri().path() == "/xrpc/at.motet.pilot.play.getSceneControls";
+    let open = request.uri().path() == "/xrpc/at.motet.pilot.play.openScene";
+    let response = next.run(request).await;
+    if !response.status().is_success() {
+        return response;
+    }
+    match mode {
+        HostReply::Legacy | HostReply::Disabled if controls => {
+            let (_, mut reply) = json_response(response).await;
+            let fields = reply.as_object_mut().expect("scene controls object");
+            if matches!(mode, HostReply::Legacy) {
+                fields.remove("orderedTurns");
+            } else {
+                fields.insert("orderedTurns".into(), json!(false));
+            }
+            Json(reply).into_response()
+        }
+        HostReply::HideReceipt if open => {
+            (StatusCode::CONFLICT, Json(json!({"error":"OrderedTurnsUnavailable"}))).into_response()
+        }
+        _ => response,
+    }
+}
+
 /// Current authority governs scene changes and admission, even when retries carry an old swap.
 /// Catches trusted body actors, repo-only cast/close writes, and retry checks after CAS checks.
 /// Legacy grants can refresh and post without optional discovery; requiring its scope globally would revoke them.
@@ -410,6 +451,7 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
         Arc::clone(&resolver),
         Arc::new(move |aud| motet_tenor::api::accepts_audience(aud, &audience)),
     );
+    let mode = Arc::new(Mutex::new(HostReply::Current));
     let tenor = motet_tenor::api::router(
         Arc::new(motet_tenor::api::State {
             shard: handle.clone(),
@@ -418,7 +460,8 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
         }),
         tenor_auth,
     )
-    .unwrap();
+    .unwrap()
+    .layer(axum::middleware::from_fn_with_state(Arc::clone(&mode), host_reply));
     let tenor_task = tokio::spawn(async move { axum::serve(tenor_listener, tenor).await.unwrap() });
 
     let pool = motet_testkit::services::database().await;
@@ -607,7 +650,10 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
         "a repo-only close would still admit a cast member"
     );
     check_projection(&pool, &archive, &mut indexer, &app, &closed_event, &restored_event).await;
+    // A tenor without the capability still supports Free scene creation and retries.
+    *mode.lock().await = HostReply::Legacy;
     check_scene_places(&app, &other_cookie, &tenor_url).await;
+    check_ordered_opening(&app, &other_cookie, &narrowed_cookie, &tenor_url, &handle, &mode).await;
     pds_task.abort();
     tenor_task.abort();
 }
@@ -641,7 +687,7 @@ async fn procedure(app: &axum::Router, cookie: &str, method: &str, input: &Value
         .header(header::ORIGIN, ORIGIN)
         .header(header::COOKIE, format!("__Host-motet_session={cookie}"))
         .header(header::CONTENT_TYPE, "application/json");
-    let request = if method == "manageWorld" {
+    let request = if method == "manageWorld" || (method == "openScene" && input.get("turnDays").is_some()) {
         request.header("X-Motet-Account", OWNER)
     } else {
         request
@@ -679,6 +725,54 @@ async fn create_post(app: &axum::Router, cookie: &str) -> Value {
     .await
 }
 
+// Old tenors accept the request but discard turnDays. Refuse before a write,
+// and never treat a remote claim of incompatibility as proof it didn't commit.
+async fn check_ordered_opening(
+    app: &axum::Router,
+    owner: &str,
+    narrowed: &str,
+    tenor: &str,
+    handle: &motet_tenor::shard::Handle,
+    mode: &Mutex<HostReply>,
+) {
+    let input = json!({
+        "world": WORLD, "op": "take-turns", "title": "Watch", "turnDays": 7, "cast": [AUTHOR, OWNER]
+    });
+    let before = snapshot(handle, tenor).await;
+    let (status, error) = procedure(app, narrowed, "openScene", &input).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error.get("error"), Some(&json!("OAuthSessionRequired")));
+    for unsupported in [HostReply::Legacy, HostReply::Disabled] {
+        *mode.lock().await = unsupported;
+        let (status, error) = procedure(app, owner, "openScene", &input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error.get("error"), Some(&json!("OrderedTurnsUnavailable")));
+        assert_eq!(snapshot(handle, tenor).await, before, "no public scene was written");
+    }
+
+    *mode.lock().await = HostReply::HideReceipt;
+    let (status, error) = procedure(app, owner, "openScene", &input).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{error}");
+    assert_eq!(error.get("error"), Some(&json!("UpstreamFailure")));
+    let committed = snapshot(handle, tenor).await;
+    assert_ne!(committed, before, "the World already published the scene");
+
+    *mode.lock().await = HostReply::Legacy;
+    let (status, error) = procedure(app, owner, "openScene", &input).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error.get("error"), Some(&json!("OrderedTurnsUnavailable")));
+    *mode.lock().await = HostReply::Current;
+    let opened = successful_procedure(app, owner, "openScene", &input).await;
+    assert_eq!(
+        snapshot(handle, tenor).await,
+        committed,
+        "a retry must not publish twice"
+    );
+    let value = published_opening(tenor, &opened).await;
+    assert_eq!(value.get("turnDays"), Some(&json!(7)));
+    assert_eq!(value.get("cast"), Some(&json!([AUTHOR, OWNER])));
+}
+
 // Dropping or swapping the selected IDs would misfile the public scene. A retry
 // with different places must not silently return the first scene's receipt.
 async fn check_scene_places(app: &axum::Router, owner: &str, tenor: &str) {
@@ -698,13 +792,7 @@ async fn check_scene_places(app: &axum::Router, owner: &str, tenor: &str) {
     });
     let opened = successful_procedure(app, owner, "openScene", &input).await;
     assert_eq!(successful_procedure(app, owner, "openScene", &input).await, opened);
-    let scene = opened.get("scene").and_then(Value::as_str).expect("scene record key");
-    let record = public_scene(tenor, scene).await;
-    assert_eq!(
-        record.get("cid").expect("published CID"),
-        opened.get("cid").expect("receipt CID")
-    );
-    let value = record.get("value").expect("published scene");
+    let value = published_opening(tenor, &opened).await;
     for key in ["location", "arc"] {
         assert_eq!(value.get(key), input.get(key));
         let mut changed = input.clone();
@@ -718,6 +806,16 @@ async fn check_scene_places(app: &axum::Router, owner: &str, tenor: &str) {
         let (status, reply) = procedure(app, owner, "openScene", &changed).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "bad {key}: {reply}");
     }
+}
+
+async fn published_opening(tenor: &str, opened: &Value) -> Value {
+    let scene = opened.get("scene").and_then(Value::as_str).expect("scene record key");
+    let mut record = public_scene(tenor, scene).await;
+    assert_eq!(
+        record.get("cid").expect("published CID"),
+        opened.get("cid").expect("receipt CID")
+    );
+    record.get_mut("value").expect("published scene").take()
 }
 
 async fn public_scene(tenor: &str, scene: &str) -> Value {

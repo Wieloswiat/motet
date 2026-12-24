@@ -7,8 +7,12 @@
 
 	let { data }: PageProps = $props();
 
+	const archived = $derived(data.world.config?.archived);
+
 	const title = $derived(
-		`${data.world.joinPolicy === 'open' ? 'Join' : 'Apply to'} ${worldLabel(data.world)}`
+		archived
+			? `Application status · ${worldLabel(data.world)}`
+			: `${data.world.joinPolicy === 'open' ? 'Join' : 'Apply to'} ${worldLabel(data.world)}`
 	);
 </script>
 
@@ -26,12 +30,17 @@
 			{#key `${data.world.did}/${data.session.did}`}
 				<Applications
 					world={data.world.did}
+					{archived}
 					actor={data.session.did}
 					player={accountLabel(data.session)}
 				/>
 			{/key}
 		{:else if !data.sessionUnavailable}
-			<p>Sign in to join or check your application.</p>
+			<p>
+				{archived
+					? 'Sign in to check your application.'
+					: 'Sign in to join or check your application.'}
+			</p>
 			<a
 				class="m-button m-button--variant_filled"
 				href={resolve(`/sign-in?returnTo=${encodeURIComponent(data.returnTo)}`)}>Sign in</a

@@ -66,7 +66,7 @@ pub(crate) async fn send(
     send_to(state, session, &target, method, request).await
 }
 
-async fn send_to(
+pub(super) async fn send_to(
     state: &State,
     session: &SessionRef,
     target: &Target,

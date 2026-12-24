@@ -12,14 +12,20 @@ const decision = { status: 'admitted', epoch: 1, seq: 4 };
 const receipt = { ...decision, published: true };
 
 function replies(
-	...reports: Array<{ status: 'prepared' } | (typeof decision & { published?: boolean | string })>
+	...reports: Array<
+		| Response
+		| { status: 'prepared' | 'writeUnconfirmed' | 'admissionUnconfirmed' }
+		| (typeof decision & { published?: boolean | string })
+	>
 ) {
 	const requests: object[] = [];
 	vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
 		const request = new Request(new URL(input, location.origin), init);
 		requests.push(await request.json());
 
-		return Response.json(reports.shift());
+		const report = reports.shift();
+
+		return report instanceof Response ? report : Response.json(report);
 	});
 
 	return requests;
@@ -87,6 +93,56 @@ it('reloads without work, then checks and retries only the original attempt with
 	expect(storedPostAttempt(actor)).toBe(original);
 	expect(onrefresh).not.toHaveBeenCalled();
 	expect(screen.getByRole('button', { name: 'Refresh scene' }).elements()).toHaveLength(0);
+});
+
+// An archive can block admission after the post was written. NotFound must
+// not discard the attempt or prompt a replacement while its outcome is unknown.
+it('checks the same private attempt after a denial without resending the draft', async () => {
+	const requests = replies(Response.json({ error: 'NotFound' }, { status: 404 }), {
+		status: 'admissionUnconfirmed'
+	});
+
+	const screen = await render(MemberPostControls, { actor, selection });
+	await screen.getByRole('textbox').fill('Before archive');
+	await screen.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent('Check post status');
+	const attempt = storedPostAttempt(actor);
+	expect(attempt).not.toBeNull();
+	expect(requests).toHaveLength(1);
+	expect(requests[0]).toMatchObject({ action: 'send', attempt, selection });
+	expect(screen.getByRole('textbox').elements()).toHaveLength(0);
+	await screen.rerender({ selection: null });
+	await screen.getByRole('button', { name: 'Check post status' }).click();
+	await expect
+		.element(screen.getByRole('button', { name: 'Check and retry admission' }))
+		.toBeVisible();
+	expect(screen.getByRole('alert').elements()).toHaveLength(0);
+	expect(requests.slice(1)).toEqual([{ action: 'status', attempt }]);
+});
+
+// A write may have reached the PDS just before the archive. Keep the receipt check,
+// but don't offer to send that draft again or start a new one when it completes.
+it('recovers an uncertain post without sending prose again in an archived World', async () => {
+	const uncertain = { status: 'writeUnconfirmed' } as const;
+	const requests = replies(uncertain, uncertain, receipt);
+	const screen = await render(MemberPostControls, { actor, selection });
+	await screen.getByRole('textbox').fill('Before archive');
+	await screen.getByRole('button', { name: 'Post', exact: true }).click();
+	const resend = screen.getByRole('button', { name: 'Send the same draft again' });
+	await expect.element(resend).toBeVisible();
+	const attempt = storedPostAttempt(actor);
+	await screen.rerender({ archived: true });
+	await expect.element(resend).not.toBeInTheDocument();
+	expect(requests).toHaveLength(1);
+	await screen.getByRole('button', { name: 'Check post status' }).click();
+	await screen.getByRole('button', { name: 'Check and retry admission' }).click();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted and published.');
+	await screen.getByRole('button', { name: 'Dismiss post result' }).click();
+	await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
+	expect(requests.slice(1)).toEqual([
+		{ action: 'status', attempt },
+		{ action: 'retry', attempt }
+	]);
 });
 
 // An account switch can revoke the session before navigation. Cancelling it

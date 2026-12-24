@@ -20,6 +20,7 @@
 	let stale = $state(false);
 	let message = $state('');
 	let saved = $state(false);
+	let controller = new AbortController();
 
 	const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 	const bytes = $derived(byteLength(description));
@@ -53,10 +54,33 @@
 
 	onMount(() => {
 		void load();
+
+		return () => controller.abort();
 	});
 
-	async function load() {
+	// The editor stays mounted behind Your data. An older response must not restore a deleted profile.
+	export function removed(confirmed: boolean) {
+		if (controller.signal.aborted) return;
+		const savedCid = !confirmed && saved ? original?.cid : undefined;
+		controller.abort();
+		controller = new AbortController();
+		busy = false;
+		saved = false;
+
+		if (dirty) {
+			stale = true;
+			message = confirmed
+				? 'Profile deleted. Copy any unsaved text before reloading.'
+				: 'Could not confirm deletion. Copy any unsaved text before reloading.';
+		} else {
+			original = undefined;
+			void load(savedCid);
+		}
+	}
+
+	async function load(savedCid?: string) {
 		if (busy || !confirmLeave()) return;
+		const { signal } = controller;
 		busy = true;
 		message = '';
 		saved = false;
@@ -69,21 +93,25 @@
 						headers: { accept: 'application/json', 'X-Motet-Account': author },
 						cache: 'no-store',
 						redirect: 'error',
-						signal: AbortSignal.timeout(15_000)
+						signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)])
 					}),
 				get.GetProfileNsid
 			);
 
+			if (signal.aborted) return;
 			show(profile);
+			saved = !!savedCid && profile.cid === savedCid;
 		} catch {
+			if (signal.aborted) return;
 			message = 'Could not load your profile. Check your account and try again.';
 		} finally {
-			busy = false;
+			if (!signal.aborted) busy = false;
 		}
 	}
 
 	async function save() {
 		if (!original || busy || stale || !dirty || invalid) return;
+		const { signal } = controller;
 		busy = true;
 		message = '';
 		saved = false;
@@ -101,8 +129,11 @@
 			const result = await procedure<update.UpdateProfileInput, update.UpdateProfileOutput>(
 				update.UpdateProfileNsid,
 				edit,
-				AbortSignal.timeout(35_000)
+				AbortSignal.any([signal, AbortSignal.timeout(35_000)]),
+				author
 			);
+
+			if (signal.aborted) return;
 
 			if (
 				!result.cid ||
@@ -117,6 +148,8 @@
 			show(result);
 			saved = true;
 		} catch (cause) {
+			if (signal.aborted) return;
+
 			if (cause instanceof XrpcError && cause.error === 'ProfileConflict') {
 				stale = true;
 				message = 'Your profile changed elsewhere. Copy any unsaved text before reloading.';
@@ -127,7 +160,7 @@
 					'Could not confirm your changes. Reload your profile to check before trying again.';
 			}
 		} finally {
-			busy = false;
+			if (!signal.aborted) busy = false;
 		}
 	}
 </script>
@@ -206,7 +239,7 @@
 				onclick={save}
 				aria-describedby="visibility">Save profile</button
 			>
-			{#if original.cid}<a
+			{#if original.cid && !stale}<a
 					class="m-button m-button--variant_text"
 					href={resolve('/profile/[author]', { author: encodeURIComponent(author) })}
 					>View public profile</a
@@ -219,8 +252,11 @@
 {/if}
 {#if message}
 	<p role="alert">{message}</p>
-	<button class="m-button m-button--variant_outline" type="button" disabled={busy} onclick={load}
-		>Reload profile</button
+	<button
+		class="m-button m-button--variant_outline"
+		type="button"
+		disabled={busy}
+		onclick={() => load()}>Reload profile</button
 	>
 {/if}
 

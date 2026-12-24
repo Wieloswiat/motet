@@ -38,6 +38,9 @@ mod applications;
 #[path = "fixtures/audit_space.rs"]
 mod audit_space;
 
+#[path = "fixtures/away.rs"]
+mod away;
+
 use audit_space::MarkAuditSpaceDeleted;
 
 #[path = "fixtures/cutoff.rs"]
@@ -59,6 +62,9 @@ mod memberships;
 
 #[path = "fixtures/private_admission.rs"]
 mod private_admission;
+
+#[path = "fixtures/turns.rs"]
+mod turns;
 
 const WORLD: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
 const OWNER: &str = "did:plc:oooooooooooooooooooooooo";
@@ -84,6 +90,7 @@ impl Records for AuthorRepos {
         let author = post.uri.as_str().split('/').nth(2).expect("post URI has an author");
         let scene = self.scene.lock().expect("fixture scene mutex is not poisoned").clone();
         std::future::ready(Ok(Some(Fetched {
+            register: "in-character".into(),
             roll: None,
             cid: post.cid.clone(),
             author: Did::new(author),
@@ -1266,6 +1273,7 @@ proptest! {
                 assert_eq!(status, StatusCode::FORBIDDEN, "{controls}");
             } else {
                 assert_eq!(status, StatusCode::OK, "{controls}");
+                assert_eq!(controls["orderedTurns"], true, "host support does not depend on grants");
             }
             let granted = if roles & 1 != 0 { player_grants } else { 0 }
                 | if roles & 2 != 0 { member_grants } else { 0 };
@@ -1299,7 +1307,7 @@ async fn scene_controls_are_read_only_and_lose_removed_roles_before_mutation() {
     for _ in 0..2 {
         let (status, controls) = f.controls(WORLD, &signed).await;
         assert_eq!(status, StatusCode::OK, "{controls}");
-        assert_eq!(controls, json!({"setCast":true,"close":true}));
+        assert_eq!(controls, json!({"setCast":true,"close":true,"orderedTurns":true}));
     }
     let claims = signed.split('.').nth(1).expect("JWT claims");
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).expect("base64 claims")).unwrap();

@@ -1,6 +1,6 @@
 //! Scene records share a shard transaction with their rules and attribution.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use atproto_dasl::{BlockStorage, Cid};
@@ -109,12 +109,27 @@ pub struct OpenInput {
 }
 
 #[derive(Deserialize, Serialize)]
-struct MembersOpenInput {
+struct OpenRequest {
     #[serde(flatten)]
     scene: OpenInput,
     // Keep requests without a label identical to pre-label operation receipts.
     #[serde(rename = "directoryLabel", skip_serializing_if = "Option::is_none")]
     directory_label: Option<String>,
+    #[serde(
+        rename = "turnDays",
+        default,
+        deserialize_with = "turn_days",
+        skip_serializing_if = "Option::is_none"
+    )]
+    turn_days: Option<u8>,
+}
+
+// Only omission means Free. In particular, do not accept an explicit null.
+fn turn_days<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u8>, D::Error> {
+    match u8::deserialize(input)? {
+        days @ (3 | 7 | 14) => Ok(Some(days)),
+        _ => Err(serde::de::Error::custom("turnDays must be 3, 7 or 14")),
+    }
 }
 
 /// The explicit private open operation, registered only when opted in.
@@ -140,12 +155,22 @@ impl OpenMembersScene {
         scene: OpenInput,
         directory_label: Option<String>,
     ) -> Result<Self, XrpcError> {
-        Self::from_request(caller, MembersOpenInput { scene, directory_label })
+        Self::from_request(
+            caller,
+            OpenRequest {
+                scene,
+                directory_label,
+                turn_days: None,
+            },
+        )
     }
 
-    fn from_request(caller: Caller, input: MembersOpenInput) -> Result<Self, XrpcError> {
+    fn from_request(caller: Caller, input: OpenRequest) -> Result<Self, XrpcError> {
         if !matches!(&caller, Caller::Service { lxm, .. } if lxm == OPEN_MEMBERS) {
             return Err(XrpcError::AuthRequired);
+        }
+        if input.turn_days.is_some() {
+            return Err(invalid("turnDays is only available in public scenes"));
         }
         if input
             .directory_label
@@ -155,7 +180,7 @@ impl OpenMembersScene {
             return Err(invalid("invalid members scene directory label"));
         }
         let request = serde_json::to_value(&input).map_err(internal)?;
-        let (world, op, change) = parse_open(input.scene)?;
+        let (world, op, change) = parse_open(input.scene, None)?;
         let actor = Actor::from_caller(caller, world).map_err(space_error)?;
         Ok(Self {
             request: MutationRequest {
@@ -188,7 +213,7 @@ impl Op for OpenMembersScene {
         if let Some(result) = request.replay(txn, &receipt_key).await? {
             return Ok(result);
         }
-        let (scene, encoded, _) = request.prepare(change, txn).await?;
+        let (scene, _, encoded, _) = request.prepare(change, txn).await?;
         let result = write_members(txn, &request.actor.world, scene, encoded, directory_label).await?;
         request.finish(txn, receipt_key, &result.uri, &result).await?;
         Ok(result)
@@ -242,11 +267,12 @@ enum Change {
         title: String,
         location: Option<String>,
         arc: Option<String>,
-        cast: BTreeSet<Did>,
+        cast: Vec<Did>,
+        turn_days: Option<u8>,
     },
     Cast {
         scene: String,
-        cast: BTreeSet<Did>,
+        cast: Vec<Did>,
         swap: Cid,
     },
     Close {
@@ -315,7 +341,7 @@ fn key(value: &str) -> Result<(), XrpcError> {
     atproto_record::record_key::check_record_key(value).map_err(invalid)
 }
 
-fn cast(values: Vec<String>) -> Result<BTreeSet<Did>, XrpcError> {
+fn cast(values: Vec<String>) -> Result<Vec<Did>, XrpcError> {
     if values.len() > MAX_CAST {
         return Err(invalid("cast exceeds 100 members"));
     }
@@ -328,7 +354,7 @@ fn cast(values: Vec<String>) -> Result<BTreeSet<Did>, XrpcError> {
         .collect()
 }
 
-fn parse_open(body: OpenInput) -> Result<(Did, String, Change), XrpcError> {
+fn parse_open(body: OpenInput, turn_days: Option<u8>) -> Result<(Did, String, Change), XrpcError> {
     key(&body.op)?;
     if let Some(value) = &body.location {
         key(value)?;
@@ -344,6 +370,7 @@ fn parse_open(body: OpenInput) -> Result<(Did, String, Change), XrpcError> {
             location: body.location,
             arc: body.arc,
             cast: cast(body.cast)?,
+            turn_days,
         },
     ))
 }
@@ -362,7 +389,10 @@ async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: In
     }
     let request: Value = serde_json::from_slice(&input.body).map_err(invalid)?;
     let (world, op, change) = match method {
-        OPEN => parse_open(serde_json::from_slice(&input.body).map_err(invalid)?)?,
+        OPEN => {
+            let body: OpenRequest = serde_json::from_slice(&input.body).map_err(invalid)?;
+            parse_open(body.scene, body.turn_days)?
+        }
         SET_CAST => {
             let body: CastInput = serde_json::from_slice(&input.body).map_err(invalid)?;
             key(&body.op)?;
@@ -415,6 +445,7 @@ async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: In
 struct SceneControls {
     set_cast: bool,
     close: bool,
+    ordered_turns: bool,
 }
 
 struct Controls(Actor);
@@ -426,15 +457,18 @@ impl Op for Controls {
     async fn run(self, txn: &mut Txn<'_>) -> Result<SceneControls, XrpcError> {
         self.0.check_fresh(txn).await.map_err(space_error)?;
         let policy = self.0.policy(txn).await.map_err(space_error)?;
+        let writable = !crate::world::archived(txn, &self.0.world).await.map_err(internal)?;
         let allowed = |method| match policy.rpc(method) {
             Ok(()) => Ok(true),
             Err(SpaceError::NotAuthorized) => Ok(false),
             Err(error) => Err(space_error(error)),
         };
-        // These are current grants, not a reservation of authority for a later write.
+        // Cast and close grants are checked again on each write.
         Ok(SceneControls {
-            set_cast: allowed(SET_CAST)?,
-            close: allowed(CLOSE)?,
+            set_cast: writable && allowed(SET_CAST)?,
+            close: writable && allowed(CLOSE)?,
+            // Advertise support independently of this member's grants.
+            ordered_turns: true,
         })
     }
 }
@@ -498,6 +532,46 @@ async fn check_places(txn: &Txn<'_>, world: &Did, location: Option<&str>, arc: O
     Err(invalid("choose an active location and story arc from this World"))
 }
 
+// Only the signed array carries a turn order. Admission always uses the same players as a set.
+fn set_cast(record: &mut Value, mut cast: Vec<Did>) -> Result<BTreeSet<Did>, XrpcError> {
+    let opener = record
+        .get("openedBy")
+        .and_then(Value::as_str)
+        .ok_or_else(|| internal("scene has no opener"))?;
+    if !cast.iter().any(|did| did.as_str() == opener) {
+        cast.insert(0, Did::new(opener));
+    }
+    if record.get("turnDays").is_none() {
+        cast.sort_unstable();
+        cast.dedup();
+    } else if let Some(previous) = record.get("cast") {
+        // Keep returning players in signed order. Append additions by DID,
+        // independently of the client's input order.
+        let mut positions = BTreeMap::new();
+        let previous = previous.as_array().ok_or_else(|| internal("invalid scene cast"))?;
+        for (index, member) in previous.iter().enumerate() {
+            let did = member.as_str().ok_or_else(|| internal("invalid scene cast member"))?;
+            positions.insert(did, index);
+        }
+        let rank = |did: &Did| positions.get(did.as_str()).copied().unwrap_or(usize::MAX);
+        cast.sort_unstable_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+    }
+    if cast.len() > MAX_CAST {
+        return Err(invalid("cast including the opener exceeds 100 members"));
+    }
+    let count = cast.len();
+    let signed = json!(cast);
+    let players: BTreeSet<_> = cast.into_iter().collect();
+    if players.len() != count {
+        return Err(invalid("ordered cast members must be unique"));
+    }
+    record
+        .as_object_mut()
+        .ok_or_else(|| internal("scene record must be an object"))?
+        .insert("cast".into(), signed);
+    Ok(players)
+}
+
 async fn prepare(
     change: Change,
     actor: &Actor,
@@ -509,16 +583,13 @@ async fn prepare(
             title,
             location,
             arc,
-            mut cast,
+            cast,
+            turn_days,
         } => {
             check_places(txn, world, location.as_deref(), arc.as_deref()).await?;
-            cast.insert(actor.member.clone());
-            if cast.len() > MAX_CAST {
-                return Err(invalid("cast including the opener exceeds 100 members"));
-            }
             let scene = Tid::new().to_string();
             let mut record = json!({
-                "$type": SCENE, "title": title, "state": "open", "cast": cast,
+                "$type": SCENE, "title": title, "state": "open",
                 "openedBy": actor.member, "createdAt": Datetime::now().to_string(),
             });
             let fields = record
@@ -530,27 +601,20 @@ async fn prepare(
             if let Some(arc) = arc {
                 fields.insert("arc".into(), arc.into());
             }
+            if let Some(days) = turn_days {
+                fields.insert("turnDays".into(), days.into());
+            }
+            let cast = set_cast(&mut record, cast)?;
             let command = Command::OpenScene {
                 scene: SceneId::new(&scene),
                 cast,
             };
             (scene, record, command, None)
         }
-        Change::Cast { scene, mut cast, swap } => {
+        Change::Cast { scene, cast, swap } => {
             let mut record = existing(txn, world, &scene, swap).await?;
             require_open(&record)?;
-            let opener = record
-                .get("openedBy")
-                .and_then(Value::as_str)
-                .ok_or_else(|| internal("scene has no opener"))?;
-            cast.insert(Did::new(opener));
-            if cast.len() > MAX_CAST {
-                return Err(invalid("cast including the opener exceeds 100 members"));
-            }
-            record
-                .as_object_mut()
-                .ok_or_else(|| internal("scene record must be an object"))?
-                .insert("cast".into(), json!(cast));
+            let cast = set_cast(&mut record, cast)?;
             let command = Command::SetSceneCast {
                 scene: SceneId::new(&scene),
                 cast,
@@ -688,7 +752,14 @@ impl MutationRequest {
         serde_json::from_value(receipt.result).map(Some).map_err(internal)
     }
 
-    async fn prepare(&self, change: Change, txn: &mut Txn<'_>) -> Result<(String, Bytes, Option<Cid>), XrpcError> {
+    async fn prepare(
+        &self,
+        change: Change,
+        txn: &mut Txn<'_>,
+    ) -> Result<(String, Value, Bytes, Option<Cid>), XrpcError> {
+        if crate::world::archived(txn, &self.actor.world).await.map_err(internal)? {
+            return Err(scene_write_forbidden());
+        }
         let (scene, record, command, swap) = prepare(change, &self.actor, txn).await?;
         let encoded = repo::record_from_json(&record).map_err(repo_error)?;
         let operation = OperationId::new(format!("scene/{}/{}", self.actor.member, self.op));
@@ -697,8 +768,9 @@ impl MutationRequest {
             .await
             .map_err(internal)?
         {
-            Ok(Outcome::AuthorityChanged { .. }) => Ok((scene, encoded, swap)),
+            Ok(Outcome::AuthorityChanged { .. }) => Ok((scene, record, encoded, swap)),
             Err(Rejected::UnknownWorld(_)) | Ok(Outcome::Refused(_)) => Err(XrpcError::NotFound),
+            Err(Rejected::SceneWritesClosing(_)) => Err(scene_write_forbidden()),
             other => Err(internal(format!("unexpected rules outcome: {other:?}"))),
         }
     }
@@ -738,10 +810,67 @@ impl Op for Mutate {
         if matches!(mode, Closing(_)) {
             return Err(scene_write_forbidden());
         }
-        let (scene, encoded, swap) = request.prepare(change, txn).await?;
+        let (scene, record, encoded, swap) = request.prepare(change, txn).await?;
         let (uri, cid) = write_public(txn, &request.actor.world, &scene, encoded, swap).await?;
+        if record.get("turnDays").is_some() {
+            crate::turns::changed(txn, &request.actor.world, &scene, &cid, &record).await?;
+        }
         let result = Changed { scene, uri, cid };
         request.finish(txn, receipt_key, &result.uri, &result).await?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn player(index: u8) -> Did {
+        Did::new(format!("did:web:player{index:03}.test"))
+    }
+
+    proptest! {
+        /// Sorting an entire replacement by DID can move the opener or a returning
+        /// player behind new arrivals, even though the admission set is correct.
+        #[test]
+        fn edits_keep_returning_players_ahead_of_new_arrivals(
+            mut original in prop::collection::btree_set(0_u8..32, 0..24),
+            mut replacement in prop::collection::btree_set(0_u8..32, 0..24),
+            reverse in any::<bool>(),
+        ) {
+            original.insert(16);
+            let previous: Vec<_> = original.iter().rev().copied().map(player).collect();
+            let mut record = json!({"openedBy": player(16), "turnDays": 3, "cast": previous});
+            let mut input: Vec<_> = replacement.iter().copied().map(player).collect();
+            if reverse {
+                input.reverse();
+            }
+            let rules = set_cast(&mut record, input).unwrap();
+
+            replacement.insert(16);
+            let retained = original.iter().rev().filter(|&id| replacement.contains(id));
+            let expected: Vec<_> = retained.chain(replacement.difference(&original)).copied().map(player).collect();
+            prop_assert_eq!(&record["cast"], &json!(expected));
+            prop_assert_eq!(rules, replacement.into_iter().map(player).collect::<BTreeSet<_>>());
+        }
+    }
+
+    /// Checking only the submitted count can sign a 101st player or give one
+    /// person two places. Free scenes still accept repeated names as one player.
+    #[test]
+    fn the_opener_counts_once_toward_the_cast_limit() {
+        let mut ordered = json!({"openedBy": player(0), "turnDays": 14});
+        assert!(set_cast(&mut ordered, (1..=100).map(player).collect()).is_err());
+        assert!(set_cast(&mut ordered, vec![player(0), player(0)]).is_err());
+        assert_eq!(
+            set_cast(&mut ordered, (0..100).map(player).collect()).unwrap().len(),
+            100
+        );
+
+        let mut free = json!({"openedBy": player(2)});
+        set_cast(&mut free, vec![player(3), player(1), player(1)]).unwrap();
+        assert_eq!(free["cast"], json!([player(1), player(2), player(3)]));
     }
 }

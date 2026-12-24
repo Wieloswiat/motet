@@ -20,6 +20,7 @@ import {
 	openPublicScene,
 	admitFirstPost,
 	post,
+	postFeedback,
 	sceneProjection,
 	type Account,
 	type World
@@ -321,10 +322,9 @@ test('in-scene sign-in returns the anonymous reader to the exact scene and admit
 		const published = await post(reader, body);
 		expect(['admitted', 'pending']).toContain(published.status);
 		expect(published.uri).not.toBe(fixture.first.uri);
-		await expect(reader.getByRole('status')).toContainText(
-			'Admitted. Your post is now in the scene.',
-			{ timeout: projectionTimeout }
-		);
+		await expect(postFeedback(reader)).toContainText('Admitted. Your post is now in the scene.', {
+			timeout: projectionTimeout
+		});
 		const expected = [fixture.first, { uri: published.uri, cid: published.cid, body, seq: 1 }];
 		await expectScene(reader, fixture, expected);
 		await reader.reload();

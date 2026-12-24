@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Read or save current World settings as its owner. Save requires the revision shown and a unique operation key. Repeat the identical request if the response is lost.
+/// Read, save, archive or reopen a World as its owner. Changes require the shown revision and a unique operation key. Only save accepts details. Retry the identical request if its response is lost.
 pub const NSID: &str = "at.motet.pilot.manageWorld";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

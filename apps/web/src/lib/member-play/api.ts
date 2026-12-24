@@ -138,15 +138,17 @@ export function stageMemberScene(
 	);
 }
 
-export function openMemberScene(attempt: string) {
-	return procedure<
-		{ attempt: string },
-		{
-			opened: true;
-			continuation: 'selected' | 'unavailable';
-			pending?: MemberSceneChoice;
-		}
-	>(openMethod, { attempt });
+export type MemberSceneOpening = {
+	opened: true;
+	continuation: 'selected' | 'unavailable';
+	pending?: MemberSceneChoice;
+};
+
+export function openMemberScene(attempt: string, continuationId?: string) {
+	return procedure<{ attempt: string; continuationId?: string }, MemberSceneOpening>(openMethod, {
+		attempt,
+		continuationId
+	});
 }
 
 export async function readMemberScene(id: string, after?: Place) {

@@ -918,18 +918,23 @@ import { connectWorld } from './world.js';
   bar.appendChild(undoBtn); bar.appendChild(redoBtn); bar.appendChild(h('span', { 'class': 'm-chrome__sep', 'aria-hidden': 'true' }));
   bar.appendChild(libBtn); bar.appendChild(exportBtn); bar.appendChild(saveBtn);
   var dbRef = null;
+  function checkFields() {
+    // Keyboard saves and some button activations leave the hex field focused.
+    var focused = panel.querySelector('.m-colorpicker__hex:focus');
+    if (focused) focused.dispatchEvent(new Event('change'));
+    var invalid = panel.querySelector('[aria-invalid=true]');
+    if (!invalid) return true;
+    invalid.focus();
+    M.toast({ tone: 'caution', message: 'Check the highlighted field.' });
+    return false;
+  }
   if (embedded) {
     var cancelBtn = M.Button({ variant: 'text', icon: 'close', label: 'Cancel', 'class': 'tc-decision' });
     var applyBtn = M.Button({ variant: 'filled', icon: 'check', label: 'Apply', 'class': 'tc-decision', disabled: true });
     bar.appendChild(cancelBtn); bar.appendChild(applyBtn);
     cancelBtn.addEventListener('click', function () { session.cancel(); });
     applyBtn.addEventListener('click', function () {
-      var invalid = panel.querySelector('[aria-invalid=true]');
-      if (invalid) {
-        invalid.focus();
-        M.toast({ tone: 'caution', message: 'Check the highlighted field before applying.' });
-        return;
-      }
+      if (!checkFields()) return;
       if (ornTa.value.trim()) {
         M.toast({ tone: 'caution', message: 'Use or clear the pending ornament before applying.' });
         return;
@@ -1243,7 +1248,7 @@ import { connectWorld } from './world.js';
   libBtn.addEventListener('click', function () { if (!embedded) renderSaved(); libDrawer.openModal(); });
 
   function saveTheme() {
-    if (!dbRef) return;
+    if (!dbRef || !checkFields()) return;
     var id = S.docId || ('t' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7));
     var local = S.art && S.art.kind === 'local';
     var body = { name: S.name || 'Untitled theme', basedOn: S.basedOn, sample: S.sample, record: S.record, art: local ? null : S.art, updatedAt: new Date().toISOString(), engine: ENGINE };
@@ -1287,6 +1292,7 @@ import { connectWorld } from './world.js';
       e.preventDefault();
       if (embedded) M.toast({ message: 'Choose Apply, then save your World settings.' });
       else if (dbRef) saveTheme();
+      else if (!checkFields()) return;
       else if (saveDraft(true)) M.toast({ tone: 'info', message: 'Draft saved in this browser. Use Export to download JSON.' });
       else M.toast({ tone: 'danger', message: 'Couldn’t save the draft in this browser. Use Export to download JSON.' });
     }

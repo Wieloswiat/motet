@@ -9,6 +9,8 @@
 	} from '@motet/lexicons';
 	import { procedure, XrpcError } from '#lib/api.js';
 	import { browserAccounts, type Account } from '#lib/components/accounts.js';
+	import LocalChoice from '#lib/components/LocalChoice.svelte';
+	import RenewSession from '#lib/components/RenewSession.svelte';
 	import WordCount from '#lib/components/WordCount.svelte';
 	import CastPicker from '#lib/member-play/CastPicker.svelte';
 	import { guardProse } from '#lib/member-play/leave.js';
@@ -32,6 +34,9 @@
 	let arc = $state(untrack(() => arcs.find((p) => p.id === data.arc)?.id ?? ''));
 	let title = $state('');
 	let opening = $state('');
+	let order = $state('ordered');
+	let days = $state('7');
+	let renew = $state(false);
 	let cast = $state([untrack(() => player.did)]);
 	let picker = $state<CastPicker>();
 	let labels = $state<{ did: string; name: string }[]>([]);
@@ -40,12 +45,15 @@
 	let attempt = $state.raw<scenes.OpenSceneInput>();
 	let opened = $state('');
 	let verified = $state(false);
-	const disabled = $derived(busy || !!attempt);
+	const archived = $derived(data.world.config?.archived === true);
+	const disabled = $derived(archived || busy || !!attempt);
 	const controller = new AbortController();
 	const { signal } = controller;
 	let accountVersion = 0;
 
 	onMount(() => {
+		const outcome = new URLSearchParams(window.location.search).get('renewal');
+		renew = outcome !== null && ['cancelled', 'failed', 'changed', 'duplicate'].includes(outcome);
 		window.addEventListener('motet:stale-account', () => accountVersion++, { signal });
 	});
 
@@ -100,9 +108,10 @@
 		if (busy || opened || signal.aborted) return;
 
 		const retry = !!attempt;
+		renew = false;
 
 		if (!attempt) {
-			if (!picker?.includePlayer()) return;
+			if (archived || !picker?.includePlayer()) return;
 			const text = title.trim();
 
 			if (
@@ -127,7 +136,8 @@
 				title: text,
 				location: locations.find((p) => p.id === location)?.id,
 				arc: arcs.find((p) => p.id === arc)?.id,
-				cast: cast.filter((did) => did !== player.did)
+				cast: [...cast],
+				turnDays: order === 'ordered' ? Number(days) : undefined
 			};
 		}
 
@@ -163,7 +173,22 @@
 			if (signal.aborted) return;
 
 			if (opened) message = 'Scene opened. Use the link below to continue.';
-			else if (!retry && error instanceof XrpcError && [400, 403, 404].includes(error.status)) {
+			else if (error instanceof XrpcError && error.error === 'OAuthSessionRequired') {
+				renew = true;
+				message = 'Update permissions to open a scene. Leaving will discard this form.';
+
+				if (!retry) attempt = undefined;
+			} else if (
+				!retry &&
+				attempt.turnDays &&
+				error instanceof XrpcError &&
+				error.status === 409 &&
+				error.error === 'OrderedTurnsUnavailable'
+			) {
+				// A refusal on retry cannot rule out an earlier opening with a lost reply.
+				attempt = undefined;
+				message = 'This World doesn’t support turns. Choose Free to open without them.';
+			} else if (!retry && error instanceof XrpcError && [400, 403, 404].includes(error.status)) {
 				attempt = undefined;
 				message =
 					error.status === 403
@@ -211,8 +236,9 @@
 		scene={opened}
 		{opening}
 		{title}
+		{archived}
 	/>
-{:else}
+{:else if !archived || title || opening || attempt}
 	<form onsubmit={openScene}>
 		<div class="m-field__root">
 			<label class="m-field__label" for="scene-title">Scene title</label>
@@ -233,12 +259,43 @@
 				{@render placeField('Arc', arcs, arc, (id) => (arc = id))}
 			</div>
 		{/if}
+		<fieldset class="posting" {disabled}>
+			<LocalChoice
+				label="Posting"
+				value={order}
+				options={[
+					['ordered', 'In order', 'format_list_numbered'],
+					['free', 'Free', 'shuffle']
+				]}
+				choose={(value) => (order = value)}
+			/>
+			{#if order === 'ordered'}
+				<LocalChoice
+					label="Ask for a post within"
+					value={days}
+					options={[
+						['3', '3 days'],
+						['7', 'A week'],
+						['14', 'Two weeks']
+					]}
+					choose={(value) => (days = value)}
+				/>
+				<p class="m-field__help">Turns follow the cast list. Players can still post out of turn.</p>
+			{/if}
+		</fieldset>
 		<section class="cast" aria-labelledby="cast-heading">
 			<h2 class="m-field__label" id="cast-heading">Cast</h2>
 			<p class="m-field__help">
 				Anyone can read the scene and cast list. Only World members in the cast can post.
 			</p>
-			<CastPicker actor={player.did} bind:this={picker} bind:cast {name} {disabled} />
+			<CastPicker
+				actor={player.did}
+				reorderable={order === 'ordered'}
+				bind:this={picker}
+				bind:cast
+				{name}
+				{disabled}
+			/>
 			<CharacterPicker {world} {cast} {add} disabled={disabled || cast.length >= 100} />
 		</section>
 		<section class="m-composer__root m-marked" aria-label="Opening post">
@@ -265,6 +322,7 @@
 			</div>
 		</section>
 		{#if message}<p role="alert">{message}</p>{/if}
+		{#if renew}<RenewSession actor={player.did} disabled={busy} />{/if}
 		{#if attempt && !opened}
 			<p id="leaving-scene" class="m-field__help">
 				The scene may already be open. Leaving won’t cancel it.
@@ -280,11 +338,15 @@
 						>{attempt ? 'Leave' : 'Cancel'}</a
 					>
 				{/if}
-				<button type="submit" class="m-button m-button--variant_filled" disabled={busy}>
-					<span class="m-icon" aria-hidden="true">send</span>{busy
-						? 'Opening scene…'
-						: 'Open scene'}
-				</button>
+				{#if !archived || attempt}
+					<button type="submit" class="m-button m-button--variant_filled" disabled={busy}>
+						<span class="m-icon" aria-hidden="true">send</span>{busy
+							? 'Opening scene…'
+							: archived
+								? 'Retry scene opening'
+								: 'Open scene'}
+					</button>
+				{/if}
 			{:else if opening.trim()}
 				<button
 					type="button"
@@ -323,7 +385,20 @@
 	.cast {
 		gap: 8px;
 	}
-	.cast > :global(ul) {
+	.posting {
+		display: flex;
+		align-items: start;
+		flex-wrap: wrap;
+		gap: 8px 24px;
+		margin: 0;
+		padding: 0;
+		border: 0;
+		min-width: 0;
+	}
+	.posting p {
+		flex-basis: 100%;
+	}
+	.cast > :global(ul:not(.ordered)) {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: start;

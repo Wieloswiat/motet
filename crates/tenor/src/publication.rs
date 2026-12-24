@@ -134,9 +134,9 @@ pub(crate) async fn next_sequence(txn: &Txn<'_>) -> Result<u64, QueueError> {
         .map_or(Ok(0), |raw| sequence(&raw))
 }
 
-// Recheck before publication too: a damaged queue item must never publish
-// a Space roll in a public repo or in another scene.
-fn can_roll(admission: &Admission, destination: &Destination, previous: Option<u64>, closing: bool) -> bool {
+// An edit or even a closing followed by recreation cannot grant a reroll
+// or spend another turn. Recheck roll audiences at publication too.
+fn first_in_audience(admission: &Admission, destination: &Destination, previous: Option<u64>, closing: bool) -> bool {
     if closing || previous.is_some() || admission.replaces.is_some() {
         return false;
     }
@@ -156,6 +156,7 @@ pub(crate) async fn enqueue(
     operation: &OperationId,
     outcome: &Outcome,
     roll: Option<&RollRequest>,
+    public_register: Option<&str>,
 ) -> Result<(), QueueError> {
     #[derive(Serialize)]
     struct Pending<'a> {
@@ -190,16 +191,20 @@ pub(crate) async fn enqueue(
     } else {
         destination(txn, world, admission.scene.as_str()).await?
     };
-    // Only the first admission of a URI can draw. A new operation ID, an
-    // edit or even a closing followed by recreation cannot grant a reroll.
     let roll = roll
         .map(|request| {
-            if !can_roll(admission, &destination, previous, closing) {
+            if !first_in_audience(admission, &destination, previous, closing) {
                 return Err(QueueError::InvalidRoll);
             }
             crate::dice::roll_post(request).ok_or(QueueError::RollFailed)
         })
         .transpose()?;
+    if public_register == Some("in-character")
+        && matches!(destination, Destination::Public)
+        && first_in_audience(admission, &destination, previous, closing)
+    {
+        crate::turns::admitted(txn, world, admission).await?;
+    }
     let next = next_sequence(txn).await?;
     let following = next
         .checked_add(1)
@@ -450,7 +455,8 @@ async fn publish_intent(
         }
     }
     if let Some(roll) = &intent.roll
-        && (!roll.is_simple() || !can_roll(&intent.admission, &intent.destination, intent.previous, intent.closing))
+        && (!roll.is_simple()
+            || !first_in_audience(&intent.admission, &intent.destination, intent.previous, intent.closing))
     {
         return Err(QueueError::State("invalid post roll").into());
     }

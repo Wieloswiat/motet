@@ -5,10 +5,12 @@
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
+	const archived = $derived(data.world.config?.archived);
+	const title = $derived(archived ? 'New scenes are paused' : 'Open a scene');
 	const back = $derived(resolve('/w/[world]/play', { world: encodeURIComponent(data.world.did) }));
 </script>
 
-<svelte:head><title>Open a scene · Motet</title></svelte:head>
+<svelte:head><title>{title} · Motet</title></svelte:head>
 
 <div class="m-world__root">
 	<main class="m-world__page" id="main-content" tabindex="-1">
@@ -17,12 +19,12 @@
 			<a class="m-button m-button--variant_text m-button--size_sm" href={back}>
 				<span class="m-icon" aria-hidden="true">arrow_back</span>Back to scenes
 			</a>
-			<h1>Open a scene</h1>
+			<h1>{title}</h1>
 			{#if data.session}
 				{#key `${data.world.did}/${data.session.did}/${data.returnTo}`}
 					<NewScene {data} player={data.session} />
 				{/key}
-			{:else if !data.sessionUnavailable}
+			{:else if !archived && !data.sessionUnavailable}
 				<p>Sign in to open a scene.</p>
 				<a
 					class="m-button m-button--variant_filled"
@@ -34,6 +36,9 @@
 </div>
 
 <style>
+	main.m-world__page {
+		padding-top: 8px;
+	}
 	.scene-form {
 		max-width: 780px;
 		margin-inline: auto;

@@ -85,8 +85,8 @@ export async function query<Output>(
 }
 
 // A different tab can switch the shared cookie while this page still belongs to the old player.
-export function accountHeaders(): Record<string, string> {
-	const account = import.meta.env.SSR ? undefined : page.data.session?.did;
+export function accountHeaders(actor?: string): Record<string, string> {
+	const account = actor ?? (import.meta.env.SSR ? undefined : page.data.session?.did);
 
 	return account ? { 'X-Motet-Account': account } : {};
 }
@@ -94,7 +94,8 @@ export function accountHeaders(): Record<string, string> {
 export async function procedure<Input, Output>(
 	method: string,
 	input: Input,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	actor?: string
 ): Promise<Output> {
 	const response = await fetch(`/xrpc/${method}`, {
 		method: 'POST',
@@ -103,7 +104,7 @@ export async function procedure<Input, Output>(
 		redirect: 'error',
 		signal,
 		headers: {
-			...accountHeaders(),
+			...accountHeaders(actor),
 			'content-type': 'application/json',
 			accept: 'application/json'
 		},

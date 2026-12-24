@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
+import '../../../../../app.css';
 import type { at_motet_pilot_createpost as posts } from '@motet/lexicons';
 import { DEFAULT_PREFERENCES } from '#lib/motet/preferences.js';
 import { nextTid } from '#lib/tid.js';
@@ -50,6 +51,39 @@ async function draft() {
 	return screen;
 }
 
+function sceneRequests(...failures: Response[]) {
+	const sent: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (!url.includes('openScene')) return Response.json({ accounts: [owner] });
+		sent.push(String(init.body));
+
+		return failures.shift() ?? Response.json(receipt);
+	});
+
+	return sent;
+}
+
+// A cancelled grant must not silently return to a blank form or replay an opening.
+it('explains a cancelled renewal before the player starts over', async () => {
+	const original = window.location.href;
+	const writes: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'POST') writes.push(url);
+
+		return Response.error();
+	});
+
+	try {
+		history.replaceState(history.state, '', '?renewal=cancelled');
+		const screen = await render(NewScene, props());
+		await expect.element(screen.getByRole('alert')).toHaveTextContent(/weren’t updated/);
+		await expect.element(screen.getByRole('button', { name: 'Update permissions' })).toBeEnabled();
+		expect(writes).toEqual([]);
+	} finally {
+		history.replaceState(history.state, '', original);
+	}
+});
+
 // A scene can commit after the player leaves. With no draft, Cancel used to
 // discard the only operation that could recover it without opening a second one.
 it('guards a delayed open and its exact retry even without opening prose', async () => {
@@ -80,6 +114,24 @@ it('guards a delayed open and its exact retry even without opening prose', async
 	await expect.element(open).toBeEnabled();
 	expect(sent).toEqual([sent[0], sent[0]]);
 	expect(unload()).toBe(false);
+});
+
+// Removing the form would lose the receipt. An unguarded handoff could publish new prose.
+it('recovers the exact scene opening after archive without offering to publish its prose', async () => {
+	const sent = sceneRequests(Response.error());
+	const screen = await draft();
+	await screen.getByRole('button', { name: 'Open scene' }).click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent('Retry');
+	const archived = props();
+	archived.data.world.config = { ...archived.data.world.config, archived: true };
+	await screen.rerender(archived);
+	await screen.getByRole('button', { name: 'Retry scene opening' }).click();
+	await expect.element(screen.getByRole('heading', { name: /Scene opened/ })).toBeVisible();
+	await expect.element(screen.getByText(prose)).toBeVisible();
+	await expect
+		.element(screen.getByRole('button', { name: 'Post', exact: true }))
+		.not.toBeInTheDocument();
+	expect(sent).toEqual([sent[0], sent[0]]);
 });
 
 // A retry must not use a new op or leak prose in scene metadata. Picking a character
@@ -127,10 +179,13 @@ it('opens once with active places and the selected author, then waits for a sepa
 	await screen.getByRole('button', { name: 'Find by character' }).click();
 	await screen.getByRole('button', { name: /Fern/ }).click();
 	await expect.element(screen.getByRole('button', { name: /Poppy/ })).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Move @bea.test up' }).click();
 	const open = screen.getByRole('button', { name: 'Open scene', exact: true });
 	await open.click();
 	await expect.element(screen.getByRole('alert')).toHaveTextContent('Retry');
 	await expect.element(place).toBeDisabled();
+	await expect.element(screen.getByRole('radio', { name: 'Free' })).toBeDisabled();
+	await expect.element(screen.getByRole('button', { name: 'Move @al.test up' })).toBeDisabled();
 	await open.click();
 	// A later refusal cannot establish whether the first request opened a scene.
 	await expect.element(place).toBeDisabled();
@@ -141,13 +196,102 @@ it('opens once with active places and the selected author, then waits for a sepa
 		world,
 		title: 'Night watch',
 		op: expect.any(String),
-		cast: [guest.did],
+		cast: [guest.did, owner.did],
+		turnDays: 7,
 		location: location.id,
 		arc: arc.id
 	});
 	expect(writes).toEqual([]);
 	expect(JSON.stringify(localStorage)).not.toContain(prose);
 });
+
+// Falling back automatically would publish a different scene than the player chose.
+it('keeps the complete ordered form until the player explicitly opens a Free scene', async () => {
+	const requests = sceneRequests(
+		Response.json({ error: 'OrderedTurnsUnavailable' }, { status: 409 })
+	);
+
+	const screen = await draft();
+	const open = screen.getByRole('button', { name: 'Open scene' });
+	const pace = screen.getByRole('radio', { name: '3 days' });
+	await pace.click();
+	await screen.getByRole('combobox', { name: 'Location' }).selectOptions(location.id);
+	await screen.getByRole('combobox', { name: 'Add cast member' }).fill(guest.did);
+	await open.click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent('Free');
+	await expect.element(pace).toBeChecked();
+	await expect.element(screen.getByRole('textbox', { name: 'Opening post' })).toHaveValue(prose);
+	await screen.getByRole('radio', { name: 'Free' }).click();
+	expect(requests).toHaveLength(1);
+	await open.click();
+	await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toHaveValue(prose);
+
+	const details = {
+		world,
+		title: 'Night watch',
+		cast: [owner.did, guest.did],
+		location: location.id,
+		arc: arc.id,
+		op: expect.any(String)
+	};
+
+	const sent = requests.map((body) => JSON.parse(body));
+	expect(sent).toEqual([{ ...details, turnDays: 3 }, details]);
+	expect(sent[1].op).not.toBe(sent[0].op);
+});
+
+// A late refusal cannot rule out a committed opening. A generic conflict
+// does not identify a host without turns either.
+it.each(['lost reply', 'other conflict'])(
+	'keeps the ordered operation pinned after %s',
+	async (cause) => {
+		const sent = sceneRequests(
+			cause === 'lost reply'
+				? Response.error()
+				: Response.json({ error: 'Conflict' }, { status: 409 }),
+			Response.json({ error: 'OrderedTurnsUnavailable' }, { status: 409 })
+		);
+
+		const screen = await draft();
+		const open = screen.getByRole('button', { name: 'Open scene' });
+		const free = screen.getByRole('radio', { name: 'Free' });
+		await open.click();
+		await expect.element(free).toBeDisabled();
+		await open.click();
+		await expect.element(free).toBeDisabled();
+		await open.click();
+		await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toHaveValue(prose);
+		expect(sent).toEqual([sent[0], sent[0], sent[0]]);
+	}
+);
+
+// A previously selected pace must not start turns when the final choice is Free.
+// A player still in the picker must not disappear on either opening path.
+it.each([
+	{ choice: 'Free', days: undefined },
+	{ choice: 'Two weeks', days: 14 }
+])(
+	'opens with the final posting choice ($choice) and the complete cast',
+	async ({ choice, days }) => {
+		const requests = sceneRequests();
+		const screen = await draft();
+		await screen.getByRole('radio', { name: '3 days' }).click();
+		await screen.getByRole('radio', { name: choice }).click();
+		await screen.getByRole('combobox', { name: 'Add cast member' }).fill(guest.did);
+		await screen.getByRole('button', { name: 'Open scene' }).click();
+		await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toHaveValue(prose);
+		expect(requests.map((body) => JSON.parse(body))).toEqual([
+			{
+				world,
+				op: expect.any(String),
+				title: 'Night watch',
+				cast: [owner.did, guest.did],
+				arc: arc.id,
+				...(days && { turnDays: days })
+			}
+		]);
+	}
+);
 
 async function openForPosting(
 	create: (attempt: number, uri: string) => Response,
@@ -223,6 +367,79 @@ it('lets the opener correct a missing speaker without losing edits or reopening 
 	expect(sent[1].op).not.toBe(sent[0].op);
 	expect(opens).toHaveLength(1);
 });
+
+// A queued send may still publish automatically. Check only the original
+// operation, then trust its receipt even if a status check reports a refusal.
+it('checks one queued opening and never releases a received post for resubmission', async () => {
+	let checks = 0;
+
+	const { screen, sent, opens } = await openForPosting(
+		(attempt, uri) =>
+			attempt === 1
+				? Response.json({ error: 'PublicPostQueued' }, { status: 503 })
+				: Response.json({ uri, cid: 'bafy-post', status: 'pending' }),
+		(uri) =>
+			++checks === 1
+				? Response.json({ error: 'PublicPostNotSent' }, { status: 409 })
+				: Response.json({ uri, cid: 'bafy-post', status: 'admitted' })
+	);
+
+	const post = screen.getByRole('button', { name: 'Post', exact: true });
+	await post.click();
+	await expect.element(screen.getByText(/may retry automatically/)).toBeVisible();
+	await expect.element(post).not.toBeInTheDocument();
+	expect(sent).toHaveLength(1);
+	await screen.getByRole('button', { name: 'Check queued post' }).click();
+	const check = screen.getByRole('button', { name: 'Check admission' });
+	await check.click();
+	await expect.element(screen.getByText(/Could not confirm admission/)).toBeVisible();
+	await check.click();
+	await expect.element(screen.getByText(/Opening post admitted/)).toBeVisible();
+	expect(sent).toEqual([sent[0], sent[0]]);
+	expect(opens).toHaveLength(1);
+});
+
+// Only the durable refusal ends an operation. Retrying an ordinary closure or a lost
+// reply with a new key could publish the same opening twice.
+it.each(['first send', 'retry'])(
+	'prepares an unsent opening on %s without sending it',
+	async (when) => {
+		const { screen, sent, opens } = await openForPosting((attempt, uri) => {
+			if (when === 'retry') {
+				if (attempt === 1) return Response.json({ error: 'PublicPostNotSent' }, { status: 503 });
+
+				if (attempt === 2) return Response.json({ error: 'PublicPostingClosed' }, { status: 409 });
+			}
+
+			if (attempt === (when === 'retry' ? 3 : 1))
+				return Response.json({ error: 'PublicPostNotSent' }, { status: 409 });
+
+			return Response.json({ uri, cid: 'bafy-post', status: 'admitted' });
+		});
+
+		const post = screen.getByRole('button', { name: 'Post', exact: true });
+		await post.click();
+
+		if (when === 'retry') {
+			const retry = screen.getByRole('button', { name: 'Retry same post' });
+			await retry.click();
+			await expect.element(screen.getByText(/Wait for the World to reopen/)).toBeVisible();
+			await expect.element(post).not.toBeInTheDocument();
+			await retry.click();
+		}
+
+		await screen.getByRole('button', { name: 'Prepare new attempt' }).click();
+		await expect.element(post).toBeEnabled();
+		await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toHaveValue(prose);
+		expect(sent).toEqual(when === 'retry' ? [sent[0], sent[0], sent[0]] : [sent[0]]);
+		expect(readDraft(destination)).toBeNull();
+		await post.click();
+		await expect.element(screen.getByText(/Opening post admitted/)).toBeVisible();
+		expect(sent.at(-1)).toMatchObject({ ...destination, body: prose });
+		expect(sent.at(-1)?.op).not.toBe(sent[0].op);
+		expect(opens).toHaveLength(1);
+	}
+);
 
 // A lost createPost response cannot turn retry into a second post or scene. An
 // admission for another CID must not clear the exact draft the player saved.

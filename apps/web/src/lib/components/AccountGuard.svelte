@@ -1,27 +1,10 @@
 <script lang="ts">
-	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import { browserAccounts, notifyAccounts } from './accounts.js';
 
-	// These pages expose account data, private play or unpublished work. Public
-	// readers and signed-out tabs don't need a background account check.
-	const protectedRoutes = new Set([
-		'/',
-		'/play/continue',
-		'/inbox',
-		'/settings',
-		'/new-world',
-		'/characters',
-		'/characters/[rkey]',
-		'/w/[world]/characters/new',
-		'/w/[world]/apply',
-		'/w/[world]/manage',
-		'/w/[world]/members',
-		'/w/[world]/settings'
-	]);
-
+	// Even public pages can hold account data, such as saved searches or a
+	// backup passphrase on a World overview. Guard every signed-in page.
 	let { active }: { active?: string } = $props();
-	const protectedView = $derived(active && protectedRoutes.has(page.route.id ?? ''));
 	let dialog: HTMLDialogElement;
 	let locked = $state(false);
 	let changing = $state(false);
@@ -32,7 +15,7 @@
 	// Another browser can't broadcast sign-out here. Wait between completed
 	// checks and stop while the player is away or the page is already covered.
 	$effect(() => {
-		if (!protectedView || locked || changing || checking || document.hidden) return;
+		if (!active || locked || changing || checking || document.hidden) return;
 		const timer = window.setTimeout(() => void check(), 30_000);
 
 		return () => window.clearTimeout(timer);
@@ -107,12 +90,12 @@
 	}
 
 	function suspend() {
-		if (protectedView) lock();
+		if (active) lock();
 		else cancelCheck();
 	}
 
 	function resume(restored = false) {
-		if ((protectedView || restored) && !locked) lock();
+		if ((active || restored) && !locked) lock();
 		void check();
 	}
 

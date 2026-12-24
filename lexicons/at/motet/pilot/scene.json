@@ -10,22 +10,47 @@
 				"type": "object",
 				"required": ["title", "state", "cast", "openedBy", "createdAt"],
 				"properties": {
-					"title": { "type": "string", "maxGraphemes": 120, "maxLength": 1200 },
-					"location": { "type": "string", "format": "record-key" },
-					"arc": { "type": "string", "format": "record-key" },
-					"state": { "type": "string", "knownValues": ["planned", "open", "closed"] },
+					"title": {
+						"type": "string",
+						"maxGraphemes": 120,
+						"maxLength": 1200
+					},
+					"location": {
+						"type": "string",
+						"format": "record-key"
+					},
+					"arc": {
+						"type": "string",
+						"format": "record-key"
+					},
+					"state": {
+						"type": "string",
+						"knownValues": ["planned", "open", "closed"]
+					},
 					"cast": {
 						"type": "array",
 						"maxLength": 100,
 						"description": "The complete set of DIDs whose posts may be admitted while the scene is open.",
-						"items": { "type": "string", "format": "did" }
+						"items": {
+							"type": "string",
+							"format": "did"
+						}
 					},
 					"openedBy": {
 						"type": "string",
 						"format": "did",
 						"description": "The member who opened the scene and must remain in its cast."
 					},
-					"createdAt": { "type": "string", "format": "datetime" }
+					"createdAt": {
+						"type": "string",
+						"format": "datetime"
+					},
+					"turnDays": {
+						"type": "integer",
+						"minimum": 3,
+						"maximum": 14,
+						"description": "Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post."
+					}
 				}
 			}
 		}

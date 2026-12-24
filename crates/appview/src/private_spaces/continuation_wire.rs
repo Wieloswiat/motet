@@ -65,9 +65,16 @@ enum Action {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Open {
     attempt: Uuid,
+    #[serde(default, deserialize_with = "decode_continuation_id")]
+    continuation_id: Option<Uuid>,
+}
+
+// A null recovery ID must not turn a retry into a fresh opening.
+fn decode_continuation_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
+    Uuid::deserialize(deserializer).map(Some)
 }
 
 async fn status(state: &State, input: &Input, posting: Posting) -> Result<Response, XrpcError> {
@@ -171,11 +178,14 @@ async fn open(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
     if !input.params.is_empty() {
         return Err(invalid());
     }
-    let Open { attempt } = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
+    let Open {
+        attempt,
+        continuation_id,
+    } = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
     let headers = &input.headers;
     let opening = state
         .auth
-        .claim_scene_open(headers, attempt)
+        .claim_scene_open(headers, attempt, continuation_id)
         .await
         .map_err(|cause| error(&cause))?;
     let (_receipt, selection) = members_scene::open(&state, &caller, headers, attempt)

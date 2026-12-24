@@ -78,7 +78,7 @@
 			<SafetyReader actor={account}>
 				{#if account}
 					<Continue {account} reader={data.reader} />
-					<section aria-labelledby="yours-heading">
+					<section id="roles" aria-labelledby="yours-heading">
 						<div class="heading">
 							<h2 id="yours-heading">Your Worlds</h2>
 							<nav aria-label="Play">
@@ -91,6 +91,7 @@
 						</div>
 						<HomeYours
 							{account}
+							memberPlayEnabled={data.memberPlayEnabled}
 							reader={data.reader}
 							worlds={data.yours?.worlds ?? []}
 							directory={data.discover?.worlds ?? []}

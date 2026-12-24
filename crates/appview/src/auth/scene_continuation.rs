@@ -292,9 +292,23 @@ impl Server {
         &self,
         headers: &HeaderMap,
         attempt: Uuid,
+        continuation_id: Option<Uuid>,
     ) -> Result<Opening, ContinuationError> {
         let browser = self.scene_browser(headers).await?;
-        let stamp = if let Some(slot) = self.slot(&browser).await? {
+        // A tab may still hold a different attempt after cancellation. A recovery
+        // must never claim a new slot, even if the displayed request expired.
+        let stamp = if let Some(id) = continuation_id {
+            let expected = Stamp {
+                id,
+                purpose: Purpose::Read,
+                status: Phase::Opening,
+            };
+            let slot = self.exact_slot(&browser, expected).await?;
+            if !matches!(slot.choice.target, Target::Opening(original) if original == attempt) {
+                return Err(ContinuationError::Gone);
+            }
+            expected
+        } else if let Some(slot) = self.slot(&browser).await? {
             let same = match slot.choice.target {
                 Target::Opening(original) => original == attempt,
                 Target::Selected { open_attempt, .. } => open_attempt == Some(attempt),

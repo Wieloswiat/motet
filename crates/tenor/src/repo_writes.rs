@@ -250,6 +250,9 @@ impl Op for Apply {
                 }
             }
         }
+        crate::world::require_writable(txn, &actor.world)
+            .await
+            .map_err(space_error)?;
         let committed = repo::commit(txn, &actor.world, writes, self.swap_commit)
             .await
             .map_err(repo_error)?;
@@ -402,6 +405,11 @@ fn space_error(error: SpaceError) -> XrpcError {
             status: StatusCode::FORBIDDEN,
             name: "InsufficientScope",
             message: "current membership and role grants do not permit this action".into(),
+        },
+        SpaceError::Conflict => XrpcError::Protocol {
+            status: StatusCode::CONFLICT,
+            name: "Conflict",
+            message: "the World is not accepting record changes".into(),
         },
         SpaceError::Repo(error) => repo_error(error),
         other => internal(other),

@@ -38,6 +38,7 @@ function signedIn(
 	active = () => session
 ) {
 	const requests: Request[] = [];
+	const pages: (Response | Promise<Response>)[] = [];
 	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
 		const request = new Request(new URL(url, location.origin), init);
 		requests.push(request);
@@ -48,12 +49,14 @@ function signedIn(
 
 		if (url.endsWith('.inboxSettings')) return Response.json({ actor: session.did, subscriptions });
 
+		if (url.endsWith('.listMemberWorlds')) return pages.shift() ?? Response.error();
+
 		if (scene && url.includes('.getScene?')) return Response.json(scene);
 
 		return Response.error();
 	});
 
-	return requests;
+	return { requests, pages };
 }
 
 afterEach(() => {
@@ -346,7 +349,7 @@ it('keeps the draft and the scene link after removing the saved place, without s
 	const draft = { op: '3lmw35fjjxx2j', body: 'Private until sent', register: 'in-character' };
 	await changeDraft(origin, null, draft, new AbortController().signal);
 
-	const requests = signedIn([], {
+	const { requests } = signedIn([], {
 		world: { did: world, displayName: 'North' },
 		scene: {
 			uri: `at://${world}/at.motet.pilot.scene/${scene}`,
@@ -403,7 +406,7 @@ it('merges personal cards by DID, ignores notification overrides and clears them
 	const did = origin.world;
 	rememberWorld(session.did, { did, handle: 'old.example.net' });
 
-	const requests = signedIn([
+	const { requests, pages } = signedIn([
 		{ world: did, following: true, worldName: 'North' },
 		{ world: 'did:plc:ignored', following: false, worldName: 'Hidden' }
 	]);
@@ -412,7 +415,11 @@ it('merges personal cards by DID, ignores notification overrides and clears them
 		data: {
 			...empty,
 			session,
-			yours: { worlds: [{ did, displayName: 'North', handle: 'new.example.net' }] }
+			yours: {
+				worlds: [
+					{ did, displayName: 'North', handle: 'new.example.net', config: { archived: true } }
+				]
+			}
 		}
 	});
 
@@ -425,6 +432,104 @@ it('merges personal cards by DID, ignores notification overrides and clears them
 	expect(
 		requests.find((r) => r.url.endsWith('.inboxSettings'))?.headers.get('X-Motet-Account')
 	).toBe(session.did);
+	const manage = personal.getByRole('link', { name: /Manage/ });
+	await expect.element(manage).not.toBeInTheDocument();
+	expect(requests.some((r) => r.url.endsWith('.listMemberWorlds'))).toBe(false);
+
+	const invited = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
+	const member = 'did:plc:cccccccccccccccccccccccc';
+	pages.push(
+		Response.json({
+			worlds: [
+				{ did, membersOnly: false, status: 'owner' },
+				{ did: invited, membersOnly: false, status: 'invited', handle: 'old.example.net' },
+				{ did: member, membersOnly: false, status: 'member', displayName: 'North' }
+			]
+		})
+	);
+	await personal.getByRole('button', { name: 'Show memberships and invitations' }).click();
+	await expect.element(card).toHaveTextContent('Owner');
+	await expect.element(card).toHaveTextContent('Archived');
+	await expect.element(card).toHaveTextContent('Public posts');
+	await expect.element(manage).toHaveAttribute('href', `/w/${encodeURIComponent(did)}/manage`);
+	await expect
+		.element(personal.getByRole('link', { name: /Invitation/ }))
+		.toHaveAttribute('href', `/w/${encodeURIComponent(invited)}/members`);
+	await expect
+		.element(personal.getByRole('link', { name: /Public · Member/ }))
+		.toHaveAttribute('href', `/w/${encodeURIComponent(member)}`);
+	expect(personal.getByRole('link', { name: /Owner/ }).elements()).toHaveLength(1);
 	window.dispatchEvent(new Event('motet:stale-account'));
 	await expect.element(card).not.toBeInTheDocument();
+});
+
+const hiddenWorld = {
+	did: 'did:plc:dddddddddddddddddddddddd',
+	displayName: 'Midnight Court',
+	membersOnly: true,
+	status: 'owner'
+};
+
+// A cursor can follow an empty page. Neither its contents nor a private owner link
+// may turn into a public URL, a saved shortcut or the next account's shelf.
+it.each(['motet:stale-account', 'motet:leaving-account', 'pagehide'])(
+	'keeps private membership off public routes and clears it synchronously on %s',
+	async (event) => {
+		const { requests, pages } = signedIn();
+		const cursor = 'opaque-continuation';
+		pages.push(Response.json({ worlds: [], cursor }), Response.json({ worlds: [hiddenWorld] }));
+		const screen = await render(HomePage, { data: { ...empty, session, yours: { worlds: [] } } });
+		await screen.getByRole('button', { name: 'Show memberships and invitations' }).click();
+		await screen.getByRole('button', { name: 'Load more' }).click();
+		const link = screen.getByRole('link', { name: /Midnight Court/ });
+		await expect.element(link).toHaveAttribute('href', '/play/continue');
+		await expect.element(link).toHaveTextContent('Members only · Owner');
+		await expect.element(screen.getByRole('link', { name: /Manage/ })).not.toBeInTheDocument();
+		expect(document.body.textContent).not.toContain(hiddenWorld.did);
+
+		const reads = requests.filter((r) => r.url.endsWith('.listMemberWorlds'));
+		expect(await Promise.all(reads.map((r) => r.json()))).toEqual([{}, { cursor }]);
+
+		for (const request of reads) {
+			expect(request.headers.get('X-Motet-Account')).toBe(session.did);
+			expect(request.cache).toBe('no-store');
+		}
+
+		const outside = JSON.stringify([
+			localStorage,
+			sessionStorage,
+			history.state,
+			location.href,
+			...requests.map((r) => r.url),
+			...Array.from(document.links, (a) => a.href)
+		]);
+
+		for (const value of [hiddenWorld.did, hiddenWorld.displayName, cursor]) {
+			expect(outside).not.toContain(value);
+			expect(outside).not.toContain(encodeURIComponent(value));
+		}
+
+		window.dispatchEvent(new Event(event));
+		expect(document.body.textContent).not.toContain(hiddenWorld.displayName);
+	}
+);
+
+// Closing an in-flight check must not let a late page replace the next permission request.
+it('never auto-loads a hidden directory or restores cancelled memberships during renewal', async () => {
+	const { requests, pages } = signedIn();
+	const late = Promise.withResolvers<Response>();
+	pages.push(late.promise, Response.json({ error: 'OAuthSessionRequired' }, { status: 403 }));
+	const data = { ...empty, session, yours: { worlds: [] } };
+	const screen = await render(HomePage, { data: { ...data, memberPlayEnabled: false } });
+	const show = screen.getByRole('button', { name: 'Show memberships and invitations' });
+	await expect.element(show).not.toBeInTheDocument();
+	await screen.rerender({ data });
+	await expect.element(show).toBeVisible();
+	expect(requests.some((r) => r.url.endsWith('.listMemberWorlds'))).toBe(false);
+	await show.click();
+	await screen.getByRole('button', { name: 'Cancel' }).click();
+	await show.click();
+	late.resolve(Response.json({ worlds: [hiddenWorld] }));
+	await expect.element(screen.getByRole('button', { name: 'Update permissions' })).toBeVisible();
+	await expect.element(screen.getByText(hiddenWorld.displayName)).not.toBeInTheDocument();
 });

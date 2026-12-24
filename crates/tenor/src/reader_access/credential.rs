@@ -19,6 +19,7 @@ use crate::invited::Players;
 use crate::shard::{Handle, Op, Txn};
 use crate::spaces::SpaceError;
 use crate::spaces::credentials::{self, CredentialError, VerifiedCredential};
+use crate::world;
 
 const METHOD: Method = Method {
     nsid: NSID,
@@ -87,7 +88,7 @@ async fn check(
             other => other,
         })?;
     }
-    let generation = shard
+    shard
         .run(Check {
             credential,
             reader: Did::new(&request.reader),
@@ -95,11 +96,7 @@ async fn check(
         .await
         .map_err(|_| unavailable())?
         .map_err(|error| refusal(&error))?
-        .ok_or(XrpcError::NotFound)?;
-    Ok(CheckMembersSceneReaderOutput {
-        generation,
-        extra: serde_json::Map::new(),
-    })
+        .ok_or(XrpcError::NotFound)
 }
 
 fn canonical_tid(value: &str) -> bool {
@@ -131,7 +128,7 @@ struct Check {
 }
 
 impl Op for Check {
-    type Output = Option<String>;
+    type Output = Option<CheckMembersSceneReaderOutput>;
     type Error = CredentialError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, CredentialError> {
@@ -147,6 +144,16 @@ impl Op for Check {
             return Err(SpaceError::Invalid("noncanonical Space generation".into()).into());
         }
         // The default public grant is not the reader's explicit current role.
-        Ok(explicit_generation(txn, info, &self.reader).await?)
+        let Some(generation) = explicit_generation(txn, info, &self.reader).await? else {
+            return Ok(None);
+        };
+        let archived = world::archived(txn, self.credential.audience())
+            .await
+            .map_err(SpaceError::from)?;
+        Ok(Some(CheckMembersSceneReaderOutput {
+            generation,
+            archived: archived.then_some(true),
+            extra: serde_json::Map::new(),
+        }))
     }
 }

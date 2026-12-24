@@ -53,6 +53,14 @@ impl BrowserFixture {
         }
     }
 
+    fn headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, APP.parse().unwrap());
+        let cookie = format!("{}={}", super::super::SESSION_COOKIE, self.cookie);
+        headers.insert(header::COOKIE, cookie.parse().unwrap());
+        headers
+    }
+
     fn choice(&self) -> Choice {
         Choice {
             owner: OWNER.into(),
@@ -273,6 +281,47 @@ async fn setup() -> Fixture {
     }
 }
 
+/// A stale tab can show another tab's request but retain its own attempt ID.
+/// Neither a mismatch nor an expired slot may dispatch the old opening.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn recovering_an_opening_needs_both_the_original_attempt_and_the_displayed_request() {
+    let fixture = setup().await;
+    let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
+    let headers = browser.headers();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let start = |attempt| fixture.primary.claim_scene_open(&headers, attempt, None);
+    let cancelled = start(first).await.unwrap().stamp;
+    fixture
+        .primary
+        .cancel_scene_continuation(&headers, cancelled)
+        .await
+        .unwrap();
+    let active = start(second).await.unwrap().stamp;
+    let recover = |attempt, id| fixture.replica.claim_scene_open(&headers, attempt, Some(id));
+    for (attempt, id) in [(first, active.id), (second, cancelled.id), (first, cancelled.id)] {
+        assert!(matches!(recover(attempt, id).await, Err(ContinuationError::Gone)));
+    }
+    assert_eq!(recover(second, active.id).await.unwrap().stamp, active);
+    sqlx::query("UPDATE service.members_scene_continuations SET expires_at = clock_timestamp() WHERE id = $1")
+        .bind(active.id)
+        .execute(&fixture.primary.pool)
+        .await
+        .unwrap();
+    assert!(matches!(recover(first, active.id).await, Err(ContinuationError::Gone)));
+    assert!(matches!(recover(second, active.id).await, Err(ContinuationError::Gone)));
+    assert!(
+        fixture
+            .primary
+            .scene_continuation_status(&headers)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_ne!(start(Uuid::new_v4()).await.unwrap().stamp.id, active.id);
+}
+
 /// An older Post approval needs no portrait permission, even on another
 /// replica. Reusing the ready flag instead of checking the live scope would
 /// still permit posting after the player switches to a read-only grant.
@@ -281,10 +330,7 @@ async fn setup() -> Fixture {
 async fn legacy_scene_consent_remains_usable_only_for_the_actions_still_granted() {
     let fixture = setup().await;
     let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ORIGIN, APP.parse().unwrap());
-    let cookie = format!("{}={}", super::super::SESSION_COOKIE, browser.cookie);
-    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let headers = browser.headers();
     let store = &fixture.primary.store;
     let mut current = store.stable_session::<Grant>(&browser.session).await.unwrap().unwrap();
     let space: SpaceUri = SPACE.parse().unwrap();

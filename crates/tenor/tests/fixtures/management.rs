@@ -1,3 +1,6 @@
+#[path = "management/lifecycle.rs"]
+mod lifecycle;
+
 use atproto_space::space_repo::{Op as RecordOp, OpAction};
 use atproto_space::{LtHash, SpaceRepo};
 use axum::body::Body;
@@ -63,6 +66,19 @@ async fn owner(f: &Fixture, body: Value) -> Value {
     result
 }
 
+fn transition(action: &str, op: &str, settings: &Value) -> Value {
+    json!({"world":WORLD, "action":action, "op":op, "revision":settings["revision"]})
+}
+
+pub(super) async fn archive(f: &Fixture) -> Value {
+    let current = owner(f, get()).await;
+    owner(f, transition("archive", "archive", &current)).await
+}
+
+pub(super) async fn reopen(f: &Fixture, archived: &Value) -> Value {
+    owner(f, transition("reopen", "reopen", archived)).await
+}
+
 async fn public_config(f: &Fixture) -> (StatusCode, Value) {
     let path = format!("/xrpc/com.atproto.repo.getRecord?repo={WORLD}&collection={CONFIG}&rkey=self");
     let request = Request::get(path).body(Body::empty()).expect("request");
@@ -114,6 +130,13 @@ async fn public_edits_bind_profile_and_config_and_replay_only_the_matching_opera
     assert!(audit.iter().all(|row| row["actor"] == OWNER && row["action"] == METHOD));
 }
 
+async fn set_owner_scopes(f: &Fixture, scopes: &[&str]) {
+    let grants = json!({"grants":[{"role":"owner", "assignable":[], "scopes":scopes}]});
+    let mut update = write("group.opensocial.permissions", "self", &grants);
+    update.action = OpAction::Update;
+    f.admin(vec![update]).await;
+}
+
 /// A read token can otherwise be reused as a write. Neither the original
 /// creator DID nor a successful receipt replaces a revoked owner grant.
 #[tokio::test]
@@ -130,10 +153,7 @@ async fn edits_consume_get_tokens_and_recheck_grants_before_replay() {
     );
     owner(&f, request.clone()).await;
     let before = f.token(OWNER, WORLD, METHOD);
-    let grants = json!({"grants":[{"role":"owner", "assignable":[], "scopes":["space:*?collection=*", "repo:*"]}]});
-    let mut revoke = write("group.opensocial.permissions", "self", &grants);
-    revoke.action = OpAction::Update;
-    f.admin(vec![revoke]).await;
+    set_owner_scopes(&f, &["space:*?collection=*", "repo:*"]).await;
     assert_eq!(f.post_token(METHOD, request, &before).await.0, StatusCode::FORBIDDEN);
     assert_eq!(f.post(METHOD, get(), OWNER).await.0, StatusCode::FORBIDDEN);
     assert_eq!(f.audit().await.len(), 1);
@@ -158,6 +178,11 @@ async fn private_settings_stay_in_private_spaces_even_after_replay() {
         let current = owner(&f, get()).await;
         assert_eq!(current["public"], false);
         assert_eq!(current["membersOnly"], members_only);
+        if !members_only {
+            // Public players could not see a private archive flag.
+            let request = transition("archive", "mixed", &current);
+            assert_eq!(f.post(METHOD, request, OWNER).await.0, StatusCode::CONFLICT);
+        }
         let mut open = save("open", &current);
         open["details"]["joinPolicy"] = "open".into();
         assert_eq!(f.post(METHOD, open, OWNER).await.0, StatusCode::FORBIDDEN);
@@ -295,7 +320,7 @@ async fn a_legacy_profile_requires_owner_opt_in_to_recruitment() {
 }
 
 /// A legacy World can contain a name longer than the current limit. The owner
-/// can still open settings, but must shorten the name to save.
+/// can still open settings, but must shorten the name to save or archive.
 #[tokio::test]
 async fn legacy_overlong_profile_name_is_readable_but_not_resaved() {
     let legacy_name = "The Long Watch ".repeat(6);
@@ -312,6 +337,8 @@ async fn legacy_overlong_profile_name_is_readable_but_not_resaved() {
     let current = owner(&f, get()).await;
     assert_eq!(current["details"]["displayName"], legacy_name);
     assert!(current["details"].get("config").is_none());
+    let archive = transition("archive", "too-long", &current);
+    assert_eq!(f.post(METHOD, archive, OWNER).await.0, StatusCode::CONFLICT);
     let unchanged = json!({
         "action":"save", "world":WORLD, "op":"unchanged", "revision":current["revision"],
         "details":current["details"]

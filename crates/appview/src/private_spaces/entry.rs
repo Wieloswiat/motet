@@ -52,6 +52,8 @@ pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request:
             method.as_deref(),
             Some(
                 motet_lexicons::at_motet_pilot_membership::NSID
+                    | motet_lexicons::at_motet_pilot_away::NSID
+                    | motet_lexicons::at_motet_pilot_sceneturn::NSID
                     | motet_lexicons::at_motet_pilot_manageworld::NSID
                     | motet_lexicons::at_motet_pilot_editlore::NSID
                     | motet_lexicons::at_motet_pilot_applications::NSID

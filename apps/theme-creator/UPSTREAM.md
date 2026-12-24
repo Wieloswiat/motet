@@ -51,7 +51,8 @@ rebuilt here from the design system's Panda preset.
     adds `Plain display text` and `Spaced paragraphs` toggles to the Reader
     simulation popover and listens to `prefers-contrast: more`. In standalone
     mode, `Cmd/Ctrl+S` writes the local draft immediately and reports whether
-    the browser saved it.
+    the browser saved it. Save and Apply validate the focused colour field
+    even when the browser does not move focus first.
 - `vite.config.ts` uses relative URLs so the built pages work in a subdirectory.
 - `index.html` and `src/main.js` wait to load the preview until the listener
   is ready. `src/frame.js` releases old theme subscriptions when switching views.

@@ -13,6 +13,8 @@ export interface ReadMemberSceneInput {
 }
 
 export interface ReadMemberSceneOutput {
+  /** True when the World was archived at the reader check. Omitted otherwise. Posting requires a separate check. */
+  archived?: boolean;
   /** Position to send as after on the same read choice. Omitted when this page has no continuation; never null. */
   next?: Place;
   /** Ordered by numeric epoch and sequence, without record paths, record versions, or totals. Equal text at two places is still two entries. */

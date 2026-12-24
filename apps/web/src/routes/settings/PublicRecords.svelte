@@ -16,7 +16,11 @@
 		type Page
 	} from './public-records.js';
 
-	let { did }: { did: string } = $props();
+	let {
+		did,
+		onremoving
+	}: { did: string; onremoving?: (uri: string, request: Promise<void>) => void } = $props();
+
 	const id = $props.id();
 	const formats = ['Markdown', 'JSON'] as const;
 	const preferences = localPreferences();
@@ -142,7 +146,9 @@
 		status = 'Deleting record…';
 
 		try {
-			await removeEntry(did, record, signal);
+			const request = removeEntry(did, record, signal);
+			onremoving?.(record.uri, request);
+			await request;
 
 			if (signal.aborted) return;
 			page = { ...page, records: page.records.filter((item) => item !== record) };

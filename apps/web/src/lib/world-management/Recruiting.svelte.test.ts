@@ -28,6 +28,7 @@ it('keeps the preview order across question types in the application', async () 
 
 	const screen = await render(Application, {
 		actor: 'did:plc:reader',
+		archived: false,
 		player: 'reader.example',
 		send: () => {
 			throw new Error('Review must precede submission');

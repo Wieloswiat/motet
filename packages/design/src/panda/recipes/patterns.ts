@@ -216,7 +216,7 @@ export const post = defineSlotRecipe({
       textTransform: 'var(--name-case, none)', letterSpacing: 'var(--name-tracking, 0)', fontVariationSettings: 'var(--name-axes, normal)',
       color: 'var(--ink)', overflowWrap: 'anywhere',
       '[data-names=plate] &': { width: 'fit-content', backgroundColor: 'var(--plate-bg)', color: 'var(--plate-ink)', paddingInline: '8px', paddingBlock: '1px 0', borderRadius: 'var(--radius-xs)' },
-      '[data-post=log] &': { color: 'var(--accent-ink)' },
+      '[data-post=log]:not([data-names=plate]) &': { color: 'var(--accent-ink)' },
     },
     epithet: { fontFamily: 'ui', fontSize: '13.5px', lineHeight: '18px', color: 'var(--ink-muted)' },
     author: {

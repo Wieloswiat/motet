@@ -8,6 +8,7 @@ export * as at_motet_pilot_admission from './at_motet_pilot_admission.js';
 export * as at_motet_pilot_applications from './at_motet_pilot_applications.js';
 export * as at_motet_pilot_audit from './at_motet_pilot_audit.js';
 export * as at_motet_pilot_auth_getsession from './at_motet_pilot_auth_getsession.js';
+export * as at_motet_pilot_away from './at_motet_pilot_away.js';
 export * as at_motet_pilot_beginworld from './at_motet_pilot_beginworld.js';
 export * as at_motet_pilot_character from './at_motet_pilot_character.js';
 export * as at_motet_pilot_closescene from './at_motet_pilot_closescene.js';
@@ -54,6 +55,7 @@ export * as at_motet_pilot_openmembersscene from './at_motet_pilot_openmemberssc
 export * as at_motet_pilot_openscene from './at_motet_pilot_openscene.js';
 export * as at_motet_pilot_page from './at_motet_pilot_page.js';
 export * as at_motet_pilot_play_applications from './at_motet_pilot_play_applications.js';
+export * as at_motet_pilot_play_away from './at_motet_pilot_play_away.js';
 export * as at_motet_pilot_play_closescene from './at_motet_pilot_play_closescene.js';
 export * as at_motet_pilot_play_editlore from './at_motet_pilot_play_editlore.js';
 export * as at_motet_pilot_play_getscenecontrols from './at_motet_pilot_play_getscenecontrols.js';
@@ -62,6 +64,7 @@ export * as at_motet_pilot_play_manageworld from './at_motet_pilot_play_managewo
 export * as at_motet_pilot_play_membership from './at_motet_pilot_play_membership.js';
 export * as at_motet_pilot_play_openmembersscene from './at_motet_pilot_play_openmembersscene.js';
 export * as at_motet_pilot_play_openscene from './at_motet_pilot_play_openscene.js';
+export * as at_motet_pilot_play_sceneturn from './at_motet_pilot_play_sceneturn.js';
 export * as at_motet_pilot_play_setscenecast from './at_motet_pilot_play_setscenecast.js';
 export * as at_motet_pilot_play_submitadmission from './at_motet_pilot_play_submitadmission.js';
 export * as at_motet_pilot_post from './at_motet_pilot_post.js';
@@ -74,6 +77,7 @@ export * as at_motet_pilot_removeaccountrecord from './at_motet_pilot_removeacco
 export * as at_motet_pilot_roll_request from './at_motet_pilot_roll_request.js';
 export * as at_motet_pilot_roll_result from './at_motet_pilot_roll_result.js';
 export * as at_motet_pilot_scene from './at_motet_pilot_scene.js';
+export * as at_motet_pilot_sceneturn from './at_motet_pilot_sceneturn.js';
 export * as at_motet_pilot_search from './at_motet_pilot_search.js';
 export * as at_motet_pilot_searchworlds from './at_motet_pilot_searchworlds.js';
 export * as at_motet_pilot_setscenecast from './at_motet_pilot_setscenecast.js';

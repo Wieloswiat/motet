@@ -160,6 +160,8 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
     if let Ok(Path(nsid)) = path {
         let private = nsid == receipt::METHOD.nsid
             || nsid == crate::membership::METHOD.nsid
+            || nsid == motet_lexicons::at_motet_pilot_play_away::NSID
+            || nsid == motet_lexicons::at_motet_pilot_play_sceneturn::NSID
             || nsid == crate::management::METHOD.nsid
             || nsid == crate::applications::METHOD.nsid
             || nsid == crate::member_worlds::METHOD.nsid
@@ -222,6 +224,8 @@ fn routes<R: Records + 'static>(
     let service = crate::lore::register(service, &state.shard);
     let service = crate::management::register(service, &state.shard, members_play);
     let service = crate::applications::register(service, &state.shard);
+    let service = crate::away::register(service, &state.shard);
+    let service = crate::turns::register(service, &state.shard);
     let service = crate::scenes::register(service, &state.shard);
     let service = crate::membership::register(service, &state.shard, members_play, players.cloned());
     let service = crate::reader_access::register(service, &state.shard);
@@ -285,6 +289,14 @@ enum Submitted {
     Pending,
 }
 
+fn admission_forbidden() -> XrpcError {
+    XrpcError::Protocol {
+        status: StatusCode::FORBIDDEN,
+        name: "Forbidden",
+        message: "the World is not accepting new scene decisions".into(),
+    }
+}
+
 async fn submit_admission<R: Records>(
     state: Arc<State<R>>,
     caller: Caller,
@@ -334,11 +346,8 @@ async fn submit_admission<R: Records>(
         admission::AdmitError::Rejected(Rejected::OperationReused(_)) => {
             XrpcError::InvalidRequest("operation ID reused for a different request".into())
         }
-        admission::AdmitError::SceneWritesClosing => XrpcError::Protocol {
-            status: StatusCode::FORBIDDEN,
-            name: "Forbidden",
-            message: "the World is not accepting new scene decisions".into(),
-        },
+        admission::AdmitError::SceneWritesClosing
+        | admission::AdmitError::Rejected(Rejected::SceneWritesClosing(_)) => admission_forbidden(),
         admission::AdmitError::Space(crate::spaces::SpaceError::NotAuthorized) => XrpcError::Protocol {
             status: StatusCode::FORBIDDEN,
             name: "Forbidden",
@@ -376,9 +385,8 @@ async fn submit_admission<R: Records>(
             tracing::error!(?other, "admission produced an unexpected outcome");
             return Err(XrpcError::Internal);
         }
-        Decision::Decided(Err(Rejected::AlreadyBegun(_) | Rejected::SceneWritesClosing(_))) => {
-            return Err(XrpcError::Internal);
-        }
+        Decision::Decided(Err(Rejected::SceneWritesClosing(_))) => return Err(admission_forbidden()),
+        Decision::Decided(Err(Rejected::AlreadyBegun(_))) => return Err(XrpcError::Internal),
         Decision::NotFound | Decision::Unreachable => Submitted::Pending,
     };
     Ok(Json(submitted).into_response())

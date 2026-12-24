@@ -22,15 +22,21 @@ impl ManageWorldInput {
             && match (self.action.as_str(), &self.op, &self.revision, &self.details) {
                 ("get", None, None, None) => true,
                 ("save", Some(op), Some(revision), Some(details)) => {
-                    op.len() <= 128
-                        && validate_record_key(op).is_ok()
-                        && text(revision, 512, false)
+                    valid_change(op, revision)
                         && details.valid()
-                        && details.config.as_ref().is_none_or(Config::fits_record)
+                        && details
+                            .config
+                            .as_ref()
+                            .is_none_or(|c| c.archived.is_none() && c.fits_record())
                 }
+                ("archive" | "reopen", Some(op), Some(revision), None) => valid_change(op, revision),
                 _ => false,
             }
     }
+}
+
+fn valid_change(op: &str, revision: &str) -> bool {
+    op.len() <= 128 && validate_record_key(op).is_ok() && text(revision, 512, false)
 }
 
 impl Details {

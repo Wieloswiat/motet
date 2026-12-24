@@ -50,6 +50,9 @@ pub struct Application {
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub announcement: Option<Announcement>,
+    /// The World is read-only while archived. Only archive and reopen can change this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arcs: Option<Vec<Place>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

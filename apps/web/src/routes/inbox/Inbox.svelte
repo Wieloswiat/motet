@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { messages, type Filter } from '#lib/inbox/client.js';
-	import { resource } from '#lib/inbox/resource.svelte.js';
+	import { onSafetyChange, resource } from '#lib/inbox/resource.svelte.js';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import Entry from './Entry.svelte';
@@ -24,6 +24,14 @@
 	const inbox = resource(
 		() => did,
 		(actor, signal) => messages(actor, signal, filter, cursors.at(-1))
+	);
+
+	$effect(() =>
+		onSafetyChange(() => {
+			// A muted post may have been the cursor for this page.
+			cursors = [];
+			inbox.invalidate();
+		})
 	);
 
 	const groups = $derived([

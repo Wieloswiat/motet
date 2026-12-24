@@ -3,6 +3,7 @@
 	import { worldLabel } from '#lib/motet/world-name.js';
 	import WorldAppearance from '#lib/motet/WorldAppearance.svelte';
 	import WorldNotifications from '#lib/inbox/WorldNotifications.svelte';
+	import Away from '#lib/away/Away.svelte';
 	import Membership from '#lib/components/Membership.svelte';
 	import WorldNav from '../WorldNav.svelte';
 	import type { PageProps } from './$types';
@@ -10,6 +11,8 @@
 	let { data }: PageProps = $props();
 	const title = $derived(`Your settings in ${worldLabel(data.world)}`);
 	let selected = $state('');
+	let blocked = $state('');
+	let archivedFor = $state('');
 </script>
 
 <svelte:head><title>{title} · Motet</title></svelte:head>
@@ -20,7 +23,15 @@
 		<div class="preferences">
 			<h1>{title}</h1>
 			{#if data.session}
-				{#key `${data.world.did}/${data.session.did}`}
+				{@const key = `${data.world.did}/${data.session.did}`}
+				{#key key}
+					{#if blocked !== key}
+						<Away
+							world={data.world.did}
+							actor={data.session.did}
+							archived={data.world.config?.archived || archivedFor === key}
+						/>
+					{/if}
 					<WorldNotifications world={data.world.did} did={data.session.did} />
 				{/key}
 			{/if}
@@ -78,7 +89,16 @@
 					<section>
 						<h2>Membership</h2>
 						{#if selected === key}
-							<Membership world={data.world.did} actor={data.session.did} />
+							<Membership
+								archived={data.world.config?.archived}
+								world={data.world.did}
+								actor={data.session.did}
+								onstatus={(status, membersOnly, archived) => {
+									archivedFor = archived ? key : '';
+									const member = status === 'owner' || status === 'member';
+									blocked = member && membersOnly === false ? '' : key;
+								}}
+							/>
 						{:else}
 							<button
 								class="m-button m-button--variant_outline"

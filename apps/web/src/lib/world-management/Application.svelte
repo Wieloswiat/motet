@@ -17,23 +17,30 @@
 		result,
 		player,
 		actor,
+		archived,
 		conflict,
 		send
 	}: {
 		result: api.ApplicationsOutput;
 		player: string;
 		actor: string;
+		archived: boolean;
 		conflict?: boolean;
 		send: (body: Action) => void;
 	} = $props();
 
 	const config = $derived(result.details.config);
 	const call = $derived(config?.recruiting);
+	const closed = $derived(archived || result.closed);
 	const expired = $derived(!!call?.closesAt && Date.parse(call.closesAt) <= Date.now());
 
 	// Only the deadline can be reopened by asking for changes; full seats or an invite policy cannot.
 	const intakeClosed = $derived(
-		result.closed && result.joinPolicy === 'approval' && expired && result.remaining !== 0
+		!archived &&
+			result.closed &&
+			result.joinPolicy === 'approval' &&
+			expired &&
+			result.remaining !== 0
 	);
 
 	const expectations = $derived([
@@ -132,7 +139,7 @@
 		event.preventDefault();
 		validate = true;
 
-		if (!agreed) return;
+		if (!agreed || closed) return;
 
 		if (joining) {
 			send({ action: 'join', revision: result.revision });
@@ -189,7 +196,7 @@
 		<a class="m-button m-button--variant_text" href={resolve('/characters')}>My public characters</a
 		>
 	</div>
-{:else if (existing && !editing) || result.closed || result.invited}
+{:else if (existing && !editing) || closed || result.invited}
 	<div class="pane m-pad m-ornamented">
 		{#if existing}
 			{#if existing.status === 'pending'}<span class="m-flag m-flag--kind_done"
@@ -205,10 +212,10 @@
 						The form or rules changed.
 						{#if intakeClosed}
 							You can resubmit if changes are requested.
-						{:else if !result.closed}
+						{:else if !closed}
 							Review the current form and rules and resubmit for approval.
 						{/if}
-					</p>{:else if existing.status === 'pending'}{#if intakeClosed}<p>
+					</p>{:else if !archived && existing.status === 'pending'}{#if intakeClosed}<p>
 							You can resubmit if changes are requested.
 						</p>{:else}<p>Return here to check the decision.</p>{/if}{/if}
 				<details>
@@ -220,10 +227,19 @@
 				</details>
 			{/if}
 		{/if}
+		{#if archived}
+			<p>This World is archived.</p>
+			{#if changed}
+				<details open>
+					<summary>Your draft</summary>
+					<ApplicationAnswers {player} {fields} {answers} />
+				</details>
+			{/if}
+		{/if}
 		{#if result.invited}
 			<p>You already have an invitation to this World.</p>
 			{@render members()}
-		{:else if result.closed}
+		{:else if !archived && result.closed}
 			<p>
 				{result.joinPolicy === 'invite'
 					? 'This World is invitation only.'
@@ -244,8 +260,9 @@
 				<button
 					class="m-button m-button--variant_outline m-button--tone_danger"
 					type="button"
-					onclick={() => send({ action: 'withdraw', version: existing.version })}
-					>Confirm withdrawal</button
+					onclick={() => {
+						if (confirmLeave()) send({ action: 'withdraw', version: existing.version });
+					}}>Confirm withdrawal</button
 				>
 				<button
 					class="m-button m-button--variant_text"
@@ -256,10 +273,11 @@
 				<button
 					class="m-button m-button--variant_text"
 					type="button"
-					onclick={() => send({ action: 'status' })}
-					><span class="m-icon" aria-hidden="true">refresh</span>Refresh status</button
+					onclick={() => {
+						if (confirmLeave()) send({ action: 'status' });
+					}}><span class="m-icon" aria-hidden="true">refresh</span>Refresh status</button
 				>
-				{#if !result.closed && !result.invited}
+				{#if !closed && !result.invited}
 					<button
 						class="m-button m-button--variant_tonal"
 						type="button"

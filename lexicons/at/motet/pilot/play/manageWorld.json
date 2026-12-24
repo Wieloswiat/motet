@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Read or save current World settings as its owner. Save requires the revision shown and a unique operation key. Repeat the identical request if the response is lost.",
+			"description": "Read, save, archive or reopen a World as its owner. Changes require the shown revision and a unique operation key. Only save accepts details. Retry the identical request if its response is lost.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
@@ -17,7 +17,7 @@
 						},
 						"action": {
 							"type": "string",
-							"enum": ["get", "save"]
+							"enum": ["get", "save", "archive", "reopen"]
 						},
 						"revision": {
 							"type": "string",

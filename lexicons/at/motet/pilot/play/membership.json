@@ -73,6 +73,10 @@
 								"type": "ref",
 								"ref": "#entry"
 							}
+						},
+						"archived": {
+							"type": "boolean",
+							"description": "The World is archived. Omitted for outsiders. Does not grant access to any scene."
 						}
 					}
 				}

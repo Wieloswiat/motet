@@ -164,7 +164,8 @@ Reapply these after a new export:
     `prefers-contrast: more` and `prefers-reduced-transparency: reduce`, listens to live
     OS media changes in `mountWorld()`, and returns `destroy()` to disconnect observers.
   - `ColorPicker` clears an invalid hex entry when another control replaces it.
-    Refreshing contrast checks preserves the text and any error.
+    Refreshing contrast checks preserves the text and any error. Valid short
+    hex colours update the preview without interrupting six-digit input.
   - Upgrades `enhance()` tooltips to top-layer `popover="manual"`, WCAG 1.4.13 hover
     persistence, viewport clamping, and deduplicated `#m-tip` / Escape listeners.
 - `src/tokens.css`: syncs fixed chrome alpha/muted/accent and `contrast-dark`
@@ -173,6 +174,8 @@ Reapply these after a new export:
   Reader font and density overrides apply before World hydration. The
   `data-contrast="high"` rule pairs high-contrast tokens with `light-dark()`
   so choosing more contrast need not pin a light or dark theme.
+- `src/panda/recipes/patterns.ts`: log posts keep the foreground paired with
+  a name plate. Only plain names use the log accent.
 - `src/panda/global.ts`: uses `on-accent-soft` for selected text. The selection
   uses the soft accent fill, which can have too little contrast with page ink.
 - `src/panda/` (`global.ts`, `tokens.ts`, `recipes/*`): adds OS dark-mode defaults,

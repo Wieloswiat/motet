@@ -3,7 +3,10 @@
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import SafePost from '#lib/moderation/SafePost.svelte';
 	import Actions from './Actions.svelte';
+	import SceneTurn from './SceneTurn.svelte';
 	import ScenePost from './ScenePost.svelte';
+	import ReportForm from '#lib/moderation/ReportForm.svelte';
+	import type { Filters, ReportTarget } from '#lib/moderation/api.js';
 	import { recordObject } from '#lib/moderation/reading.js';
 	import { validReply, type Reply } from './public-draft.js';
 	import { nextLane, type Lane } from '@motet/design/engine';
@@ -11,7 +14,7 @@
 	import WorldNav from '../../WorldNav.svelte';
 	import { Dialog } from '@ark-ui/svelte/dialog';
 	import { resolve } from '$app/paths';
-	import { onMount, tick, untrack } from 'svelte';
+	import { flushSync, onMount, tick, untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import {
 		at_motet_pilot_createpost,
@@ -31,6 +34,7 @@
 	import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
 	import { cursorBefore, readPlaces, setPlace, type Place } from '../reading.js';
 	import { decodePost, decodeScene } from '../records.js';
+	import { subscribeAccounts } from '#lib/components/accounts.js';
 	import { playerLabels } from '#lib/components/players.js';
 	import CastPicker from '#lib/member-play/CastPicker.svelte';
 	import PublicComposer from './PublicComposer.svelte';
@@ -56,6 +60,40 @@
 	let moreLoading = $state(false);
 	let moreError = $state('');
 	let composer = $state<PublicComposer>();
+	let turns = $state<SceneTurn>();
+	let hideTurns = $state(false);
+	let turnPage = $state.raw<PageProps['data']>();
+
+	// Keep the editor mounted. Only a fresh check for this player can restart member reads.
+	onMount(() => {
+		const controller = new AbortController();
+
+		const hide = () =>
+			flushSync(() => {
+				hideTurns = true;
+			});
+
+		for (const event of ['motet:stale-account', 'motet:leaving-account', 'pagehide']) {
+			window.addEventListener(event, hide, { signal: controller.signal });
+		}
+
+		const unsubscribe = subscribeAccounts((accounts) => {
+			if (data.session && accounts[0]?.did === data.session.did) hideTurns = false;
+		});
+
+		return () => {
+			controller.abort();
+			unsubscribe();
+		};
+	});
+
+	// A safety change closes every row. Keep the report, not permission to show its excerpt.
+	let report = $state.raw<{ target: ReportTarget; filters?: Filters }>();
+
+	function closeReport() {
+		report = undefined;
+	}
+
 	let laneFilter = $state<Lane>('both');
 
 	const lanes = [
@@ -122,6 +160,15 @@
 	let closeAcknowledged = $state(false);
 	let closed = $derived(scene?.state === 'closed' || closeAcknowledged);
 
+	// Paging or a turn check can see the archive before the public World page.
+	let archived = $derived(
+		data.world.config?.archived === true ||
+			(data.scenePage?.world?.did === data.world.did &&
+				data.scenePage.world.config?.archived === true)
+	);
+
+	const readOnly = $derived(closed || archived);
+
 	let controlOperation = $state<
 		| { kind: 'cast'; input: at_motet_pilot_setscenecast.SetSceneCastInput; cid?: string }
 		| { kind: 'close'; input: at_motet_pilot_closescene.CloseSceneInput; cid?: string }
@@ -131,9 +178,25 @@
 	const writable = $derived(
 		data.session &&
 			scene?.cast.includes(data.session.did) &&
-			!closed &&
+			!readOnly &&
 			controlOperation?.kind !== 'close'
 	);
+
+	const turnKey = $derived(
+		!hideTurns &&
+			turnPage === data &&
+			data.session &&
+			scene?.turnDays &&
+			scene.state === 'open' &&
+			!closed &&
+			scene.key === data.sceneKey &&
+			scenePage?.scene.cid &&
+			!controlOperation?.cid
+			? JSON.stringify([data.session.did, data.world.did, data.sceneKey, scenePage.scene.cid])
+			: undefined
+	);
+
+	const currentPlayer = $derived(!archived && turnKey ? turns?.current() : undefined);
 
 	const pollBudget = 20_000;
 	const pollInterval = 1_000;
@@ -157,9 +220,12 @@
 				)
 			: undefined;
 		saveFailed = undefined;
+		closeReport();
 		laneFilter = 'both';
 		downloadIssue = '';
 		scenePage = initialPage;
+		// Don't request turns for the previous page while navigation replaces its projection.
+		turnPage = data;
 		posts = initialPage?.posts ?? [];
 		cursor = initialPage?.cursor;
 		sceneError = '';
@@ -257,7 +323,7 @@
 		});
 	}
 
-	function getPage(
+	async function getPage(
 		actor: string,
 		sceneKey: string,
 		pageCursor: string | undefined,
@@ -270,11 +336,16 @@
 				signal: AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, deadline - Date.now()))])
 			});
 
-		return query<at_motet_pilot_getscene.GetSceneOutput>(
+		const result = await query<at_motet_pilot_getscene.GetSceneOutput>(
 			boundedFetch,
 			at_motet_pilot_getscene.GetSceneNsid,
 			{ actor, scene: sceneKey, limit: 100, cursor: pageCursor ?? cursorBefore(data.from) }
 		);
+
+		if (!signal.aborted && result.world?.did === actor && result.world.config?.archived)
+			archived = true;
+
+		return result;
 	}
 
 	function startScenePoll(actor: string, sceneKey: string): void {
@@ -506,6 +577,7 @@
 		event.preventDefault();
 
 		if (
+			readOnly ||
 			!castVersion ||
 			!data.sceneControls?.setCast ||
 			controlOperation ||
@@ -529,14 +601,15 @@
 	function confirmCloseScene(): void {
 		closeDialogOpen = false;
 
+		if (readOnly) return;
+
 		if (
 			composer?.hasText() &&
 			!window.confirm('Closing the scene will remove the text in your editor. Close anyway?')
 		)
 			return;
 
-		if (!scenePage || !data.sceneControls?.close || closed || controlOperation || controlPending)
-			return;
+		if (!scenePage || !data.sceneControls?.close || controlOperation || controlPending) return;
 		controlOperation = {
 			kind: 'close',
 			input: {
@@ -637,15 +710,15 @@
 
 	async function createPost(
 		draft: at_motet_pilot_createpost.CreatePostInput,
-		onadmitted: () => void
+		onadmitted: () => void,
+		onunsent: () => void
 	): Promise<void> {
 		if (
 			!data.session ||
 			draft.author !== data.session.did ||
 			draft.world !== data.world.did ||
 			draft.scene !== data.sceneKey ||
-			!scene?.cast.includes(draft.author) ||
-			closed ||
+			!writable ||
 			controlPending ||
 			submitting ||
 			moreLoading ||
@@ -692,7 +765,12 @@
 			)
 				throw new Error('Post receipt refers to a different operation.');
 
-			if (result.status === 'admitted') onadmitted();
+			function admitted() {
+				onadmitted();
+				turns?.refresh();
+			}
+
+			if (result.status === 'admitted') admitted();
 
 			postStatus =
 				result.status === 'admitted'
@@ -704,13 +782,25 @@
 				result.uri,
 				result.cid,
 				result.status === 'admitted',
-				onadmitted,
+				admitted,
 				controller.signal
 			);
 		} catch (cause) {
-			if (!controller.signal.aborted)
+			if (controller.signal.aborted) return;
+
+			const error = cause instanceof XrpcError ? cause : undefined;
+
+			if (error?.status === 409 && error.error === 'PublicPostNotSent') {
+				onunsent();
+			} else if (error?.status === 503 && error.error === 'PublicPostQueued') {
+				postStatus =
+					'Your post is still queued. Motet will retry automatically. Don’t post it again.';
+			} else if (error?.status === 409 && error.error === 'PublicPostingClosed') {
+				postStatus = 'Posting is closed. Wait for the World to reopen before retrying this post.';
+			} else {
 				postStatus =
 					cause instanceof Error ? `Could not post: ${cause.message}` : 'Could not post.';
+			}
 		} finally {
 			if (!controller.signal.aborted) submitting = false;
 		}
@@ -760,7 +850,7 @@
 
 <div class="m-world__root">
 	<main class="m-world__page scene-page" id="main-content" tabindex="-1">
-		<WorldNav world={data.world} current="All scenes" />
+		<WorldNav world={data.world} {archived} current="All scenes" />
 		{#if !scenePage}
 			<section class="state-card">
 				<h1>Scene is appearing</h1>
@@ -827,7 +917,9 @@
 					<span class="m-meta"
 						><span class="m-icon m-icon--sm" aria-hidden="true">public</span>Public · {closed
 							? 'closed'
-							: scene.state}</span
+							: archived
+								? 'read only'
+								: scene.state}</span
 					>
 					<button
 						class="m-button m-button--variant_text m-button--size_sm"
@@ -839,7 +931,13 @@
 				</div>
 				{#if !focusMode}<a class="cast-strip" href="#cast-heading">
 						{#each scene.cast.slice(0, 4) as member, index (index)}{@render face(member)}{/each}
-						Cast · {scene.cast.length}
+						{#if currentPlayer}
+							<span class="m-flag m-flag--kind_turn"
+								>{#if currentPlayer === data.session?.did}Your turn{:else}<bdi
+										>{playerName(currentPlayer)}</bdi
+									> is up{/if}</span
+							>
+						{:else}Cast · {scene.cast.length}{/if}
 					</a>{/if}
 				{#if downloadIssue}<p role="alert" class="m-field__help">{downloadIssue}</p>{/if}
 				{#if data.from || saved || posts.length > 1}
@@ -883,8 +981,21 @@
 						{/if}
 						{#if posts.length}
 							{#key data.session?.did}
-								<SafetyReader actor={data.session?.did} page={data.scenePage} items={posts}>
-									{#snippet children(checked)}
+								<SafetyReader
+									actor={data.session?.did}
+									page={data.scenePage}
+									items={posts}
+									onfailure={closeReport}
+								>
+									{#snippet children(checked, filters)}
+										{#if report && report.target.actor === data.session?.did}
+											<ReportForm
+												{...report.target}
+												checking={!filters}
+												showExcerpt={report.filters === filters}
+												close={closeReport}
+											/>
+										{/if}
 										{@const visible = checked === posts ? filtered : filterPosts(checked ?? [])}
 										{#if checked && !visible.length}<p class="empty-note">
 												No posts in this lane on this page.
@@ -918,6 +1029,7 @@
 															marked={atPlace(saved, post.place)}
 															failed={atPlace(saveFailed, post.place)}
 															save={(unread) => togglePlace(post.place, unread)}
+															onreport={(target) => (report = { target, filters })}
 															path={`${scenePath}?from=${post.place.epoch}:${post.place.seq}`}
 															parent={replyPlace(post)}
 															target={{
@@ -967,7 +1079,9 @@
 					</section>
 
 					<section id="compose-heading" aria-labelledby="compose-title" class="compose-section">
-						<h2 id="compose-title" class="m-visually-hidden">Write a post</h2>
+						<h2 id="compose-title" class="m-visually-hidden">
+							{archived ? 'Post drafts' : 'Write a post'}
+						</h2>
 						{#if closed}
 							<p class="empty-note" role="status">
 								This scene is closed. New posts are not accepted.
@@ -975,10 +1089,12 @@
 						{/if}
 						{#if !closed && controlOperation?.kind === 'close'}
 							<p class="empty-note" role="status">
-								A close request is unresolved. Retry the scene change before posting.
+								A close request is unresolved. {archived
+									? 'Retry the scene change.'
+									: 'Retry the scene change before posting.'}
 							</p>
 						{:else if data.session}
-							{#if !closed && !scene.cast.includes(data.session.did)}
+							{#if !readOnly && !scene.cast.includes(data.session.did)}
 								<p class="empty-note">Only cast members can post. Ask the owner to add you.</p>
 							{/if}
 							{#key JSON.stringify([data.session.did, data.world.did, data.sceneKey])}
@@ -987,7 +1103,7 @@
 									{placeOf}
 									requestedCharacter={data.requestedCharacter}
 									player={playerName(data.session.did)}
-									closed={closed || !scene.cast.includes(data.session.did)}
+									closed={!writable}
 									author={data.session.did}
 									world={data.world.did}
 									scene={data.sceneKey}
@@ -995,7 +1111,7 @@
 									onpost={createPost}
 								/>
 							{/key}
-						{:else if !closed}
+						{:else if !readOnly}
 							<div class="anon-box">
 								<p class="empty-note">Sign in to write a post.</p>
 								<a
@@ -1017,10 +1133,33 @@
 							{#each scene.cast as member, index (`${member}:${index}`)}
 								<li class="cast-member">
 									{@render face(member)}
-									{@render identity(member)}{#if member === scene.openedBy}<span>Opener</span>{/if}
+									{@render identity(member)}
+									{#if member === currentPlayer}
+										<span class="m-flag m-flag--kind_turn"
+											>{member === data.session?.did ? 'Your turn' : 'Up next'}</span
+										>
+									{:else if member === scene.openedBy}<span>Opener</span>{/if}
 								</li>
 							{/each}
 						</ul>
+						{#if turnKey && data.session && scene.turnDays}
+							{#key turnKey}
+								<SceneTurn
+									bind:this={turns}
+									{archived}
+									onarchive={() => (archived = true)}
+									actor={data.session.did}
+									world={data.world.did}
+									scene={data.sceneKey}
+									cid={scenePage.scene.cid}
+									days={scene.turnDays}
+									cast={scene.cast}
+									{playerName}
+									dateLabel={prefs.dateLabel}
+									disabled={!!controlOperation || controlPending || submitting}
+								/>
+							{/key}
+						{/if}
 					</section>
 
 					{#if data.session && posts.length}
@@ -1032,7 +1171,7 @@
 							</p>
 						</section>
 					{/if}
-					{#if data.session && !closed && (data.sceneControls?.setCast || data.sceneControls?.close)}
+					{#if data.session && !readOnly && (data.sceneControls?.setCast || data.sceneControls?.close)}
 						<section
 							class="rail-card"
 							aria-labelledby="controls-heading"
@@ -1115,7 +1254,7 @@
 							{/if}
 						</section>
 					{/if}
-					{#if !closed && data.sceneControlsUnavailable && data.session && scene.cast.includes(data.session.did)}
+					{#if !readOnly && data.sceneControlsUnavailable && data.session && scene.cast.includes(data.session.did)}
 						<p class="m-field__help" role="status">
 							Scene controls are unavailable. Reload to check again.
 						</p>
@@ -1177,9 +1316,16 @@
 	.cast-strip {
 		margin-top: 12px;
 		width: fit-content;
+		max-width: 100%;
+		flex-wrap: wrap;
+		overflow-wrap: anywhere;
 		font: var(--text-ui-meta);
 		color: var(--ink-muted);
 		text-decoration: none;
+	}
+	.cast-strip .m-flag {
+		max-width: 100%;
+		white-space: normal;
 	}
 	.reading-tools {
 		flex-wrap: wrap;

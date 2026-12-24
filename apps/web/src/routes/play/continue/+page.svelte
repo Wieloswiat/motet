@@ -22,7 +22,9 @@
 		type DirectoryEntry,
 		type MemberDirectory,
 		type MemberSceneChoice,
+		type MemberSceneOpening,
 		type MemberScenePage,
+		type MemberSceneStatus,
 		type Place
 	} from '#lib/member-play/api.js';
 	import MemberPostControls from '#lib/member-play/MemberPostControls.svelte';
@@ -40,6 +42,7 @@
 	let membership = $state('');
 	let roster = $state<Membership>();
 	let membersOnly = $state<boolean>();
+	let archived = $state(false);
 	const privatePlay = $derived(data.memberPlayEnabled && data.memberPlay === 'available');
 	let selectedWorld = $state.raw<HostedWorld>();
 	let canOpen = $state(false);
@@ -47,11 +50,21 @@
 	let manager = $state<WorldManager>();
 	let sceneSetup = $state<MemberSceneOpen>();
 	let openingAttempt = $state<string | null>(null);
+	let opened = $state.raw<MemberSceneChoice>();
 	let labels = $state.raw<DirectoryEntry[]>([]);
 	let rosterApproval = $state('');
 	let sceneApproval = $state(false);
 	let composer = $state<MemberPostControls>();
 	let scene = $state.raw<MemberScenePage | null>(null);
+
+	const canPreparePosting = $derived(
+		data.postingAvailable &&
+			scene &&
+			!scene.archived &&
+			choice?.purpose === 'read' &&
+			choice.status === 'ready'
+	);
+
 	let laterPage = $state(false);
 	let pausedSelection = $state<string>();
 	let busy = $state(false);
@@ -89,6 +102,7 @@
 		worldInput = '';
 		invitationActor = '';
 		membership = '';
+		archived = false;
 		membersOnly = undefined;
 		selectedWorld = undefined;
 		manage = false;
@@ -179,7 +193,8 @@
 		focusHeading();
 	}
 
-	function setMembership(status: string, policy?: boolean): void {
+	function setMembership(status: string, policy?: boolean, readOnly = false): void {
+		archived = readOnly;
 		membership = status;
 		// Older tenors only report policy in the directory. A DID alone tells us nothing.
 		membersOnly =
@@ -193,7 +208,8 @@
 	async function checkOpeningAccess(): Promise<void> {
 		const did = worldInput;
 
-		if (roster?.isBusy() || membership !== 'owner' || !membersOnly || !privatePlay) return;
+		if (archived || roster?.isBusy() || membership !== 'owner' || !membersOnly || !privatePlay)
+			return;
 		const actor = data.session?.did;
 		const result = await reenterMembersWorld(did, 'play');
 
@@ -201,6 +217,7 @@
 			!active ||
 			actor !== data.session?.did ||
 			worldInput !== did ||
+			archived ||
 			membership !== 'owner' ||
 			!membersOnly ||
 			!privatePlay ||
@@ -213,24 +230,53 @@
 		canOpen = true;
 	}
 
+	function clearOpening(actor: string, attempt: string) {
+		if (opening.read(actor) === attempt) opening.write(actor, null);
+		openingAttempt = null;
+		opened = undefined;
+	}
+
 	async function retryOpening(selected: MemberSceneChoice): Promise<void> {
 		const actor = data.session?.did;
+		const attempt = openingAttempt;
 
-		if (!actor || !openingAttempt || selected.status !== 'opening') return;
-		const result = await openMemberScene(openingAttempt);
+		if (!actor || !attempt || choice !== selected || selected.status !== 'opening') return;
+		let result: MemberSceneOpening;
+
+		try {
+			// The tab hint may predate the current opening in another tab.
+			result = await openMemberScene(attempt, selected.id);
+		} catch (error) {
+			if (!(error instanceof XrpcError && error.status === 404 && error.error === 'NotFound'))
+				throw error;
+
+			if (!active || choice !== selected || actor !== data.session?.did) return;
+			clearOpening(actor, attempt);
+			choice = null;
+			forgetWorld();
+			issue = 'This request changed or expired. Check your scenes before opening another.';
+			focusHeading();
+
+			return;
+		}
 
 		if (!active || choice !== selected || actor !== data.session?.did) return;
+
+		if (result.opened !== true) throw new Error('Unconfirmed opening');
+
+		// The scene can open even if the request expired before it could be selected.
+		opened = selected;
 		const next = decodeMemberSceneStatus({ pending: result.pending ?? null })?.pending;
 
 		if (
-			result.opened !== true ||
 			result.continuation !== 'selected' ||
 			next?.id !== selected.id ||
+			next.purpose !== 'read' ||
 			next.status !== 'selected'
 		)
-			throw new Error('Unconfirmed opening');
-		opening.write(actor, null);
-		openingAttempt = null;
+			return;
+
+		clearOpening(actor, attempt);
 		choice = next;
 		focusHeading();
 	}
@@ -325,7 +371,17 @@
 	}
 
 	async function preparePosting(selected: MemberSceneChoice): Promise<void> {
-		const reply = await changeMemberChoice('preparePost', selected);
+		if (!canPreparePosting || choice !== selected) return;
+		let reply: MemberSceneStatus;
+
+		try {
+			reply = await changeMemberChoice('preparePost', selected);
+		} catch (error) {
+			if (!active || choice !== selected) return;
+
+			if (error instanceof XrpcError && expireScene(selected.id, error.error)) return;
+			throw error;
+		}
 
 		if (!active || choice !== selected) return;
 
@@ -346,18 +402,32 @@
 	}
 
 	async function cancelChoice(selected: MemberSceneChoice): Promise<void> {
-		if (composer && !composer.canLeave()) return;
+		if (choice !== selected || (composer && !composer.canLeave())) return;
+		const actor = data.session?.did;
+		const attempt = openingAttempt;
 
 		try {
-			await changeMemberChoice('cancel', selected);
+			const reply = await changeMemberChoice('cancel', selected);
+
+			if (reply.pending !== null) throw new Error('Unconfirmed cancellation');
 		} catch (error) {
 			if (!(error instanceof XrpcError && error.status === 404 && error.error === 'NotFound'))
 				throw error;
 
-			if (active) issue = 'This request is no longer available. Check member access again.';
+			if (!active || choice !== selected) return;
+
+			if (selected.status === 'opening') {
+				issue = 'This request changed or expired. Check its status.';
+
+				return;
+			}
+
+			issue = 'This request is no longer available. Check member access again.';
 		}
 
-		if (!active) return;
+		if (!active || choice !== selected || actor !== data.session?.did) return;
+
+		if (selected.status === 'opening' && actor && attempt) clearOpening(actor, attempt);
 		choice = null;
 		forgetWorld();
 		focusHeading();
@@ -463,7 +533,7 @@
 				}}
 				onpage={(after) => run(() => viewScene(selected, after))}
 			/>
-			{#if data.postingAvailable && selected.purpose === 'read' && selected.status === 'ready'}
+			{#if canPreparePosting}
 				<button
 					class="m-button m-button--variant_outline"
 					type="button"
@@ -527,7 +597,11 @@
 						disabled={busy}>Check approval</button
 					>
 				{:else if selected.status === 'opening'}
-					<p>Scene opening hasn’t been confirmed.</p>
+					<p>
+						{opened === selected
+							? 'Scene opened. We couldn’t get it ready to view.'
+							: 'Scene opening hasn’t been confirmed.'}
+					</p>
 					{#if openingAttempt}
 						<button
 							class="m-button m-button--variant_outline"
@@ -538,17 +612,22 @@
 					{:else}
 						<p>Check the request in the tab where you started it.</p>
 					{/if}
+					<button
+						class="m-button m-button--variant_outline"
+						type="button"
+						onclick={() => run(invalidateAll)}
+						disabled={busy}>Check status</button
+					>
+					<p class="m-field__help">Cancelling this request won’t undo a scene opening.</p>
 				{:else}
 					<p>Approval didn’t complete.</p>
 				{/if}
-				{#if selected.status !== 'opening'}
-					<button
-						class="m-button m-button--variant_text"
-						type="button"
-						onclick={() => run(() => cancelChoice(selected))}
-						disabled={busy}>Cancel request</button
-					>
-				{/if}
+				<button
+					class="m-button m-button--variant_text"
+					type="button"
+					onclick={() => run(() => cancelChoice(selected))}
+					disabled={busy}>Cancel request</button
+				>
 			{:else if directory !== null}
 				<p>Member access confirmed.</p>
 				{#if labels.length}
@@ -599,6 +678,7 @@
 					type="button"
 					onclick={() => {
 						if (manager && !manager.canLeave()) return;
+						setMembership('');
 						manage = false;
 						focusHeading();
 					}}
@@ -641,13 +721,17 @@
 								focusHeading();
 							}}><span class="m-icon" aria-hidden="true">tune</span>Manage World</button
 						>
+						{#if archived}<p>This World is archived.</p>{/if}
 						{#if canOpen}
-							<MemberSceneOpen
-								bind:this={sceneSetup}
-								actor={data.session.did}
-								world={worldInput}
-								onrecheck={() => run(checkOpeningAccess)}
-							/>
+							<!-- An archive must not unmount a draft or an unconfirmed opening. -->
+							<fieldset class="scene-setup" disabled={archived}>
+								<MemberSceneOpen
+									bind:this={sceneSetup}
+									actor={data.session.did}
+									world={worldInput}
+									onrecheck={() => run(checkOpeningAccess)}
+								/>
+							</fieldset>
 							<button
 								type="button"
 								class="m-button m-button--variant_text"
@@ -658,7 +742,7 @@
 									focusHeading();
 								}}>Close scene setup</button
 							>
-						{:else}
+						{:else if !archived}
 							<button
 								type="button"
 								class="m-button m-button--variant_outline"
@@ -680,9 +764,9 @@
 						disabled={canOpen || (membership === 'owner' && busy)}
 						world={target}
 						actor={data.session.did}
-						onstatus={(status, policy) => {
+						onstatus={(status, policy, readOnly) => {
 							if (invitationActor !== data.session?.did || worldInput !== target) return;
-							setMembership(status, policy);
+							setMembership(status, policy, readOnly);
 						}}
 					/>
 				{/key}
@@ -762,6 +846,7 @@
 						bind:this={composer}
 						actor={data.session.did}
 						selection={selected?.id ?? null}
+						archived={scene?.archived}
 						{pausedSelection}
 						onsenderror={expireScene}
 						onrefresh={selected ? () => run(() => viewScene(selected)) : undefined}
@@ -793,6 +878,7 @@
 		width: 100%;
 		min-width: 0;
 	}
+	.scene-setup,
 	.composer:not([hidden]) {
 		display: contents;
 	}

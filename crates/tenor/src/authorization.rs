@@ -45,11 +45,7 @@ pub(crate) async fn require_active_world(txn: &Txn<'_>, world: &Did) -> Result<c
 async fn current(txn: &Txn<'_>, world: &Did, actor: &Did) -> Result<Policy, SpaceError> {
     require_active_world(txn, world).await?;
     let roles = spaces::access::roles_txn(txn, world, actor.as_str()).await?;
-    let mut policy = Policy::member(world, &roles)?;
-    let members = spaces::world_space(world, spaces::MEMBERS)?;
-    if let Some(row) = spaces::record_txn(txn, &members, Permissions::NSID, "self").await? {
-        policy.permissions(&spaces::record_value::<Permissions>(&row)?, &roles)?;
-    }
+    let mut policy = group_policy(txn, world, &roles).await?;
     for (_, value) in txn.scan(&keys::space_inventory(world), usize::MAX).await? {
         let info: SpaceInfo = spaces::decode(&value)?;
         if !info.deleted
@@ -57,6 +53,17 @@ async fn current(txn: &Txn<'_>, world: &Did, actor: &Did) -> Result<Policy, Spac
         {
             policy.access(&spaces::record_value::<AccessRecord>(&row)?, &roles, &info.space)?;
         }
+    }
+    Ok(policy)
+}
+
+// Space access records contribute only confined Space scopes. RPC checks need
+// the group's signed permissions, not the history of every Space in the World.
+async fn group_policy(txn: &Txn<'_>, world: &Did, roles: &[String]) -> Result<Policy, SpaceError> {
+    let mut policy = Policy::member(world, roles)?;
+    let members = spaces::world_space(world, spaces::MEMBERS)?;
+    if let Some(row) = spaces::record_txn(txn, &members, Permissions::NSID, "self").await? {
+        policy.permissions(&spaces::record_value::<Permissions>(&row)?, roles)?;
     }
     Ok(policy)
 }
@@ -162,6 +169,23 @@ impl Actor {
     /// Load policy inside the mutation's operation, after earlier role removals.
     pub(crate) async fn policy(&self, txn: &Txn<'_>) -> Result<Policy, SpaceError> {
         current(txn, &self.world, &self.member).await
+    }
+
+    /// After checking the World, reject nonmembers. A member must hold the
+    /// named role, but any of their current roles can supply the RPC grant.
+    pub(crate) async fn member_can_rpc(&self, txn: &Txn<'_>, role: &str, method: &str) -> Result<bool, SpaceError> {
+        let roles = spaces::access::roles_txn(txn, &self.world, self.member.as_str()).await?;
+        if self.world == self.member || roles.is_empty() {
+            return Err(SpaceError::NotAuthorized);
+        }
+        if !roles.iter().any(|id| id == role) {
+            return Ok(false);
+        }
+        match group_policy(txn, &self.world, &roles).await?.rpc(method) {
+            Ok(()) => Ok(true),
+            Err(SpaceError::NotAuthorized) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// A private record read needs a live World and an explicit current grant

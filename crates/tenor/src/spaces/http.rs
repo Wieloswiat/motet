@@ -35,7 +35,9 @@ use axum::extract::{Path, Request};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use motet_lexicons::Record;
 use motet_lexicons::group_opensocial_access::Access as AccessRecord;
+use motet_lexicons::group_opensocial_membership::Membership;
 use motet_rules::Did;
 use motet_xrpc::server::{Authenticate, Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
@@ -46,7 +48,7 @@ use serde_json::{Value, json};
 use super::credentials::{self, CredentialError, VerifiedCredential};
 use super::storage::TxnStorage;
 use super::{SpaceError, SpaceWrite, notify};
-use crate::authorization::{Actor, Policy};
+use crate::authorization::{Actor, Policy, require_active_world};
 use crate::invited::Players;
 use crate::shard::{Handle, Op, Txn};
 use crate::store::keys;
@@ -1033,6 +1035,11 @@ impl Authority {
         self.actor.check_fresh(txn).await.map_err(space_error)?;
         self.actor.policy(txn).await.map_err(space_error)
     }
+
+    async fn archived(&self, txn: &Txn<'_>) -> Result<bool, XrpcError> {
+        crate::world::archived(txn, &self.world).await.map_err(internal)
+    }
+
     async fn consume(&self, txn: &mut Txn<'_>) -> Result<(), XrpcError> {
         self.actor.consume(txn).await.map_err(space_error)
     }
@@ -1213,6 +1220,33 @@ struct WriteRecords {
     batch: bool,
 }
 
+fn archived_world() -> XrpcError {
+    protocol(
+        StatusCode::CONFLICT,
+        "Conflict",
+        "the World is not accepting Space changes",
+    )
+}
+
+// A GM can have roles outside the ordinary roster. Deleting only their
+// membership removes those grants without changing anyone else's access.
+async fn check_removals(txn: &Txn<'_>, world: &Did, space: &SpaceUri, writes: &[SpaceWrite]) -> Result<(), XrpcError> {
+    let info = require_active_world(txn, world).await.map_err(space_error)?;
+    for write in writes {
+        if write.action != OpAction::Delete
+            || write.collection != Membership::NSID
+            || write.rkey == info.owner.as_str()
+            || super::record_txn(txn, space, &write.collection, &write.rkey)
+                .await
+                .map_err(space_error)?
+                .is_none()
+        {
+            return Err(archived_world());
+        }
+    }
+    Ok(())
+}
+
 impl Op for WriteRecords {
     type Output = Value;
     type Error = XrpcError;
@@ -1257,6 +1291,9 @@ impl Op for WriteRecords {
             });
         }
         policy.records(txn, &self.space, &writes).await.map_err(space_error)?;
+        if self.authority.archived(txn).await? {
+            check_removals(txn, &self.authority.world, &self.space, &writes).await?;
+        }
         let committed = super::write_as_world(txn, &self.space, writes)
             .await
             .map_err(space_error)?;
@@ -1438,6 +1475,9 @@ impl Op for Create {
         policy
             .access_change(&self.space, None, Some(&self.access))
             .map_err(space_error)?;
+        if self.authority.archived(txn).await? {
+            return Err(archived_world());
+        }
         let committed = super::create(txn, &self.space, self.access, self.indexed)
             .await
             .map_err(|error| match error {
@@ -1519,6 +1559,14 @@ impl Op for Delete {
         // Every write needs this audit destination.
         if self.space.space_type.as_str() == super::GMS {
             return Err(XrpcError::AuthRequired);
+        }
+        if self.authority.archived(txn).await? {
+            if matches!(self.mode, DeleteMode::Standard)
+                && super::info_txn(txn, &self.space).await.map_err(space_error)?.deleted
+            {
+                return Ok(());
+            }
+            return Err(archived_world());
         }
         match super::delete(txn, &self.space).await {
             Err(SpaceError::Deleted) if matches!(self.mode, DeleteMode::Standard) => return Ok(()),

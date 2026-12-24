@@ -7,7 +7,11 @@
 	import { exportRecords, localRecords, type LocalRecords } from './local-records.js';
 	import PublicRecords from './PublicRecords.svelte';
 
-	let { did }: { did: string } = $props();
+	let {
+		did,
+		onremoving
+	}: { did: string; onremoving?: (uri: string, request: Promise<void>) => void } = $props();
+
 	let records = $state.raw<LocalRecords>();
 	let busy = $state(false);
 	let issue = $state('');
@@ -155,7 +159,7 @@
 {/snippet}
 
 {#key `${did}:${generation}`}
-	<PublicRecords {did} />
+	<PublicRecords {did} {onremoving} />
 {/key}
 
 <div class="copies" aria-busy={busy}>

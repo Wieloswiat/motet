@@ -223,20 +223,33 @@ pub async fn write_as_world(
     writes: Vec<SpaceWrite>,
 ) -> Result<SpaceCommitted, SpaceError> {
     require_live(&info_txn(txn, space).await?)?;
-    validate_authority_records(txn, space, &writes).await?;
-    // A grant or removal through a generic Space write also supersedes any
-    // pending invitation. Otherwise an ejected member could accept it later.
+    let world = Did::new(&space.space_did);
+    validate_authority_records(txn, &world, space, &writes).await?;
+    let mut role_removed = false;
     for write in &writes {
-        if write.collection == Membership::NSID {
-            let world = Did::new(&space.space_did);
+        if write.collection == Role::NSID {
+            match write.action {
+                OpAction::Create => crate::away::role_created(txn, &world, &write.rkey)?,
+                OpAction::Delete => {
+                    txn.delete(keys::away_role(&world, &write.rkey));
+                    role_removed = true;
+                }
+                OpAction::Update => {}
+            }
+        } else if write.collection == Membership::NSID {
+            // Supersede any pending invitation. Otherwise an ejected member could accept it later.
             txn.delete(keys::invitation(&world, &write.rkey));
             crate::applications::supersede(txn, &world, &write.rkey);
+            crate::away::reset(txn, &world, &write.rkey);
         }
     }
     let access_changes = notify::AccessChanges::from_writes(&writes);
     let committed = commit_records(txn, space, writes).await?;
+    if role_removed {
+        crate::away::reconcile(txn, &world).await?;
+    }
     if access_changes.affects_access() {
-        credentials::reconcile(txn, &Did::new(&space.space_did)).await?;
+        credentials::reconcile(txn, &world).await?;
         notify::reconcile_writers(txn, space, &access_changes).await?;
         if space.space_type.as_str() == META {
             sync_declaration(txn, space).await?;
@@ -356,14 +369,18 @@ fn reject_blobs(value: &serde_json::Value) -> Result<(), SpaceError> {
     Ok(())
 }
 
-async fn validate_authority_records(txn: &Txn<'_>, space: &SpaceUri, writes: &[SpaceWrite]) -> Result<(), SpaceError> {
-    let world = Did::new(&space.space_did);
-    let members = world_space(&world, MEMBERS)?;
+async fn validate_authority_records(
+    txn: &Txn<'_>,
+    world: &Did,
+    space: &SpaceUri,
+    writes: &[SpaceWrite],
+) -> Result<(), SpaceError> {
+    let members = world_space(world, MEMBERS)?;
     let check_baseline = *space == members
         && writes
             .iter()
             .any(|write| matches!(write.collection.as_str(), Membership::NSID | Role::NSID))
-        && crate::world::members_only_scenes(txn, &world).await?;
+        && crate::world::members_only_scenes(txn, world).await?;
     let added_roles = writes
         .iter()
         .filter(|write| write.collection == Role::NSID && write.action != OpAction::Delete)

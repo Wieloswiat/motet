@@ -104,9 +104,10 @@ still refuses anonymous requests. Do not apply every workload at once.
    Keep the protected store mounted by at most one AppView. Take a private
    PostgreSQL dump and check it with `pg_restore`. A readable local dump is
    not a recovery test or an off-node backup.
-2. Roll out tenor. A tenor with protected Worlds requires invited play. Do
-   not substitute the loopback test switches. Old AppViews can reject the
-   new reviewer fields, even when the reviewer list is empty.
+2. Roll out tenor before starting the new AppView. An old tenor may
+   accept an ordered scene but discard its turn order. Never mix both
+   versions behind the same endpoint. Keep invited play enabled for
+   protected Worlds; do not substitute the loopback test switches.
 3. Start only the new AppView. Allow room for the previous projection and
    its replacement. Check SQLx migrations through 0017, the sign-out table
    `service.oauth_sign_outs` and projection v11. Its archive sequence must
@@ -117,9 +118,11 @@ still refuses anonymous requests. Do not apply every workload at once.
 After migration, fix forward with compatible binaries. An older AppView does
 not honor sign-out across browsers. Older versions can reject World settings
 or hide them after an owner saves places, an announcement or an advanced
-theme. Do not roll back tenor with pending admissions that have rolls: older
-publishers omit the results. Never delete migration entries, drop service
-state or restore just one archive. If startup fails, keep writes stopped.
+theme. After the first archive or ordered scene, older tenors can allow
+writes to archived Worlds or lose turn changes. Do not roll back tenor
+with pending admissions that have rolls: older publishers omit the results.
+Never delete migration entries, drop service state or restore just one
+archive. If startup fails, keep writes stopped.
 
 ## Verify and roll back
 

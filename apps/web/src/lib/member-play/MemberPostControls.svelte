@@ -20,12 +20,14 @@
 	let {
 		actor,
 		selection,
+		archived = false,
 		pausedSelection,
 		onsenderror,
 		onrefresh
 	}: {
 		actor: string;
 		selection: string | null;
+		archived?: boolean;
 		pausedSelection?: string;
 		onsenderror?: (selection: string, code: string) => void;
 		onrefresh?: () => Promise<void>;
@@ -47,6 +49,8 @@
 	let active = true;
 	let previousSelection: string | null = null;
 
+	const canWrite = $derived(!!selection && !archived);
+	const draftText = $derived(recovery || (selection && archived ? body : ''));
 	const confirmLeave = guardProse(() => !!body.trim() || !!recovery);
 
 	// Keep only the writer's text. A new selection cannot inherit a sendable draft.
@@ -91,7 +95,8 @@
 	);
 
 	const canResend = $derived(
-		!issue &&
+		canWrite &&
+			!issue &&
 			sent !== null &&
 			sent.selection === selection &&
 			(progress?.status === 'prepared' || progress?.status === 'writeUnconfirmed')
@@ -162,12 +167,10 @@
 
 			if (code === 'ConsentRequired' || code === 'AuthRequired') {
 				issue = 'Posting access could not be confirmed. Check your account and scene access.';
-			} else if (code === 'NotFound') {
-				issue = 'This request could not be found in this session. Its outcome is unknown.';
 			} else if (code === 'PrivatePostInUse') {
 				issue = 'This post is still being checked. Check its result in a moment.';
 			} else {
-				issue = 'We couldn’t confirm the result. Check this attempt before posting again.';
+				issue = 'We couldn’t confirm this attempt. Check post status.';
 			}
 		} finally {
 			if (active) busy = false;
@@ -177,7 +180,7 @@
 	async function post(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 
-		if (busy || attempt !== null || !selection) return;
+		if (busy || attempt !== null || !selection || archived) return;
 
 		if (!body.trim()) {
 			issue = 'Write something before posting.';
@@ -236,10 +239,10 @@
 	}
 </script>
 
-{#if recovery}
+{#if draftText}
 	<section class="compose-section" aria-labelledby="recovery-title">
 		<h2 id="recovery-title">Your draft text</h2>
-		<p>Copy this text before checking access again. It’s only in this tab.</p>
+		<p>{recovery ? 'Copy this text before checking access again. ' : ''}It’s only in this tab.</p>
 		<textarea
 			class="m-composer__editor"
 			aria-labelledby="recovery-title"
@@ -247,21 +250,23 @@
 			autocomplete="off"
 			readonly
 			spellcheck="false"
-			value={recovery}
+			value={draftText}
 			onfocus={(event) => event.currentTarget.select()}></textarea>
-		<button
-			class="m-button m-button--variant_outline"
-			type="button"
-			onclick={() => {
-				if (window.confirm('Discard your draft text?')) recovery = '';
-			}}>Discard draft text</button
-		>
+		{#if recovery}
+			<button
+				class="m-button m-button--variant_outline"
+				type="button"
+				onclick={() => {
+					if (window.confirm('Discard your draft text?')) recovery = '';
+				}}>Discard draft text</button
+			>
+		{/if}
 	</section>
 {/if}
-{#if selection || attempt}
+{#if canWrite || attempt}
 	<section aria-labelledby="private-composer" class="compose-section" aria-busy={busy}>
-		<h2 id="private-composer">{selection ? 'Write a post' : 'Your last post'}</h2>
-		{#if selection && attempt === null}
+		<h2 id="private-composer">{canWrite ? 'Write a post' : 'Your last post'}</h2>
+		{#if canWrite && attempt === null}
 			<form method="post" class="m-composer__root" onsubmit={post}>
 				<div class="m-composer__head composer-head">
 					<label class="m-field__label" for="member-post-register">Posting as</label>
@@ -358,7 +363,7 @@
 						type="button"
 						onclick={forget}
 						disabled={busy}
-						>{published && selection ? 'Write another post' : 'Dismiss post result'}</button
+						>{published && canWrite ? 'Write another post' : 'Dismiss post result'}</button
 					>
 				{:else if abandon}
 					<p>Stopping the check won’t undo a post that was already sent.</p>

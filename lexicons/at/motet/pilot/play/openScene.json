@@ -16,14 +16,36 @@
 							"format": "record-key",
 							"description": "A caller-chosen operation ID, unique to this World and actor."
 						},
-						"world": { "type": "string", "format": "did" },
-						"title": { "type": "string", "maxGraphemes": 120, "maxLength": 1200 },
-						"location": { "type": "string", "format": "record-key" },
-						"arc": { "type": "string", "format": "record-key" },
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"title": {
+							"type": "string",
+							"maxGraphemes": 120,
+							"maxLength": 1200
+						},
+						"location": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"arc": {
+							"type": "string",
+							"format": "record-key"
+						},
 						"cast": {
 							"type": "array",
 							"maxLength": 100,
-							"items": { "type": "string", "format": "did" }
+							"items": {
+								"type": "string",
+								"format": "did"
+							}
+						},
+						"turnDays": {
+							"type": "integer",
+							"minimum": 3,
+							"maximum": 14,
+							"description": "Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post."
 						}
 					}
 				}
@@ -39,8 +61,14 @@
 							"format": "record-key",
 							"description": "The scene record key."
 						},
-						"uri": { "type": "string", "format": "at-uri" },
-						"cid": { "type": "string", "format": "cid" }
+						"uri": {
+							"type": "string",
+							"format": "at-uri"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid"
+						}
 					}
 				}
 			},
@@ -49,7 +77,10 @@
 					"name": "Forbidden",
 					"description": "The actor is not authorized to open a scene in this World."
 				},
-				{ "name": "NotFound", "description": "The hosted World has no public repository." }
+				{
+					"name": "NotFound",
+					"description": "The hosted World has no public repository."
+				}
 			]
 		}
 	}

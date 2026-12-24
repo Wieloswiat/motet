@@ -281,6 +281,29 @@ async function sceneSetup(...responses: Response[]) {
 	return { screen, requests };
 }
 
+// An owner remains a reader after archiving. A cached role must not preserve
+// the option to start another scene or hide older ones.
+it('withdraws scene setup but keeps scene lookup after an archive', async () => {
+	const { screen, requests } = await ownerRoster(
+		Response.json({
+			status: 'owner',
+			membersOnly: true,
+			archived: true,
+			members: [],
+			invitations: []
+		}),
+		Response.json({ directory: 'empty' })
+	);
+
+	const check = screen.getByRole('button', { name: 'Check access to open scenes' });
+	await expect.element(check).toBeVisible();
+	await screen.getByRole('button', { name: 'Refresh membership' }).click();
+	await expect.element(check).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Find scenes' }).click();
+	await expect.element(screen.getByText('No scenes yet.')).toBeVisible();
+	expect(requests.at(-1)).toEqual({ action: 'selectRoster', world });
+});
+
 // Even a queued form submission could clear the editor if an invitation fails during setup.
 it('keeps the roster read-only until the owner agrees to close scene setup', async () => {
 	const { screen } = await ownerRoster();
@@ -482,8 +505,114 @@ it('reload retries a private scene only by explicit confirmation of the original
 		expect(JSON.stringify([localStorage, sessionStorage])).not.toContain(secret);
 	await retry.click();
 	await expect.element(screen.getByRole('button', { name: 'View scene' })).toBeVisible();
-	expect(requests.slice(1)).toEqual([{ attempt }, { attempt }]);
+	expect(requests.slice(1)).toEqual([{ attempt }, { attempt, continuationId: id }]);
 	expect(opening.read(actor)).toBeNull();
+});
+
+// A hint can belong to an older opening. If the displayed claim has also expired,
+// falling back to an unbound open could create that older scene.
+it('retires a stale opening hint without dispatching a fresh opening', async () => {
+	const attempt = crypto.randomUUID();
+	const pending = { id: crypto.randomUUID(), purpose: 'read', status: 'opening' } as const;
+	opening.write(actor, attempt);
+	const requests = replies(Response.json({ error: 'NotFound' }, { status: 404 }));
+	const screen = await render(MemberPage, { ...props, data: { ...props.data, pending } });
+	const retry = screen.getByRole('button', { name: 'Retry the same opening' });
+	await expect.element(retry).toBeVisible();
+	expect(requests).toHaveLength(0);
+	await retry.click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/Check your scenes/);
+	await expect.element(retry).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Cancel request' }))
+		.not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Show my Worlds and invitations' }))
+		.toBeVisible();
+	expect(requests).toEqual([{ attempt, continuationId: pending.id }]);
+	expect(opening.read(actor)).toBeNull();
+});
+
+// A confirmed cancellation ends the displayed attempt, not a later draft in this tab.
+it.each([false, true])(
+	'clears only the cancelled opening hint (replaced: %s)',
+	async (replaced) => {
+		const pending = { id: crypto.randomUUID(), purpose: 'read', status: 'opening' } as const;
+		opening.write(actor, crypto.randomUUID());
+		const requests = replies(Response.json({ pending: null }));
+		const screen = await render(MemberPage, { ...props, data: { ...props.data, pending } });
+		await expect
+			.element(screen.getByRole('button', { name: 'Retry the same opening' }))
+			.toBeVisible();
+		const replacement = replaced ? crypto.randomUUID() : null;
+
+		if (replacement) opening.write(actor, replacement);
+		await screen.getByRole('button', { name: 'Cancel request' }).click();
+		await expect.element(screen.getByRole('textbox', { name: 'World DID' })).toBeVisible();
+		expect(requests).toEqual([{ action: 'cancel', ...pending }]);
+		expect(opening.read(actor)).toBe(replacement);
+	}
+);
+
+// The server reserves a choice before the World can refuse the opening. Losing
+// tab storage must not strand the player or turn recovery into a second open.
+it('releases only the displayed request after a refusal and a lost tab hint', async () => {
+	const attempt = crypto.randomUUID();
+	const pending = { id: crypto.randomUUID(), purpose: 'read', status: 'opening' } as const;
+
+	const { screen: draft, requests } = await sceneSetup(
+		Response.json({ attempt }),
+		Response.json({ error: 'Forbidden' }, { status: 403 }),
+		Response.json({ pending: null }),
+		Response.json({ directory: 'empty' })
+	);
+
+	await draft.getByRole('textbox', { name: 'Scene title' }).fill(title);
+	await draft.getByRole('button', { name: 'Review scene' }).click();
+	await draft.getByRole('button', { name: 'Open scene', exact: true }).click();
+	await expect.element(draft.getByRole('alert')).toBeVisible();
+	await expect.element(draft.getByText(title)).toBeVisible();
+	await draft.unmount();
+	opening.write(actor, null);
+
+	const screen = await render(MemberPage, { ...props, data: { ...props.data, pending } });
+	await expect
+		.element(screen.getByRole('button', { name: 'Retry the same opening' }))
+		.not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Cancel request' }).click();
+	await screen.getByRole('textbox', { name: 'World DID' }).fill(world);
+	await screen.getByRole('button', { name: 'Check member access' }).click();
+	await expect.element(screen.getByText('No scenes yet.')).toBeVisible();
+	expect(requests.slice(3)).toEqual([
+		{ attempt },
+		{ action: 'cancel', ...pending },
+		{ action: 'selectRoster', world }
+	]);
+});
+
+// A late receipt can confirm the scene but miss the selection. A stale cancellation
+// must not discard the only retry ID or cancel a newer selection in its place.
+it('keeps the original opening recoverable when cancellation finds a changed request', async () => {
+	const attempt = crypto.randomUUID();
+	const pending = { id: crypto.randomUUID(), purpose: 'read', status: 'opening' } as const;
+	opening.write(actor, attempt);
+
+	const requests = replies(
+		Response.json({ opened: true, continuation: 'unavailable' }),
+		Response.json({ error: 'NotFound' }, { status: 404 })
+	);
+
+	const screen = await render(MemberPage, { ...props, data: { ...props.data, pending } });
+	await screen.getByRole('button', { name: 'Retry the same opening' }).click();
+	await expect.element(screen.getByText(/Scene opened/)).toBeVisible();
+	await screen.getByRole('button', { name: 'Cancel request' }).click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(screen.getByRole('button', { name: 'Check status' })).toBeEnabled();
+	expect(requests).toEqual([
+		{ attempt, continuationId: pending.id },
+		{ action: 'cancel', ...pending }
+	]);
+	expect(opening.read(actor)).toBe(attempt);
 });
 
 // An owner label in the World directory can be stale. Neither it nor a new
@@ -555,6 +684,101 @@ function sceneReplies(...responses: Response[]) {
 
 	return requests;
 }
+
+// Posting approval can be the first request after a long read. A refusal must
+// remove the old page, not leave the reader retrying an expired selection.
+it('hides the scene when the read choice expires before enabling posting', async () => {
+	const pending = { id: crypto.randomUUID(), purpose: 'read', status: 'ready' } as const;
+
+	const requests = sceneReplies(
+		Response.json(firstPage),
+		Response.json({ error: 'NotFound' }, { status: 404 })
+	);
+
+	const screen = await render(MemberPage, {
+		...props,
+		data: { ...props.data, postingAvailable: true, pending }
+	});
+
+	await screen.getByRole('button', { name: 'View scene' }).click();
+	await expect.element(screen.getByText(title)).toBeVisible();
+	const enable = screen.getByRole('button', { name: 'Enable posting' });
+	await enable.click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(screen.getByText(title)).not.toBeInTheDocument();
+	await expect.element(enable).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('textbox', { name: 'World DID' })).toBeVisible();
+	expect(requests).toEqual([{ id: pending.id }, { action: 'preparePost', ...pending }]);
+});
+
+// A read choice can outlive a change in World status. Do not start a consent
+// upgrade on history, or keep it disabled once another read shows a live World.
+it('only offers to enable posting on live pages of a read choice', async () => {
+	const id = crypto.randomUUID();
+
+	const requests = sceneReplies(
+		Response.json({ ...firstPage, archived: true }),
+		Response.json({ title, places: [] })
+	);
+
+	const screen = await render(MemberPage, {
+		...props,
+		data: {
+			...props.data,
+			postingAvailable: true,
+			pending: { id, purpose: 'read', status: 'ready' }
+		}
+	});
+
+	await screen.getByRole('button', { name: 'View scene' }).click();
+	await expect.element(screen.getByText(/World archived/)).toBeVisible();
+	const enable = screen.getByRole('button', { name: 'Enable posting' });
+	await expect.element(enable).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Next page' }).click();
+	await expect.element(enable).toBeVisible();
+	expect(requests).toEqual([{ id }, { id, after: next }]);
+});
+
+// An archive during paging must neither discard an unsaved post nor leave it sendable.
+it('keeps history and guarded draft text when a posting choice becomes read only', async () => {
+	const id = crypto.randomUUID();
+	const text = 'Unpublished private post';
+	const body = 'Admitted before archiving';
+
+	const post = {
+		kind: 'post',
+		place: { epoch: 1, seq: 1 },
+		body,
+		author: world,
+		register: 'in-character'
+	};
+
+	const requests = sceneReplies(
+		Response.json(firstPage),
+		Response.json({ title, archived: true, places: [post] }),
+		Response.json(firstPage)
+	);
+
+	const screen = await openComposer(id);
+	await screen.getByRole('button', { name: 'View scene' }).click();
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	await editor.fill(text);
+	await screen.getByRole('button', { name: 'Next page' }).click();
+	await expect.element(screen.getByText(body)).toBeVisible();
+	await expect.element(editor).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Post', exact: true }))
+		.not.toBeInTheDocument();
+	const draft = screen.getByRole('textbox', { name: 'Your draft text' });
+	await expect.element(draft).toHaveAttribute('readonly');
+	vi.stubGlobal('confirm', () => false);
+	await screen.getByRole('button', { name: 'Back to scenes' }).click();
+	await expect.element(draft).toHaveValue(text);
+	expect(JSON.stringify([localStorage, sessionStorage, history.state])).not.toContain(text);
+	await screen.getByRole('button', { name: 'First page' }).click();
+	await expect.element(editor).toHaveValue(text);
+	expect(requests).toEqual([{ id }, { id, after: next }, { id }]);
+});
 
 // A network failure must hide the last page, not act like consent to discard an unsaved post.
 it('restores a private draft and roll only after reading the same selection again', async () => {

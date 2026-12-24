@@ -137,10 +137,16 @@
 					mode === 'edit'
 						? 'This card changed or was deleted. Copy any unsaved text before reloading.'
 						: 'This card changed or was deleted. Check it before trying again.';
-			} else if (cause instanceof XrpcError && cause.error === 'OAuthSessionRequired') {
+			} else if (
+				cause instanceof XrpcError &&
+				cause.status === 403 &&
+				cause.error === 'OAuthSessionRequired'
+			) {
 				renew = true;
 				message =
-					'Update permissions to change the portrait. Copy your edits first; updating permissions reloads this page.';
+					mode === 'edit'
+						? 'Copy your edits before updating your account permissions. This page will reload.'
+						: 'Update your account permissions to delete this card.';
 			} else if (cause instanceof XrpcError && (cause.status === 401 || cause.status === 403)) {
 				message = 'Check that you’re still signed in as the same player.';
 			} else {

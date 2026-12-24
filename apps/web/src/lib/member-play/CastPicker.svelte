@@ -1,9 +1,11 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import AccountPicker from '#lib/components/AccountPicker.svelte';
 
 	let {
 		actor,
 		opener,
+		reorderable = false,
 		label = 'Add cast member',
 		cast = $bindable(),
 		name,
@@ -11,6 +13,7 @@
 	}: {
 		actor: string;
 		opener?: string;
+		reorderable?: boolean;
 		label?: string;
 		cast: string[];
 		name?: (did: string) => string;
@@ -22,6 +25,22 @@
 	let did = $state('');
 	let handle = $state('');
 	let issue = $state('');
+
+	let announcement = $state('');
+
+	async function move(button: HTMLButtonElement, index: number, to: number, player: string) {
+		if (disabled || !reorderable || to < 0 || to >= cast.length) return;
+		const next = cast.slice();
+		next.splice(to, 0, ...next.splice(index, 1));
+		cast = next;
+		announcement = `${player} is now ${to + 1} of ${cast.length}.`;
+		// The pressed arrow can become disabled at the head or tail of the order.
+		await tick();
+
+		if (button.disabled)
+			button.parentElement?.querySelector<HTMLButtonElement>('button:enabled')?.focus();
+		else button.focus();
+	}
 
 	// A form submission with a player still in the picker must not silently omit them.
 	export function includePlayer(): boolean {
@@ -46,10 +65,11 @@
 	}
 </script>
 
-<ul>
-	{#each cast as member (member)}
+<ul class:ordered={reorderable}>
+	{#each cast as member, index (member)}
 		{@const player = handles[member] ?? name?.(member) ?? (member === actor ? 'You' : member)}
 		<li>
+			{#if reorderable}<span class="rank">{index + 1}</span>{/if}
 			{#if player === member || player === 'You'}
 				<bdi>{player}</bdi>
 			{:else}
@@ -69,9 +89,32 @@
 					}}>Remove</button
 				>
 			{/if}
+			{#if reorderable && cast.length > 1}
+				<span class="moves">
+					<button
+						class="m-icon-button m-icon-button--variant_standard m-icon-button--size_sm"
+						type="button"
+						aria-label={`Move ${player} up`}
+						disabled={disabled || index === 0}
+						onclick={(event) => move(event.currentTarget, index, index - 1, player)}
+					>
+						<span class="m-icon" aria-hidden="true">arrow_upward</span>
+					</button>
+					<button
+						class="m-icon-button m-icon-button--variant_standard m-icon-button--size_sm"
+						type="button"
+						aria-label={`Move ${player} down`}
+						disabled={disabled || index === cast.length - 1}
+						onclick={(event) => move(event.currentTarget, index, index + 1, player)}
+					>
+						<span class="m-icon" aria-hidden="true">arrow_downward</span>
+					</button>
+				</span>
+			{/if}
 		</li>
 	{/each}
 </ul>
+{#if reorderable}<span aria-live="polite" class="m-visually-hidden">{announcement}</span>{/if}
 <AccountPicker {actor} {label} bind:input bind:did bind:handle {disabled} />
 {#if issue}<p role="alert">{issue}</p>{/if}
 <button
@@ -97,6 +140,24 @@
 		padding-block: 4px;
 		font-size: 14px;
 		border-bottom: 1px solid var(--line);
+	}
+	.ordered li {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		gap: 2px 8px;
+	}
+	.rank {
+		grid-row: 1 / span 2;
+		color: var(--ink-muted);
+		font: var(--text-ui-label);
+	}
+	.moves {
+		display: flex;
+		grid-column: 3;
+		grid-row: 1 / span 2;
+	}
+	.ordered li > button {
+		margin-inline-start: -8px;
 	}
 	details,
 	bdi {

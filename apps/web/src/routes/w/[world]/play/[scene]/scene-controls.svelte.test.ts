@@ -1,9 +1,11 @@
 import type { at_motet_pilot_createpost } from '@motet/lexicons';
 import { DEFAULT_PREFERENCES } from '#lib/motet/preferences.js';
+import { replies } from '../../../../../../test/member-requests.js';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import AccountBar from '#lib/components/AccountBar.svelte';
+import { notifyAccounts } from '#lib/components/accounts.js';
 import AccountGuard from '#lib/components/AccountGuard.svelte';
 import { nextTid } from '#lib/tid.js';
 import { changeDraft, draftKey, readDraft, UnreadableDraft } from './public-draft.js';
@@ -20,7 +22,7 @@ const localUpdate = { timeout: 1000 };
 const world = { did: 'did:plc:world', displayName: 'A public World' };
 const member = { did: 'did:plc:opener', handle: 'opener.example.test' };
 
-function sceneRecord(state: string, cast: string[]) {
+function sceneRecord(state: string, cast: string[], turnDays?: number) {
 	return {
 		uri: 'at://did:plc:world/at.motet.pilot.scene/scene1',
 		cid: 'bafy-scene',
@@ -29,7 +31,8 @@ function sceneRecord(state: string, cast: string[]) {
 			title: 'At the crossroads',
 			state,
 			cast,
-			openedBy: member.did
+			openedBy: member.did,
+			...(turnDays !== undefined && { turnDays })
 		}
 	};
 }
@@ -37,7 +40,8 @@ function sceneRecord(state: string, cast: string[]) {
 function props(
 	controls: { setCast: boolean; close: boolean } | null,
 	state = 'open',
-	cast = [member.did]
+	cast = [member.did],
+	turnDays?: number
 ): PageProps {
 	return {
 		params: { world: world.did, scene: 'scene1' },
@@ -57,11 +61,267 @@ function props(
 			scenePage: {
 				world,
 				posts: [],
-				scene: sceneRecord(state, cast)
+				scene: sceneRecord(state, cast, turnDays)
 			}
 		}
 	};
 }
+
+const ordered = () => props(null, 'open', [member.did], 7);
+
+const turn = {
+	world: world.did,
+	scene: 'scene1',
+	sceneCid: 'bafy-scene',
+	days: 7,
+	revision: 'first',
+	current: member.did,
+	dueAt: '2021-01-03T08:00:00Z',
+	canPass: true,
+	canAssign: false
+};
+
+// A signed-in session alone must not trigger member reads on free, closed or
+// unsupported scenes. A stale public response must never grant turn controls.
+it('checks turns only for a signed-in reader of the matching open ordered scene', async () => {
+	const requests = replies(Response.json({ ...turn, sceneCid: 'old-cast' }));
+	const anonymous = ordered();
+	anonymous.data.session = null;
+	const screen = await render(ScenePage, anonymous);
+	await screen.rerender(props(null));
+	await screen.rerender(props(null, 'closed', [member.did], 7));
+	await screen.rerender(props(null, 'open', [member.did], 8));
+	expect(requests).toEqual([]);
+	await screen.rerender(ordered());
+	await expect.element(screen.getByRole('button', { name: 'Reload scene' })).toBeVisible();
+	await expect
+		.element(screen.getByRole('button', { name: 'Pass this turn' }))
+		.not.toBeInTheDocument();
+	await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toBeEnabled();
+	expect(requests).toEqual([
+		{ actor: member.did, world: world.did, scene: 'scene1', action: 'status' }
+	]);
+});
+
+// Lost pass receipts and a queue that wraps to the same player must not grant
+// a second pass against an old revision, even when the scene CID is unchanged.
+it('retries one pinned pass, then uses the returned revision and refreshes conflicts without writing', async () => {
+	const requests = replies(
+		Response.json(turn),
+		Response.error(),
+		Response.json({ ...turn, revision: 'wrapped', dueAt: '2099-01-03T08:00:00Z' }),
+		Response.json({ error: 'Conflict' }, { status: 409 }),
+		Response.json({
+			...turn,
+			revision: 'paused',
+			current: undefined,
+			dueAt: undefined,
+			canPass: false
+		})
+	);
+
+	const screen = await render(ScenePage, ordered());
+	const pass = screen.getByRole('button', { name: 'Pass this turn' });
+	await expect.element(screen.getByText(/Overdue/)).toBeVisible();
+	await pass.click();
+	await screen.getByRole('button', { name: 'Retry turn change' }).click();
+	await expect.element(screen.getByText(/^Due /)).toBeVisible();
+	await pass.click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent('turn changed');
+	await expect.element(pass).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Refresh turn' }).click();
+	await expect.element(screen.getByText('Turns paused')).toBeVisible();
+	const check = { actor: member.did, world: world.did, scene: 'scene1', action: 'status' };
+	const change = { ...check, action: 'pass', swapRecord: turn.sceneCid, op: expect.any(String) };
+	expect(requests).toEqual([
+		check,
+		{ ...change, revision: 'first' },
+		requests[1],
+		{ ...change, revision: 'wrapped' },
+		check
+	]);
+	expect(requests[3]).not.toEqual({ ...requests[1], revision: 'wrapped' });
+});
+
+// A selector based on the public cast would also offer unseated or Away players.
+// A refresh can lose GM authority even when the public cast and scene CID stay the same.
+it('assigns only a returned candidate, then drops controls even if the public cast is unchanged', async () => {
+	const other = 'did:plc:another';
+	const unavailable = 'did:plc:unavailable';
+	const choices = { canAssign: true, eligible: [member.did, other] };
+	const next = { ...turn, current: other, canPass: false, revision: 'new' };
+	const sent: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url === '/oauth/players') return Response.json([]);
+		sent.push(String(init.body));
+
+		if (sent.length === 1) return Response.json({ ...turn, ...choices });
+
+		return Response.json(sent.length === 2 ? { ...next, ...choices } : next);
+	});
+
+	const screen = await render(
+		ScenePage,
+		props({ setCast: true, close: false }, 'open', [member.did, other, unavailable], 7)
+	);
+
+	const select = screen.getByRole('combobox', { name: 'Assign turn to' });
+	await expect.element(select).toBeVisible();
+	await expect.element(select.getByRole('option', { name: /unavailable/ })).not.toBeInTheDocument();
+	await select.selectOptions(other);
+	await screen.getByRole('button', { name: 'Assign turn' }).click();
+	await expect.element(screen.getByText('Up next')).toBeVisible();
+	await expect.element(select).toHaveValue('');
+	await screen.getByRole('button', { name: 'Refresh turn' }).click();
+	await expect.element(screen.getByText('Up next')).toBeVisible();
+	await expect.element(select).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Pass this turn' }))
+		.not.toBeInTheDocument();
+	await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toBeEnabled();
+	expect(JSON.parse(sent[1])).toEqual({
+		actor: member.did,
+		world: world.did,
+		scene: 'scene1',
+		action: 'assign',
+		target: other,
+		revision: 'first',
+		swapRecord: turn.sceneCid,
+		op: expect.any(String)
+	});
+});
+
+// A scene opened before the archive can still name the same player and deadline.
+// A late turn reply must stop both scene and cast writes without losing a saved draft.
+it('keeps the saved draft readable when the member turn sees the archive before getWorld', async () => {
+	await saveCopy(savedText);
+	vi.stubGlobal('fetch', async (url: string) =>
+		Response.json(url.includes('sceneTurn') ? { ...turn, archived: true, canPass: false } : member)
+	);
+
+	const screen = await render(
+		ScenePage,
+		props({ setCast: true, close: true }, 'open', [member.did], 7)
+	);
+
+	await screen.getByRole('button', { name: 'View saved draft' }).click();
+	await expect.element(screen.getByText(savedText)).toBeVisible();
+	await expect.element(screen.getByText('Archived', { exact: true })).toBeVisible();
+	await expect.element(screen.getByRole('status').filter({ hasText: member.handle })).toBeVisible();
+
+	for (const name of ['Pass this turn', 'Edit cast', 'Close scene', 'Post']) {
+		await expect.element(screen.getByRole('button', { name, exact: true })).not.toBeInTheDocument();
+	}
+
+	expect(readDraft(destination)?.draft.body).toBe(savedText);
+});
+
+// World archive outranks a stale scene version. Another scene's reply cannot close this editor.
+it('accepts only a matching archive hint without exposing turns for a newer cast', async () => {
+	const archived = { ...turn, archived: true, canPass: false, sceneCid: 'new-cast' };
+	replies(
+		Response.json({ ...archived, world: 'did:plc:elsewhere' }),
+		Response.json({ ...archived, scene: 'scene2' }),
+		Response.json(archived)
+	);
+
+	const screen = await render(
+		ScenePage,
+		props({ setCast: true, close: true }, 'open', [member.did], 7)
+	);
+
+	const refresh = screen.getByRole('button', { name: 'Refresh turn' });
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	await refresh.click();
+	await expect.element(refresh).toBeVisible();
+	await editor.fill('My unfinished reply');
+	await refresh.click();
+	await expect.element(screen.getByText('Archived', { exact: true })).toBeVisible();
+	await expect.element(screen.getByText('My unfinished reply')).toBeVisible();
+	await expect.element(screen.getByRole('button', { name: 'Reload scene' })).toBeVisible();
+	await expect
+		.element(screen.getByRole('status').filter({ hasText: member.handle }))
+		.not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: /Edit cast|Close scene|^Post$/ }))
+		.not.toBeInTheDocument();
+});
+
+// A denied pass cannot keep the old deadline, offer another write or start consent.
+it('clears member state on refusal and asks before renewing a missing grant', async () => {
+	const requests = replies(
+		Response.json(turn),
+		Response.json({ error: 'Forbidden' }, { status: 403 }),
+		Response.json({ error: 'OAuthSessionRequired' }, { status: 403 })
+	);
+
+	const screen = await render(ScenePage, ordered());
+	const pass = screen.getByRole('button', { name: 'Pass this turn' });
+	const renew = screen.getByRole('button', { name: 'Update permissions' });
+	await pass.click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(screen.getByText(/Overdue/)).not.toBeInTheDocument();
+	await expect.element(pass).not.toBeInTheDocument();
+	await expect.element(renew).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Refresh turn' }).click();
+	await expect.element(renew).toBeVisible();
+	expect(requests).toHaveLength(3);
+});
+
+// A suspended document must lose member data even if the server still answers the request.
+it.each(['motet:stale-account', 'motet:leaving-account', 'pagehide'])(
+	'fences a late turn refresh on %s',
+	async (event) => {
+		replies(Response.json(turn));
+		const screen = await render(ScenePage, ordered());
+		const refresh = screen.getByRole('button', { name: 'Refresh turn' });
+		await expect.element(refresh).toBeVisible();
+		const pending = Promise.withResolvers<Response>();
+		let signal: AbortSignal | undefined | null;
+		vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+			signal = init.signal;
+
+			return pending.promise;
+		});
+		await refresh.click();
+		window.dispatchEvent(new Event(event));
+		expect(signal?.aborted).toBe(true);
+		pending.resolve(Response.json(turn));
+		await expect.element(refresh).not.toBeInTheDocument();
+		await expect.element(screen.getByText(/Overdue/)).not.toBeInTheDocument();
+	}
+);
+
+// Restoring the tab must not resurrect the last player's pass or discard their draft.
+it('fetches a fresh turn only for the revalidated player and hides it on the next departure', async () => {
+	const requests = replies(
+		Response.json(turn),
+		Response.json({
+			...turn,
+			current: undefined,
+			dueAt: undefined,
+			canPass: false,
+			revision: 'paused'
+		})
+	);
+
+	const screen = await render(ScenePage, ordered());
+	const pass = screen.getByRole('button', { name: 'Pass this turn' });
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	await expect.element(pass).toBeVisible();
+	await editor.fill('Keep this draft');
+	window.dispatchEvent(new Event('pagehide'));
+	notifyAccounts([{ ...member, did: 'did:plc:other' }, member]);
+	await expect.element(pass).not.toBeInTheDocument();
+	expect(requests).toHaveLength(1);
+	notifyAccounts([member]);
+	const paused = screen.getByText('Turns paused');
+	await expect.element(paused).toBeVisible();
+	await expect.element(pass).not.toBeInTheDocument();
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await expect.element(paused).not.toBeInTheDocument();
+	await expect.element(editor).toHaveValue('Keep this draft');
+});
 
 // Inferring authority from the opener/session, treating unavailable permissions
 // as a grant, or sharing one grant between actions would leak write controls.
@@ -96,6 +356,28 @@ it.each([
 		} else await expect.element(edit, localUpdate).not.toBeInTheDocument();
 	}
 );
+
+// The World keeps the existing order on edits. Move buttons would promise a change it ignores.
+it('allows changes to an ordered cast without promising to reorder it', async () => {
+	vi.stubGlobal('fetch', async (url: string) =>
+		Response.json(url.includes('sceneTurn') ? turn : [])
+	);
+
+	const screen = await render(
+		ScenePage,
+		props({ setCast: true, close: false }, 'open', [member.did, 'did:plc:another'], 7)
+	);
+
+	await screen.getByRole('button', { name: 'Edit cast' }).click();
+	const remove = screen.getByRole('button', { name: /Remove .* from cast/ });
+	await expect.element(remove).toBeEnabled();
+	await expect
+		.element(screen.getByRole('button', { name: /^Move .* (up|down)$/ }))
+		.not.toBeInTheDocument();
+	await remove.click();
+	await expect.element(remove).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('button', { name: 'Save cast' })).toBeEnabled();
+});
 
 // A post refresh can reveal a removal made in another tab. Saving the old
 // cast against that newer CID would silently restore the removed player.

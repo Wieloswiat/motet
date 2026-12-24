@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Check the current explicit read grant of the member bound to an app-attested Space credential. This read-only procedure returns only the current incarnation of the requested members-only scene Space.
+/// Check a member’s explicit current read grant and scene Space incarnation. An archived World remains readable under the same grant.
 pub const NSID: &str = "at.motet.pilot.tenor.checkMembersSceneReader";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +22,9 @@ pub struct CheckMembersSceneReaderInput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckMembersSceneReaderOutput {
+    /// True while this World is read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
     /// Current incarnation of the requested Space.
     pub generation: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.

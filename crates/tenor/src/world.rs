@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::Event;
 use crate::identity::{self, IdentityError};
 use crate::keys::Purpose;
-use crate::shard::{Op, Txn};
+use crate::shard::{Op, Txn, TxnError};
 use crate::spaces::{self, ProfileInput, SpaceError};
 use crate::store::{Reader, keys};
 
@@ -46,6 +46,19 @@ pub async fn get(reader: &Reader, did: &Did) -> Result<Option<WorldInfo>, Identi
         .await?
         .map(|raw| serde_json::from_slice(&raw).map_err(Into::into))
         .transpose()
+}
+
+/// The owner updates this marker alongside the signed settings. A write needn't
+/// decode the full theme, and archiving never changes who can read the World.
+pub(crate) async fn archived(txn: &Txn<'_>, world: &Did) -> Result<bool, TxnError> {
+    Ok(txn.get(&keys::world_archive(world)).await?.is_some())
+}
+
+pub(crate) async fn require_writable(txn: &Txn<'_>, world: &Did) -> Result<(), SpaceError> {
+    if archived(txn, world).await? {
+        return Err(SpaceError::Conflict);
+    }
+    Ok(())
 }
 
 pub(crate) async fn members_only_scenes(txn: &Txn<'_>, world: &Did) -> Result<bool, SpaceError> {

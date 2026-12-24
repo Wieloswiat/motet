@@ -131,6 +131,7 @@ struct AuthorRepo(Option<RollRequest>);
 impl Records for AuthorRepo {
     fn fetch(&self, post: &StrongRef) -> impl Future<Output = Result<Option<Fetched>, FetchError>> + Send {
         std::future::ready(Ok(Some(Fetched {
+            register: "in-character".into(),
             roll: self.0.clone(),
             cid: post.cid.clone(),
             author: Did::new(AUTHOR),

@@ -11,11 +11,13 @@
 		world,
 		actor,
 		onstatus,
+		archived = false,
 		disabled = false
 	}: {
 		world: string;
 		actor: string;
-		onstatus?: (status: string, membersOnly?: boolean) => void;
+		onstatus?: (status: string, membersOnly?: boolean, archived?: boolean) => void;
+		archived?: boolean;
 		disabled?: boolean;
 	} = $props();
 
@@ -32,6 +34,15 @@
 	let removing = $state('');
 	let busy = $state(false);
 	const locked = $derived(busy || disabled);
+
+	// A live read supersedes an old archive notice, not one that arrives during the request.
+	const pageStatus = $derived({ archived });
+	let checkedPage = $state.raw<typeof pageStatus>();
+
+	const intakeClosed = $derived(
+		(pageStatus.archived && checkedPage !== pageStatus) || result?.archived === true
+	);
+
 	let issue = $state('');
 	let renew = $state(false);
 	let hidden = $state(false);
@@ -83,11 +94,14 @@
 	}
 
 	function change(input: Change) {
+		if (intakeClosed && (input.action === 'invite' || input.action === 'accept')) return;
+
 		return send({ world, actor, ...input, op: crypto.randomUUID() });
 	}
 
 	async function send(input: membership.MembershipInput): Promise<void> {
 		if (locked || requests.signal.aborted) return;
+		const pageAtStart = pageStatus;
 
 		busy = true;
 		renew = false;
@@ -99,13 +113,15 @@
 			const reply = await procedure<membership.MembershipInput, membership.MembershipOutput>(
 				membership.MembershipNsid,
 				input,
-				requests.signal
+				requests.signal,
+				input.actor
 			);
 
 			if (requests.signal.aborted) return;
+			checkedPage = pageAtStart;
 			result = reply;
 			left = input.action === 'leave' && reply.status === 'outside';
-			onstatus?.(reply.status, reply.membersOnly);
+			onstatus?.(reply.status, reply.membersOnly, reply.archived);
 
 			if (input.action === 'invite' || reply.status !== 'owner') clearTarget();
 		} catch (error) {
@@ -182,18 +198,22 @@
 {#if !hidden}
 	<section class="membership" aria-label="World membership" aria-busy={busy}>
 		{#if result?.status === 'owner' && result.invitations && result.members}
-			<form method="post" onsubmit={invite}>
-				<AccountPicker
-					{actor}
-					label="Player handle or DID"
-					bind:input
-					bind:did={target}
-					disabled={locked}
-				/>
-				<button class="m-button m-button--variant_filled" type="submit" disabled={locked || !target}
-					>Invite player</button
-				>
-			</form>
+			{#if !intakeClosed}
+				<form method="post" onsubmit={invite}>
+					<AccountPicker
+						{actor}
+						label="Player handle or DID"
+						bind:input
+						bind:did={target}
+						disabled={locked}
+					/>
+					<button
+						class="m-button m-button--variant_filled"
+						type="submit"
+						disabled={locked || !target}>Invite player</button
+					>
+				</form>
+			{/if}
 			<h3>Pending invitations · {result.invitations.length}</h3>
 			{#if result.invitations.length}
 				<ul>
@@ -246,19 +266,27 @@
 			{/if}
 			{#if result.membersOnly === false && result.members.length}
 				{#key result}
-					<Reviewers {actor} {world} members={result.members} {labels} disabled={locked} />
+					<Reviewers
+						{actor}
+						{world}
+						archived={intakeClosed}
+						members={result.members}
+						{labels}
+						disabled={locked}
+					/>
 				{/key}
 			{/if}
 		{:else if result?.status === 'invited' && result.revision}
 			{@const revision = result.revision}
-			<p>The owner invited you to join this World.</p>
+			{#if intakeClosed}<p>This World is archived. You can join when it reopens.</p>
+			{:else}<p>The owner invited you to join this World.</p>{/if}
 			<div class="choices">
-				<button
-					class="m-button m-button--variant_filled"
-					type="button"
-					disabled={locked}
-					onclick={() => change({ action: 'accept', revision })}>Accept invitation</button
-				>
+				{#if !intakeClosed}<button
+						class="m-button m-button--variant_filled"
+						type="button"
+						disabled={locked}
+						onclick={() => change({ action: 'accept', revision })}>Accept invitation</button
+					>{/if}
 				<button
 					class="m-button m-button--variant_text"
 					type="button"

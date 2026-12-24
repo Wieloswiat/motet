@@ -20,6 +20,9 @@ pub struct GetSceneControlsParams {
 #[serde(rename_all = "camelCase")]
 pub struct GetSceneControlsOutput {
     pub close: bool,
+    /// The host supports ordered public scenes. This does not grant permission to open one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_turns: Option<bool>,
     pub set_cast: bool,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

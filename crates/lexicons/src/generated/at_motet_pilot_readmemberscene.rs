@@ -23,6 +23,9 @@ pub struct ReadMemberSceneInput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadMemberSceneOutput {
+    /// True when the World was archived at the reader check. Omitted otherwise. Posting requires a separate check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
     /// Position to send as after on the same read choice. Omitted when this page has no continuation; never null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Place>,

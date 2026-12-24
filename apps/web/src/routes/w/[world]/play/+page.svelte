@@ -123,18 +123,24 @@
 					</button>
 				{/each}
 			</div>
-			{#if data.session}
-				<a class="m-button m-button--variant_filled create" aria-label="Open scene" href={newScene}>
-					<span class="m-icon" aria-hidden="true">add</span><span>Open scene</span>
-				</a>
-			{:else if !data.sessionUnavailable}
-				<a
-					class="m-button m-button--variant_outline create"
-					aria-label="Sign in to open a scene"
-					href={resolve(`/sign-in?returnTo=${encodeURIComponent(newScene)}`)}
-				>
-					<span class="m-icon" aria-hidden="true">add</span><span>Sign in to open a scene</span>
-				</a>
+			{#if !data.world.config?.archived}
+				{#if data.session}
+					<a
+						class="m-button m-button--variant_filled create"
+						aria-label="Open scene"
+						href={newScene}
+					>
+						<span class="m-icon" aria-hidden="true">add</span><span>Open scene</span>
+					</a>
+				{:else if !data.sessionUnavailable}
+					<a
+						class="m-button m-button--variant_outline create"
+						aria-label="Sign in to open a scene"
+						href={resolve(`/sign-in?returnTo=${encodeURIComponent(newScene)}`)}
+					>
+						<span class="m-icon" aria-hidden="true">add</span><span>Sign in to open a scene</span>
+					</a>
+				{/if}
 			{/if}
 		</div>
 

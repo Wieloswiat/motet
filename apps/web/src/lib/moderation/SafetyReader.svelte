@@ -7,12 +7,14 @@
 		actor,
 		page,
 		items,
+		onfailure,
 		children
 	}: {
 		actor?: string;
 		page?: object | null;
 		items?: Item[];
-		children: Snippet<[Item[] | undefined]>;
+		onfailure?: () => void;
+		children: Snippet<[Item[] | undefined, Filters | undefined]>;
 	} = $props();
 
 	let failed = $state(false);
@@ -51,6 +53,7 @@
 				if (request.aborted || check !== query) return;
 				saved = undefined;
 				failed = true;
+				onfailure?.();
 			});
 
 		return () => controller.abort();
@@ -73,4 +76,4 @@
 {:else if actor && !current}
 	<p aria-live="polite">Checking safety settings…</p>
 {/if}
-{@render children(actor ? current?.query.items : items)}
+{@render children(actor ? current?.query.items : items, current?.filters)}

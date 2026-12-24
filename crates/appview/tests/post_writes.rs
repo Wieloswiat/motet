@@ -2,6 +2,8 @@
 //! The PDS is a controllable HTTP boundary so failures and read-back lag can
 //! be induced without replacing either service's admission decisions.
 
+#[path = "post_writes/archive.rs"]
+mod archive;
 #[path = "post_writes/replies.rs"]
 mod replies;
 
@@ -216,6 +218,7 @@ struct Network {
     fail_tenor: AtomicBool,
     fail_scene_check: AtomicBool,
     scene_replies: Mutex<VecDeque<Option<(StatusCode, Value)>>>,
+    world_config: Mutex<Option<(StatusCode, Value)>>,
     scene_check_pause: Mutex<Option<SceneCheckPause>>,
     refresh_pause: Mutex<Option<SceneCheckPause>>,
     nonce_pause: Mutex<Option<SceneCheckPause>>,
@@ -270,6 +273,7 @@ fn fetched(author: &str, cid: String, record: &Value) -> Fetched {
         author: Did::new(author),
         world: Did::new(record["world"].as_str().expect("World")),
         scene: SceneId::new(record["scene"].as_str().expect("scene")),
+        register: record["register"].as_str().expect("register").to_owned(),
         roll: serde::Deserialize::deserialize(&record["roll"]).expect("roll request"),
     }
 }
@@ -431,8 +435,21 @@ struct TenorProxy {
     network: Arc<Network>,
 }
 
-async fn public_scene(State(proxy): State<TenorProxy>, request: Request) -> Response {
+async fn public_record(
+    State(proxy): State<TenorProxy>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
+) -> Response {
     assert!(!request.headers().contains_key(header::AUTHORIZATION));
+    if query.get("collection").map(String::as_str) == Some("at.motet.pilot.worldConfig") {
+        if query.get("repo").map(String::as_str) == Some(WORLD)
+            && query.get("rkey").map(String::as_str) == Some("self")
+            && let Some((status, body)) = proxy.network.world_config.lock().expect("World config").as_ref()
+        {
+            return (*status, Json(body)).into_response();
+        }
+        return proxy.router.oneshot(request).await.expect("public World config");
+    }
     pause_request(&proxy.network.scene_check_pause).await;
     let reply = proxy
         .network
@@ -522,6 +539,7 @@ impl Fixture {
             fail_tenor: AtomicBool::new(false),
             fail_scene_check: AtomicBool::new(false),
             scene_replies: Mutex::new(VecDeque::new()),
+            world_config: Mutex::new(None),
             scene_check_pause: Mutex::new(None),
             refresh_pause: Mutex::new(None),
             nonce_pause: Mutex::new(None),
@@ -602,7 +620,7 @@ impl Fixture {
         };
         let (tenor_url, tenor_task) = serve(
             axum::Router::new()
-                .route("/xrpc/com.atproto.repo.getRecord", get(public_scene))
+                .route("/xrpc/com.atproto.repo.getRecord", get(public_record))
                 .route("/xrpc/at.motet.pilot.play.submitAdmission", post(forward))
                 .with_state(proxy),
         )
@@ -1049,19 +1067,23 @@ async fn cutoff_first_close_rejects_delayed_public_enqueue() {
     assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
 }
 
+async fn post_at_refresh(fixture: &mut Fixture) -> (JoinHandle<Response>, tokio::sync::oneshot::Sender<()>) {
+    fixture.expire_access_token().await;
+    let (refreshing, release) = pause_at(&fixture.network.refresh_pause);
+    let request = fixture.post_request();
+    let router = fixture.router.clone();
+    let post = tokio::spawn(async move { router.oneshot(request).await.expect("AppView response") });
+    reached(refreshing).await;
+    (post, release)
+}
+
 /// A close can commit while refresh is in flight. A prepared grant returned
 /// after close is not permission to start any create request.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
 async fn cutoff_during_grant_refresh_prevents_dispatch() {
     let mut fixture = Fixture::new(false).await;
-    fixture.expire_access_token().await;
-
-    let (refreshing, release) = pause_at(&fixture.network.refresh_pause);
-    let router = fixture.router.clone();
-    let request = fixture.post_request();
-    let post = tokio::spawn(async move { router.oneshot(request).await.expect("AppView response") });
-    reached(refreshing).await;
+    let (post, release) = post_at_refresh(&mut fixture).await;
     let independent = cutoff_pool(&fixture).await;
     let receipt = cutoff_receipt(&fixture, WORLD).await;
     assert_eq!(
@@ -1173,9 +1195,24 @@ async fn cutoff_reconciles_old_send_without_blocking_an_open_world() {
     );
     assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 2);
 
+    let (uri, cid) = late_commit(&fixture, &op).await;
+    wait_for(&fixture.pool, "failed", false).await;
+    stop.send(true).expect("stop worker");
+    worker.await.expect("worker exits");
+    let (_, reconciled) = fixture.status(&uri).await;
+    assert_eq!(reconciled["status"], "failed");
+    assert_eq!(reconciled["cid"], cid);
+    assert!(reconciled["reason"].as_str().expect("reason").contains("public PDS"));
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 2);
+    let submissions = fixture.network.submissions.lock().expect("submissions");
+    assert_eq!(submissions.len(), 1);
+    assert_eq!(submissions[0]["world"], OTHER_WORLD);
+}
+
+async fn late_commit(fixture: &Fixture, op: &str) -> (String, String) {
     let record: Value =
         sqlx::query_scalar("SELECT payload->'record' FROM service.outbox WHERE op_id = $1 AND state = 'queued'")
-            .bind(&op)
+            .bind(op)
             .fetch_one(&fixture.pool)
             .await
             .expect("old send remains uncertain");
@@ -1196,35 +1233,27 @@ async fn cutoff_reconciles_old_send_without_blocking_an_open_world() {
         .expect("values")
         .insert(uri.clone(), record);
     sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp() WHERE op_id = $1")
-        .bind(&op)
+        .bind(op)
         .execute(&fixture.pool)
         .await
         .expect("make late commit read-back due");
-    wait_for(&fixture.pool, "failed", false).await;
-    stop.send(true).expect("stop worker");
-    worker.await.expect("worker exits");
-    let (_, reconciled) = fixture.status(&uri).await;
-    assert_eq!(reconciled["status"], "failed");
-    assert_eq!(reconciled["cid"], cid);
-    assert!(reconciled["reason"].as_str().expect("reason").contains("public PDS"));
-    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 2);
-    let submissions = fixture.network.submissions.lock().expect("submissions");
-    assert_eq!(submissions.len(), 1);
-    assert_eq!(submissions[0]["world"], OTHER_WORLD);
+    (uri, cid)
 }
 
-/// A positive preflight at enqueue is not a lasting permission to send.
-/// If the send's fresh proof fails, leave a retryable unattempted job.
+/// Losing the scene check must delay the first send. Reporting a preflight
+/// failure could prompt a second post while the worker retries the first.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
-async fn lost_scene_proof_between_enqueue_and_send_does_not_publish() {
+async fn lost_scene_proof_delays_the_queued_post_until_recovery() {
     let fixture = Fixture::new(false).await;
     *fixture.network.scene_replies.lock().expect("scene replies") = VecDeque::from([
         None,
         Some((StatusCode::SERVICE_UNAVAILABLE, json!({"error":"Unavailable"}))),
     ]);
-    let (status, answer) = fixture.post().await;
+    let op = atproto_record::tid::Tid::new().to_string();
+    let (status, answer) = fixture.post_with(&op, "Hello").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["error"], "PublicPostQueued");
     assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
     let state: (String, String, bool) = sqlx::query_as(
         "SELECT state, payload->>'stage', next_attempt_at > created_at + interval '1 second' FROM service.outbox",
@@ -1233,6 +1262,19 @@ async fn lost_scene_proof_between_enqueue_and_send_does_not_publish() {
     .await
     .expect("queued send");
     assert_eq!(state, ("queued".into(), "publish".into(), true));
+
+    fixture.network.visible.store(true, Ordering::SeqCst);
+    sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp()")
+        .execute(&fixture.pool)
+        .await
+        .expect("make retry due");
+    let (stop, worker) = fixture.worker();
+    let (_, receipt, _) = wait_for(&fixture.pool, "done", false).await;
+    stop.send(true).expect("stop worker");
+    worker.await.expect("worker exits");
+    assert_eq!(receipt["status"], "admitted");
+    assert_eq!(fixture.post_with(&op, "Hello").await, (StatusCode::OK, receipt));
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 1);
 }
 
 /// A recovered send must re-check its claim after waiting for the host. A

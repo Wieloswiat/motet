@@ -2,6 +2,7 @@ use atproto_record::tid::Tid;
 use atproto_space::credential::create_space_credential;
 use atproto_space::http_signature::sign_credential_use;
 use axum::http::HeaderMap;
+use motet_lexicons::at_motet_pilot_play_manageworld::NSID as MANAGE;
 use motet_lexicons::at_motet_pilot_space_membersscene::NSID as MEMBERS_SCENE;
 use motet_lexicons::at_motet_pilot_tenor_checkmembersscenereader::NSID;
 use motet_tenor::scenes::{MembersChanged, OPEN_MEMBERS};
@@ -228,6 +229,49 @@ async fn reader_verdict_is_bound_to_the_holder_member_app_and_scene() {
         f.shard.reader().get(keys::APPLIED).await.expect("read applied marker"),
         applied
     );
+}
+
+async fn manage(f: &Fixture, body: Value) -> Value {
+    let jti = Tid::new().to_string();
+    let token = f.token(BOB, WORLD, MANAGE, Some(&jti), now() + 60);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().expect("valid service token header"),
+    );
+    let (status, settings) = verdict(f, MANAGE, body, headers).await;
+    assert_eq!(status, StatusCode::OK);
+    settings
+}
+
+/// A cached verdict could miss the archive. A mismatched credential must not
+/// reveal the transition even while its holder remains a member.
+#[tokio::test]
+async fn archive_changes_only_the_write_hint_for_the_authorized_reader() {
+    let f = Fixture::configured(true, true).await;
+    let scene = open_scene(&f, "before-archive").await;
+    let info = space_info(&f, &scene.space).await;
+    let alice = Credential::issued(&f, &info, Some(ALICE), Some(APP)).await;
+    let bob = Credential::issued(&f, &info, Some(BOB), Some(APP)).await;
+    let request = target(&scene.space, ALICE);
+    let live = verdict(&f, NSID, request.clone(), alice.headers()).await;
+    assert_eq!(live, (StatusCode::OK, json!({"generation":scene.generation})));
+    let miss = verdict(&f, NSID, request.clone(), bob.headers()).await;
+    assert_eq!(miss.0, StatusCode::NOT_FOUND);
+
+    let settings = manage(&f, json!({"world":WORLD,"action":"get"})).await;
+    let archive = json!({"world":WORLD,"action":"archive","op":"pause","revision":settings["revision"]});
+    let archived = manage(&f, archive).await;
+    assert_eq!(verdict(&f, NSID, request.clone(), bob.headers()).await, miss);
+    assert_eq!(
+        verdict(&f, NSID, request.clone(), alice.headers()).await,
+        (StatusCode::OK, json!({"generation":scene.generation,"archived":true}))
+    );
+    alice.sponsor_still_works(&f, &scene.space).await;
+
+    let reopen = json!({"world":WORLD,"action":"reopen","op":"resume","revision":archived["revision"]});
+    manage(&f, reopen).await;
+    assert_eq!(verdict(&f, NSID, request, alice.headers()).await, live);
 }
 
 /// A credential cannot preserve an old generation, app decision, or Alice's removed grant while Bob still syncs.

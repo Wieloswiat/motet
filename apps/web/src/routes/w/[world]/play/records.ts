@@ -13,6 +13,7 @@ export interface SceneView {
 	state: string;
 	cast: string[];
 	openedBy: string;
+	turnDays?: 3 | 7 | 14;
 	location?: string;
 	arc?: string;
 }
@@ -70,6 +71,12 @@ export function decodeScene(
 		cast: value.cast,
 		openedBy: value.openedBy
 	};
+
+	if (
+		'turnDays' in value &&
+		(value.turnDays === 3 || value.turnDays === 7 || value.turnDays === 14)
+	)
+		scene.turnDays = value.turnDays;
 
 	// A bad or missing assignment must not make an older scene unreadable.
 	if ('location' in value && isString(value.location) && isSceneKey(value.location))

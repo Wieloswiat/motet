@@ -3,6 +3,7 @@
 	import type { Snippet } from 'svelte';
 	import type { at_motet_pilot_querydefs as defs } from '@motet/lexicons';
 	import AccountSafety from '#lib/moderation/AccountSafety.svelte';
+	import type { ReportTarget } from '#lib/moderation/api.js';
 	import ReportDialog from '#lib/moderation/ReportDialog.svelte';
 	import DeletePost from '#lib/components/DeletePost.svelte';
 	import ProsePreview from '#lib/components/ProsePreview.svelte';
@@ -24,6 +25,7 @@
 		marked,
 		failed,
 		save,
+		onreport,
 		reply
 	}: {
 		post: defs.AdmittedPost;
@@ -38,6 +40,7 @@
 		marked: boolean;
 		failed: boolean;
 		save: (unread: boolean) => void;
+		onreport?: (target: ReportTarget) => void;
 		reply?: (quote: boolean) => void;
 	} = $props();
 
@@ -191,6 +194,7 @@
 				{#if actor === post.author}<DeletePost {post} />{:else}
 					<ReportDialog
 						{actor}
+						{onreport}
 						subject={post.author}
 						handle={post.authorHandle}
 						post={{ uri: post.uri, cid: post.cid, excerpt: content.body.slice(0, 200) }}
@@ -241,8 +245,10 @@
 	.m-post__author {
 		overflow-wrap: anywhere;
 	}
-	a {
+	.m-post__author a {
 		color: inherit;
+	}
+	a {
 		text-decoration: none;
 	}
 	a:hover {

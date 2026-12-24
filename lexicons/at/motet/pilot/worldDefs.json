@@ -139,6 +139,10 @@
 				"recruiting": {
 					"type": "ref",
 					"ref": "at.motet.pilot.worldDefs#recruiting"
+				},
+				"archived": {
+					"type": "boolean",
+					"description": "The World is read-only while archived. Only archive and reopen can change this field."
 				}
 			}
 		},

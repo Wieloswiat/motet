@@ -512,6 +512,76 @@ async fn search_checks_admitted_versions_author_links_and_world_cutoffs_together
     assert_eq!(find("kind=people&q=keeper").await, empty);
 }
 
+/// Scenes store a location ID, which means nothing to a reader. Returning it
+/// when the name is missing, or using settings for an old profile, mislabels the scene.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL"]
+async fn scene_search_names_only_locations_in_the_current_public_settings() {
+    let (pool, archive, mut indexer, router) = setup_with(archive()).await;
+    let id = "3jzfcijpj2z2b";
+    let gate = json!({"id": id, "name": "The Gate"});
+    let settings = |rev, pin, value: &Value| config(WORLD, rev, &format!("settings-{rev}"), pin, value);
+    let mut located = scene_value(SCENE);
+    located["location"] = json!(id);
+    let mut events = public_cast();
+    events.extend([
+        record(WORLD, SCENES, SCENE, 3, "located", located.clone()),
+        settings(3, "name", &json!({"genre": "Court", "locations": [gate]})),
+    ]);
+    indexer.ingest(&events).await.unwrap();
+    let find = async |params: &str| ok(&router, &format!("{FIND}?kind=scenes&{params}")).await;
+    let empty = json!({"hits": []});
+    assert_eq!(find("q=gate&genre=court").await["hits"][0]["snippet"], "The Gate");
+    for params in ["q=gate&genre=space".to_owned(), format!("q={id}")] {
+        assert_eq!(find(&params).await, empty, "{params}");
+    }
+
+    let unnamed = [
+        ("name", json!({})),
+        ("name", json!({"arcs": [gate]})),
+        ("name", json!({"locations": gate})),
+        ("name", json!({"locations": [gate, gate]})),
+        ("name", json!({"locations": [null, id, {"id": id}]})),
+        ("name", json!({"locations": [{"id": id, "name": 7}]})),
+        ("name", json!({"locations": [{"id": id, "name": "The Gate\n"}]})),
+        ("name", json!({"locations": [{"id": id, "name": "Gate".repeat(41)}]})),
+        (
+            "name",
+            json!({"locations": [{"id": id, "name": "The Gate", "labels": {"values": [{"val": "!hide"}]}}]}),
+        ),
+        ("old", json!({"locations": [gate]})),
+    ];
+    for (rev, (pin, value)) in (4_u32..).zip(unnamed) {
+        indexer.ingest(&[settings(rev, pin, &value)]).await.unwrap();
+        let hits = find("q=room").await;
+        assert_eq!(hits["hits"][0]["scene"], SCENE, "{value}");
+        assert!(hits["hits"][0].get("snippet").is_none(), "{value}");
+        for term in ["gate", id] {
+            assert_eq!(find(&format!("q={term}")).await, empty, "{value}");
+        }
+    }
+
+    let renamed = json!({"locations": [{"id": id, "name": "Old wharf", "archived": true}]});
+    indexer.ingest(&[settings(20, "name", &renamed)]).await.unwrap();
+    assert_eq!(find("q=wharf").await["hits"][0]["snippet"], "Old wharf");
+    assert_eq!(find("q=gate").await, empty);
+    let mut hidden = located.clone();
+    hidden["labels"] = json!({"values": [{"val": "!hide"}]});
+    indexer
+        .ingest(&[record(WORLD, SCENES, SCENE, 21, "hidden", hidden)])
+        .await
+        .unwrap();
+    assert_eq!(find("q=wharf&spoilers=true").await, empty);
+    indexer
+        .ingest(&[record(WORLD, SCENES, SCENE, 22, "restored", located)])
+        .await
+        .unwrap();
+    assert_eq!(find("q=wharf").await["hits"][0]["scene"], SCENE);
+    restrict_world(&pool).await;
+    projection::rebuild(&pool, &archive).await.unwrap();
+    assert_eq!(find("q=wharf").await, empty);
+}
+
 /// A hidden replacement admission must withdraw its whole placement, not
 /// resurrect a previous visible admission or credit its author in searches.
 #[tokio::test]

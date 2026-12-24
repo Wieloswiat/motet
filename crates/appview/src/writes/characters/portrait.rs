@@ -17,10 +17,10 @@ use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use super::{PUBLIC, Published, invalid, public_key, public_record, record_cid, upstream};
+use super::{PUBLIC, Published, invalid, pds_error, public_key, public_record, record_cid};
 use crate::api::{self, State};
 use crate::auth;
-use crate::auth::pds::{MAX_PORTRAIT_BYTES, PdsError};
+use crate::auth::pds::{AccountRepo, MAX_PORTRAIT_BYTES, PdsError};
 
 // The lexicon generator supports JSON bodies only. This query returns image/jpeg.
 pub(super) const GET: Method = Method {
@@ -56,13 +56,7 @@ impl Edit {
         Ok(Some(edit))
     }
 
-    pub(super) async fn apply(
-        self,
-        state: &State,
-        caller: &Caller,
-        headers: &HeaderMap,
-        record: &mut Value,
-    ) -> Result<String, XrpcError> {
+    pub(super) async fn apply(self, repo: &AccountRepo<'_>, record: &mut Value) -> Result<String, XrpcError> {
         let fields = record.as_object_mut().ok_or_else(invalid)?;
         match self {
             Self::Remove => {
@@ -71,25 +65,17 @@ impl Edit {
             Self::Replace(encoded) => {
                 let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
                 let jpeg = sanitize(bytes).await?;
-                let (author, session) = state.auth.delegated_session(caller, headers).await?;
-                let blob = state
-                    .auth
-                    .pds()
-                    .upload_portrait(&session, &author, jpeg)
-                    .await
-                    .map_err(|error| match error {
-                        PdsError::Status(StatusCode::FORBIDDEN) => XrpcError::Protocol {
-                            status: StatusCode::FORBIDDEN,
-                            name: "OAuthSessionRequired",
-                            message: "Sign in again to allow portrait uploads.".into(),
-                        },
-                        _ => upstream(),
-                    })?;
+                let blob = repo.upload_portrait(jpeg).await.map_err(|error| match error {
+                    PdsError::Status(StatusCode::FORBIDDEN) => XrpcError::Protocol {
+                        status: StatusCode::FORBIDDEN,
+                        name: "OAuthSessionRequired",
+                        message: "Sign in again to allow portrait uploads.".into(),
+                    },
+                    _ => pds_error(&error),
+                })?;
                 fields.insert("portrait".into(), json!(blob));
             }
         }
-        // A switch during a slow upload invalidates the original browser cookie.
-        state.auth.delegated_session(caller, headers).await?;
         record_cid(record)
     }
 }

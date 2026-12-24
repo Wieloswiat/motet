@@ -24,7 +24,7 @@ use super::{
     Client, MEMBERS_SCENE, MemberCredential, MemberScenes, ReaderError, ReaderRequest, RosterError, known_space,
 };
 use crate::archive::private::PrivateStore;
-use crate::auth::scene_continuation::RestoredSelection;
+use crate::auth::scene_continuation::{RestoredSelection, SceneUse};
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::PrivateResponse;
 use crate::projection::private_scene::{self, BodyRef};
@@ -211,12 +211,26 @@ impl<'pds> Client<'pds> {
         session: &SessionRef,
         selection: &SceneSelection,
     ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
+        self.begin_selection(session, selection, SceneUse::Read).await
+    }
+
+    async fn begin_selection(
+        &self,
+        session: &SessionRef,
+        selection: &SceneSelection,
+        usage: SceneUse,
+    ) -> Result<CheckedReader<'_, 'pds>, ReaderError> {
         let (owner, space, expected_generation) = selection.consent_target().ok_or(ReaderError::Stale)?;
         if owner != *session {
             return Err(ReaderError::Session);
         }
-        self.begin_scene_reader(session, space.clone(), expected_generation.map(|tid| tid.as_u64()))
-            .await
+        self.begin_scene_reader(
+            session,
+            space.clone(),
+            expected_generation.map(|tid| tid.as_u64()),
+            usage,
+        )
+        .await
     }
 
     pub(crate) async fn post_selection_generation(
@@ -224,12 +238,12 @@ impl<'pds> Client<'pds> {
         session: &SessionRef,
         selection: &SceneSelection,
     ) -> Result<u64, ReaderError> {
-        let reader = self.begin_selected_reader(session, selection).await?;
+        let reader = self.begin_selection(session, selection, SceneUse::Post).await?;
         Ok(reader.audience().generation)
     }
 
     /// Check the exact World record before sending a new author version.
-    /// A later cast change can still race the PDS write; admission decides again.
+    /// A cast change or archive can still race the PDS write; admission decides again.
     pub(crate) async fn check_post_author(
         &self,
         session: &SessionRef,
@@ -237,7 +251,9 @@ impl<'pds> Client<'pds> {
         generation: Option<u64>,
         author: &str,
     ) -> Result<u64, ReaderError> {
-        let reader = self.begin_scene_reader(session, space.clone(), generation).await?;
+        let reader = self
+            .begin_scene_reader(session, space.clone(), generation, SceneUse::Post)
+            .await?;
         let world = reader.world_snapshot().await?;
         let record = world
             .records()
@@ -260,7 +276,8 @@ impl<'pds> Client<'pds> {
         space: &SpaceUri,
         generation: u64,
     ) -> Result<(), ReaderError> {
-        self.begin_scene_reader(session, space.clone(), Some(generation))
+        // An archive must not block read-back or a lost admission receipt.
+        self.begin_scene_reader(session, space.clone(), Some(generation), SceneUse::Read)
             .await?;
         Ok(())
     }
@@ -408,7 +425,9 @@ pub(super) async fn stage_parsed_page<'client, 'pds>(
     let page = Page { scene, places, next };
     match format {
         PageFormat::Pinned => serde_json::to_writer(&mut output, &page),
-        PageFormat::Play(rolls) => serde_json::to_writer(&mut output, &PlayPage::from_page(page, rolls)?),
+        PageFormat::Play(rolls) => {
+            serde_json::to_writer(&mut output, &PlayPage::from_page(page, rolls, reader.archived)?)
+        }
     }
     .map_err(|error| {
         if error.is_io() {
@@ -431,6 +450,8 @@ struct Page {
 #[derive(Serialize)]
 struct PlayPage {
     title: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    archived: bool,
     places: Vec<PlayPlace>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<Place>,
@@ -444,6 +465,7 @@ impl PlayPage {
             next,
         }: Page,
         mut rolls: BTreeMap<Place, Roll>,
+        archived: bool,
     ) -> Result<Self, SceneError> {
         let title = take_text(&mut scene.value, "title")?;
         let places = places
@@ -455,6 +477,7 @@ impl PlayPage {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             title,
+            archived,
             places,
             next: next.map(play_place).transpose()?,
         })
@@ -641,6 +664,7 @@ mod tests {
                 next: Some(place(MAX_PLAY_SEQUENCE)),
             },
             BTreeMap::new(),
+            false,
         )
         .expect("safe authorized presentation");
         let rendered = serde_json::to_value(page).expect("play wire JSON");
@@ -661,10 +685,33 @@ mod tests {
                     places: vec![],
                     next: Some(place(MAX_PLAY_SEQUENCE + 1)),
                 },
-                BTreeMap::new()
+                BTreeMap::new(),
+                false,
             )
             .is_err()
         );
+    }
+
+    /// An old scene record cannot hide or invent the World's current archive state.
+    #[test]
+    fn play_history_uses_the_reader_verdict_instead_of_scene_metadata() {
+        let render = |archived: bool| {
+            let page = Page {
+                scene: pinned(serde_json::json!({"title":"Earlier play", "archived": !archived})),
+                places: vec![PlacedPost {
+                    place: Place { epoch: 1, seq: 0 },
+                    post: None,
+                }],
+                next: None,
+            };
+            serde_json::to_value(PlayPage::from_page(page, BTreeMap::new(), archived).unwrap()).unwrap()
+        };
+        let mut history = render(true);
+        assert_eq!(
+            history.as_object_mut().unwrap().remove("archived"),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(history, render(false));
     }
 
     /// A removal can arrive between preparing decisions and releasing posts.
@@ -695,7 +742,7 @@ mod tests {
             ],
             next: None,
         };
-        let rendered = serde_json::to_value(PlayPage::from_page(page, rolls).expect("play page")).unwrap();
+        let rendered = serde_json::to_value(PlayPage::from_page(page, rolls, false).expect("play page")).unwrap();
         let places = rendered["places"].as_array().unwrap();
         assert_eq!(places[0], serde_json::json!({"kind":"withheld","place":place(1)}));
         for entry in &places[1..3] {

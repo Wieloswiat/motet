@@ -206,6 +206,63 @@ it('requires confirmation and pins withdrawal to the old application even after 
 	await expect.element(screen.getByText('Secret heir')).not.toBeInTheDocument();
 });
 
+// The public header can still show the archive after the owner has reopened recruitment.
+it('offers editing again on a live refresh without resubmitting the application', async () => {
+	const current = { ...status, applications: [pending] };
+
+	const requests = replies(
+		Response.json({
+			...current,
+			closed: true,
+			details: { ...details, config: { ...details.config, archived: true } }
+		}),
+		Response.json(current)
+	);
+
+	const screen = await render(Applications, { ...player, archived: true });
+	const edit = screen.getByRole('button', { name: 'Edit application' });
+	await expect.element(screen.getByText('This World is archived.')).toBeVisible();
+	await expect.element(edit).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Refresh status' }).click();
+	await edit.click();
+	await expect.element(screen.getByRole('textbox', { name: 'Posting pace' })).toHaveValue('Weekly');
+	const read = { actor, world, action: 'status' };
+	expect(requests).toEqual([read, read]);
+});
+
+// A late archive must not erase the edit or treat it as the version that can be withdrawn.
+it('keeps unsent changes separate from a requested revision when the World is archived', async () => {
+	const requests = replies(
+		Response.json({ ...status, applications: [{ ...pending, status: 'revise' }] }),
+		Response.json({ ...status, closed: true })
+	);
+
+	const screen = await render(Applications, player);
+	await screen.getByRole('button', { name: 'Edit application' }).click();
+	await screen.getByRole('textbox', { name: 'Posting pace' }).fill('Every day');
+	await screen.rerender({ archived: true });
+	expect(requests).toEqual([{ actor, world, action: 'status' }]);
+	await expect.element(screen.getByText('Every day')).toBeVisible();
+	await screen.getByText('What you sent').click();
+	await expect.element(screen.getByText('Weekly')).toBeVisible();
+	await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Edit application' }))
+		.not.toBeInTheDocument();
+	vi.stubGlobal('confirm', () => false);
+	await screen.getByRole('button', { name: 'Refresh status' }).click();
+	await expect.element(screen.getByText('Every day')).toBeVisible();
+	vi.stubGlobal('confirm', () => true);
+	await screen.getByRole('button', { name: 'Withdraw application' }).click();
+	await screen.getByRole('button', { name: 'Confirm withdrawal' }).click();
+	await expect
+		.poll(() => requests)
+		.toEqual([
+			{ actor, world, action: 'status' },
+			{ actor, world, action: 'withdraw', version, op: expect.any(String) }
+		]);
+});
+
 // A spare seat must not send an invited player through a form the World will reject.
 it('offers the existing invitation instead of collecting answers', async () => {
 	const requests = replies(Response.json({ ...status, invited: true, remaining: 2 }));

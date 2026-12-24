@@ -20,7 +20,7 @@ use crate::auth::{
     store::SessionRef,
 };
 use crate::private_spaces::credential::{ReaderError, SceneSelection};
-use crate::writes::client::Target;
+use crate::writes::client::{ClientError, Target};
 use crate::writes::post::{Register, content, decode_roll};
 
 use self::store::{Attempt, Claim, Journal};
@@ -425,7 +425,12 @@ impl<'a> Request<'a> {
             .client
             .post(target, &token, SUBMIT, &request)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| match error {
+                // A World can stop accepting posts after the PDS write. This
+                // denial is not a durable decision about an earlier attempt.
+                ClientError::Forbidden | ClientError::NotFound => XrpcError::NotFound,
+                _ => unavailable(),
+            })?;
         let progress = match Decision::decode(reply)? {
             Decision::Pending if matches!(claim.attempt.progress, Progress::AdmissionUnconfirmed) => {
                 Progress::AdmissionUnconfirmed

@@ -11,6 +11,8 @@
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import { guardProse } from '#lib/member-play/leave.js';
 	import About, { aboutIssue, buildDetails } from './About.svelte';
+	import ArchiveWorld from './ArchiveWorld.svelte';
+	import WorldAbout from './WorldAbout.svelte';
 	import Recruiting, { buildRecruiting, recruitingIssue } from './Recruiting.svelte';
 	import ThemeEditor from './ThemeEditor.svelte';
 	import Applications from './Applications.svelte';
@@ -27,6 +29,8 @@
 	const members = { label: 'Members and invitations', icon: 'groups', key: 'members' } as const;
 
 	const about = { label: 'About and rules', icon: 'gavel', key: 'about' } as const;
+	const archive = { label: 'Archive World', icon: 'archive', key: 'archive' } as const;
+	const reopen = { label: 'Reopen World', icon: 'play_arrow', key: 'archive' } as const;
 
 	const sections = [
 		overview,
@@ -40,7 +44,7 @@
 		{ label: 'Theme', icon: 'palette', key: 'theme' }
 	] as const;
 
-	type Section = (typeof sections)[number];
+	type Section = (typeof sections)[number] | typeof archive | typeof reopen;
 
 	let applications = $state<{ canLeave: () => boolean }>();
 	let selected = $state<Section>();
@@ -57,12 +61,32 @@
 	let conflict = $state(false);
 	let stale = $state(false);
 	const isPublic = $derived(settings?.public && !settings.membersOnly);
-	const visible = $derived(isPublic ? sections : [about]);
-	const section = $derived(isPublic ? (selected ?? overview) : about);
+	const archived = $derived(settings?.details.config?.archived === true);
+
+	// A private profile cannot signal an archive to readers of legacy public scenes.
+	const canArchive = $derived(settings?.public !== settings?.membersOnly);
+	const changingArchive = $derived(!!retry && retry.action !== 'save');
+
+	const visible = $derived.by(() => {
+		const items: Section[] = isPublic ? [...sections] : [about];
+
+		if (canArchive) items.push(archived ? reopen : archive);
+
+		return items;
+	});
+
+	const section = $derived(
+		visible.find((item) => item.key === selected?.key) ?? (isPublic ? overview : about)
+	);
+
 	const dirty = $derived(!!details && JSON.stringify(details) !== original);
 	const locked = $derived(busy || conflict || !!retry || renew);
 	let creatorDirty = $state(false);
-	const confirmLeave = guardProse(() => dirty || creatorDirty);
+	const confirmLeave = guardProse(() => dirty || creatorDirty || !!retry);
+
+	export function publicArchive(): boolean | undefined {
+		return isPublic ? archived : undefined;
+	}
 
 	export function canLeave(): boolean {
 		return confirmLeave();
@@ -82,6 +106,7 @@
 		original = '';
 		notice = '';
 		selected = undefined;
+		creatorDirty = false;
 	}
 
 	function reset(result: defs.Settings) {
@@ -97,10 +122,21 @@
 		void send({ world, actor, action: 'get' });
 	}
 
+	function changeArchive() {
+		if (!settings || !canArchive || locked || dirty || creatorDirty) return;
+		void send({
+			world,
+			actor,
+			action: archived ? 'reopen' : 'archive',
+			revision: settings.revision,
+			op: crypto.randomUUID()
+		});
+	}
+
 	function save(event: SubmitEvent) {
 		event.preventDefault();
 
-		if (!settings || !details || locked || !dirty) return;
+		if (!settings || !details || locked || archived || !dirty) return;
 		issue = aboutIssue(details) || recruitingIssue(details);
 
 		if (issue) return;
@@ -144,7 +180,14 @@
 			controller.signal
 		);
 
-		if (result.world !== world || !result.revision || !result.details)
+		if (
+			result.world !== world ||
+			(settings &&
+				(result.public !== settings.public || result.membersOnly !== settings.membersOnly)) ||
+			!result.revision ||
+			!result.details ||
+			(result.details.config?.archived !== undefined && result.details.config.archived !== true)
+		)
 			throw new Error('Unconfirmed settings');
 
 		return result;
@@ -154,6 +197,10 @@
 		const { signal } = controller;
 
 		if (signal.aborted || busy) return;
+		const lifecycle = input.action === 'archive' || input.action === 'reopen';
+		const recheck = lifecycle || (input.action === 'save' && !!retry);
+
+		if (lifecycle) retry = input;
 		busy = true;
 		renew = false;
 		issue = '';
@@ -164,15 +211,18 @@
 
 			if (signal.aborted) return;
 
-			// A retry confirms the original operation, not that it is still current.
-			const current =
-				input.action === 'save' && retry ? await request({ world, actor, action: 'get' }) : result;
+			// Another tab can undo an archive before we see its receipt.
+			const current = recheck ? await request({ world, actor, action: 'get' }) : result;
 
 			if (signal.aborted) return;
 			reset(current);
 
-			if (current.revision !== result.revision)
-				issue = 'The World changed again after your save. Showing the latest settings.';
+			if (
+				current.revision !== result.revision ||
+				(lifecycle && archived !== (input.action === 'archive'))
+			)
+				issue = 'The World changed again. Showing the latest settings.';
+			else if (lifecycle) notice = archived ? 'World archived.' : 'World reopened.';
 			else if (input.action === 'save')
 				notice = isPublic
 					? 'World saved. Public pages may take a moment to update.'
@@ -181,21 +231,26 @@
 			if (signal.aborted) return;
 			const code = error instanceof XrpcError ? error.error : '';
 
-			if (code === 'Forbidden' || code === 'AuthRequired' || code === 'NotFound') {
+			if (code === 'OAuthSessionRequired') {
+				if (!dirty) clear();
+				renew = true;
+			} else if (error instanceof XrpcError && [401, 403, 404].includes(error.status)) {
 				clear();
 				issue =
 					code === 'AuthRequired'
 						? 'Reload to check the signed-in account.'
 						: 'Only the owner can manage this World. Check your account and membership.';
-			} else if (code === 'OAuthSessionRequired') {
-				renew = true;
-			} else if (code === 'Conflict') {
+			} else if (code === 'Conflict' || (lifecycle && code === 'InvalidRequest')) {
 				conflict = true;
 				retry = undefined;
-				issue = 'World settings changed. Copy your edits before reloading the latest settings.';
+				issue = dirty
+					? 'World settings changed. Copy your edits before reloading the latest settings.'
+					: 'Reload the latest settings before trying again.';
 			} else if (code === 'InvalidRequest') {
 				retry = undefined;
 				issue = 'Check the settings and field limits before trying again.';
+			} else if (lifecycle) {
+				issue = 'We couldn’t confirm the World’s status. Retry the same request.';
 			} else if (input.action === 'save') {
 				// A lost response can follow a committed change. Never create a new operation to retry it.
 				retry = input;
@@ -240,6 +295,7 @@
 					<button
 						class="m-page__navItem"
 						type="button"
+						disabled={changingArchive}
 						aria-current={section.key === item.key ? 'page' : undefined}
 						onclick={() => show(item)}
 					>
@@ -247,6 +303,7 @@
 						<span class="m-icon m-icon--sm next" aria-hidden="true">chevron_right</span>
 					</button>
 				{/each}
+				{#if archived}<p class="m-field__help">Archived · Settings are read-only</p>{/if}
 				{#if dirty}<p class="m-field__help">Unsaved World settings</p>{/if}
 			</nav>
 			<section
@@ -258,24 +315,49 @@
 				<button
 					class="m-button m-button--variant_text m-button--size_sm m-drill__back"
 					type="button"
+					disabled={changingArchive}
 					onclick={() => show()}
 					><span class="m-icon" aria-hidden="true">arrow_back</span>Manage</button
 				>
 				{#if section.key !== 'applications'}<h2>
 						{section.key === 'recruiting' ? 'Recruiting and the join form' : section.label}
 					</h2>{/if}
-				{#if section.key === 'overview' && isPublic}
+				{#if section.key === 'archive'}
+					{#key settings}
+						<ArchiveWorld
+							{settings}
+							{locked}
+							dirty={dirty || creatorDirty}
+							change={changeArchive}
+						/>
+					{/key}
+				{:else if section.key === 'about' && archived}
+					<strong dir="auto">{settings.details.displayName}</strong>
+					<WorldAbout
+						world={{
+							did: world,
+							description: settings.details.description,
+							config: settings.details.config
+						}}
+					/>
+				{:else if section.key === 'overview' && isPublic}
 					{#if selected || desktop.current}
-						<NeedsYou {world} {actor} review={() => show(review)} invite={() => show(members)} />
+						<NeedsYou
+							{world}
+							{actor}
+							{archived}
+							review={() => show(review)}
+							invite={() => show(members)}
+						/>
 					{/if}
 				{:else if section.key === 'members' && isPublic}
 					{@const seats = settings.details.config?.recruiting?.seats}
 					{#if seats !== undefined}<p class="m-field__help">
 							Player limit: {seats}. Pending invitations count towards this limit.
 						</p>{/if}
-					<Membership {actor} {world} />
+					<Membership {actor} {world} {archived} />
 				{:else if section.key === 'applications' && isPublic}
-					<Applications {actor} {world} bind:this={applications} />
+					<Applications {actor} {world} {archived} bind:this={applications} />
 				{:else}
 					<p class="m-field__help">
 						{#if isPublic}Saved settings are permanently public.
@@ -293,7 +375,7 @@
 						novalidate
 						autocomplete="off"
 					>
-						<fieldset disabled={locked}>
+						<fieldset disabled={locked || archived}>
 							{#key settings}
 								{#if section.key === 'theme' && isPublic && details.config}
 									<ThemeEditor
@@ -322,9 +404,9 @@
 							<button
 								class="m-button m-button--variant_filled"
 								type="submit"
-								disabled={locked || !dirty}>Save changes</button
+								disabled={locked || archived || !dirty}>Save changes</button
 							>
-							{#if dirty && !locked}
+							{#if dirty && !locked && !archived}
 								<button class="m-button m-button--variant_text" type="button" onclick={refresh}
 									>Discard and reload</button
 								>
@@ -356,12 +438,14 @@
 			{#if retry}
 				{@const input = retry}
 				<button class="m-button m-button--variant_filled" type="button" onclick={() => send(input)}
-					>Retry save</button
+					>Retry {input.action}</button
 				>
 			{/if}
-			<button class="m-button m-button--variant_outline" type="button" onclick={refresh}
-				>Reload settings</button
-			>
+			{#if !changingArchive}
+				<button class="m-button m-button--variant_outline" type="button" onclick={refresh}
+					>Reload settings</button
+				>
+			{/if}
 		</div>
 	{/if}
 </div>

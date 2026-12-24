@@ -9,13 +9,22 @@
 
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { flushSync } from 'svelte';
+	import { flushSync, untrack } from 'svelte';
 	import { procedure, XrpcError } from '#lib/api.js';
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import Application from './Application.svelte';
 	import ApplicationReview from './ApplicationReview.svelte';
 
-	let { world, actor, player }: { world: string; actor: string; player?: string } = $props();
+	let {
+		world,
+		actor,
+		player,
+		archived = false
+	}: { world: string; actor: string; player?: string; archived?: boolean } = $props();
+
+	// A live read supersedes an old archive notice, not one that arrives during the request.
+	const pageStatus = $derived({ archived });
+	let checkedPage = $state.raw<typeof pageStatus>();
 	let result = $state.raw<api.ApplicationsOutput>();
 	let retry = $state.raw<api.ApplicationsInput>();
 	let busy = $state(false);
@@ -25,7 +34,10 @@
 	let renew = $state(false);
 	let stale = $state(false);
 	let reviewing = $state(false);
-	const queue = $derived(player === undefined || reviewing);
+	const ownerView = $derived(player === undefined);
+	const queue = $derived(ownerView || reviewing);
+	const sessionActor = $derived(actor);
+	const targetWorld = $derived(world);
 	let pending: AbortController;
 	let review = $state<{ canLeave: () => boolean }>();
 
@@ -51,12 +63,12 @@
 
 	$effect(() => {
 		if (stale) return;
-		const action = player === undefined ? 'list' : 'status';
+		const action = ownerView ? 'list' : 'status';
 		pending = new AbortController();
 		const { signal } = pending;
 		window.addEventListener('motet:stale-account', lock, { signal });
 		window.addEventListener('motet:leaving-account', lock, { signal });
-		void request({ actor, world, action }, signal);
+		void request({ actor: sessionActor, world: targetWorld, action }, signal);
 
 		return clear;
 	});
@@ -84,6 +96,9 @@
 	}
 
 	async function request(input: api.ApplicationsInput, signal: AbortSignal) {
+		// An archive update must not restart the initial read over an unsent draft.
+		const pageAtStart = untrack(() => pageStatus);
+
 		if (input.action === 'list') reviewing = true;
 
 		// A withdrawn application may no longer be shared, even when a decision times out.
@@ -98,7 +113,8 @@
 			const reply = await procedure<api.ApplicationsInput, api.ApplicationsOutput>(
 				api.ApplicationsNsid,
 				input,
-				signal
+				signal,
+				input.actor
 			);
 
 			if (signal.aborted) return;
@@ -126,7 +142,10 @@
 				else if (input.action === 'revise' && current?.status === 'revise')
 					decision = 'Changes requested.';
 				else decision = 'The application changed. Refresh applications to see the latest decision.';
-			} else result = reply;
+			} else {
+				checkedPage = pageAtStart;
+				result = reply;
+			}
 		} catch (error) {
 			if (signal.aborted) return;
 			const code = error instanceof XrpcError ? error.error : '';
@@ -175,11 +194,14 @@
 	{#if queue}<h2>Applications</h2>{/if}
 	{#if result}
 		{#key result}
+			{@const readOnly =
+				(pageStatus.archived && checkedPage !== pageStatus) ||
+				result.details.config?.archived === true}
 			<fieldset disabled={busy || !!retry || conflict}>
 				{#if player === undefined || reviewing}
-					<ApplicationReview bind:this={review} {result} {send} />
+					<ApplicationReview bind:this={review} {result} {send} archived={readOnly} />
 				{:else}
-					<Application {result} {player} {actor} {send} {conflict} />
+					<Application {result} {player} {actor} {send} {conflict} archived={readOnly} />
 				{/if}
 			</fieldset>
 		{/key}

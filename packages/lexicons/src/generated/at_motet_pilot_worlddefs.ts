@@ -31,6 +31,8 @@ export interface Application {
 
 export interface Config {
   announcement?: Announcement;
+  /** The World is read-only while archived. Only archive and reopen can change this field. */
+  archived?: boolean;
   arcs?: Place[];
   content?: string[];
   genre?: string;

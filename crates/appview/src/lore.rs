@@ -74,9 +74,13 @@ async fn publish(state: Arc<State>, caller: Caller, input: Input) -> Result<Resp
         return Err(XrpcError::NotFound);
     }
     let response = management::send(&state, &session, &request.world, host::NSID, &request).await?;
+    Ok(scene_response(checked_reply(&request, response)?))
+}
+
+fn checked_reply(request: &EditLoreInput, response: Value) -> Result<Changed, XrpcError> {
     let reply: Changed = serde_json::from_value(response).map_err(|_| upstream())?;
     if !reply.extra.is_empty()
-        || !reply.can_edit
+        || (request.op.is_some() && !reply.can_edit)
         || reply.page.is_some() != request.op.is_some()
         || reply.page.as_ref().is_some_and(|page| validate_tid(page).is_err())
         || (request.page.is_some() && reply.page != request.page)
@@ -85,7 +89,7 @@ async fn publish(state: Arc<State>, caller: Caller, input: Input) -> Result<Resp
     {
         return Err(upstream());
     }
-    Ok(scene_response(reply))
+    Ok(reply)
 }
 
 #[derive(sqlx::FromRow)]
@@ -201,4 +205,30 @@ async fn read(state: Arc<State>, _caller: Caller, input: Input) -> Result<Respon
         history,
         extra: Map::new(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Archiving disables editing even for the owner. A read-only answer is
+    /// valid for a status check but must never confirm a page deletion.
+    #[test]
+    fn archived_lore_remains_readable_without_confirming_a_write() {
+        let world = "did:web:world.example";
+        let status = serde_json::from_value(json!({"world":world, "action":"status"})).unwrap();
+        let reply = checked_reply(&status, json!({"canEdit":false})).unwrap();
+        assert!(!reply.can_edit);
+
+        let page = "3jzfcijpj2z2a";
+        let delete = serde_json::from_value(json!({
+            "world":world, "action":"delete", "op":"remove", "page":page,
+            "swapRecord":atproto_dasl::cid::compute_cid(b"lore").to_string()
+        }))
+        .unwrap();
+        assert!(checked_reply(&delete, json!({"canEdit":false, "page":page})).is_err());
+        assert!(checked_reply(&delete, json!({"canEdit":true, "page":page})).is_ok());
+    }
 }

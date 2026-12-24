@@ -1,6 +1,8 @@
+import { page as appPage } from '$app/state';
 import { afterEach, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
+import LoreEditor from '#lib/lore/Editor.svelte';
 import { DEFAULT_PREFERENCES, updatePreferences } from '#lib/motet/preferences.js';
 import '../../app.css';
 import CharacterForm from '../../routes/characters/CharacterForm.svelte';
@@ -13,6 +15,7 @@ const other = { did: 'did:plc:e4jxp6zbu2rdl6khd3vngosy', handle: 'bob.motet.test
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
 	updatePreferences(DEFAULT_PREFERENCES);
 });
 
@@ -102,6 +105,76 @@ it('checks a lost sign-out reply and locks the signed-out tab', async () => {
 	await expect.element(dialog.getByRole('alert')).toHaveTextContent(/signed out/);
 	await userEvent.keyboard('{Escape}');
 	await expect.element(dialog.getByRole('button', { name: 'Check again' })).toBeVisible();
+});
+
+// A public lore page can become an editor without navigating. Cover it before
+// the tab returns, and don't unlock just because the author is a saved account.
+it('keeps unsent lore covered until its writer is active again', async () => {
+	vi.spyOn(appPage, 'route', 'get').mockReturnValue({ id: '/w/[world]/lore' });
+	let accounts = [other, session];
+	vi.stubGlobal('fetch', () => Promise.resolve(Response.json({ accounts })));
+	const guard = await render(AccountGuard, { active: session.did });
+
+	const form = await render(LoreEditor, {
+		world: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
+		actor: session.did,
+		pages: [],
+		mode: 'create',
+		oncancel: vi.fn()
+	});
+
+	const body = form.getByRole('textbox', { name: 'Page text' });
+	await body.fill('Beyond the river');
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	const dialog = guard.getByRole('dialog', { name: 'Check your account' });
+	await expect.element(dialog).toBeVisible();
+	hidden.mockReturnValue(false);
+	document.dispatchEvent(new Event('visibilitychange'));
+	await expect.element(dialog.getByRole('alert')).toHaveTextContent(/another account/);
+	accounts = [session, other];
+	await dialog.getByRole('button', { name: 'Check again' }).click();
+	await expect.element(dialog).not.toBeInTheDocument();
+	await expect.element(body).toHaveValue('Beyond the river');
+});
+
+// A public search or scene list can still show saved searches and places.
+// A sign-out in another browser won't fire a local account event.
+it.each(['/search', '/w/[world]/play'] as const)(
+	'covers saved data on %s after a remote sign-out without waiting for input',
+	async (id) => {
+		vi.spyOn(appPage, 'route', 'get').mockReturnValue({ id });
+		vi.stubGlobal('fetch', async () => Response.json({ accounts: [] }));
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+		try {
+			const guard = await render(AccountGuard, { active: session.did });
+			await vi.advanceTimersByTimeAsync(60_000);
+			const dialog = guard.getByRole('dialog', { name: 'Check your account' });
+			await expect.element(dialog.getByRole('alert')).toHaveTextContent(/signed out/);
+		} finally {
+			vi.useRealTimers();
+		}
+	}
+);
+
+// A signed-out reader has no editor to guard and should not need a connection
+// to keep reading an already open scene.
+it('leaves a guest scene readable without background account requests', async () => {
+	vi.spyOn(appPage, 'route', 'get').mockReturnValue({ id: '/w/[world]/play/[scene]' });
+	const request = vi.fn(() => Promise.reject(new TypeError('offline')));
+	vi.stubGlobal('fetch', request);
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+	try {
+		const guard = await render(AccountGuard, {});
+		await vi.advanceTimersByTimeAsync(60_000);
+		window.dispatchEvent(new PageTransitionEvent('pagehide'));
+		expect(request).not.toHaveBeenCalled();
+		expect(guard.getByRole('dialog').elements()).toHaveLength(0);
+	} finally {
+		vi.useRealTimers();
+	}
 });
 
 // A response that predates a switch cannot unlock a restored document.

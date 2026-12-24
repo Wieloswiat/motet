@@ -4,7 +4,7 @@
 //! | Prefix      | Holds                                                  |
 //! | ----------- | ------------------------------------------------------ |
 //! | `meta/`     | the applied marker, the rules checkpoint, event seq    |
-//! | `w/{did}/`  | per-World info and its rules snapshot                  |
+//! | `w/{did}/`  | per-World info, rules and archive state                |
 //! | `k/{did}/`  | the World's keys, sealed under the master key          |
 //! | `b/{did}/`  | the World's repo blocks, by CID bytes                  |
 //! | `h/`, `r/`  | repo heads and record indexes (the repo module)        |
@@ -20,6 +20,7 @@
 //! | `a/`        | private applications, pending index and receipts       |
 //! | `m/`        | pending World invitations by recipient                 |
 //! | `t/`        | spent member service tokens and their expiry order     |
+//! | `u/`        | suggested turns and member-only Away settings          |
 //!
 //! DIDs contain no `/`, so they can be a path component as they are. A
 //! component that can contain `/` is followed by `\0` instead.
@@ -200,6 +201,34 @@ pub(crate) fn membership_operation(world: &Did, actor: &Did, operation: &str) ->
     format!("c/membership/{world}/{actor}/{operation}").into_bytes()
 }
 
+pub(crate) fn scene_turn(world: &Did, scene: &str) -> Vec<u8> {
+    format!("u/{world}/turn/{scene}").into_bytes()
+}
+
+pub(crate) fn turn_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
+    format!("c/turn/{world}/{actor}/{operation}").into_bytes()
+}
+
+pub(crate) fn away_prefix(world: &Did) -> Vec<u8> {
+    format!("u/{world}/away/").into_bytes()
+}
+
+pub(crate) fn away(world: &Did, member: &str) -> Vec<u8> {
+    join(&[&away_prefix(world), member.as_bytes()])
+}
+
+pub(crate) fn away_role(world: &Did, role: &str) -> Vec<u8> {
+    format!("u/{world}/role/{role}").into_bytes()
+}
+
+pub(crate) fn away_revision(world: &Did, member: &str) -> Vec<u8> {
+    format!("u/{world}/revision/{member}").into_bytes()
+}
+
+pub(crate) fn away_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
+    format!("c/away/{world}/{actor}/{operation}").into_bytes()
+}
+
 pub(crate) fn management_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
     format!("c/management/{world}/{actor}/{operation}").into_bytes()
 }
@@ -258,6 +287,11 @@ fn join(parts: &[&[u8]]) -> Vec<u8> {
 #[must_use]
 pub fn world_info(world: &Did) -> Vec<u8> {
     join(&[b"w/", world.as_str().as_bytes(), b"/info"])
+}
+
+#[must_use]
+pub fn world_archive(world: &Did) -> Vec<u8> {
+    join(&[WORLDS, world.as_str().as_bytes(), b"/archived"])
 }
 
 #[must_use]

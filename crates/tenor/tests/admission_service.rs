@@ -2,8 +2,8 @@
 //! publication queue; only the author's PDS read-back is a test double.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atproto_identity::key::{KeyData, KeyType, generate_key, to_public};
@@ -25,7 +25,7 @@ use motet_tenor::identity::Hosting;
 use motet_tenor::keys::{MasterKey, Purpose};
 use motet_tenor::publication::{self, PublicationError};
 use motet_tenor::repo::{self, Write};
-use motet_tenor::shard::{Entry, Handle, Op, Options, Shard, Txn, spawn};
+use motet_tenor::shard::{self, Entry, Handle, Op, Options, Shard, Txn, spawn};
 use motet_tenor::spaces::{self, ProfileInput, SpaceError, SpaceWrite};
 use motet_tenor::store::keys;
 use motet_tenor::world::{Status, WorldInfo};
@@ -174,9 +174,25 @@ impl Gate {
 
 #[derive(Clone, Debug)]
 struct AuthorRepos {
-    posts: Arc<BTreeMap<String, Fetched>>,
+    posts: Arc<Mutex<BTreeMap<RecordUri, Fetched>>>,
     fetches: Arc<AtomicUsize>,
     gate: Option<Gate>,
+}
+
+impl AuthorRepos {
+    fn publish(&self, post: StrongRef, author: &str, world: &str, scene: &str, register: &str) {
+        self.posts.lock().expect("author repo lock").insert(
+            post.uri,
+            Fetched {
+                register: register.into(),
+                roll: None,
+                cid: post.cid,
+                author: Did::new(author),
+                world: Did::new(world),
+                scene: SceneId::new(scene),
+            },
+        );
+    }
 }
 
 impl Records for AuthorRepos {
@@ -191,7 +207,7 @@ impl Records for AuthorRepos {
         if post.uri.as_str().ends_with("/unreachable") {
             return Err(FetchError::Unavailable("author's PDS unavailable".into()));
         }
-        Ok(self.posts.get(post.uri.as_str()).cloned())
+        Ok(self.posts.lock().expect("author repo lock").get(&post.uri).cloned())
     }
 }
 
@@ -282,7 +298,11 @@ impl Fixture {
             resolver,
             Arc::new(move |aud| api::accepts_audience(aud, &audience)),
         );
-        let mut posts = BTreeMap::new();
+        let records = AuthorRepos {
+            posts: Arc::default(),
+            fetches: Arc::new(AtomicUsize::new(0)),
+            gate,
+        };
         for (uri_author, rkey, fetched_author, fetched_world) in [
             (ALICE, "one", ALICE, WORLD),
             (ALICE, "revoked", ALICE, WORLD),
@@ -292,23 +312,14 @@ impl Fixture {
             (BOB, "one", BOB, WORLD),
             (BOB, "two", BOB, WORLD),
         ] {
-            let post = post(uri_author, rkey);
-            posts.insert(
-                post.uri.to_string(),
-                Fetched {
-                    roll: None,
-                    cid: post.cid,
-                    author: Did::new(fetched_author),
-                    world: Did::new(fetched_world),
-                    scene: SceneId::new("scene"),
-                },
+            records.publish(
+                post(uri_author, rkey),
+                fetched_author,
+                fetched_world,
+                "scene",
+                "in-character",
             );
         }
-        let records = AuthorRepos {
-            posts: Arc::new(posts),
-            fetches: Arc::new(AtomicUsize::new(0)),
-            gate,
-        };
         let state = Arc::new(api::State {
             shard: handle.clone(),
             records: records.clone(),
@@ -416,11 +427,15 @@ fn token_with_jti(client: &Client, audience: &str, method: &str, jti: Option<&st
 }
 
 async fn send(client: &Client, body: Value, token: &str) -> (StatusCode, Value) {
+    send_to(client, METHOD, body, token).await
+}
+
+async fn send_to(client: &Client, method: &str, body: Value, token: &str) -> (StatusCode, Value) {
     let response = client
         .router
         .clone()
         .oneshot(
-            HttpRequest::post(format!("/xrpc/{METHOD}"))
+            HttpRequest::post(format!("/xrpc/{method}"))
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&body).expect("request serializes")))
@@ -433,6 +448,145 @@ async fn send(client: &Client, body: Value, token: &str) -> (StatusCode, Value) 
         .await
         .expect("response is bounded");
     (status, serde_json::from_slice(&bytes).expect("XRPC response is JSON"))
+}
+
+impl Client {
+    async fn call(&self, method: &str, body: Value) -> Value {
+        let (status, response) = send_to(self, method, body, &token(self, WORLD, method)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        response
+    }
+
+    async fn open_ordered(&self) -> Value {
+        self.call(
+            "at.motet.pilot.play.openScene",
+            json!({"op":"open","world":WORLD,"title":"Crossing","cast":[OWNER,ALICE],"turnDays":3}),
+        )
+        .await
+    }
+
+    async fn turn(&self, scene: &str) -> Value {
+        self.call(
+            "at.motet.pilot.play.sceneTurn",
+            json!({"world":WORLD,"scene":scene,"action":"status"}),
+        )
+        .await
+    }
+}
+
+/// The same author gets the turn again after a full round. Neither an aside,
+/// a different operation ID nor recreating an old post may spend that turn.
+#[tokio::test]
+async fn only_the_first_admission_of_an_in_character_post_advances_the_turn() {
+    let fixture = Fixture::new(None).await;
+    let owner = fixture.client(OWNER);
+    let opened = owner.open_ordered().await;
+    let scene = opened["scene"].as_str().expect("opened scene key");
+    let initial = owner.turn(scene).await;
+    assert_eq!(initial["current"], OWNER);
+    for (rkey, register) in [("aside", "out-of-character"), ("other", "unknown")] {
+        fixture
+            .records
+            .publish(post(OWNER, rkey), OWNER, WORLD, scene, register);
+        assert_eq!(owner.call(METHOD, body(OWNER, rkey, rkey)).await["status"], "admitted");
+        assert_eq!(owner.turn(scene).await, initial);
+    }
+    let first = post(OWNER, "first");
+    fixture
+        .records
+        .publish(first.clone(), OWNER, WORLD, scene, "in-character");
+    let request = body(OWNER, "first", "first");
+    let receipt = owner.call(METHOD, request.clone()).await;
+    assert_eq!(receipt["status"], "admitted");
+    assert_eq!(owner.turn(scene).await["current"], ALICE);
+
+    let answer = post(ALICE, "answer");
+    fixture
+        .records
+        .publish(answer.clone(), ALICE, WORLD, scene, "in-character");
+    let reply = Request {
+        op: OperationId::new("answer"),
+        world: Did::new(WORLD),
+        post: answer,
+        replaces: None,
+    };
+    let decision = admission::admit(&fixture.handle, &fixture.records, reply)
+        .await
+        .expect("automatic admission");
+    assert!(matches!(decision, Decision::Decided(Ok(Outcome::Admitted(_)))));
+    let wrapped = owner.turn(scene).await;
+    assert_eq!(wrapped["current"], OWNER);
+    assert_ne!(wrapped["revision"], initial["revision"]);
+    assert_eq!(fixture.drain().await, (4, 0));
+    assert_eq!(owner.call(METHOD, request).await, receipt);
+    assert_eq!(
+        owner.call(METHOD, body(OWNER, "first", "alias")).await["status"],
+        "refused"
+    );
+    assert_eq!(owner.turn(scene).await, wrapped);
+
+    let cid = Cid::new(atproto_dasl::cid::compute_cid(b"edited version").to_string());
+    let edit = StrongRef::new(first.uri.clone(), cid);
+    let update = json!({"world":WORLD,"op":"edit","post":edit,"replaces":first.cid});
+    fixture.records.publish(edit, OWNER, WORLD, scene, "in-character");
+    assert_eq!(owner.call(METHOD, update).await["status"], "admitted");
+    assert_eq!(owner.turn(scene).await, wrapped);
+    let closed = fixture
+        .handle
+        .submit(Entry::Apply {
+            world: Did::new(WORLD),
+            op: OperationId::new("deleted"),
+            command: Command::ObserveDeletion {
+                post: first.uri.clone(),
+            },
+        })
+        .await
+        .expect("writer accepts deletion")
+        .expect("deletion applies");
+    assert!(matches!(closed, Outcome::Closed(_)));
+    fixture.records.publish(first, OWNER, WORLD, scene, "in-character");
+    assert_eq!(
+        owner.call(METHOD, body(OWNER, "first", "recreate")).await["status"],
+        "admitted"
+    );
+    assert_eq!(fixture.drain().await, (3, 0));
+    assert_eq!(owner.turn(scene).await, wrapped);
+}
+
+/// Exhausting the publication sequence must not spend a turn. Catches
+/// advancing separately from the transaction that queues the admission.
+#[tokio::test]
+async fn failed_admission_keeps_the_same_turn_and_revision() {
+    let fixture = Fixture::new(None).await;
+    let owner = fixture.client(OWNER);
+    let opened = owner.open_ordered().await;
+    let scene = opened["scene"].as_str().expect("opened scene key");
+    fixture
+        .records
+        .publish(post(OWNER, "rollback"), OWNER, WORLD, scene, "in-character");
+    fixture
+        .handle
+        .submit(Entry::Write(shard::Write {
+            mutations: vec![shard::Mutation {
+                key: keys::PUBLICATION_SEQ.into(),
+                value: Some(bytes::Bytes::copy_from_slice(&u64::MAX.to_be_bytes())),
+            }],
+            events: Vec::new(),
+        }))
+        .await
+        .expect("writer accepts exhausted sequence fixture")
+        .expect("sequence update succeeds");
+    let initial = owner.turn(scene).await;
+    assert_eq!(initial["current"], OWNER);
+    let (status, result) = send(
+        &owner,
+        body(OWNER, "rollback", "rollback"),
+        &token(&owner, WORLD, METHOD),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{result}");
+    assert_eq!(owner.turn(scene).await, initial);
+    assert_eq!(fixture.drain().await, (0, 0));
 }
 
 /// A member token cannot admit a different post, even if the first request

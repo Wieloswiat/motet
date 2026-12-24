@@ -1,4 +1,5 @@
 import { untrack } from 'svelte';
+import { safetyUpdates } from '#lib/moderation/reading.js';
 import { change, type Change, type Inbox, type Settings } from './client.js';
 
 export function onAccountLeave(clear: () => void) {
@@ -13,13 +14,24 @@ export function onAccountLeave(clear: () => void) {
 	};
 }
 
+export function onSafetyChange(recheck: () => void) {
+	const updates = safetyUpdates();
+	window.addEventListener('motet:safety-changed', recheck);
+	updates.addEventListener('message', recheck);
+
+	return () => {
+		window.removeEventListener('motet:safety-changed', recheck);
+		updates.removeEventListener('message', recheck);
+	};
+}
+
 // A fresh read confirms every edit, including filters, counts and inherited levels.
 export function resource<T extends Inbox | Settings>(
 	account: () => string,
 	load: (actor: string, signal: AbortSignal) => Promise<T>
 ) {
 	let data = $state.raw<T>();
-	let busy = $state(false);
+	let phase = $state<'idle' | 'saving' | 'loading'>('idle');
 	let issue = $state('');
 	let status = $state('');
 	let pending: AbortController | undefined;
@@ -27,22 +39,28 @@ export function resource<T extends Inbox | Settings>(
 	function clear() {
 		pending?.abort();
 		data = undefined;
-		busy = false;
+		phase = 'idle';
 		status = '';
 		issue = 'Reload to check your account.';
 	}
 
 	async function refresh(patch?: Change) {
-		if (busy || (patch && data?.actor !== account())) return;
+		if (phase !== 'idle' || (patch && data?.actor !== account())) return;
 		const actor = account();
 		pending = new AbortController();
 		const { signal } = pending;
-		busy = true;
+		phase = patch ? 'saving' : 'loading';
 		issue = '';
 		status = patch ? 'Saving…' : 'Loading…';
 
 		try {
-			if (patch) await change(actor, signal, patch);
+			if (patch) {
+				await change(actor, signal, patch);
+
+				if (signal.aborted) return;
+				phase = 'loading';
+			}
+
 			const result = await load(actor, signal);
 
 			if (signal.aborted) return;
@@ -62,7 +80,7 @@ export function resource<T extends Inbox | Settings>(
 				? 'Could not confirm your change. Refresh to check before trying again.'
 				: 'Could not load notifications. Check your account and refresh.';
 		} finally {
-			if (!signal.aborted) busy = false;
+			if (!signal.aborted) phase = 'idle';
 		}
 	}
 
@@ -78,13 +96,23 @@ export function resource<T extends Inbox | Settings>(
 			return data?.actor === account() ? data : undefined;
 		},
 		get busy() {
-			return busy;
+			return phase !== 'idle';
 		},
 		get issue() {
 			return issue;
 		},
 		get status() {
 			return status;
+		},
+		invalidate() {
+			data = undefined;
+
+			// An in-flight edit already reads back on success. Never retry a write
+			// or clear an account warning in response to a safety broadcast.
+			if (issue || phase === 'saving') return;
+			pending?.abort();
+			phase = 'idle';
+			void refresh();
 		},
 		refresh
 	};

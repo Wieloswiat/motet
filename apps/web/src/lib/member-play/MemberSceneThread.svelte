@@ -48,7 +48,11 @@
 <header class="m-world__sceneHeader">
 	<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>{scene.title}</h1>
 	<div class="m-world__sceneFields">
-		<span class="m-meta"><span class="m-icon" aria-hidden="true">lock</span>Members only</span>
+		<span class="m-meta"
+			><span class="m-icon" aria-hidden="true">lock</span>Members only{scene.archived
+				? ' · World archived · read only'
+				: ''}</span
+		>
 		{#if scene.places.length}<LaneFilter bind:lane />{/if}
 	</div>
 </header>

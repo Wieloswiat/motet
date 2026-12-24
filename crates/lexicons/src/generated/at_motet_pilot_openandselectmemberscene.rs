@@ -11,6 +11,9 @@ pub const NSID: &str = "at.motet.pilot.openAndSelectMemberScene";
 #[serde(rename_all = "camelCase")]
 pub struct OpenAndSelectMemberSceneInput {
     pub attempt: String,
+    /// To recover an opening, include the ID of the displayed request. Only its original attempt can resume. An expired request cannot start a new opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_id: Option<String>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

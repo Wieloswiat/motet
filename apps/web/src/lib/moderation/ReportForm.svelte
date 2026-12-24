@@ -4,7 +4,14 @@
 	import { XrpcError } from '#lib/api.js';
 	import { guardProse } from '#lib/member-play/leave.js';
 	import { validWorldHandle } from '#lib/motet/world-name.js';
-	import { clearOnLeave, measureNote, reasons, reports, type Submission } from './api.js';
+	import {
+		clearOnLeave,
+		measureNote,
+		reasons,
+		reports,
+		type ReportTarget,
+		type Submission
+	} from './api.js';
 	import SafetyPanel from './SafetyPanel.svelte';
 
 	let {
@@ -12,12 +19,12 @@
 		subject,
 		post,
 		handle,
+		checking = false,
+		showExcerpt = true,
 		close
-	}: {
-		actor: string;
-		subject: string;
-		post?: { uri: string; cid: string; excerpt?: string };
-		handle?: string;
+	}: ReportTarget & {
+		checking?: boolean;
+		showExcerpt?: boolean;
 		close: () => void;
 	} = $props();
 
@@ -32,7 +39,7 @@
 	let issue = $state('');
 	let retry = $state.raw<Submission>();
 	const measure = $derived(measureNote(note));
-	const invalid = $derived(!!measure.error || !reason || !consent);
+	const invalid = $derived(checking || !!measure.error || !reason || !consent);
 	const signal = clearOnLeave(() => close());
 	const canDiscard = guardProse(() => !sent && !!note);
 
@@ -127,7 +134,7 @@
 				{#if validWorldHandle(handle)}<strong>@{handle}</strong>{/if}
 				<div>{subject}</div>
 				{#if post}
-					{#if post.excerpt}<p class="excerpt" dir="auto">{post.excerpt}</p>{/if}
+					{#if showExcerpt && post.excerpt}<p class="excerpt" dir="auto">{post.excerpt}</p>{/if}
 					<details><summary>Reported version</summary>{post.uri}<br />{post.cid}</details>
 				{/if}
 			</div>
@@ -217,6 +224,7 @@
 					>
 				</span>
 			</label>
+			{#if checking}<p role="status">Checking safety settings…</p>{/if}
 			{#if issue}<p role="alert">{issue}</p>{/if}
 			<div class="m-dialog__actions">
 				<button

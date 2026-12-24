@@ -26,6 +26,8 @@ export interface MembershipInput {
 }
 
 export interface MembershipOutput {
+  /** The World is archived. Omitted for outsiders. Does not grant access to any scene. */
+  archived?: boolean;
   invitations?: Entry[];
   members?: Entry[];
   /** Whether scenes are members-only. Omitted for outsiders. This describes the World, not permission to read a scene. */

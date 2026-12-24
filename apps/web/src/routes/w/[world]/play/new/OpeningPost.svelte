@@ -15,15 +15,23 @@
 		author,
 		player,
 		opening,
+		archived,
 		title
 	}: Destination & {
 		player: string;
 		opening: string;
+		archived: boolean;
 		title: string;
 	} = $props();
 
-	let attempt = $state.raw<{ draft: posts.CreatePostInput; onadmitted: () => void }>();
+	let attempt = $state.raw<{
+		draft: posts.CreatePostInput;
+		onadmitted: () => void;
+		onunsent: () => void;
+	}>();
+
 	let cid = $state('');
+	let queued = $state(false);
 	let busy = $state(false);
 	let finished = $state(false);
 	let message = $state('');
@@ -32,19 +40,29 @@
 
 	onDestroy(() => controller.abort());
 
-	async function publish(draft: posts.CreatePostInput, onadmitted: () => void) {
-		if (attempt || draft.author !== author || draft.world !== world || draft.scene !== scene)
+	async function publish(
+		draft: posts.CreatePostInput,
+		onadmitted: () => void,
+		onunsent: () => void
+	) {
+		if (
+			archived ||
+			attempt ||
+			draft.author !== author ||
+			draft.world !== world ||
+			draft.scene !== scene
+		)
 			return;
-		attempt = { draft, onadmitted };
+		attempt = { draft, onadmitted, onunsent };
 		await reconcile('post');
 	}
 
 	async function reconcile(action: 'post' | 'retry') {
 		if (!attempt || busy || finished || signal.aborted) return;
-		const { draft, onadmitted } = attempt;
+		const { draft, onadmitted, onunsent } = attempt;
 		const uri = `at://${author}/${post.PostNsid}/${draft.op}`;
 		busy = true;
-		message = cid ? 'Checking admission…' : 'Posting…';
+		message = cid ? 'Checking admission…' : queued ? 'Checking queued post…' : 'Posting…';
 
 		try {
 			// With a receipt, check only the pinned version. Without one, replay the
@@ -83,12 +101,24 @@
 				message = 'Waiting for admission. Don’t post again.';
 			}
 		} catch (error) {
-			// A refusal on retry says nothing about a previous send with a lost reply.
-			if (
+			// After a receipt, no status check can release the pinned post.
+			const failure = !cid && error instanceof XrpcError ? error : undefined;
+
+			if (failure?.status === 503 && failure.error === 'PublicPostQueued') {
+				queued = true;
+				message = 'Opening post queued. Motet may retry automatically. Don’t post again.';
+			} else if (failure?.status === 409 && failure.error === 'PublicPostingClosed') {
+				message = 'Posting is closed. Wait for the World to reopen before retrying this post.';
+			} else if (failure?.status === 409 && failure.error === 'PublicPostNotSent') {
+				// Only a terminal receipt can rule out an earlier send with a lost reply.
+				attempt = undefined;
+				queued = false;
+				message = '';
+				onunsent();
+			} else if (
 				action === 'post' &&
-				error instanceof XrpcError &&
-				((error.status === 404 && error.error === 'NotFound') ||
-					(error.status === 400 && error.error === 'InvalidRequest'))
+				((failure?.status === 404 && failure.error === 'NotFound') ||
+					(failure?.status === 400 && failure.error === 'InvalidRequest'))
 			) {
 				attempt = undefined;
 				message = draft.character
@@ -106,7 +136,7 @@
 
 <section aria-labelledby="review">
 	<h2 id="review">Scene opened: <bdi>{title}</bdi></h2>
-	{#if !attempt}<p>Review your public opening post as <bdi>{player}</bdi>.</p>{/if}
+	{#if !archived && !attempt}<p>Review your public opening post as <bdi>{player}</bdi>.</p>{/if}
 	<PublicComposer
 		{world}
 		{scene}
@@ -115,7 +145,7 @@
 		{opening}
 		onpost={publish}
 		blocked={!!attempt}
-		closed={!!attempt}
+		closed={archived || !!attempt}
 	/>
 	<p role="status">{message}</p>
 	{#if attempt && !busy && !finished}
@@ -124,7 +154,7 @@
 			type="button"
 			onclick={() => reconcile('retry')}
 		>
-			{cid ? 'Check admission' : 'Retry same post'}
+			{cid ? 'Check admission' : queued ? 'Check queued post' : 'Retry same post'}
 		</button>
 	{/if}
 </section>

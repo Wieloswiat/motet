@@ -1,0 +1,104 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.away",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check or change your Away status in a public World. Only current World members can see the list. Set and clear require your revision and an operation key. Omit the return time to stay away until you clear it.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "action"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "list", "set", "clear"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						},
+						"until": {
+							"type": "string",
+							"format": "datetime"
+						},
+						"note": {
+							"type": "string",
+							"maxLength": 1200,
+							"maxGraphemes": 300
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "revision"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						},
+						"own": {
+							"type": "ref",
+							"ref": "#entry"
+						},
+						"entries": {
+							"type": "array",
+							"maxLength": 256,
+							"items": {
+								"type": "ref",
+								"ref": "#entry"
+							}
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Conflict",
+					"description": "The requested change no longer matches current state."
+				},
+				{
+					"name": "Forbidden",
+					"description": "The current account cannot perform this action."
+				}
+			]
+		},
+		"entry": {
+			"type": "object",
+			"required": ["did"],
+			"properties": {
+				"did": {
+					"type": "string",
+					"format": "did"
+				},
+				"until": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"note": {
+					"type": "string",
+					"maxLength": 1200,
+					"maxGraphemes": 300
+				}
+			}
+		}
+	}
+}

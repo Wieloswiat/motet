@@ -46,7 +46,8 @@
 		closed: boolean;
 		onpost: (
 			post: at_motet_pilot_createpost.CreatePostInput,
-			onadmitted: () => void
+			onadmitted: () => void,
+			onunsent: () => void
 		) => Promise<void>;
 	};
 
@@ -128,7 +129,19 @@
 	let action = $state('');
 	let busy = $derived(!!action);
 	let unsaved = $derived(hasText() && !matches(saved?.draft));
-	let attempt: Draft | undefined;
+	let attempt = $state.raw<Draft>();
+	let unsentOp = $state('');
+	let replaced = $state.raw<Draft>();
+
+	const currentDraft = $derived.by(() => {
+		if (saved && matches(saved.draft)) return saved.draft;
+
+		if (attempt && matches(attempt)) return attempt;
+
+		return replaced && matches(replaced) ? replaced : undefined;
+	});
+
+	const ended = $derived(currentDraft?.op === unsentOp ? currentDraft : undefined);
 	const controller = new AbortController();
 	const { signal } = controller;
 
@@ -272,9 +285,7 @@
 	}
 
 	function snapshot(): Draft {
-		if (saved && matches(saved.draft)) return saved.draft;
-
-		if (attempt && matches(attempt)) return attempt;
+		if (currentDraft) return currentDraft;
 
 		const request = roll && rollRequest(roll);
 
@@ -294,8 +305,8 @@
 			}
 
 			if (saved && saved.raw !== raw) {
-				// Another tab may already have posted this draft.
-				if (matches(saved.draft)) attempt = saved.draft;
+				// Another tab may have posted a replacement while we were editing a different lane.
+				replaced = saved.draft;
 				saved = null;
 				notice = 'The saved copy changed in another tab. Your editor is unchanged.';
 			}
@@ -479,10 +490,25 @@
 		void run('discard the saved draft', discard);
 	}
 
+	function prepare(): void {
+		const expected = saved;
+		void run('prepare another attempt', async () => {
+			if (closed || !ended || ended.op === replaced?.op) return;
+			const next = { ...ended, op: nextTid() };
+
+			// A resumed copy must keep the new key even if the next reply is lost.
+			if (expected?.draft.op === ended.op)
+				saved = await changeDraft(destination, expected, next, signal);
+
+			attempt = next;
+			unsentOp = '';
+		});
+	}
+
 	function post(event: SubmitEvent): void {
 		event.preventDefault();
 
-		if (closed || tooLong || needsSpeaker) return;
+		if (closed || tooLong || needsSpeaker || ended) return;
 
 		if (!hasText()) {
 			notice = 'Write something before posting.';
@@ -497,10 +523,12 @@
 			attempt = sent;
 			let cleanup: Promise<void> | undefined;
 
-			await onpost({ ...destination, ...sent }, () => {
+			function admitted() {
 				if (signal.aborted) return;
 
 				attempt = undefined;
+
+				if (replaced?.op === sent.op) replaced = undefined;
 				clearIfUnchanged(sent);
 
 				if (saved?.draft.op === sent.op) {
@@ -509,6 +537,10 @@
 						notice = 'Your post was admitted. Check the saved draft before using it again.';
 					});
 				}
+			}
+
+			await onpost({ ...destination, ...sent }, admitted, () => {
+				if (!signal.aborted) unsentOp = sent.op;
 			});
 			await cleanup;
 		});
@@ -751,15 +783,24 @@
 				{/if}
 				{@render discardButton()}
 				<div class="m-composer__submit">
-					<button
-						type="submit"
-						class="m-button m-button--variant_filled"
-						disabled={blocked || busy || needsSpeaker || tooLong}
-					>
-						<span class="m-icon" aria-hidden="true">send</span>{action === 'post'
-							? 'Posting…'
-							: 'Post'}
-					</button>
+					{#if ended}
+						<button
+							type="button"
+							class="m-button m-button--variant_outline"
+							disabled={blocked || busy || ended.op === replaced?.op}
+							onclick={prepare}>Prepare new attempt</button
+						>
+					{:else}
+						<button
+							type="submit"
+							class="m-button m-button--variant_filled"
+							disabled={blocked || busy || needsSpeaker || tooLong}
+						>
+							<span class="m-icon" aria-hidden="true">send</span>{action === 'post'
+								? 'Posting…'
+								: 'Post'}
+						</button>
+					{/if}
 				</div>
 			</div>
 		</form>
@@ -778,6 +819,10 @@
 {#snippet draftStatus()}
 	<p class="m-field__help" aria-live="polite">
 		{#if notice}{notice}
+		{:else if ended && ended.op === replaced?.op}The saved copy changed in another tab. Check that
+			copy before posting.
+		{:else if ended}Posting closed before your post was sent. Prepare a new attempt when posting
+			reopens.
 		{:else if saved}{matches(saved.draft)
 				? 'Draft saved in this browser.'
 				: 'An earlier draft is saved. Changes are not saved automatically.'}

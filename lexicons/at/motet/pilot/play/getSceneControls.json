@@ -26,6 +26,10 @@
 						},
 						"close": {
 							"type": "boolean"
+						},
+						"orderedTurns": {
+							"type": "boolean",
+							"description": "The host supports ordered public scenes. This does not grant permission to open one."
 						}
 					}
 				}

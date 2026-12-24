@@ -51,6 +51,7 @@
 		const call = entry.config?.recruiting;
 
 		return (
+			!entry.config?.archived &&
 			(entry.joinPolicy === 'open' || entry.joinPolicy === 'approval') &&
 			call?.seats !== 0 &&
 			(!call?.closesAt || Date.parse(call.closesAt) > now)

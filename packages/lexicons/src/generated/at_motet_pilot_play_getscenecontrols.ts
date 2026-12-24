@@ -11,6 +11,8 @@ export interface GetSceneControlsParams {
 
 export interface GetSceneControlsOutput {
   close: boolean;
+  /** The host supports ordered public scenes. This does not grant permission to open one. */
+  orderedTurns?: boolean;
   setCast: boolean;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;

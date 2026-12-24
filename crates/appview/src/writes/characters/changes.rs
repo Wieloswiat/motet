@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use atproto_dasl::Cid;
+use atproto_record::tid::Tid;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -14,9 +15,11 @@ use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Caller, Method, XrpcError};
 use serde_json::{Value, json};
 
-use super::{CREATE, Published, current, invalid, portrait, read, record_cid, upstream};
+use super::{
+    CREATE, Published, confirmed_card, current, invalid, pds_error, portrait, record_cid, repository, upstream,
+};
 use crate::api::State;
-use crate::auth::store::SessionRef;
+use crate::auth::pds::AccountRepo;
 
 const UPDATE: Method = Method {
     nsid: edit::NSID,
@@ -52,23 +55,24 @@ impl Published {
     }
 }
 
-async fn target(
-    state: &State,
+async fn target<'a>(
+    state: &'a State,
     caller: &Caller,
-    input: &Input,
+    input: &'a Input,
     author: &str,
     rkey: &str,
     cid: &str,
-) -> Result<(SessionRef, Value), XrpcError> {
+) -> Result<(AccountRepo<'a>, Value), XrpcError> {
     let (did, session) = state.auth.delegated_session(caller, &input.headers).await?;
     if author != did {
         return Err(XrpcError::AuthRequired);
     }
-    if !input.params.is_empty() || cid.parse::<Cid>().is_err() {
+    if !input.params.is_empty() || cid.parse::<Cid>().is_err() || Tid::decode(rkey).is_err() {
         return Err(invalid());
     }
-    let record = current(state.auth.pds(), &session, author, rkey).await?;
-    Ok((session, record.matching_version(author, rkey, cid)?))
+    let repo = repository(state, caller, input, session, author).await?;
+    let record: Published = serde_json::from_value(current(&repo, rkey).await?).map_err(|_| upstream())?;
+    Ok((repo, record.matching_version(author, rkey, cid)?))
 }
 
 fn replace_text(
@@ -120,17 +124,18 @@ async fn update(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
         portrait_jpeg,
         remove_portrait.unwrap_or(false),
     )?;
-    let (session, mut record) = target(&state, &caller, &input, &author, &rkey, &cid).await?;
-    let mut expected = replace_text(&mut record, name, summary, sheet)?;
-    let pds = state.auth.pds();
-    if let Some(edit) = edit {
-        expected = edit.apply(&state, &caller, &input.headers, &mut record).await?;
-    }
-    // A timeout can follow a commit. Confirm the result instead of repeating the write.
-    let _ = pds
-        .put_record_by_ref(&session, &author, Character::NSID, &rkey, &cid, record)
-        .await;
-    let card = read(pds, &session, &author, &rkey).await?;
+    let (repo, mut record) = target(&state, &caller, &input, &author, &rkey, &cid).await?;
+    let text_cid = replace_text(&mut record, name, summary, sheet)?;
+    let expected = if let Some(edit) = edit {
+        edit.apply(&repo, &mut record).await?
+    } else {
+        text_cid
+    };
+    let reply = repo
+        .put(Character::NSID, &rkey, &cid, record)
+        .await
+        .map_err(|error| pds_error(&error))?;
+    let card = confirmed_card(reply.ok_or(XrpcError::NotFound)?, &author, &rkey)?;
     if card.cid == expected {
         Ok(Json(card).into_response())
     } else if card.cid == cid {
@@ -150,16 +155,18 @@ async fn delete(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
     if !extra.is_empty() {
         return Err(invalid());
     }
-    let (session, _) = target(&state, &caller, &input, &author, &rkey, &cid).await?;
-    let pds = state.auth.pds();
-    let _ = pds
-        .delete_record_by_ref(&session, &author, Character::NSID, &rkey, &cid)
-        .await;
-    match read(pds, &session, &author, &rkey).await {
-        Err(XrpcError::NotFound) => Ok(Json(json!({"deleted": true})).into_response()),
-        Ok(card) if card.cid != cid => Err(conflict()),
-        _ => Err(upstream()),
+    let (repo, _) = target(&state, &caller, &input, &author, &rkey, &cid).await?;
+    let remaining = repo
+        .delete(Character::NSID, &rkey, &cid)
+        .await
+        .map_err(|error| pds_error(&error))?;
+    if let Some(record) = remaining {
+        if confirmed_card(record, &author, &rkey)?.cid != cid {
+            return Err(conflict());
+        }
+        return Err(upstream());
     }
+    Ok(Json(json!({"deleted": true})).into_response())
 }
 
 #[cfg(test)]

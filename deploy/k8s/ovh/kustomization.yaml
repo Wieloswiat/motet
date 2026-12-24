@@ -15,13 +15,13 @@ patches:
 images:
   - name: ghcr.io/wieloswiat/motet-appview
     newName: localhost:5000/motet-appview
-    digest: sha256:d5cb089016324a5e520c07f93af53a7d547706dc533a40031758955d6f10d8ca
+    digest: sha256:fff92c9f65f7a92448cbef1a1455f11b401d98a32989921ac02a52440d5b922b
   - name: ghcr.io/wieloswiat/motet-tenor
     newName: localhost:5000/motet-tenor
-    digest: sha256:890e79f9f8908134cec8a2983875e9199e8007f200eb2a5654842b30fee47dec
+    digest: sha256:2ca7f99366ea18c247401d0c91385787c02f78ee149f8bacbe8fa8592287dd50
   - name: ghcr.io/wieloswiat/motet-tap
     newName: localhost:5000/motet-tap
     digest: sha256:46d2694b0dfaedfe15974531040638d38da65c32e5654c0e567b40601e838c4d
   - name: ghcr.io/wieloswiat/motet-web
     newName: localhost:5000/motet-web
-    digest: sha256:9f860c1d5b399bb1edcf23c3c089e8213a0273a9efdf8261995dc698aca5116e
+    digest: sha256:66df313d0ea48d117ec738e9912ebd18a8ce54b690e5c664753fc2602904ff77

@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Check the current explicit read grant of the member bound to an app-attested Space credential. This read-only procedure returns only the current incarnation of the requested members-only scene Space.",
+			"description": "Check a member’s explicit current read grant and scene Space incarnation. An archived World remains readable under the same grant.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
@@ -35,6 +35,10 @@
 							"type": "string",
 							"format": "tid",
 							"description": "Current incarnation of the requested Space."
+						},
+						"archived": {
+							"type": "boolean",
+							"description": "True while this World is read-only."
 						}
 					}
 				}

@@ -96,6 +96,18 @@
 					"description": "The signed-in author is not authorized to publish."
 				},
 				{
+					"name": "PublicPostingClosed",
+					"description": "The World is not accepting public posts. Keep the same operation when retrying."
+				},
+				{
+					"name": "PublicPostQueued",
+					"description": "This post is still queued. Motet will retry it. Keep the same operation when checking it."
+				},
+				{
+					"name": "PublicPostNotSent",
+					"description": "This queued operation ended without sending the post. A new attempt requires a new operation after posting reopens."
+				},
+				{
 					"name": "UpstreamFailure",
 					"description": "The post could not be published to the author's PDS."
 				}

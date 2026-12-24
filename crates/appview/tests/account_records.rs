@@ -10,7 +10,11 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{Duration, Utc};
+use image::RgbImage;
+use image::codecs::jpeg::JpegEncoder;
 use motet_appview::auth::{self, pds::Grant, store::SessionStore};
 use motet_appview::writes::client::Client;
 use motet_appview::{MIGRATOR, api, outbox};
@@ -25,6 +29,7 @@ use tower::ServiceExt as _;
 
 const AUTHOR: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const POST: &str = "at.motet.pilot.post";
+const CHARACTER: &str = "at.motet.pilot.character";
 const KEY: &str = "3jzfcijpj2z2a";
 const ORIGIN: &str = "https://motet.example";
 
@@ -48,6 +53,8 @@ enum Directory {
     Unavailable,
     Ambiguous,
     Moved,
+    MoveOnUpload,
+    MoveOnWrite,
     MoveOnList,
     MoveOnRead,
     MoveOnDelete,
@@ -57,6 +64,7 @@ enum Directory {
 #[derive(Default)]
 struct Host {
     origin: String,
+    collection: &'static str,
     directory: Directory,
     pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     requests: usize,
@@ -97,11 +105,16 @@ async fn redirected(State(repo): State<Repo>) -> StatusCode {
 
 async fn list(State(repo): State<Repo>, Query(params): Query<HashMap<String, String>>) -> Response {
     assert_eq!(params.get("repo").map(String::as_str), Some(AUTHOR));
-    assert_eq!(params.get("collection").map(String::as_str), Some(POST));
-    assert_eq!(params.get("cursor").map(String::as_str), Some("next+/="));
-    assert_eq!(params.get("limit").map(String::as_str), Some("10"));
-    assert_eq!(params.len(), 4);
     let mut host = repo.lock().expect("list fixture records");
+    assert_eq!(params.get("collection").map(String::as_str), Some(host.collection));
+    if host.collection == POST {
+        assert_eq!(params.get("cursor").map(String::as_str), Some("next+/="));
+        assert_eq!(params.get("limit").map(String::as_str), Some("10"));
+        assert_eq!(params.len(), 4);
+    } else {
+        assert_eq!(params.get("limit").map(String::as_str), Some("20"));
+        assert_eq!(params.len(), 3);
+    }
     host.requests += 1;
     if matches!(host.directory, Directory::MoveOnList) {
         host.directory = Directory::Moved;
@@ -113,10 +126,10 @@ async fn list(State(repo): State<Repo>, Query(params): Query<HashMap<String, Str
 
 async fn read(State(repo): State<Repo>, Query(params): Query<HashMap<String, String>>) -> Response {
     assert_eq!(params.get("repo").map(String::as_str), Some(AUTHOR));
-    assert_eq!(params.get("collection").map(String::as_str), Some(POST));
     assert_eq!(params.get("rkey").map(String::as_str), Some(KEY));
     assert_eq!(params.len(), 3);
     let mut host = repo.lock().expect("read fixture record");
+    assert_eq!(params.get("collection").map(String::as_str), Some(host.collection));
     host.requests += 1;
     if matches!(host.directory, Directory::MoveOnRead)
         || (matches!(host.directory, Directory::MoveOnAbsence) && host.current.is_none())
@@ -154,7 +167,41 @@ async fn delete(State(repo): State<Repo>, Json(request): Json<Value>) -> Respons
     StatusCode::BAD_GATEWAY.into_response()
 }
 
-async fn browser(pool: PgPool, pds: &str) -> (Router, String) {
+async fn upload(State(repo): State<Repo>, data: bytes::Bytes) -> Response {
+    let mut host = repo.lock().expect("receive portrait");
+    host.requests += 1;
+    if matches!(host.directory, Directory::MoveOnUpload) {
+        host.directory = Directory::Moved;
+    }
+    drop(host);
+    let cid = atproto_dasl::cid::compute_raw_cid(&data).to_string();
+    let blob = json!({"$type":"blob", "ref":{"$link":cid}, "mimeType":"image/jpeg", "size":data.len()});
+    ([("dpop-nonce", "fixture")], Json(json!({"blob":blob}))).into_response()
+}
+
+async fn write_character(State(repo): State<Repo>, Json(request): Json<Value>) -> Response {
+    assert_eq!(request.get("repo").and_then(Value::as_str), Some(AUTHOR));
+    assert_eq!(request.get("collection").and_then(Value::as_str), Some(CHARACTER));
+    assert_eq!(request.get("rkey").and_then(Value::as_str), Some(KEY));
+    let value = request.get("record").expect("character record");
+    let cid = atproto_dasl::compute_cid_from_json(value)
+        .expect("compute character CID")
+        .to_string();
+    let uri = format!("at://{AUTHOR}/{CHARACTER}/{KEY}");
+    let mut host = repo.lock().expect("publish character");
+    host.requests += 1;
+    if request.get("swapRecord") != host.current.as_ref().map(|record| &record["cid"]) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    host.current = Some(json!({"uri":uri, "cid":cid, "value":value}));
+    if matches!(host.directory, Directory::MoveOnWrite) {
+        host.directory = Directory::Moved;
+    }
+    drop(host);
+    ([("dpop-nonce", "fixture")], Json(json!({"uri":uri, "cid":cid}))).into_response()
+}
+
+async fn browser(pool: PgPool, pds: &str, scope: String) -> (Router, String) {
     let files = tempfile::tempdir().expect("make key directory");
     let signing = files.path().join("signing");
     let sealing = files.path().join("sealing");
@@ -182,7 +229,7 @@ async fn browser(pool: PgPool, pds: &str) -> (Router, String) {
         access_token: "fixture-access".into(),
         refresh_token: "fixture-refresh".into(),
         expires_at: Utc::now().timestamp() + 600,
-        scope: format!("atproto repo:{POST}"),
+        scope,
         dpop_private_key: vec![3; 32],
     };
     let cookie = SessionStore::new(pool.clone(), [2; 32])
@@ -267,6 +314,10 @@ impl Drop for Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_for(POST, format!("atproto repo:{POST}")).await
+}
+
+async fn fixture_for(collection: &'static str, scope: String) -> Fixture {
     let pool = motet_testkit::services::database().await;
     MIGRATOR.run(&pool).await.expect("migrate fixture database");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -275,7 +326,8 @@ async fn fixture() -> Fixture {
     let origin = format!("http://{}", listener.local_addr().expect("read test address"));
     let repo = Arc::new(Mutex::new(Host {
         origin: origin.clone(),
-        current: Some(published("Original")),
+        collection,
+        current: (collection == POST).then(|| published("Original")),
         ..Host::default()
     }));
     let pds = Router::new()
@@ -284,9 +336,12 @@ async fn fixture() -> Fixture {
         .route("/xrpc/com.atproto.repo.listRecords", get(list))
         .route("/xrpc/com.atproto.repo.getRecord", get(read))
         .route("/xrpc/com.atproto.repo.deleteRecord", post(delete))
+        .route("/xrpc/com.atproto.repo.uploadBlob", post(upload))
+        .route("/xrpc/com.atproto.repo.createRecord", post(write_character))
+        .route("/xrpc/com.atproto.repo.putRecord", post(write_character))
         .with_state(Arc::clone(&repo));
     let task = tokio::spawn(async move { axum::serve(listener, pds).await.expect("serve fixture account") });
-    let (router, cookie) = browser(pool.clone(), &origin).await;
+    let (router, cookie) = browser(pool.clone(), &origin, scope).await;
     Fixture {
         pool,
         repo,
@@ -294,6 +349,168 @@ async fn fixture() -> Fixture {
         cookie,
         task,
     }
+}
+
+async fn character(fixture: &Fixture, method: &str, body: &Value) -> (StatusCode, Value) {
+    let request = Request::post(format!("/xrpc/at.motet.pilot.{method}"))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &fixture.cookie)
+        .header(header::CONTENT_TYPE, "application/json");
+    send(&fixture.router, request, Some(AUTHOR), Body::from(body.to_string())).await
+}
+
+fn portrait() -> String {
+    let mut bytes = Vec::new();
+    JpegEncoder::new(&mut bytes)
+        .encode_image(&RgbImage::new(4, 6))
+        .expect("encode test portrait");
+    STANDARD.encode(bytes)
+}
+
+/// The former host can still accept an upload or confirm a card. Neither
+/// authorizes the next step, nor may the old grant follow the account.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_move_fences_portraits_and_cards_without_losing_the_original_operation() {
+    let fixture = fixture_for(CHARACTER, format!("atproto repo:{CHARACTER} blob:image/jpeg")).await;
+    let host = || fixture.repo.lock().expect("inspect character host");
+    let card = json!({"author":AUTHOR, "op":KEY, "name":"Sparrow", "portraitJpeg":portrait()});
+    let publish = || character(&fixture, "createCharacter", &card);
+    for (directory, status, error) in [
+        (Directory::Unavailable, StatusCode::BAD_GATEWAY, "UpstreamFailure"),
+        (Directory::Ambiguous, StatusCode::BAD_GATEWAY, "UpstreamFailure"),
+        (Directory::Moved, StatusCode::FORBIDDEN, "OAuthSessionRequired"),
+    ] {
+        host().directory = directory;
+        let (code, response) = publish().await;
+        assert_eq!(code, status);
+        assert_eq!(response["error"], error);
+    }
+    assert_eq!(host().requests, 0);
+    host().directory = Directory::MoveOnUpload;
+    assert_eq!(publish().await.1["error"], "OAuthSessionRequired");
+    assert_eq!(host().requests, 1);
+    assert!(host().current.is_none());
+
+    // A move after dispatch is not a pre-write refusal. Explicit replay
+    // must find the same card, never overwrite a different one at that key.
+    host().directory = Directory::MoveOnWrite;
+    assert_eq!(publish().await.1["error"], "UpstreamFailure");
+    let committed = host().current.clone().unwrap();
+    host().directory = Directory::MoveOnRead;
+    assert_eq!(publish().await.1["error"], "UpstreamFailure");
+    host().directory = Directory::Current;
+    let (status, replay) = publish().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["cid"], committed["cid"]);
+    assert_eq!(replay["hasPortrait"], true);
+    let mut changed = card;
+    changed["name"] = json!("Tern");
+    assert_eq!(
+        character(&fixture, "createCharacter", &changed).await.1["error"],
+        "CharacterConflict"
+    );
+    assert_eq!(host().current.as_ref(), Some(&committed));
+    assert_eq!(host().redirected, 0);
+}
+
+/// After an unconfirmed create, checking the card or the player's list could
+/// mistake a copy on the former host for a successful publication.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn only_the_current_host_can_confirm_a_character_after_a_move() {
+    let fixture = fixture_for(CHARACTER, format!("atproto repo:{CHARACTER}")).await;
+    let host = || fixture.repo.lock().expect("inspect character host");
+    let card = json!({"author":AUTHOR, "op":KEY, "name":"Sparrow"});
+    host().directory = Directory::MoveOnWrite;
+    assert_eq!(
+        character(&fixture, "createCharacter", &card).await.1["error"],
+        "UpstreamFailure"
+    );
+    let lookup = |method: &str| {
+        let request = Request::get(format!("/xrpc/at.motet.pilot.{method}")).header(header::COOKIE, &fixture.cookie);
+        send(&fixture.router, request, None, Body::empty())
+    };
+    let get = format!("getCharacter?rkey={KEY}");
+    for (method, during) in [
+        (get.as_str(), Directory::MoveOnRead),
+        ("listCharacters", Directory::MoveOnList),
+    ] {
+        host().directory = Directory::Moved;
+        let before = host().requests;
+        assert_eq!(lookup(method).await.1["error"], "OAuthSessionRequired");
+        assert_eq!(host().requests, before);
+        host().directory = during;
+        assert_eq!(lookup(method).await.1["error"], "OAuthSessionRequired");
+        assert_eq!(host().requests, before + 1);
+    }
+    assert_eq!(host().redirected, 0);
+    host().directory = Directory::Current;
+    let (status, found) = lookup(&get).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found["cid"], host().current.as_ref().unwrap()["cid"]);
+    assert_eq!(lookup("listCharacters").await.1["characters"], json!([found]));
+}
+
+/// A move can leave the old host with a different version or no card at all.
+/// Neither reply should make the player abandon a pending edit as stale.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_former_host_cannot_establish_a_character_conflict_or_absence() {
+    let fixture = fixture_for(CHARACTER, format!("atproto repo:{CHARACTER}")).await;
+    let host = || fixture.repo.lock().expect("inspect character host");
+    let card = json!({"author":AUTHOR, "op":KEY, "name":"Sparrow"});
+    let (status, original) = character(&fixture, "createCharacter", &card).await;
+    assert_eq!(status, StatusCode::OK);
+    let edit = json!({"author":AUTHOR, "rkey":KEY, "cid":original["cid"], "name":"Tern"});
+    assert_eq!(character(&fixture, "updateCharacter", &edit).await.0, StatusCode::OK);
+    let revision = host().current.take().unwrap();
+    for (record, outcome) in [(Some(revision), "CharacterConflict"), (None, "NotFound")] {
+        host().current = record;
+        host().directory = Directory::MoveOnRead;
+        assert_eq!(
+            character(&fixture, "updateCharacter", &edit).await.1["error"],
+            "OAuthSessionRequired"
+        );
+        host().directory = Directory::Current;
+        assert_eq!(character(&fixture, "updateCharacter", &edit).await.1["error"], outcome);
+    }
+    assert_eq!(host().redirected, 0);
+}
+
+/// A legacy grant allows text edits but no JPEG uploads. A move during the
+/// initial read must stop both conditional replacement and deletion.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn text_edits_need_the_current_host_but_not_portrait_consent() {
+    let fixture = fixture_for(CHARACTER, format!("atproto repo:{CHARACTER}")).await;
+    let host = || fixture.repo.lock().expect("inspect character host");
+    let card = json!({"author":AUTHOR, "op":KEY, "name":"Sparrow"});
+    let (status, original) = character(&fixture, "createCharacter", &card).await;
+    assert_eq!(status, StatusCode::OK);
+    let version = json!({"author":AUTHOR, "rkey":KEY, "cid":original["cid"]});
+    let mut edit = version.clone();
+    edit["name"] = json!("Tern");
+    for (method, body) in [("updateCharacter", &edit), ("deleteCharacter", &version)] {
+        host().directory = Directory::MoveOnRead;
+        let before = host().requests;
+        assert_eq!(
+            character(&fixture, method, body).await.1["error"],
+            "OAuthSessionRequired"
+        );
+        assert_eq!(host().requests, before + 1);
+    }
+    host().directory = Directory::Current;
+    let mut with_portrait = edit.clone();
+    with_portrait["portraitJpeg"] = json!(portrait());
+    assert_eq!(
+        character(&fixture, "updateCharacter", &with_portrait).await.1["error"],
+        "OAuthSessionRequired"
+    );
+    let (status, updated) = character(&fixture, "updateCharacter", &edit).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["name"], "Tern");
+    assert_eq!(host().redirected, 0);
 }
 
 /// A queued retry could recreate a deleted post. A blind retry after an

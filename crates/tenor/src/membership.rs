@@ -170,16 +170,22 @@ impl Request {
 enum Status {
     Owner {
         members_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
         invitations: Vec<Entry>,
         members: Vec<Entry>,
     },
     Member {
         members_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         revision: Option<String>,
     },
     Invited {
         members_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
         revision: String,
     },
     Outside,
@@ -316,6 +322,7 @@ impl Roster {
             }
             return Ok(Status::Owner {
                 members_only: self.private,
+                archived: world::archived(txn, world).await?.then_some(true),
                 invitations: invitations
                     .into_iter()
                     .map(|(_, raw)| spaces::decode(&raw))
@@ -337,6 +344,7 @@ impl Roster {
             };
             return Ok(Status::Member {
                 members_only: self.private,
+                archived: world::archived(txn, world).await?.then_some(true),
                 revision,
             });
         }
@@ -344,6 +352,7 @@ impl Roster {
             let invite: Entry = spaces::decode(&raw)?;
             return Ok(Status::Invited {
                 members_only: self.private,
+                archived: world::archived(txn, world).await?.then_some(true),
                 revision: invite.revision,
             });
         }
@@ -417,6 +426,7 @@ impl Roster {
         match action {
             Action::Invite { .. } => {
                 self.require_outside(txn, target).await?;
+                world::require_writable(txn, world).await?;
                 // Legacy Worlds have no recruiting form but still share the roster limit.
                 let seats = if crate::management::configured(txn, world).await? {
                     crate::management::current(txn, world)
@@ -473,6 +483,7 @@ impl Roster {
                     return Err(SpaceError::Conflict);
                 }
                 if matches!(action, Action::Accept { .. }) {
+                    world::require_writable(txn, world).await?;
                     self.admit(txn, target).await?;
                 } else {
                     txn.delete(key);

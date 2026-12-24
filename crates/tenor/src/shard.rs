@@ -116,7 +116,7 @@ pub enum Rejected {
     AlreadyBegun(Did),
     #[error("operation {0} was already used for a different command")]
     OperationReused(OperationId),
-    #[error("{0} is not accepting new scene decisions during its public cutoff")]
+    #[error("{0} is not accepting new scene decisions")]
     SceneWritesClosing(Did),
 }
 
@@ -439,29 +439,36 @@ impl Txn<'_> {
         op: OperationId,
         command: Command,
     ) -> Result<Applied, crate::publication::QueueError> {
-        self.command_with_roll(world, op, command, None).await
+        self.command_with_post(world, op, command, None, None).await
     }
 
-    // Only the writer sees the verified request. Replay applies the queued
-    // result as data, never as part of the deterministic rules command.
-    pub(crate) async fn command_with_roll(
+    async fn scene_write_blocked(&self, world: &Did, command: &Command) -> Result<bool, crate::spaces::SpaceError> {
+        let play = match command {
+            Command::OpenScene { .. }
+            | Command::CloseScene { .. }
+            | Command::SetSceneCast { .. }
+            | Command::JoinCast { .. }
+            | Command::Admit { .. } => true,
+            // Only a public cutoff freezes departures and deletion observations.
+            Command::LeaveCast { .. } | Command::ObserveDeletion { .. } => false,
+            Command::Suspend { .. } | Command::Reinstate { .. } => return Ok(false),
+        };
+        let policy = crate::world::scene_read_policy(self, world).await?;
+        Ok(matches!(policy, crate::world::SceneReadPolicy::Closing(_))
+            || (play && crate::world::archived(self, world).await?))
+    }
+
+    // Replay applies the roll and turn changes as data, not as part of
+    // the deterministic rules command. Only the writer needs the read-back.
+    pub(crate) async fn command_with_post(
         &mut self,
         world: Did,
         op: OperationId,
         command: Command,
         roll: Option<&motet_lexicons::at_motet_pilot_dicedefs::Request>,
+        public_register: Option<&str>,
     ) -> Result<Applied, crate::publication::QueueError> {
-        if matches!(
-            &command,
-            Command::OpenScene { .. }
-                | Command::CloseScene { .. }
-                | Command::SetSceneCast { .. }
-                | Command::JoinCast { .. }
-                | Command::LeaveCast { .. }
-                | Command::Admit { .. }
-                | Command::ObserveDeletion { .. }
-        ) && let crate::world::SceneReadPolicy::Closing(_) = crate::world::scene_read_policy(self, &world).await?
-        {
+        if self.scene_write_blocked(&world, &command).await? {
             return Ok(self
                 .world(&world)
                 .and_then(|state| state.command_receipt(&op, &command))
@@ -476,7 +483,7 @@ impl Txn<'_> {
             command,
         });
         if let Ok(outcome) = &applied {
-            crate::publication::enqueue(self, &world, &op, outcome, roll).await?;
+            crate::publication::enqueue(self, &world, &op, outcome, roll, public_register).await?;
         }
         Ok(applied)
     }
@@ -1226,4 +1233,83 @@ pub fn spawn(mut shard: Shard, options: Options) -> Handle {
         }
     });
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use motet_rules::world::ReadBack;
+    use motet_rules::{Cid as PostCid, RecordUri, SceneId, StrongRef};
+    use object_store::memory::InMemory;
+
+    use super::*;
+
+    /// Reading the committed database instead of the writer overlay would let
+    /// a later admission in the same batch slip past the archive, or block it
+    /// after reopening. Earlier receipts, removals and moderation still work.
+    #[tokio::test]
+    async fn archive_stops_new_play_at_its_place_in_the_batch() {
+        let master = Arc::new(MasterKey::from_bytes(&[7; 32]));
+        let mut shard = Shard::open(Arc::new(InMemory::new()), "archive", master).await.unwrap();
+        let world = Did::new("did:plc:world");
+        let member = Did::new("did:plc:player");
+        let scene = SceneId::new("scene");
+        let apply = |op: &str, command| Entry::Apply {
+            world: world.clone(),
+            op: OperationId::new(op),
+            command,
+        };
+        let marker = |value| {
+            Entry::Write(Write {
+                mutations: vec![Mutation {
+                    key: store::keys::world_archive(&world).into(),
+                    value,
+                }],
+                events: Vec::new(),
+            })
+        };
+        let uri = RecordUri::new(format!("at://{member}/at.motet.pilot.post/one"));
+        let admit = Command::Admit {
+            post: ReadBack {
+                post: StrongRef::new(uri.clone(), PostCid::new("v1")),
+                author: member.clone(),
+                scene: scene.clone(),
+            },
+            replaces: None,
+        };
+        let results = shard
+            .commit(&[
+                Entry::Begin {
+                    world: world.clone(),
+                    epoch: 1,
+                },
+                apply(
+                    "open",
+                    Command::OpenScene {
+                        scene,
+                        cast: BTreeSet::from([member.clone()]),
+                    },
+                ),
+                apply("first", admit.clone()),
+                marker(Some(Bytes::from_static(b"1"))),
+                apply("first", admit.clone()),
+                apply("delete", Command::ObserveDeletion { post: uri }),
+                apply("second", admit.clone()),
+                apply("suspend", Command::Suspend { member: member.clone() }),
+                apply("reinstate", Command::Reinstate { member }),
+                marker(None),
+                apply("second", admit),
+            ])
+            .await
+            .unwrap();
+        let [_, _, first, _, retry, deletion, blocked, suspend, reinstate, _, resumed] = results.as_slice() else {
+            panic!("expected one verdict per entry");
+        };
+        assert!(matches!(first, Ok(Outcome::Admitted(_))));
+        assert_eq!(retry, first);
+        assert!(matches!(deletion, Ok(Outcome::Closed(_))));
+        assert_eq!(blocked, &Err(Rejected::SceneWritesClosing(world)));
+        assert!(matches!(suspend, Ok(Outcome::AuthorityChanged { .. })));
+        assert!(matches!(reinstate, Ok(Outcome::AuthorityChanged { .. })));
+        assert!(matches!(resumed, Ok(Outcome::Admitted(_))));
+    }
 }

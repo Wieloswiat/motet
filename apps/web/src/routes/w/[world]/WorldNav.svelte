@@ -9,9 +9,11 @@
 
 	let {
 		world,
+		archived: observedArchive,
 		current
 	}: {
 		world: at_motet_pilot_querydefs.World;
+		archived?: boolean;
 		current:
 			'Overview' | 'All scenes' | 'Characters' | 'Lore' | 'Members' | 'Manage' | 'Your settings';
 	} = $props();
@@ -19,7 +21,15 @@
 	const handle = $derived(worldHandle(world));
 	const name = $derived(worldLabel(world));
 	const mark = $derived(Array.from(name)[0]?.toUpperCase());
-	const canJoin = $derived(world.joinPolicy === 'open' || world.joinPolicy === 'approval');
+
+	// Manage supplies a live status only after verifying ownership. The public page can lag a reopen.
+	const owner = $derived(current === 'Manage' && observedArchive !== undefined);
+	const archived = $derived(observedArchive ?? world.config?.archived);
+
+	const hasIntake = $derived(
+		!owner && (world.joinPolicy === 'open' || world.joinPolicy === 'approval')
+	);
+
 	const params = $derived({ world: encodeURIComponent(world.did) });
 
 	const tabs = $derived([
@@ -55,14 +65,25 @@
 			<div class="m-masthead__byline">
 				{#if handle}<bdi>@{handle}</bdi>{/if}
 				<WorldId did={world.did} />
+				{#if archived}
+					<span class="m-meta"
+						><span class="m-icon m-icon--sm" aria-hidden="true">archive</span><span>Archived</span
+						></span
+					>
+				{/if}
 			</div>
 		</div>
-		{#if page.data.session || canJoin}
+		{#if page.data.session || hasIntake}
 			<div class="actions">
 				{#if page.data.session}
 					<WorldNotifications world={world.did} did={page.data.session.did} compact />
 				{/if}
-				{#if canJoin}
+				{#if archived && hasIntake}
+					<a
+						class="m-button m-button--variant_text m-button--size_sm"
+						href={resolve('/w/[world]/apply', params)}>Application status</a
+					>
+				{:else if hasIntake}
 					<a
 						class="m-button m-button--variant_filled m-button--size_sm"
 						href={resolve('/w/[world]/apply', params)}
@@ -101,9 +122,9 @@
 	{#if current === 'Overview'}
 		<div class="facts">
 			<span class="m-meta"><span class="m-icon" aria-hidden="true">public</span>Public</span>
-			{#if world.joinPolicy === 'invite'}
+			{#if !archived && world.joinPolicy === 'invite'}
 				<span class="m-meta"><span class="m-icon" aria-hidden="true">mail</span>Invite only</span>
-			{:else if canJoin}
+			{:else if !archived && hasIntake}
 				<span class="m-meta"
 					><span class="m-icon" aria-hidden="true">how_to_reg</span>{world.joinPolicy === 'approval'
 						? 'By application'

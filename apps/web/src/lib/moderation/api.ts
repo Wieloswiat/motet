@@ -10,6 +10,13 @@ export type Report = moderation.Report;
 
 export type Submission = moderation.ModerationInput;
 
+export interface ReportTarget {
+	actor: string;
+	subject: string;
+	post?: { uri: string; cid: string; excerpt?: string };
+	handle?: string;
+}
+
 export type Filters = safety.ModerationSafetyOutput;
 
 export const reasons = [

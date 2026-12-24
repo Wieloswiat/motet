@@ -673,6 +673,10 @@ export async function openPublicScene(
 	return opened.scene;
 }
 
+export function postFeedback(page: Page) {
+	return page.getByRole('region', { name: 'Write a post' }).getByRole('status');
+}
+
 export async function post(page: Page, text: string): Promise<createPost.CreatePostOutput> {
 	await page.getByRole('textbox', { name: 'Write a post' }).fill(text);
 

@@ -214,6 +214,10 @@ impl Op for Reserve {
         if prior.as_ref().is_some_and(|target| target.as_ref() != address) {
             return Err(Refusal::Conflict.into());
         }
+        // An existing operation can finish. A fresh alias would create a new receipt.
+        if prior.is_none() {
+            crate::world::require_writable(txn, world).await?;
+        }
         let evaluate = if let Some(raw) = txn.get(&address).await? {
             let dice: Dice = serde_json::from_slice(&raw)?;
             let receipt = dice.receipt(&key).ok_or(RequestError::Inconsistent)?;

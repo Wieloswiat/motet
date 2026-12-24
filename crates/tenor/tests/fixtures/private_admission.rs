@@ -20,7 +20,7 @@ const POST_COLLECTION: &str = "at.motet.pilot.post";
 const ADMISSION_COLLECTION: &str = "at.motet.pilot.admission";
 const REVOCATION: &str = "com.atproto.space.notifyCredentialsRevoked";
 
-struct PersonalPds {
+pub(super) struct PersonalPds {
     space: SpaceUri,
     roll: Option<Value>,
     signing: KeyData,
@@ -133,7 +133,7 @@ async fn revoke(State(pds): State<Arc<PersonalPds>>, headers: HeaderMap, Json(in
     StatusCode::OK
 }
 
-async fn personal_pds(f: &Fixture, space: SpaceUri) -> (Arc<PersonalPds>, tokio::task::JoinHandle<()>) {
+pub(super) async fn personal_pds(f: &Fixture, space: SpaceUri) -> (Arc<PersonalPds>, tokio::task::JoinHandle<()>) {
     author_pds(f, space, None).await
 }
 
@@ -189,7 +189,7 @@ async fn author_pds(
     (pds, task)
 }
 
-fn submit(pds: &PersonalPds, op: &str) -> Value {
+pub(super) fn submit(pds: &PersonalPds, op: &str) -> Value {
     let rkey = atproto_record::tid::Tid::new().to_string();
     let record = record(pds, &rkey);
     json!({"world":WORLD,"op":op,"post":{

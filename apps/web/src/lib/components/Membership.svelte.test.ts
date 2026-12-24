@@ -62,6 +62,31 @@ it('respects unsaved changes and abandons a pending renewal when changing accoun
 	await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
 });
 
+// A reply begun before an archive cannot invite the player in. A later refresh can see a reopen.
+it('waits for a fresh invitation check after an archive and never accepts on refresh', async () => {
+	const pending = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => pending.promise);
+	const screen = await render(Membership, { world, actor, archived: false });
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Checking membership');
+	await screen.rerender({ archived: true });
+	pending.resolve(Response.json({ status: 'invited', revision: 'first' }));
+	const accept = screen.getByRole('button', { name: 'Accept invitation' });
+	await expect.element(screen.getByText(/This World is archived/)).toBeVisible();
+	await expect.element(accept).not.toBeInTheDocument();
+
+	const requests = replies(
+		Response.json({ status: 'invited', revision: 'replacement' }),
+		Response.json({ status: 'member' })
+	);
+
+	await screen.getByRole('button', { name: 'Refresh membership' }).click();
+	await expect.element(accept).toBeVisible();
+	expect(requests).toEqual([{ actor, world, action: 'status' }]);
+	await accept.click();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('You’re a member');
+	expect(requests.at(-1)).toMatchObject({ action: 'accept', revision: 'replacement' });
+});
+
 // A declined invitation may have been replaced in another tab. Never act on its replacement automatically.
 it('pins each decision to the displayed invitation and discards stale actions after conflict', async () => {
 	const requests = replies(

@@ -95,7 +95,7 @@
 						>
 							<span class="m-icon" aria-hidden="true">forum</span>All scenes
 						</a>
-						{#if actor}
+						{#if actor && !world.config?.archived}
 							<a
 								class="m-button m-button--variant_filled m-button--size_sm"
 								href={resolve('/w/[world]/play/new', { world: worldPath })}>Open scene</a

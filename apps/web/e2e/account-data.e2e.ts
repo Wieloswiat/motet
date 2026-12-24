@@ -6,8 +6,10 @@ import {
 } from '@motet/lexicons';
 import {
 	app,
+	createWorld,
 	currentSession,
 	interactionTimeout,
+	openPublicScene,
 	pds,
 	projectionTimeout,
 	signIn,
@@ -38,6 +40,24 @@ test('signing out everywhere keeps the other browser’s saved account behind fr
 		const href = await page.getByRole('link', { name: 'Public view' }).getAttribute('href');
 
 		if (!href) throw new Error('Missing public card link');
+
+		const world = await createWorld(page);
+		await openPublicScene(page, world, alice);
+		const overview = await other.newPage();
+		await overview.goto(`/w/${encodeURIComponent(world.did)}`);
+		await expect(overview.getByRole('heading', { name: world.name })).toBeVisible();
+		await overview.getByRole('button', { name: 'Watch', exact: true }).click();
+		await expect(overview.getByRole('switch', { name: 'Watch this World' })).toBeVisible();
+		const scene = await other.newPage();
+		await scene.goto(page.url());
+		await scene.getByRole('button', { name: 'Full editor' }).click();
+		const reply = scene.getByRole('textbox', { name: 'Write a post' });
+		await reply.fill('We follow the tide.');
+		const opening = await other.newPage();
+		await opening.goto(`/w/${encodeURIComponent(world.did)}/play/new`);
+		const first = opening.getByRole('textbox', { name: 'Opening post' });
+		await first.fill('The water is rising.');
+
 		await page.goto('/settings#account');
 		await expect(page.getByRole('link', { name: 'Add account' })).toBeVisible();
 		page.once('dialog', (dialog) => dialog.accept());
@@ -45,13 +65,16 @@ test('signing out everywhere keeps the other browser’s saved account behind fr
 		await expect(page).toHaveURL(`${app}/sign-in`);
 
 		// No navigation, user input or cross-tab broadcast wakes the other browser.
-		const lock = remote.getByRole('dialog', { name: 'Check your account' });
-		await expect(lock.getByRole('alert')).toContainText('signed out', {
-			timeout: interactionTimeout
-		});
+		for (const tab of [remote, overview, scene, opening]) {
+			const lock = tab.getByRole('dialog', { name: 'Check your account' });
+			await expect(lock.getByRole('alert')).toContainText('signed out', {
+				timeout: interactionTimeout
+			});
+			await tab.keyboard.press('Escape');
+			await expect(lock).toBeVisible();
+		}
+
 		await expect(remote.getByText(bob.handle, { exact: true })).toHaveCount(0);
-		await remote.keyboard.press('Escape');
-		await expect(lock).toBeVisible();
 
 		for (const tab of [page, remote]) {
 			const result = await tab.request.get(`${app}/xrpc/${session.GetSessionNsid}`);
@@ -93,6 +116,11 @@ test('signing out everywhere keeps the other browser’s saved account behind fr
 		await expect(remote.getByRole('alert')).toContainText('same account');
 		await signIn(remote, alice, 'Sign in and keep accounts');
 		await expect(account.getByText(alice.did)).toBeVisible();
+		// The account guard must release both editors without reloading or sending their text.
+		await reply.click();
+		await expect(reply).toHaveValue('We follow the tide.');
+		await first.click();
+		await expect(first).toHaveValue('The water is rising.');
 		await switchToBob.click();
 		await expect(remote).toHaveURL(`${app}/`);
 		expect((await currentSession(remote)).did).toBe(bob.did);

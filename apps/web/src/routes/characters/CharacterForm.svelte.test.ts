@@ -67,6 +67,39 @@ it('restores a pending public card only for its player and only retries on reque
 	expect(attempts[1]).toEqual(attempts[0]);
 });
 
+// A moved account can refuse a text-only card. Cancelling renewal must not lose
+// the reviewed text, start a second card or publish without another click.
+it('offers renewal without a portrait and only retries the reviewed card', async () => {
+	const denied = () => Response.json({ error: 'OAuthSessionRequired' }, { status: 403 });
+	const requests = replies(denied(), Response.error(), denied());
+	const first = await render(CharacterForm, { player });
+	await first.getByRole('textbox', { name: 'Name' }).fill('Tern');
+	await first.getByRole('textbox', { name: 'Traits' }).fill('Navigator');
+	await first.getByRole('button', { name: 'Publish character' }).click();
+	await expect.element(first.getByRole('button', { name: 'Update permissions' })).toBeVisible();
+	await expect.element(first.getByRole('alert')).not.toHaveTextContent(/portrait/i);
+	await expect
+		.element(first.getByRole('button', { name: 'Continue without portrait' }))
+		.not.toBeInTheDocument();
+	await first.unmount();
+
+	history.replaceState(history.state, '', '?renewal=cancelled');
+	const view = await render(CharacterForm, { player });
+	await expect.element(view.getByText(/Permissions weren’t updated/)).toBeVisible();
+	const traits = view.getByRole('textbox', { name: 'Traits' });
+	await expect.element(traits).toHaveValue('Navigator');
+	expect(requests).toHaveLength(1);
+	const retry = view.getByRole('button', { name: 'Retry publication' });
+	await retry.click();
+	await expect.element(view.getByText(/Publication was not confirmed/)).toBeVisible();
+	await retry.click();
+	await expect.element(view.getByRole('button', { name: 'Update permissions' })).toBeVisible();
+	await expect.element(traits).toBeDisabled();
+	expect(requests).toHaveLength(3);
+	expect(requests[1]).toEqual(requests[0]);
+	expect(requests[2]).toEqual(requests[0]);
+});
+
 async function portraitFile() {
 	const canvas = new OffscreenCanvas(1200, 800);
 	const brush = canvas.getContext('2d');
@@ -210,6 +243,7 @@ it.each(['first try', 'retry after refusal'])(
 			expect(request).toEqual(requests[0]);
 			expect(request).not.toHaveProperty('returnScene');
 			expect(request).not.toHaveProperty('portraitRefused');
+			expect(request).not.toHaveProperty('publicationRefused');
 		}
 	}
 );

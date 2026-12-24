@@ -1,4 +1,8 @@
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
+	import { resolve } from '$app/paths';
+	import type { HostedWorld } from '#lib/member-play/api.js';
+	import { worldLabel, worldName } from '#lib/motet/world-name.js';
 	import type { at_motet_pilot_querydefs as defs } from '@motet/lexicons';
 	import type { StoredPreferences } from '#lib/motet/preferences.js';
 	import HomeCard from './HomeCard.svelte';
@@ -7,55 +11,90 @@
 		worlds,
 		reader,
 		created,
+		memberships = [],
 		following = [],
 		directory = []
 	}: {
 		worlds: defs.World[];
 		reader?: StoredPreferences;
 		created?: defs.World | null;
+		memberships?: HostedWorld[];
 		following?: defs.World[];
 		directory?: defs.World[];
 	} = $props();
 
 	const groups = $derived.by(() => {
 		const known = new Map(directory.map((entry) => [entry.did, entry]));
-		const posted = new Map(worlds.map((entry) => [entry.did, entry]));
-		const watched = new Map(following.map((entry) => [entry.did, entry]));
-		const other: defs.World[] = [];
+		const members = new Map(memberships.map((entry) => [entry.did, entry]));
+		const posted = new SvelteMap(worlds.map((entry) => [entry.did, entry] as const));
+		const watched = new Set(following.map((entry) => entry.did));
+		const other = new SvelteMap<string, defs.World>();
 
-		if (created && !posted.has(created.did)) other.push(known.get(created.did) ?? created);
-
-		for (const entry of watched.values()) {
-			if (!posted.has(entry.did) && created?.did !== entry.did)
-				other.push(known.get(entry.did) ?? entry);
+		for (const entry of memberships) {
+			// Never attach a private role to a public shortcut, even a stale one.
+			if (entry.membersOnly) {
+				posted.delete(entry.did);
+				other.set(entry.did, entry);
+			} else if (!posted.has(entry.did)) {
+				other.set(entry.did, known.get(entry.did) ?? entry);
+			}
 		}
 
-		return { other, watched };
+		function include(entry: defs.World) {
+			if (!posted.has(entry.did) && !other.has(entry.did))
+				other.set(entry.did, known.get(entry.did) ?? entry);
+		}
+
+		if (created) include(created);
+
+		for (const entry of following) include(entry);
+
+		return { posted, other, watched, members };
 	});
 </script>
 
-{#snippet card(entry: defs.World, posted: boolean)}
-	<HomeCard
-		{entry}
-		{reader}
-		note={[
-			entry.did === created?.did ? 'Started here' : '',
-			posted ? 'Public posts' : '',
-			groups.watched.has(entry.did) ? 'Watching' : ''
-		]
-			.filter(Boolean)
-			.join(' · ')}
-	/>
+{#snippet card(projected: defs.World, posted: boolean)}
+	{@const membership = groups.members.get(projected.did)}
+	{@const entry =
+		membership && !worldName(projected) && !membership.membersOnly
+			? { ...projected, displayName: membership.displayName, handle: membership.handle }
+			: projected}
+	<div class="tile">
+		<HomeCard
+			{entry}
+			{reader}
+			{membership}
+			note={membership?.membersOnly
+				? undefined
+				: [
+						entry.did === created?.did ? 'Started here' : '',
+						posted ? 'Public posts' : '',
+						groups.watched.has(entry.did) ? 'Watching' : ''
+					]
+						.filter(Boolean)
+						.join(' · ')}
+		/>
+		{#if membership?.membersOnly === false && membership.status === 'owner'}
+			<a
+				class="m-button m-button--variant_tonal m-button--size_sm"
+				href={resolve('/w/[world]/manage', { world: encodeURIComponent(entry.did) })}
+				data-sveltekit-preload-data="off"
+			>
+				<span class="m-icon" aria-hidden="true">shield_person</span>
+				Manage<span class="m-visually-hidden"> {worldLabel(entry)}</span>
+			</a>
+		{/if}
+	</div>
 {/snippet}
 
-{#if worlds.length || groups.other.length}
+{#if groups.posted.size || groups.other.size}
 	<div class="cards">
-		{#if worlds.length}
+		{#if groups.posted.size}
 			<section aria-label="Worlds with your public posts">
-				{#each worlds as entry (entry.did)}{@render card(entry, true)}{/each}
+				{#each groups.posted.values() as entry (entry.did)}{@render card(entry, true)}{/each}
 			</section>
 		{/if}
-		{#each groups.other as entry (entry.did)}{@render card(entry, false)}{/each}
+		{#each groups.other.values() as entry (entry.did)}{@render card(entry, false)}{/each}
 	</div>
 {/if}
 
@@ -64,6 +103,18 @@
 		display: grid;
 		grid-template-columns: repeat(4, minmax(0, 1fr));
 		gap: 16px;
+	}
+	.tile {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		min-width: 0;
+	}
+	.tile > :global(a:first-child) {
+		flex: 1;
+	}
+	.tile > a {
+		align-self: start;
 	}
 	section {
 		display: contents;
@@ -84,7 +135,7 @@
 			scrollbar-width: none;
 			gap: 12px;
 		}
-		.cards :global(a) {
+		.tile {
 			flex: 0 0 216px;
 			scroll-snap-align: start;
 		}

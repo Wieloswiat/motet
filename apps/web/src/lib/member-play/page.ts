@@ -25,7 +25,12 @@ export type MemberPlace = { place: Place } & (
 	| { kind: 'withheld' }
 );
 
-export type MemberScenePage = { title: string; places: MemberPlace[]; next?: Place };
+export type MemberScenePage = {
+	title: string;
+	archived?: true;
+	places: MemberPlace[];
+	next?: Place;
+};
 
 function isObject(value: JsonValue | undefined): value is JsonObject {
 	return value !== null && value !== undefined && Object.getPrototypeOf(value) === Object.prototype;
@@ -124,9 +129,14 @@ export function decodeMemberScenePage(value: JsonValue, after?: Place): MemberSc
 	if (!isObject(value)) return null;
 
 	const hasNext = Object.hasOwn(value, 'next');
+	const fields = ['title', 'places'];
+
+	if (hasNext) fields.push('next');
+
+	if (value.archived === true) fields.push('archived');
 
 	if (
-		!hasFields(value, hasNext ? ['title', 'places', 'next'] : ['title', 'places']) ||
+		!hasFields(value, fields) ||
 		!boundedText(value.title, maxTitleBytes) ||
 		!Array.isArray(value.places) ||
 		value.places.length > maxScenePlaces
@@ -145,12 +155,18 @@ export function decodeMemberScenePage(value: JsonValue, after?: Place): MemberSc
 		previous = entry.place;
 	}
 
-	if (!hasNext) return { title: value.title, places };
+	const page: MemberScenePage = { title: value.title, places };
+
+	if (value.archived === true) page.archived = true;
+
+	if (!hasNext) return page;
 
 	const next = decodePlace(value.next);
 	const last = places.at(-1)?.place;
 
 	if (!next || !last || next.epoch !== last.epoch || next.seq !== last.seq) return null;
 
-	return { title: value.title, places, next };
+	page.next = next;
+
+	return page;
 }

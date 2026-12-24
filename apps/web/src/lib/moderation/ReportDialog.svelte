@@ -1,16 +1,15 @@
 <script lang="ts">
+	import type { ReportTarget } from './api.js';
 	import ReportForm from './ReportForm.svelte';
 
 	let {
 		actor,
 		subject,
 		post,
-		handle
-	}: {
-		actor: string;
-		subject: string;
-		post?: { uri: string; cid: string; excerpt?: string };
-		handle?: string;
+		handle,
+		onreport
+	}: ReportTarget & {
+		onreport?: (target: ReportTarget) => void;
 	} = $props();
 
 	const target = $derived(JSON.stringify([actor, subject, post?.uri, post?.cid]));
@@ -22,7 +21,10 @@
 		class="m-button m-button--variant_text m-button--size_sm"
 		type="button"
 		aria-haspopup="dialog"
-		onclick={() => (open = target)}
+		onclick={() => {
+			if (onreport) onreport({ actor, subject, post, handle });
+			else open = target;
+		}}
 	>
 		<span class="m-icon" aria-hidden="true">report</span>{post ? 'Report post' : 'Report account'}
 	</button>

@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import '../../../app.css';
+import { replies } from '../../../../test/member-requests.js';
 import CardActions from './CardActions.svelte';
 
 const player = { did: 'did:plc:abcdefghijklmnopqrstuvwx', handle: 'player.test' };
@@ -55,6 +56,46 @@ it('protects only unsaved changes to an existing character', async () => {
 	await view.getByRole('textbox', { name: 'Traits' }).fill('Seafaring');
 	expect(switchAccount()).toBe(false);
 });
+
+// An expired account grant can block any card change, not just a portrait upload.
+// A cancelled permission update must leave the unsaved edit and its version intact.
+it.each(['edit', 'delete'])(
+	'offers account renewal after a refused %s without a portrait',
+	async (mode) => {
+		const requests = replies(Response.json({ error: 'OAuthSessionRequired' }, { status: 403 }));
+		vi.stubGlobal('confirm', () => false);
+		const view = await render(CardActions, { player, card });
+		const edit = mode === 'edit';
+		await view.getByRole('button', { name: edit ? 'Edit card' : 'Delete card' }).click();
+		const name = view.getByRole('textbox', { name: 'Name' });
+
+		if (edit) await name.fill('Swallow');
+
+		const submit = view.getByRole('button', {
+			name: edit ? 'Publish changes' : 'Confirm deletion'
+		});
+
+		await submit.click();
+		const renew = view.getByRole('button', { name: 'Update permissions' });
+		await expect.element(renew).toBeVisible();
+		await expect
+			.element(view.getByRole('alert'))
+			.toHaveTextContent(
+				edit ? /copy your edits.*account permissions/i : /account permissions.*delete/i
+			);
+
+		if (edit) {
+			await renew.click();
+			await expect.element(name).toHaveValue('Swallow');
+		}
+
+		expect(requests).toHaveLength(1);
+		await submit.click();
+		await expect.element(view.getByRole('alert')).toHaveTextContent(/Could not confirm/);
+		expect(requests).toHaveLength(2);
+		expect(requests[1]).toEqual(requests[0]);
+	}
+);
 
 // Retrying against the latest CID would replace the other tab's text without showing it first.
 it('publishes only the reviewed version and keeps unsaved text after a conflict', async () => {

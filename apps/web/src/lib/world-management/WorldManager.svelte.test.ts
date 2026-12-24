@@ -317,3 +317,167 @@ it('offers renewal only for the missing management grant', async () => {
 	await expect.element(denied.getByRole('textbox')).not.toBeInTheDocument();
 	expect(requests).toHaveLength(2);
 });
+
+const privateWorld = { ...settings, public: false, membersOnly: true };
+
+const archived = {
+	...privateWorld,
+	revision: 'archived',
+	details: { ...details, config: { ...details.config, archived: true } }
+};
+
+// A settings edit must neither disappear into an archive nor be published by a status change.
+it('keeps unsaved rules across panels and requires explicit confirmation to archive and reopen', async () => {
+	await page.viewport(1120, 800);
+	const reopened = { ...privateWorld, revision: 'reopened' };
+
+	const requests = replies(
+		Response.json(privateWorld),
+		Response.json(archived),
+		Response.json(archived),
+		Response.json(reopened),
+		Response.json(reopened)
+	);
+
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	const rules = screen.getByRole('textbox', { name: 'Table rules' });
+	await rules.fill('Ask first.');
+	await button('Archive World').click();
+	await expect.element(button('Archive')).toBeDisabled();
+	await button('About and rules').click();
+	await expect.element(rules).toHaveValue('Ask first.');
+	await rules.fill(details.config.rules);
+	await button('Archive World').click();
+	await button('Archive').click();
+	await button('Cancel').click();
+	expect(requests).toHaveLength(1);
+	await button('Archive').click();
+	await button('Confirm archive').click();
+	await button('About and rules').click();
+	await expect.element(screen.getByText(details.config.rules)).toBeVisible();
+	await expect.element(rules).not.toBeInTheDocument();
+	await button('Reopen World').click();
+	await button('Reopen').click();
+	await button('Confirm reopen').click();
+	await button('About and rules').click();
+	await expect.element(rules).toBeEnabled();
+
+	const get = { world, actor, action: 'get' };
+	expect(requests).toEqual([
+		get,
+		{ world, actor, action: 'archive', revision: 'first', op: expect.any(String) },
+		get,
+		{ world, actor, action: 'reopen', revision: 'archived', op: expect.any(String) },
+		get
+	]);
+});
+
+// A committed change can lose either reply. A later reopen must win over the archive receipt.
+it('retries the same public archive without replaying it over a newer revision', async () => {
+	await page.viewport(390, 844);
+	const saved = { ...archived, public: true, membersOnly: false };
+
+	const requests = replies(
+		Response.json(settings),
+		Response.error(),
+		Response.json(saved),
+		Response.error(),
+		Response.json(saved),
+		Response.json({ ...settings, revision: 'later' }),
+		Response.json({ error: 'Conflict' }, { status: 409 })
+	);
+
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Archive World').click();
+	await button('Archive').click();
+	await button('Confirm archive').click();
+	await expect.element(button('Retry archive')).toBeVisible();
+	await expect.element(button('Archive')).toBeDisabled();
+	vi.stubGlobal('confirm', () => false);
+	expect(window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))).toBe(
+		false
+	);
+	await button('Retry archive').click();
+	await button('Retry archive').click();
+	await expect.element(button('Archive')).toBeEnabled();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await button('Archive').click();
+	await button('Confirm archive').click();
+	await expect.element(button('Reload settings')).toBeVisible();
+	await expect.element(button('Archive')).toBeDisabled();
+	await expect.element(button('Retry archive')).not.toBeInTheDocument();
+
+	const get = { world, actor, action: 'get' };
+	expect(requests).toEqual([
+		get,
+		{ world, actor, action: 'archive', revision: 'first', op: expect.any(String) },
+		requests[1],
+		get,
+		requests[1],
+		get,
+		{ world, actor, action: 'archive', revision: 'later', op: expect.any(String) }
+	]);
+});
+
+// A World with a private profile and public play cannot signal the archive to public readers.
+it('keeps legacy settings editable without offering to archive a mixed audience', async () => {
+	await page.viewport(1120, 800);
+	replies(Response.json({ ...settings, public: false }));
+	const screen = await render(WorldManager, { world, actor });
+	await expect.element(screen.getByRole('textbox', { name: 'Table rules' })).toBeEnabled();
+	await expect
+		.element(screen.getByRole('button', { name: 'Archive World' }))
+		.not.toBeInTheDocument();
+});
+
+// A dropped reply is not permission to keep the previous owner's private settings in the document.
+it('clears private settings and offers renewal instead of a fresh reopen when the grant expires', async () => {
+	await page.viewport(1120, 800);
+	replies(
+		Response.json(archived),
+		Response.json(privateWorld),
+		Response.json({ error: 'OAuthSessionRequired' }, { status: 403 })
+	);
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Reopen World').click();
+	await button('Reopen').click();
+	await button('Confirm reopen').click();
+	await expect.element(button('Update permissions')).toBeVisible();
+	await expect.element(screen.getByRole('navigation', { name: 'Manage' })).not.toBeInTheDocument();
+	await expect.element(button('Retry reopen')).not.toBeInTheDocument();
+});
+
+// A reply racing an account change cannot put the old owner's private rules or actions back.
+it('aborts the private archive check on account change and forgets the pending operation', async () => {
+	await page.viewport(1120, 800);
+	replies(Response.json(privateWorld));
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Archive World').click();
+	await button('Archive').click();
+	const check = Promise.withResolvers<Response>();
+	let signal: AbortSignal | null | undefined;
+	vi.stubGlobal(
+		'fetch',
+		vi
+			.fn((_url: string, init: RequestInit) => {
+				signal = init.signal;
+
+				return check.promise;
+			})
+			.mockResolvedValueOnce(Response.json(archived))
+	);
+	await button('Confirm archive').click();
+	await expect.poll(() => signal?.aborted).toBe(false);
+	const nav = screen.getByRole('navigation', { name: 'Manage' }).element();
+	window.dispatchEvent(new Event('motet:stale-account'));
+	expect(signal?.aborted).toBe(true);
+	expect(nav.isConnected).toBe(false);
+	check.resolve(Response.json(archived));
+	await expect.element(button('Reload')).toBeVisible();
+	await expect.element(button('Reopen World')).not.toBeInTheDocument();
+	await expect.element(button('Retry archive')).not.toBeInTheDocument();
+});

@@ -29,6 +29,18 @@ describe('decodeMemberScenePage', () => {
 		expect(decodeMemberScenePage(page([]))).toEqual({ title, places: [] });
 	});
 
+	it('keeps archive status across cursors and never treats malformed status as live', () => {
+		for (const input of [page([post], place), page([post])]) {
+			const history = { ...input, archived: true };
+			expect(decodeMemberScenePage(history)).toEqual(history);
+			expect(decodeMemberScenePage({ ...history, world: 'hidden' })).toBeNull();
+
+			for (const archived of [false, null, 1, 'true']) {
+				expect(decodeMemberScenePage({ ...input, archived })).toBeNull();
+			}
+		}
+	});
+
 	it('refuses the whole page if a withheld place carries content or identifiers', () => {
 		const late = { ...withheld, place: { epoch: 1, seq: 3 } };
 

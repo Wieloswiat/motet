@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
+	import { at_motet_pilot_profile as record } from '@motet/lexicons';
 	import AccountActions from '#lib/components/AccountActions.svelte';
 	import type { Account } from '#lib/components/accounts.js';
 	import ReaderMenu from '#lib/components/ReaderMenu.svelte';
@@ -42,6 +43,9 @@
 
 	let target = $state('');
 	let profileFor = $state<string>();
+	let profile = $state<Profile>();
+	let removal = $state.raw<{ actor: string; request: Promise<void> }>();
+	const deleting = $derived(!!removal && removal.actor === data.session?.did);
 	const selected = $derived(sections.find(({ id }) => id === target));
 	const section = $derived(selected ?? account);
 
@@ -52,8 +56,26 @@
 
 		if (hash !== '#main-content') target = hash.slice(1);
 
-		if (hash === '#profile') profileFor = data.session?.did;
+		if (target === 'profile' && !deleting) profileFor = data.session?.did;
 	});
+
+	// Keep the request alive across fragment changes. A lost reply can still follow a commit.
+	async function trackRemoval(uri: string, request: Promise<void>) {
+		const actor = data.session?.did;
+
+		if (!actor || uri !== `at://${actor}/${record.ProfileNsid}/self`) return;
+		removal = { actor, request };
+
+		const confirmed = await request.then(
+			() => true,
+			() => false
+		);
+
+		if (removal?.request !== request) return;
+		removal = undefined;
+
+		if (actor === data.session?.did) profile?.removed(confirmed);
+	}
 </script>
 
 <svelte:head><title>Settings · Motet</title></svelte:head>
@@ -86,9 +108,12 @@
 				</a>
 				<h2 id={section.id} tabindex="-1">{section.label}</h2>
 				{#key data.session?.did}
+					{#if deleting && section.id === 'profile'}
+						<p role="status">Checking your profile…</p>
+					{/if}
 					{#if data.session && profileFor === data.session.did}
-						<div hidden={section.id !== 'profile'}>
-							<Profile author={data.session.did} />
+						<div hidden={section.id !== 'profile' || deleting}>
+							<Profile bind:this={profile} author={data.session.did} />
 						</div>
 					{/if}
 					{#if section.id === 'account'}
@@ -118,10 +143,13 @@
 						<Writing />
 					{:else if section.id === 'privacy'}
 						<Privacy />
-					{:else if section.id === 'data' && data.session}
-						<YourData did={data.session.did} />
 					{:else if section.id === 'invites' && data.session && data.canManageInvites}
 						<Invitations operator={data.session.did} />
+					{/if}
+					{#if data.session && (section.id === 'data' || deleting)}
+						<div class="records" hidden={section.id !== 'data'}>
+							<YourData did={data.session.did} onremoving={trackRemoval} />
+						</div>
 					{/if}
 				{/key}
 			</section>
@@ -158,6 +186,9 @@
 		margin: 0;
 		font: 600 22px/28px var(--font-ui);
 		scroll-margin-top: calc(var(--chrome-offset, 72px) + 64px);
+	}
+	.records:not([hidden]) {
+		display: contents;
 	}
 	.sign-in {
 		align-self: flex-start;

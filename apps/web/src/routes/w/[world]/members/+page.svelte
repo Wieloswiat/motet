@@ -2,6 +2,7 @@
 	import { worldLabel } from '#lib/motet/world-name.js';
 	import { resolve } from '$app/paths';
 	import WorldNav from '../WorldNav.svelte';
+	import Away from '#lib/away/Away.svelte';
 	import Membership from '#lib/components/Membership.svelte';
 	import type { PageProps } from './$types';
 
@@ -28,11 +29,17 @@
 					</a>
 				{/if}
 				<Membership
+					archived={data.world.config?.archived}
 					world={data.world.did}
 					actor={data.session.did}
 					onstatus={(status, membersOnly) => (membership = { key: current, status, membersOnly })}
 				/>
 				{#if membership?.key === current && (membership.status === 'owner' || membership.status === 'member')}
+					{#if membership.membersOnly === false}
+						{#key membership}
+							<Away world={data.world.did} actor={data.session.did} list />
+						{/key}
+					{/if}
 					<a
 						class="m-button m-button--variant_outline"
 						href={resolve('/w/[world]/play', { world: encodeURIComponent(data.world.did) })}

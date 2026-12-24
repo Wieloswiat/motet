@@ -8,7 +8,7 @@ use motet_net::Fetcher;
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 
-use super::{PdsClient, PdsError, SessionRef, limits, method_url, resource_body, successful_body};
+use super::{Grant, PdsClient, PdsError, limits, method_url, resource_body, successful_body};
 use crate::auth::Server;
 
 pub(crate) const MAX_PORTRAIT_BYTES: usize = 240_000;
@@ -45,20 +45,11 @@ fn confirmed(reply: &Value, expected: Blob) -> Result<Blob, PdsError> {
 }
 
 impl PdsClient {
-    pub(crate) async fn upload_portrait(
-        &self,
-        session: &SessionRef,
-        author: &str,
-        data: Vec<u8>,
-    ) -> Result<Blob, PdsError> {
+    pub(super) async fn upload_portrait(&self, grant: &Grant, data: Vec<u8>) -> Result<Blob, PdsError> {
         if data.is_empty() || data.len() > MAX_PORTRAIT_BYTES {
             return Err(PdsError::InvalidRequest);
         }
-        let grant = self.fresh_grant(session).await?;
-        if grant.did != author {
-            return Err(PdsError::Session);
-        }
-        if !ScopesSet::from_scope_string_for(&grant.scope, author).allows_blob(MIME) {
+        if !ScopesSet::from_scope_string_for(&grant.scope, &grant.did).allows_blob(MIME) {
             return Err(PdsError::Status(StatusCode::FORBIDDEN));
         }
         let url = method_url(&self.fetcher, &grant.pds, "com.atproto.repo.uploadBlob")?;
@@ -69,7 +60,7 @@ impl PdsClient {
         };
         let mut bounds = limits(&self.fetcher);
         bounds.max_response_bytes = Some(self.fetcher.max_response_bytes().min(4096));
-        let response = resource_body(&self.fetcher, &grant, Method::POST, &url, Some(body), bounds).await?;
+        let response = resource_body(&self.fetcher, grant, Method::POST, &url, Some(body), bounds).await?;
         confirmed(&successful_body(response)?, expected)
     }
 }

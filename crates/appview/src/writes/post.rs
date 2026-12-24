@@ -26,7 +26,7 @@ use crate::auth::{
     store::{SessionRef, StoreError},
 };
 use crate::outbox::{self, DispatchPermission, EnqueuePost, Job};
-use crate::writes::client::{Client, ClientError};
+use crate::writes::client::{Client, ClientError, PublicPosting};
 
 const POST: &str = "at.motet.pilot.post";
 const SUBMIT: &str = "at.motet.pilot.play.submitAdmission";
@@ -191,7 +191,7 @@ fn scene_unavailable() -> XrpcError {
     XrpcError::Protocol {
         status: StatusCode::SERVICE_UNAVAILABLE,
         name: "UpstreamFailure",
-        message: "The World host could not confirm a public scene.".into(),
+        message: "The World host could not confirm public posting for this scene.".into(),
     }
 }
 
@@ -199,7 +199,7 @@ fn public_closed() -> XrpcError {
     XrpcError::Protocol {
         status: StatusCode::CONFLICT,
         name: "PublicPostingClosed",
-        message: "Public posting has closed for this World. No new public send was started for this post.".into(),
+        message: "Public posting is closed. Retry only with the same operation ID and unchanged post.".into(),
     }
 }
 
@@ -366,8 +366,8 @@ async fn enqueue_public(
     request: &CreatePost,
     identity: &Value,
 ) -> Result<Uuid, XrpcError> {
-    let proof = state.client.is_public_scene(&request.world, &request.scene).await;
-    if !matches!(proof, Ok(true))
+    let proof = state.client.public_posting(&request.world, &request.scene).await;
+    if !matches!(proof, Ok(PublicPosting::Open))
         || !reply_available(&state.pool, &request.world, &request.scene, identity)
             .await
             .map_err(internal)?
@@ -380,6 +380,7 @@ async fn enqueue_public(
             Some((id, true)) => Ok(id),
             Some((_, false)) => Err(operation_reused()),
             None if proof.is_err() => Err(scene_unavailable()),
+            None if matches!(proof, Ok(PublicPosting::Archived)) => Err(public_closed()),
             None => Err(XrpcError::NotFound),
         };
     }
@@ -414,8 +415,18 @@ fn response(outcome: Value) -> Result<Response, XrpcError> {
         return Err(match outcome.get("error").and_then(Value::as_str) {
             Some("forbidden") => forbidden(),
             Some("scene_not_public" | "reply_not_found") => XrpcError::NotFound,
-            Some("public_closed") => public_closed(),
-            Some("scene_unavailable") => scene_unavailable(),
+            // Only a terminal outbox receipt rules out a send by this operation.
+            // A pre-enqueue refusal can race another request for the same key.
+            Some("public_closed") => XrpcError::Protocol {
+                status: StatusCode::CONFLICT,
+                name: "PublicPostNotSent",
+                message: "Posting closed before Motet sent this post. This attempt has ended.".into(),
+            },
+            Some("scene_unavailable") => XrpcError::Protocol {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                name: "PublicPostQueued",
+                message: "Your post is queued. Motet will retry automatically. Do not post it again.".into(),
+            },
             Some("publication_uncertain") => publication_uncertain(),
             Some("conflict") => XrpcError::InvalidRequest("post record key is already in use".into()),
             _ => upstream_failure(),
@@ -607,6 +618,25 @@ async fn reconcile_closed(
     Ok(())
 }
 
+async fn grant_failure(
+    pool: &PgPool,
+    job: &Job,
+    owner: &str,
+    send: &PublicSend<'_>,
+    error: &PdsError,
+) -> sqlx::Result<()> {
+    match error {
+        PdsError::Store(StoreError::Busy) if !send.recovering => {
+            outbox::retry_publication(pool, job, owner).await?;
+        }
+        PdsError::Session | PdsError::Refresh => {
+            outbox::pause(pool, job, owner, &json!({"error":"forbidden"})).await?;
+        }
+        _ => uncertain(pool, job, owner).await?,
+    }
+    Ok(())
+}
+
 async fn send_public_record(
     pool: &PgPool,
     auth: &auth::Server,
@@ -616,31 +646,35 @@ async fn send_public_record(
     session: &SessionRef,
     send: PublicSend<'_>,
 ) -> sqlx::Result<Option<(Value, bool)>> {
-    if !confirm_scene(pool, client, job, owner, &send).await? {
-        return Ok(None);
-    }
     let prepared = match auth
         .pds()
         .prepare_public_post(session, &job.account, send.rkey, send.record)
         .await
     {
         Ok(prepared) => prepared,
-        Err(PdsError::Store(StoreError::Busy)) if !send.recovering => {
-            outbox::retry_publication(pool, job, owner).await?;
-            return Ok(None);
-        }
-        Err(PdsError::Session | PdsError::Refresh) => {
-            outbox::pause(pool, job, owner, &json!({"error":"forbidden"})).await?;
-            return Ok(None);
-        }
-        Err(_) => {
-            uncertain(pool, job, owner).await?;
+        Err(error) => {
+            grant_failure(pool, job, owner, &send, &error).await?;
             return Ok(None);
         }
     };
     let origin = prepared.pds();
     if send.pds.is_some_and(|pds| pds != origin) {
         uncertain(pool, job, owner).await?;
+        return Ok(None);
+    }
+    // The World can archive while we refresh. No remote check can recall
+    // a create already in flight; admission still checks the World writer.
+    if !confirm_posting(pool, client, job, owner, &send).await? {
+        return Ok(None);
+    }
+    // Do not dispatch a prepared grant revoked during the host checks.
+    let session_error = match auth.pds().live_session_did(session).await {
+        Ok(did) if did == job.account => None,
+        Ok(_) => Some(PdsError::Session),
+        Err(error) => Some(error),
+    };
+    if let Some(error) = session_error {
+        grant_failure(pool, job, owner, &send, &error).await?;
         return Ok(None);
     }
     // An admission can disappear while the post waits in the queue or refreshes its grant.
@@ -702,18 +736,20 @@ async fn send_public_record(
     }
 }
 
-async fn confirm_scene(
+async fn confirm_posting(
     pool: &PgPool,
     client: &Client,
     job: &Job,
     owner: &str,
     send: &PublicSend<'_>,
 ) -> sqlx::Result<bool> {
-    match client.is_public_scene(send.world, send.scene).await {
-        Ok(true) => return Ok(true),
-        // A prior create may still land; keep the job for read-back without sending.
+    match client.public_posting(send.world, send.scene).await {
+        Ok(PublicPosting::Open) => return Ok(true),
+        // A prior create may still land. Unlike a permanent cutoff, archive
+        // can end, so the retry keeps its place in the author's queue.
         _ if send.recovering => uncertain(pool, job, owner).await?,
-        Ok(false) => {
+        Ok(PublicPosting::Archived) => cancel_unsent(pool, job, owner).await?,
+        Ok(PublicPosting::SceneMissing) => {
             outbox::finish(pool, job, owner, true, &json!({"error": "scene_not_public"})).await?;
         }
         Err(_) => {

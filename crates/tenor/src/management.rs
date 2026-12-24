@@ -10,7 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_play_manageworld::{ManageWorldInput, NSID};
 use motet_lexicons::at_motet_pilot_worldconfig::WorldConfig;
-use motet_lexicons::at_motet_pilot_worlddefs::{Details, Settings};
+use motet_lexicons::at_motet_pilot_worlddefs::{Config, Details, Settings};
 use motet_lexicons::group_opensocial_declaration::Declaration;
 use motet_lexicons::group_opensocial_permissions::Permissions;
 use motet_lexicons::group_opensocial_profile::Profile;
@@ -50,7 +50,21 @@ pub(crate) fn register<S: Clone + Send + Sync + 'static>(
             }
             let save = match (request.action.as_str(), request.op, request.revision, request.details) {
                 ("get", None, None, None) => None,
-                ("save", Some(op), Some(revision), Some(details)) => Some(Save { op, revision, details }),
+                ("save", Some(op), Some(revision), Some(details)) => Some(Save {
+                    op,
+                    revision,
+                    change: Change::Edit(Box::new(details)),
+                }),
+                ("archive", Some(op), Some(revision), None) => Some(Save {
+                    op,
+                    revision,
+                    change: Change::SetArchived(true),
+                }),
+                ("reopen", Some(op), Some(revision), None) => Some(Save {
+                    op,
+                    revision,
+                    change: Change::SetArchived(false),
+                }),
                 _ => return Err(invalid()),
             };
             let actor = Actor::from_caller(caller, Did::new(request.world)).map_err(error)?;
@@ -99,7 +113,16 @@ struct Manage {
 struct Save {
     op: String,
     revision: String,
-    details: Details,
+    change: Change,
+}
+
+// Save receipts already hash the bare details object. A boolean target keeps
+// those digests valid and identifies a transition even after later edits.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Change {
+    Edit(Box<Details>),
+    SetArchived(bool),
 }
 
 impl Op for Manage {
@@ -109,7 +132,7 @@ impl Op for Manage {
     async fn run(self, txn: &mut Txn<'_>) -> Result<Settings, SpaceError> {
         let actor = self.actor;
         let world = &actor.world;
-        // Both actions share a method. A token used to read could otherwise
+        // All actions share a method. A token used to read could otherwise
         // be spent again with a different body to overwrite the profile.
         actor.consume(txn).await?;
         let info = require_active_world(txn, world).await?;
@@ -248,6 +271,11 @@ impl Snapshot {
                 (Some(cid), Some(value.config))
             }
         };
+        // The marker guards other writes without reading a whole theme. Never
+        // accept a settings snapshot that disagrees with that guard.
+        if config.as_ref().and_then(|c| c.archived) != world::archived(txn, world).await?.then_some(true) {
+            return Err(SpaceError::Conflict);
+        }
         // A legacy profile never opted in to automatic joins. Saving a new
         // theme must not activate a policy written through the generic API.
         if config.is_none() && profile.join_policy != "invite" {
@@ -347,6 +375,51 @@ fn authorize_write(
     Ok(())
 }
 
+// Even a profile-only first save needs a matching owner-authored config.
+// Later saves clear settings explicitly with an empty object.
+fn configuration(details: &mut Details, update: bool) -> Result<&mut Config, SpaceError> {
+    if details.config.is_none() && !update {
+        details.config = Some(serde_json::from_value(serde_json::json!({}))?);
+    }
+    details.config.as_mut().ok_or(SpaceError::Conflict)
+}
+
+impl Change {
+    fn stage(self, txn: &mut Txn<'_>, world: &Did, settings: &mut Settings) -> Result<(), SpaceError> {
+        let current = settings.details.config.as_ref();
+        let update = current.is_some();
+        let archived = current.is_some_and(|config| config.archived == Some(true));
+        match self {
+            Self::Edit(mut details) => {
+                if !settings.public && details.join_policy != "invite" {
+                    return Err(SpaceError::NotAuthorized);
+                }
+                if archived || !configuration(&mut details, update)?.can_replace(current, settings.public) {
+                    return Err(SpaceError::Conflict);
+                }
+                settings.details = *details;
+            }
+            Self::SetArchived(target) => {
+                // Public play cannot see an archive flag stored in the GM Space.
+                if target && !settings.public && !settings.members_only {
+                    return Err(SpaceError::Conflict);
+                }
+                // A legacy name may be readable but too long to save with a config.
+                if target == archived || !settings.details.valid() {
+                    return Err(SpaceError::Conflict);
+                }
+                configuration(&mut settings.details, update)?.archived = target.then_some(true);
+                if target {
+                    txn.put(keys::world_archive(world), bytes::Bytes::from_static(b"1"));
+                } else {
+                    txn.delete(keys::world_archive(world));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Save {
     async fn apply(
         self,
@@ -358,48 +431,50 @@ impl Save {
     ) -> Result<Settings, SpaceError> {
         let world = &actor.world;
         let mut settings = snapshot.settings;
-        if !settings.public && self.details.join_policy != "invite" {
-            return Err(SpaceError::NotAuthorized);
-        }
         let key = keys::management_operation(world, &actor.member, &self.op);
-        let intent: [u8; 32] = Sha256::digest(serde_json::to_vec(&(
-            settings.public,
-            settings.members_only,
-            &self.revision,
-            &self.details,
-        ))?)
-        .into();
         let receipt: Option<Receipt> = txn.get(&key).await?.as_deref().map(spaces::decode).transpose()?;
         let update = receipt
             .as_ref()
             .map_or_else(|| snapshot.config_cid.is_some(), |prior| prior.update);
         authorize_write(policy, world, meta, settings.public, update)?;
-        // Even a profile-only first save needs a matching owner-authored
-        // config. Later saves clear settings explicitly with an empty object.
-        let config = match self.details.config {
-            Some(config) => config,
-            None if update => return Err(SpaceError::Conflict),
-            None => serde_json::from_value(serde_json::json!({}))?,
-        };
+        if !update && matches!(self.change, Change::SetArchived(true)) {
+            // Archiving creates a legacy World’s first config. The owner must
+            // also be able to update that record to reopen the World.
+            authorize_write(policy, world, meta, settings.public, true)?;
+        }
+        let intent: [u8; 32] = Sha256::digest(serde_json::to_vec(&(
+            settings.public,
+            settings.members_only,
+            &self.revision,
+            &self.change,
+        ))?)
+        .into();
         if let Some(receipt) = receipt {
             if intent != receipt.intent {
                 return Err(SpaceError::Conflict);
             }
-            settings.revision = receipt.revision;
-            settings.details = Details {
-                config: Some(config),
-                ..self.details
-            };
+            // Edits replay the original save. Lifecycle retries report current
+            // settings, even if another tab has since reversed the transition.
+            if let Change::Edit(mut details) = self.change {
+                configuration(&mut details, update)?;
+                settings.revision = receipt.revision;
+                settings.details = *details;
+            }
             return Ok(settings);
         }
-        if settings.revision != self.revision || !config.can_replace(settings.details.config.as_ref(), settings.public)
-        {
+        if settings.revision != self.revision {
             return Err(SpaceError::Conflict);
         }
+        let action = match self.change {
+            Change::Edit(_) => NSID.into(),
+            Change::SetArchived(true) => format!("{NSID}.archive"),
+            Change::SetArchived(false) => format!("{NSID}.reopen"),
+        };
+        self.change.stage(txn, world, &mut settings)?;
         let profile = Profile {
-            display_name: self.details.display_name,
-            description: self.details.description,
-            join_policy: self.details.join_policy,
+            display_name: settings.details.display_name,
+            description: settings.details.description,
+            join_policy: settings.details.join_policy,
             ..snapshot.profile
         };
         let mut write = SpaceWrite::create(Profile::NSID, "self", &profile)?;
@@ -413,13 +488,13 @@ impl Save {
             .and_then(|item| item.cid)
             .ok_or(SpaceError::Conflict)?;
         let record = repo::record_from_json(&serde_json::json!({
-            "$type": WorldConfig::NSID, "profileCid": profile_cid, "config": config,
+            "$type": WorldConfig::NSID, "profileCid": profile_cid, "config": settings.details.config,
         }))?;
         let config_cid = Some(atproto_dasl::cid::compute_cid(&record));
         if config_cid != snapshot.config_cid {
             write_config(txn, world, settings.public, snapshot.config_cid, record).await?;
         }
-        actor.audit(txn, NSID, &format!("at://{world}")).await?;
+        actor.audit(txn, &action, &format!("at://{world}")).await?;
         let revision = revision(
             world,
             settings.public,
@@ -434,13 +509,9 @@ impl Save {
         };
         txn.put(key, spaces::encode(&receipt)?);
         settings.revision = receipt.revision;
-        settings.details = Details {
-            display_name: profile.display_name,
-            description: profile.description,
-            join_policy: profile.join_policy,
-            config: Some(config),
-            extra: self.details.extra,
-        };
+        settings.details.display_name = profile.display_name;
+        settings.details.description = profile.description;
+        settings.details.join_policy = profile.join_policy;
         Ok(settings)
     }
 }

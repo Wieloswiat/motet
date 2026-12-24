@@ -232,6 +232,7 @@ impl GetRecord {
             author: Did::new(author),
             world: Did::new(post.world),
             scene: SceneId::new(post.scene),
+            register: post.register,
             roll: post.roll,
         })
     }
@@ -348,6 +349,12 @@ mod tests {
         assert!(verify(&plain, "at://other", plain.clone()).is_none());
         let fetched = verify(&plain, &uri, plain.clone()).expect("valid plain post");
         assert!(fetched.roll.is_none());
+        assert_eq!(fetched.register, "in-character");
+        let mut aside = plain.clone();
+        aside["register"] = json!("out-of-character");
+        assert!(verify(&plain, &uri, aside.clone()).is_none());
+        let aside = verify(&aside, &uri, aside.clone()).expect("valid aside");
+        assert_eq!(aside.register, "out-of-character");
         for path in ["/extension", "/body", "/roll/sides"] {
             let mut altered = post.clone();
             *altered.pointer_mut(path).unwrap() = if path == "/roll/sides" {

@@ -9,9 +9,11 @@
 	let {
 		world,
 		actor,
+		archived,
 		review,
 		invite
-	}: { world: string; actor: string; review: () => void; invite: () => void } = $props();
+	}: { world: string; actor: string; archived: boolean; review: () => void; invite: () => void } =
+		$props();
 
 	let reviews = $state('Checking applications…');
 	let invitations = $state('Checking invitations…');
@@ -56,7 +58,7 @@
 			if (signal.aborted) return;
 			invitations =
 				result.status === 'owner' && result.invitations
-					? `${result.invitations.length} awaiting a reply`
+					? `${result.invitations.length} ${archived ? 'pending' : 'awaiting a reply'}`
 					: unavailable;
 		} catch {
 			if (!signal.aborted) invitations = unavailable;
@@ -88,7 +90,7 @@
 {/snippet}
 
 <div>
-	{@render task('Applications', 'how_to_reg', reviews, 'Review', review)}
+	{@render task('Applications', 'how_to_reg', reviews, archived ? 'View' : 'Review', review)}
 	{@render task('Invitations', 'mail', invitations, 'Manage invites', invite)}
 </div>
 

@@ -9,13 +9,17 @@
 	import { invalidText } from './ApplicationField.svelte';
 	import ApplicationAnswers from './ApplicationAnswers.svelte';
 
-	let { result, send }: { result: api.ApplicationsOutput; send: (input: Action) => void } =
+	let {
+		result,
+		send,
+		archived
+	}: { result: api.ApplicationsOutput; send: (input: Action) => void; archived: boolean } =
 		$props();
 
 	let selected = $state(0);
 	const current = $derived(result.applications[selected]);
 
-	const approvalsClosed = $derived(result.closed || result.joinPolicy !== 'approval');
+	const approvalsClosed = $derived(archived || result.closed || result.joinPolicy !== 'approval');
 
 	const expired = $derived(
 		!!result.details.config?.recruiting?.closesAt &&
@@ -28,6 +32,7 @@
 	);
 
 	let action = $state('');
+	const actionBlocked = $derived(archived && action !== 'decline');
 	let note = $state('');
 	const badNote = $derived(invalidText(note.trim(), 1000, true));
 	export const canLeave = guardProse(() => !!note.trim());
@@ -42,7 +47,7 @@
 	}
 
 	function decide() {
-		if (!action || badNote || (action === 'revise' && !note.trim())) return;
+		if (!action || actionBlocked || badNote || (action === 'revise' && !note.trim())) return;
 		send({
 			action,
 			member: current.member,
@@ -109,8 +114,8 @@
 			{/if}
 			{#if !action}
 				<div class="row">
-					{#if current.status === 'pending'}
-						{#if result.joinPolicy === 'approval' && !result.closed && current.revision === result.revision}
+					{#if !archived && current.status === 'pending'}
+						{#if !approvalsClosed && current.revision === result.revision}
 							<button
 								type="button"
 								class="m-button m-button--variant_filled"
@@ -162,7 +167,7 @@
 					<button
 						type="button"
 						class="m-button m-button--variant_filled"
-						disabled={badNote || (action === 'revise' && !note.trim())}
+						disabled={actionBlocked || badNote || (action === 'revise' && !note.trim())}
 						onclick={decide}
 						>{action === 'accept'
 							? 'Confirm approval'

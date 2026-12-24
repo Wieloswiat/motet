@@ -158,6 +158,12 @@ it('uses a notice as the World description only while recruiting', async () => {
 			displayName: 'South',
 			joinPolicy: 'open',
 			config: { recruiting: { notice: 'Seeking a crew' } }
+		},
+		{
+			did: 'did:plc:east',
+			displayName: 'East',
+			joinPolicy: 'open',
+			config: { archived: true, recruiting: { notice: 'Crew wanted' } }
 		}
 	];
 
@@ -171,6 +177,9 @@ it('uses a notice as the World description only while recruiting', async () => {
 	await expect
 		.element(screen.getByRole('link', { name: /South/ }))
 		.toHaveTextContent('Seeking a crew');
+	const archived = screen.getByRole('link', { name: /East/ });
+	await expect.element(archived).toHaveTextContent('Archived');
+	await expect.element(archived).not.toHaveTextContent(/Open|Crew wanted/);
 });
 
 // A stale cross-World URI must not send readers to another article with the same page key.

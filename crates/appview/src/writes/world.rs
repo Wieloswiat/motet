@@ -22,6 +22,7 @@ pub(crate) mod management;
 mod member_worlds;
 pub(crate) mod members_scene;
 mod membership;
+mod turns;
 
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
 const CREATE_WORLD: &str = "at.motet.pilot.tenor.createWorld";
@@ -77,7 +78,7 @@ pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service
     } else {
         service
     };
-    let service = management::register(service);
+    let service = turns::register(management::register(service));
     creation_capability::register(service)
         .method(member_worlds::METHOD, member_worlds::handle)
         .method(membership::METHOD, membership::handle)
@@ -206,15 +207,29 @@ async fn finish_world(state: Arc<State>, caller: Caller, input: Input) -> Result
     Ok(Json(created).into_response())
 }
 
-#[derive(Deserialize)]
+// Tenor compares the whole request on retry. Do not add nulls to older operations.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OpenInput {
     world: String,
     op: String,
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     arc: Option<String>,
     #[serde(default)]
     cast: Vec<String>,
+    #[serde(default, deserialize_with = "turn_days", skip_serializing_if = "Option::is_none")]
+    turn_days: Option<i64>,
+}
+
+// Only omission selects Free. Never silently discard a malformed schedule.
+fn turn_days<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    match i64::deserialize(deserializer)? {
+        days @ (3 | 7 | 14) => Ok(Some(days)),
+        _ => Err(serde::de::Error::custom("invalid turn length")),
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -225,11 +240,23 @@ struct Opened {
 }
 
 async fn open_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
-    let request: OpenInput = serde_json::from_slice(&input.body).map_err(invalid)?;
-    atproto_record::record_key::check_record_key(&request.op).map_err(invalid)?;
-    for key in request.location.iter().chain(&request.arc) {
-        atproto_record::record_key::check_record_key(key).map_err(invalid)?;
+    let request = crate::writes::post::decode_input::<OpenInput>(&input, "invalid scene request");
+    // Free scenes also support delegated clients. Authenticate them before
+    // returning a decoding error, without ever delegating an ordered open.
+    let (session, ordered_actor) = if request.as_ref().is_ok_and(|r| r.turn_days.is_some()) {
+        let Caller::AppviewSession { did, .. } = &caller else {
+            return Err(XrpcError::AuthRequired);
+        };
+        (management::session(&state, &caller, &input, did).await?, Some(did))
+    } else {
+        (state.auth.delegated_session(&caller, &input.headers).await?.1, None)
+    };
+    let mut request = request?;
+    for key in std::iter::once(&request.op)
+        .chain(&request.location)
+        .chain(&request.arc)
+    {
+        atproto_record::record_key::check_record_key(key).map_err(|_| invalid("invalid scene request key"))?;
     }
     if request.title.len() > 1200 {
         return Err(invalid("scene title exceeds 1200 bytes"));
@@ -238,53 +265,77 @@ async fn open_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<R
         return Err(invalid("cast exceeds 100 members"));
     }
     let target = state.client.world_target(&request.world).await.map_err(client_error)?;
-    let cast = resolve_cast(&state.client, request.cast).await?;
-    let token = state
-        .auth
-        .pds()
-        .service_token_by_ref(&session, target.audience(), OPEN_SCENE)
-        .await
-        .map_err(pds_error)?;
-    let mut body = json!({
-        "op": request.op,
-        "world": request.world,
-        "title": request.title,
-        "cast": cast,
-    });
-    // Tenor compares the whole request on retry. Do not add nulls to older operations.
-    let fields = body.as_object_mut().ok_or(XrpcError::Internal)?;
-    if let Some(location) = request.location {
-        fields.insert("location".into(), location.into());
-    }
-    if let Some(arc) = request.arc {
-        fields.insert("arc".into(), arc.into());
-    }
-    let response = state
-        .client
-        .post(&target, &token, OPEN_SCENE, &body)
-        .await
-        .map_err(client_error)?;
+    let response = if let Some(actor) = ordered_actor {
+        require_ordered_turns(&state, &session, &target, &request.world).await?;
+        request.cast = resolve_cast(&state.client, request.cast, CastOrder::AsGiven).await?;
+        let session = management::session(&state, &caller, &input, actor).await?;
+        management::send_to(&state, &session, &target, OPEN_SCENE, &request).await?
+    } else {
+        request.cast = resolve_cast(&state.client, request.cast, CastOrder::Canonical).await?;
+        let token = state
+            .auth
+            .pds()
+            .service_token_by_ref(&session, target.audience(), OPEN_SCENE)
+            .await
+            .map_err(pds_error)?;
+        let body = serde_json::to_value(&request).map_err(|_| XrpcError::Internal)?;
+        state
+            .client
+            .post(&target, &token, OPEN_SCENE, &body)
+            .await
+            .map_err(client_error)?
+    };
     let opened: Opened = serde_json::from_value(response).map_err(|_| upstream())?;
     if atproto_record::record_key::check_record_key(&opened.scene).is_err()
-        || opened.uri.is_empty()
-        || opened.cid.is_empty()
+        || opened.uri != format!("at://{}/at.motet.pilot.scene/{}", request.world, opened.scene)
+        || opened.cid.parse::<atproto_dasl::Cid>().is_err()
     {
         return Err(upstream());
     }
     Ok(Json(opened).into_response())
 }
 
+#[derive(Clone, Copy)]
+enum CastOrder {
+    Canonical,
+    AsGiven,
+}
+
+impl CastOrder {
+    fn normalize(self, cast: &mut Vec<String>) -> Result<(), XrpcError> {
+        match self {
+            // Legacy receipts compare the sorted set, even for cast edits.
+            Self::Canonical => {
+                cast.sort_unstable();
+                cast.dedup();
+            }
+            Self::AsGiven => {
+                let mut seen = BTreeSet::new();
+                if !cast.iter().all(|did| seen.insert(did)) {
+                    return Err(invalid("ordered cast contains the same player twice"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn resolve_cast(
     client: &crate::writes::client::Client,
-    identifiers: Vec<String>,
-) -> Result<BTreeSet<String>, XrpcError> {
-    let identifiers: BTreeSet<_> = identifiers.into_iter().collect();
-    stream::iter(identifiers)
+    mut identifiers: Vec<String>,
+    order: CastOrder,
+) -> Result<Vec<String>, XrpcError> {
+    order.normalize(&mut identifiers)?;
+    // Lookup speed must not decide who goes first. A handle and a DID can
+    // also name the same player, so check the resolved identities again.
+    let mut cast = stream::iter(identifiers)
         .map(|identifier| async move { client.member_did(&identifier).await })
-        .buffer_unordered(8)
+        .buffered(8)
         .try_collect()
         .await
-        .map_err(client_error)
+        .map_err(client_error)?;
+    order.normalize(&mut cast)?;
+    Ok(cast)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -324,7 +375,7 @@ async fn set_scene_cast(state: Arc<State>, caller: Caller, input: Input) -> Resu
         .world_target(&request.scene.world)
         .await
         .map_err(client_error)?;
-    let cast = resolve_cast(&state.client, request.cast).await?;
+    let cast = resolve_cast(&state.client, request.cast, CastOrder::Canonical).await?;
     let body = json!({
         "world": request.scene.world,
         "scene": request.scene.scene,
@@ -379,6 +430,46 @@ async fn change_scene(
 struct Controls {
     set_cast: bool,
     close: bool,
+    // Host compatibility is not a grant to show in the player's controls.
+    #[serde(default, skip_serializing)]
+    ordered_turns: bool,
+}
+
+async fn scene_controls(state: &State, target: &Target, token: &str, world: &str) -> Result<Controls, XrpcError> {
+    let response = state
+        .client
+        .query(target, token, GET_CONTROLS, &[("world", world)])
+        .await
+        .map_err(client_error)?;
+    if !response.is_object() {
+        return Err(upstream());
+    }
+    serde_json::from_value(response).map_err(|_| upstream())
+}
+
+// Older tenors silently ignore turnDays. Check the same target before every
+// attempt. Only this local check can say the attempt never reached openScene.
+async fn require_ordered_turns(
+    state: &State,
+    session: &SessionRef,
+    target: &Target,
+    world: &str,
+) -> Result<(), XrpcError> {
+    let token = state
+        .auth
+        .pds()
+        .scoped_service_token_by_ref(session, target.audience(), GET_CONTROLS)
+        .await
+        .map_err(service_token_error)?;
+    let controls = scene_controls(state, target, &token, world).await?;
+    if !controls.ordered_turns {
+        return Err(XrpcError::Protocol {
+            status: StatusCode::CONFLICT,
+            name: "OrderedTurnsUnavailable",
+            message: "This World does not support ordered turns.".into(),
+        });
+    }
+    Ok(())
 }
 
 async fn get_scene_controls(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
@@ -396,12 +487,7 @@ async fn get_scene_controls(state: Arc<State>, caller: Caller, input: Input) -> 
         .service_token_by_ref(&session, target.audience(), GET_CONTROLS)
         .await
         .map_err(pds_error)?;
-    let response = state
-        .client
-        .query(&target, &token, GET_CONTROLS, &[("world", world)])
-        .await
-        .map_err(client_error)?;
-    let controls: Controls = serde_json::from_value(response).map_err(|_| upstream())?;
+    let controls = scene_controls(&state, &target, &token, world).await?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
         Json(controls),
@@ -477,5 +563,48 @@ fn client_error(error: ClientError) -> XrpcError {
             tracing::warn!(error = %error, "tenor request failed");
             upstream()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// Sorting would change who goes first. Deduplicating aliases would
+        /// silently change an ordered cast, but is required for old retries.
+        #[test]
+        fn only_legacy_casts_collapse_aliases_and_ignore_order(ids in proptest::collection::vec(0_u8..128, 0..=100)) {
+            let input: Vec<_> = ids.iter().map(|id| format!("did:web:player{id}.test")).collect();
+            let legacy: BTreeSet<_> = input.iter().collect();
+            let mut cast = input.clone();
+            let ordered = CastOrder::AsGiven.normalize(&mut cast);
+            prop_assert_eq!(ordered.is_ok(), legacy.len() == input.len());
+            if ordered.is_ok() {
+                prop_assert_eq!(&cast, &input);
+            }
+            CastOrder::Canonical.normalize(&mut cast).unwrap();
+            prop_assert!(cast.iter().eq(legacy));
+        }
+    }
+
+    /// A new null field would change an earlier receipt. A malformed choice
+    /// must never silently open a Free scene instead of the selected schedule.
+    #[test]
+    fn only_omitting_the_schedule_reuses_a_free_opening() {
+        let mut wire = json!({"world":"did:web:world.test", "title":"Watch", "op":"first", "cast":[]});
+        let request: OpenInput = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        for invalid in [Value::Null, json!(5), json!("7")] {
+            wire["turnDays"] = invalid;
+            assert!(serde_json::from_value::<OpenInput>(wire.clone()).is_err());
+        }
+        wire["turnDays"] = json!(7);
+        let request: OpenInput = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
     }
 }

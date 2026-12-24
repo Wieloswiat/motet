@@ -27,7 +27,11 @@ export function applicationSteps(fields: defs.Field[]) {
 export function worldPitch(world: query.World) {
 	const description = world.description?.trim();
 
-	if (description || (world.joinPolicy !== 'open' && world.joinPolicy !== 'approval'))
+	if (
+		world.config?.archived ||
+		description ||
+		(world.joinPolicy !== 'open' && world.joinPolicy !== 'approval')
+	)
 		return description;
 	const call = world.config?.recruiting;
 

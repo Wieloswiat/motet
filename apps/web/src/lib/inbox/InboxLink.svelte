@@ -1,14 +1,35 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
+	import { onMount } from 'svelte';
+	import { subscribeAccounts } from '#lib/components/accounts.js';
 	import { messages } from './client.js';
-	import { onAccountLeave } from './resource.svelte.js';
+	import { onAccountLeave, onSafetyChange } from './resource.svelte.js';
 
 	let { did }: { did: string } = $props();
 	const current = $derived(page.route.id === '/inbox');
 	let count = $state(0);
+	let left = $state(false);
+
+	// The layout survives a switch back to this player. Only the guard can
+	// restart the badge, not a safety broadcast or a change of route.
+	onMount(() => {
+		const leave = onAccountLeave(() => {
+			left = true;
+		});
+
+		const unsubscribe = subscribeAccounts(([active]) => {
+			if (active?.did === did) left = false;
+		});
+
+		return () => {
+			unsubscribe();
+			leave();
+		};
+	});
 
 	$effect(() => {
+		if (left) return;
 		const actor = did;
 		let pending: AbortController | undefined;
 
@@ -33,7 +54,7 @@
 		}
 
 		function changed(event: Event) {
-			if (!(event instanceof CustomEvent) || event.detail?.actor !== actor) return;
+			if (left || !(event instanceof CustomEvent) || event.detail?.actor !== actor) return;
 
 			if (event.detail.counts) {
 				clear();
@@ -43,10 +64,16 @@
 
 		if (!current) void refresh();
 		window.addEventListener('motet:inbox', changed);
-		const leave = onAccountLeave(clear);
+
+		const stop = onSafetyChange(() => {
+			// On the Inbox page the feed supplies fresh counts with its rows.
+			if (left || current) clear();
+			else void refresh();
+		});
 
 		return () => {
-			leave();
+			clear();
+			stop();
 			window.removeEventListener('motet:inbox', changed);
 		};
 	});

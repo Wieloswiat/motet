@@ -7,6 +7,8 @@ use atproto_identity::errors::ResolveError;
 use atproto_identity::resolve::{HickoryDnsResolver, InputType, parse_input, resolve_handle};
 use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
+use atproto_lexicon::validation::{ValidateFlags, validate_record};
+use motet_lexicons::{Record as _, at_motet_pilot_worldconfig::WorldConfig};
 use motet_net::Fetcher;
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -36,6 +38,12 @@ impl Target {
     pub fn endpoint(&self) -> &str {
         self.endpoint.as_str()
     }
+}
+
+pub(super) enum PublicPosting {
+    Open,
+    Archived,
+    SceneMissing,
 }
 
 /// Failures that affect whether a write may be retried.
@@ -165,44 +173,88 @@ impl Client {
         Ok(())
     }
 
-    /// Check the exact scene in the World's current public repository. This
-    /// is an audience check only while a public scene can never become private.
-    pub(crate) async fn is_public_scene(&self, world: &str, scene: &str) -> Result<bool, ClientError> {
+    /// Public scenes stay readable during archive. Check the current World
+    /// config on the same host, not a possibly older projection of its repo.
+    pub(super) async fn public_posting(&self, world: &str, scene: &str) -> Result<PublicPosting, ClientError> {
         let target = self.world_target(world).await?;
-        let mut url = method_url(&target, "com.atproto.repo.getRecord")?;
+        if self
+            .public_record(&target, world, SCENE_COLLECTION, scene)
+            .await?
+            .is_none()
+        {
+            return Ok(PublicPosting::SceneMissing);
+        }
+        let Some(value) = self.public_record(&target, world, WorldConfig::NSID, "self").await? else {
+            // Legacy Worlds have no settings record.
+            return Ok(PublicPosting::Open);
+        };
+        let catalog = motet_lexicons::catalog().map_err(|_| ClientError::Upstream)?;
+        validate_record(WorldConfig::NSID, &value, catalog, ValidateFlags::empty())
+            .map_err(|_| ClientError::Upstream)?;
+        // Serde treats an explicit null as omission. Only reopening clears the field.
+        if value.pointer("/config/archived").is_some_and(Value::is_null) {
+            return Err(ClientError::Upstream);
+        }
+        let record: WorldConfig = serde_json::from_value(value).map_err(|_| ClientError::Upstream)?;
+        if record.extra.len() != 1 || !record.config.valid() {
+            return Err(ClientError::Upstream);
+        }
+        match record.config.archived {
+            None => Ok(PublicPosting::Open),
+            Some(true) => Ok(PublicPosting::Archived),
+            Some(false) => Err(ClientError::Upstream),
+        }
+    }
+
+    async fn public_record(
+        &self,
+        target: &Target,
+        world: &str,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<Value>, ClientError> {
+        let mut url = method_url(target, "com.atproto.repo.getRecord")?;
         url.query_pairs_mut()
             .append_pair("repo", world)
-            .append_pair("collection", SCENE_COLLECTION)
-            .append_pair("rkey", scene);
+            .append_pair("collection", collection)
+            .append_pair("rkey", rkey);
+        self.fetcher
+            .check_destination(&url)
+            .map_err(|_| ClientError::Upstream)?;
         let response = self
             .fetcher
-            .get(url.as_str())
+            .client()
+            .get(url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
+            .send()
             .await
             .map_err(|_| ClientError::Upstream)?;
-        let record: Value = serde_json::from_slice(&response.body).map_err(|_| ClientError::Upstream)?;
-        if matches!(response.status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
+        let (status, record) = self.response_parts(response).await?;
+        let Some(Value::Object(mut record)) = record else {
+            return Err(ClientError::Upstream);
+        };
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
             && record.get("error").and_then(Value::as_str) == Some("RecordNotFound")
+            && record.keys().all(|key| matches!(key.as_str(), "error" | "message"))
+            && record.get("message").is_none_or(Value::is_string)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let uri = format!("at://{world}/{SCENE_COLLECTION}/{scene}");
-        let value = record.get("value").ok_or(ClientError::Upstream)?;
-        let cid = record
-            .get("cid")
-            .and_then(Value::as_str)
-            .and_then(|cid| cid.parse::<atproto_dasl::cid::Cid>().ok())
-            .ok_or(ClientError::Upstream)?;
-        if response.status != StatusCode::OK
+        let value = record.remove("value").ok_or(ClientError::Upstream)?;
+        let uri = format!("at://{world}/{collection}/{rkey}");
+        let cid = record.get("cid").and_then(Value::as_str).ok_or(ClientError::Upstream)?;
+        if status != StatusCode::OK
+            || record.contains_key("error")
             || record.get("uri").and_then(Value::as_str) != Some(uri.as_str())
-            || value.get("$type").and_then(Value::as_str) != Some(SCENE_COLLECTION)
+            || value.get("$type").and_then(Value::as_str) != Some(collection)
+            || atproto_dasl::compute_cid_from_json(&value)
+                .map_err(|_| ClientError::Upstream)?
+                .to_string()
+                != cid
         {
             return Err(ClientError::Upstream);
         }
-        let bytes = atproto_dasl::to_vec_from_json(value).map_err(|_| ClientError::Upstream)?;
-        if atproto_dasl::cid::compute_cid(&bytes) != cid {
-            return Err(ClientError::Upstream);
-        }
-        Ok(true)
+        Ok(Some(value))
     }
 
     /// Resolve an account identifier and require both halves of a handle binding.

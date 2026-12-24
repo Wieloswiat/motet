@@ -31,7 +31,7 @@
 
 	let preparing = $state(false);
 	let portraitJpeg = $state<string>();
-	let renew = $state<'can-remove' | 'retry-only'>();
+	let renew = $state<'refused' | 'retry-only'>();
 	let savedForRenewal = $state(false);
 	let restored = $state<CharacterContext>();
 	const destination = $derived(restored ?? context);
@@ -85,10 +85,15 @@
 					sheet = draft.sheet ?? {};
 					portraitJpeg = draft.portraitJpeg;
 
-					if (portraitJpeg && draft.portraitRefused === true) {
-						renew = 'can-remove';
+					if (
+						draft.publicationRefused === true ||
+						(portraitJpeg && draft.portraitRefused === true)
+					) {
+						renew = 'refused';
 						savedForRenewal = true;
-						message = 'Retry publication with your portrait, or continue without it.';
+						message = portraitJpeg
+							? 'Retry publication with your portrait, or continue without it.'
+							: 'Retry publication after updating your account permissions.';
 					} else message = unconfirmed;
 
 					// Renewal returns only to the pathname. Recover this attempt's scene in the same World.
@@ -137,7 +142,7 @@
 	async function publish(): Promise<void> {
 		if (!active || sending || published || preparing) return;
 		// A refusal now says nothing about an earlier attempt with a lost reply.
-		const canChange = !pending || renew === 'can-remove';
+		const canChange = !pending || renew === 'refused';
 		const title = name.trim();
 
 		message = checkText(title, summary, sheet);
@@ -163,7 +168,7 @@
 		const stored = remember(attempt);
 
 		// A lost retry must never restore the earlier refusal as permission to edit.
-		if (!stored && renew === 'can-remove' && savedForRenewal) {
+		if (!stored && renew === 'refused' && savedForRenewal) {
 			message = 'Could not update the saved card. Free up browser storage before retrying.';
 
 			return;
@@ -209,14 +214,13 @@
 						? 'Another card already exists at that address. Publish again to create a separate character.'
 						: 'Check the card before publishing again.';
 			} else if (
-				portraitJpeg &&
 				cause instanceof XrpcError &&
 				cause.status === 403 &&
 				cause.error === 'OAuthSessionRequired'
 			) {
-				renew = canChange ? 'can-remove' : 'retry-only';
-				savedForRenewal = canChange ? remember({ ...attempt, portraitRefused: true }) : stored;
-				message = 'Update permissions to publish this portrait, then retry.';
+				renew = canChange ? 'refused' : 'retry-only';
+				savedForRenewal = canChange ? remember({ ...attempt, publicationRefused: true }) : stored;
+				message = 'Update permissions with your account provider, then retry publication.';
 			} else if (cause instanceof XrpcError && (cause.status === 401 || cause.status === 403)) {
 				message = `Check that you’re still signed in as ${accountLabel(player)} before retrying.`;
 			} else {
@@ -255,7 +259,7 @@
 			<p>Copy your text first. This browser can’t save the card while you update permissions.</p>
 		{/if}
 		<RenewSession actor={player.did} disabled={sending} />
-		{#if renew === 'can-remove'}
+		{#if portraitJpeg && renew === 'refused'}
 			<button
 				type="button"
 				class="m-button m-button--variant_outline"

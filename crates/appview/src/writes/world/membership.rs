@@ -84,17 +84,23 @@ enum Relationship {
     Owner {
         #[serde(skip_serializing_if = "Option::is_none")]
         members_only: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
         invitations: Vec<Entry>,
         members: Vec<Entry>,
     },
     Invited {
         #[serde(skip_serializing_if = "Option::is_none")]
         members_only: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
         revision: String,
     },
     Member {
         #[serde(skip_serializing_if = "Option::is_none")]
         members_only: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         revision: Option<String>,
     },
@@ -192,6 +198,12 @@ mod tests {
                 reply["revision"] = json!("first");
             }
             assert!(serde_json::from_value::<Relationship>(reply.clone()).is_ok());
+            reply["archived"] = json!(true);
+            assert_eq!(
+                serde_json::from_value::<Relationship>(reply.clone()).is_ok(),
+                status != "outside"
+            );
+            reply.as_object_mut().unwrap().remove("archived");
             reply["members"] = json!([{"member":"did:web:another.example", "revision":"private"}]);
             assert!(serde_json::from_value::<Relationship>(reply).is_err());
         }

@@ -6,6 +6,12 @@
 	export const [getCardReaders, setCardReaders, hasCardReaders] =
 		createContext<typeof browserWorldReaders>();
 
+	export const membershipRoles = new Map([
+		['owner', { label: 'Owner', icon: 'shield_person' }],
+		['member', { label: 'Member', icon: 'person' }],
+		['invited', { label: 'Invitation', icon: 'mail' }]
+	]);
+
 	export function cardMode(
 		mode: CompileOptions['mode'],
 		worldMode: Mode | undefined,
@@ -29,6 +35,7 @@
 
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { HostedWorld } from '#lib/member-play/api.js';
 	import { worldPitch } from '#lib/world-management/recruiting.js';
 	import { onMount, type Snippet } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
@@ -49,12 +56,14 @@
 		entry,
 		reader = DEFAULT_PREFERENCES,
 		note,
+		membership,
 		scene,
 		children
 	}: {
 		entry: defs.World;
 		reader?: StoredPreferences;
 		note?: string;
+		membership?: HostedWorld;
 		scene?: { key: string; place?: defs.Place };
 		children?: Snippet;
 	} = $props();
@@ -91,9 +100,23 @@
 		});
 	});
 
-	const name = $derived(worldLabel(entry));
+	const role = $derived(membership && membershipRoles.get(membership.status));
+	const membersOnly = $derived(membership?.membersOnly);
+	const personal = $derived(!!note || !!membership);
+	const name = $derived(membersOnly ? (worldName(entry) ?? 'Private World') : worldLabel(entry));
 	const handle = $derived(worldHandle(entry));
-	const world = $derived(encodeURIComponent(entry.did));
+
+	const href = $derived.by(() => {
+		if (membersOnly) return resolve('/play/continue');
+
+		if (scene) return resolve(...sceneRoute(entry.did, scene.key, scene.place));
+		const world = encodeURIComponent(entry.did);
+
+		return membership?.status === 'invited'
+			? resolve('/w/[world]/members', { world })
+			: resolve('/w/[world]', { world });
+	});
+
 	const language = $derived(config?.language);
 
 	const about = $derived(
@@ -121,10 +144,10 @@
 </script>
 
 <a
-	href={scene
-		? resolve(...sceneRoute(entry.did, scene.key, scene.place))
-		: resolve('/w/[world]', { world })}
-	class:personal={!!note}
+	{href}
+	data-sveltekit-reload={membersOnly ? '' : undefined}
+	data-sveltekit-preload-data={membership ? 'off' : undefined}
+	class:personal
 	class:feature={!!scene}
 	class:themed={!!theme}
 	{...theme?.attrs}
@@ -139,22 +162,34 @@
 	{:else}
 		<span class="head">
 			<span class="m-avatar m-avatar--kind_world m-avatar--size_md" aria-hidden="true">
-				{#if worldName(entry)}{name.match(/^./u)?.[0].toUpperCase()}{:else}<span class="m-icon"
+				{#if membersOnly}<span class="m-icon">lock</span>
+				{:else if worldName(entry)}{name.match(/^./u)?.[0].toUpperCase()}{:else}<span class="m-icon"
 						>public</span
 					>{/if}
 			</span>
 			<span class="identity"
 				><bdi class="name">{name}</bdi>
-				{#if name !== handle}<bdi class="address">{handle ? `@${handle}` : entry.did}</bdi>{/if}
+				{#if name !== handle && (!membersOnly || handle)}<bdi class="address"
+						>{handle ? `@${handle}` : entry.did}</bdi
+					>{/if}
+				{#if role}
+					<span class="role">
+						<span class="m-icon m-icon--sm" aria-hidden="true">{role.icon}</span>
+						{membersOnly ? 'Members only' : 'Public'} · {role.label}
+					</span>
+				{/if}
+				{#if config?.archived}<span class="role"
+						><span class="m-icon m-icon--sm" aria-hidden="true">archive</span>Archived</span
+					>{/if}
 			</span>
 		</span>
-		{#if !note && pitch}<span class="pitch" dir="auto" lang={language}>{pitch}</span>{/if}
+		{#if !personal && pitch}<span class="pitch" dir="auto" lang={language}>{pitch}</span>{/if}
 		{#if note}<span class="meta"
 				><span class="m-icon m-icon--sm" aria-hidden="true"
 					>{note === 'Watching' ? 'visibility' : 'person'}</span
 				>{note}</span
 			>
-		{:else if about}<bdi class="meta">{about}</bdi>{/if}
+		{:else if !personal && about}<bdi class="meta">{about}</bdi>{/if}
 	{/if}
 </a>
 
@@ -344,6 +379,7 @@
 		font-size: calc(19px * var(--display-adjust, 1));
 	}
 	.address,
+	.role,
 	.meta {
 		font: 400 13px/18px var(--font-ui);
 		color: var(--ink-muted);
@@ -368,6 +404,7 @@
 		-webkit-line-clamp: 2;
 		line-clamp: 2;
 	}
+	.role,
 	.personal .meta {
 		display: flex;
 		align-items: center;

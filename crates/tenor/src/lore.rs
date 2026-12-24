@@ -120,7 +120,7 @@ impl Op for Edit {
         }
         let Some(op) = &request.op else {
             return Ok(Changed {
-                can_edit: true,
+                can_edit: !crate::world::archived(txn, world).await?,
                 page: None,
                 cid: None,
                 extra: Map::new(),
@@ -135,6 +135,7 @@ impl Op for Edit {
             }
             return Ok(prior.changed);
         }
+        crate::world::require_writable(txn, world).await?;
         let page = request.page.unwrap_or_else(|| Tid::new().to_string());
         let swap = request
             .swap_record

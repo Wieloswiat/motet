@@ -20,7 +20,9 @@
 	const config = $derived(world.config);
 
 	const recruiting = $derived(
-		world.joinPolicy === 'open' || world.joinPolicy === 'approval' ? config?.recruiting : undefined
+		!config?.archived && (world.joinPolicy === 'open' || world.joinPolicy === 'approval')
+			? config?.recruiting
+			: undefined
 	);
 
 	const hasNotice = $derived(

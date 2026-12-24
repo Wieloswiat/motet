@@ -2806,7 +2806,7 @@ export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLa
     hexField.addEventListener('input', function () {
       var hx = normHex(hexField.value);
       clearHexError();
-      if (hx && hexField.value.replace('#', '').length === 6) { setHex(hx, true); render(hexField); emit(root, 'input', { value: root.value, lch: shown() }); }
+      if (hx) { setHex(hx, true); render(hexField); emit(root, 'input', { value: root.value, lch: shown() }); }
     });
     hexField.addEventListener('change', function () {
       if (!hexField.value.trim() && p.clearable) { empty = true; render(); emit(root, 'change', { value: null }); return; }

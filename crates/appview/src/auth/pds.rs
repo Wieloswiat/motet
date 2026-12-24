@@ -8,6 +8,7 @@ mod portraits;
 mod records;
 
 pub(crate) use portraits::{MAX_PORTRAIT_BYTES, supports_portrait};
+pub(crate) use records::AccountRepo;
 
 use std::fmt;
 use std::time::Duration;
@@ -378,6 +379,16 @@ impl PdsClient {
             return Err(PdsError::InvalidRequest);
         }
         let grant = self.fresh_grant(session).await?;
+        self.create_record_with_grant(&grant, collection, rkey, record).await
+    }
+
+    async fn create_record_with_grant(
+        &self,
+        grant: &Grant,
+        collection: &str,
+        rkey: Option<&str>,
+        record: Value,
+    ) -> Result<Value, PdsError> {
         let url = method_url(&self.fetcher, &grant.pds, CREATE_RECORD)?;
         let mut body = Map::new();
         body.insert("repo".to_owned(), Value::String(grant.did.clone()));
@@ -386,7 +397,7 @@ impl PdsClient {
         if let Some(rkey) = rkey {
             body.insert("rkey".to_owned(), Value::String(rkey.to_owned()));
         }
-        let response = resource_call(&self.fetcher, &grant, Method::POST, &url, Some(&Value::Object(body))).await?;
+        let response = resource_call(&self.fetcher, grant, Method::POST, &url, Some(&Value::Object(body))).await?;
         successful_body(response)
     }
 
@@ -437,21 +448,6 @@ impl PdsClient {
             return Err(PdsError::Endpoint);
         }
         self.get_record_with_grant(&grant, POST, rkey).await
-    }
-
-    /// Read one page from the signed-in member's public repo, never a caller-named account.
-    pub(crate) async fn list_records_by_ref(
-        &self,
-        session: &SessionRef,
-        collection: &str,
-        limit: usize,
-        cursor: Option<&str>,
-    ) -> Result<Value, PdsError> {
-        if !atproto_record::nsid::is_valid_nsid(collection) || !(1..=100).contains(&limit) {
-            return Err(PdsError::InvalidRequest);
-        }
-        let grant = self.fresh_grant(session).await?;
-        self.list_records_with_grant(&grant, collection, limit, cursor).await
     }
 
     async fn list_records_with_grant(

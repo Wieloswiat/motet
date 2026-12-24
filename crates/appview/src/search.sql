@@ -6,7 +6,8 @@
 ), scenes AS (
     SELECT s.uri, s.rkey AS scene, s.world_did AS world, w.display_name AS world_name,
            s.record->>'title' AS title, s.opened_by,
-           CASE WHEN jsonb_typeof(s.record->'location') = 'string' AND octet_length(s.record->>'location') <= 512
+           CASE WHEN jsonb_typeof(s.record->'location') = 'string'
+                 AND s.record->>'location' ~ '^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$'
                 THEN s.record->>'location' END AS location,
            s.record->>'createdAt' AS created_at, s.record->>'state' = 'closed' AS archived,
            w.config->>'language' AS language
@@ -69,9 +70,21 @@
            p.speaker, p.lane, p.archived, p.created_at, p.admission_uri AS placement, p.epoch, p.place_seq, p.labeled
     FROM posts p CROSS JOIN filters f WHERE f.kind = 'posts'
     UNION ALL
-    SELECT s.uri, s.title, s.location, s.world, s.world_name, s.scene, s.opened_by,
+    SELECT s.uri, s.title, place.name, s.world, s.world_name, s.scene, s.opened_by,
            NULL, NULL, s.archived, s.created_at, NULL, NULL, NULL, NULL
-    FROM scenes s CROSS JOIN filters f
+    FROM scenes s JOIN worlds w ON w.did = s.world CROSS JOIN filters f
+    -- The ID means nothing to readers. Use the name from the current settings.
+    -- Strict, silent matching treats a list of the wrong type as empty.
+    LEFT JOIN LATERAL (
+        SELECT min(entry->>'name') AS name
+        FROM jsonb_path_query(w.config, 'strict $.locations[*] ? (@.id == $id)',
+                              jsonb_build_object('id', s.location), true) entry
+        HAVING count(*) = 1 AND bool_and(
+            entry - ARRAY['id','name','description','archived'] = '{}'::jsonb
+            AND jsonb_typeof(entry->'name') = 'string' AND octet_length(entry->>'name') BETWEEN 1 AND 160
+            AND entry->>'name' !~ '[[:cntrl:]]|^\s|\s$'
+        )
+    ) place ON s.location IS NOT NULL
     WHERE f.kind = 'scenes' AND (f.languages IS NULL OR lower(s.language) = ANY(f.languages))
       AND ((f.lane IS NULL AND f.speaker IS NULL) OR EXISTS (
           SELECT FROM posts p WHERE p.world = s.world AND p.scene = s.scene

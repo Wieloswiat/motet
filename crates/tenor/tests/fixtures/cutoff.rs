@@ -37,7 +37,7 @@ async fn start(f: &Fixture, caller: Caller, op: &str, revision: u64) -> Result<S
     f.handle().run(op).await.expect("start reaches the writer")
 }
 
-async fn owner_start(f: &Fixture, op: &str) -> StartedClosing {
+pub(super) async fn owner_start(f: &Fixture, op: &str) -> StartedClosing {
     let caller = signed(f, OWNER, WORLD, START_CLOSING, now()).await;
     start(f, caller, op, 0).await.expect("owner starts Closing")
 }
@@ -67,7 +67,7 @@ fn author_request(op: &str, body: &Value) -> Request {
     }
 }
 
-async fn raw(handle: &Handle, name: &str, command: Command) -> motet_tenor::shard::Applied {
+pub(super) async fn raw(handle: &Handle, name: &str, command: Command) -> motet_tenor::shard::Applied {
     handle
         .submit(Entry::Apply {
             world: Did::new(WORLD),
@@ -410,6 +410,7 @@ impl Records for PausedReadback {
         self.started.notify_one();
         self.resume.notified().await;
         Ok(Some(Fetched {
+            register: "in-character".into(),
             roll: None,
             cid: post.cid.clone(),
             author: Did::new(PLAYER),

@@ -167,6 +167,16 @@ test('Theme Creator and history edit only the World draft until the owner saves'
 	await button('Restore theme').click({ timeout: interactionTimeout });
 	expect((await ownerSettings()).details.config).toEqual(current);
 	expect(await publish()).toEqual({ ...current, theme: first?.theme });
+
+	// A fresh editor must enable Apply on shorthand alone, before blur commits it.
+	await openEditor();
+	const primary = editor.getByRole('textbox', { name: 'Primary', exact: true });
+	await primary.fill('#abc');
+	await expect(apply).toBeEnabled();
+	await expect(primary).toBeFocused();
+	await apply.click();
+	await expect(page.getByLabel('Primary colour')).toHaveValue('#aabbcc');
+
 	expect(await page.evaluate((key) => localStorage.getItem(key), draftKey)).toBe(standalone);
 	expect(diagnostics.errors).toEqual([]);
 });

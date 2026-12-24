@@ -13,6 +13,10 @@
 					"properties": {
 						"attempt": {
 							"type": "string"
+						},
+						"continuationId": {
+							"type": "string",
+							"description": "To recover an opening, include the ID of the displayed request. Only its original attempt can resume. An expired request cannot start a new opening."
 						}
 					}
 				}
@@ -43,6 +47,10 @@
 				},
 				{
 					"name": "Unavailable"
+				},
+				{
+					"name": "NotFound",
+					"description": "The displayed opening is no longer available for this attempt."
 				},
 				{
 					"name": "ContinuationInUse"
