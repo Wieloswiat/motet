@@ -1,13 +1,14 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { worldHandle, worldLabel } from '#lib/motet/world-name.js';
 	import type { at_motet_pilot_querydefs as defs } from '@motet/lexicons';
 
 	let { worlds }: { worlds: defs.World[] } = $props();
 
-	function hue(name: string): number {
+	function hue(did: string): number {
 		let value = 0;
 
-		for (const letter of name) value = (value * 31 + letter.charCodeAt(0)) % 360;
+		for (const letter of did) value = (value * 31 + letter.charCodeAt(0)) % 360;
 
 		return value;
 	}
@@ -15,23 +16,24 @@
 
 <ul>
 	{#each worlds as entry (entry.did)}
-		{@const name = entry.displayName?.trim() || entry.handle || entry.did}
+		{@const name = worldLabel(entry)}
+		{@const handle = worldHandle(entry)}
 		<li>
 			<a
 				href={resolve('/w/[world]', { world: encodeURIComponent(entry.did) })}
-				style:--avatar-hue={hue(name)}
+				style:--avatar-hue={hue(entry.did)}
 			>
 				<span class="cover" aria-hidden="true"></span>
 				<span class="m-avatar m-avatar--kind_world m-avatar--size_md" aria-hidden="true">
-					{#if name === entry.did}
+					{#if !handle && !entry.displayName?.trim()}
 						<span class="m-icon">public</span>
 					{:else}
 						{name.match(/^./u)?.[0].toUpperCase()}
 					{/if}
 				</span>
 				<span class="name" dir="auto">{name}</span>
-				{#if name !== entry.did && name !== entry.handle}
-					<span class="address">{entry.handle ? `@${entry.handle}` : entry.did}</span>
+				{#if name !== handle}
+					<bdi class="address">{handle ? `@${handle}` : entry.did}</bdi>
 				{/if}
 			</a>
 		</li>

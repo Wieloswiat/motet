@@ -173,6 +173,29 @@ it('refreshes the saved accounts in open Settings when the original player retur
 		.toBeVisible();
 });
 
+// A native close can arrive after navigation. A stale lock must not reopen
+// the old dialog or take focus from the document the player returned to.
+it('ignores a queued account close after the guard is unmounted', async () => {
+	const guard = await render(AccountGuard, { active: session.did });
+	window.dispatchEvent(new Event('motet:stale-account'));
+	const modal = guard.getByRole('dialog', { name: 'Check your account' }).element();
+
+	if (!(modal instanceof HTMLDialogElement)) throw new Error('Expected the account dialog.');
+
+	const closed = new Promise<void>((resolve) => {
+		modal.addEventListener('close', () => resolve(), { once: true });
+	});
+
+	modal.close();
+	await guard.unmount();
+	const next = await render(AccountBar, { session: null });
+	const link = next.getByRole('link', { name: 'Sign in', exact: true });
+	link.element().focus();
+	await closed;
+	expect(modal.open).toBe(false);
+	await expect.element(link).toHaveFocus();
+});
+
 // A guest must be able to set appearance without having an account.
 it('keeps sign-in and appearance independently reachable for a guest', async () => {
 	const screen = await render(AccountBar, { session: null });

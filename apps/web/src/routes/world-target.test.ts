@@ -16,7 +16,8 @@ describe('World address navigation', () => {
 			'worlds.motet',
 			'@keep',
 			'@keep.',
-			'@keep..test'
+			'@keep..test',
+			'@HANDLE.invalid'
 		]) {
 			expect(worldAddress(term)).toBeNull();
 		}

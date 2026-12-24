@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { worldLabel } from '#lib/motet/world-name.js';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { at_motet_pilot_openscene } from '@motet/lexicons';
@@ -124,7 +125,7 @@
 		<header class="form-heading">
 			<h1>Open a scene</h1>
 			<p class="world-label">
-				World: {data.world.displayName ?? data.world.handle ?? data.world.did}
+				World: {worldLabel(data.world)}
 			</p>
 		</header>
 

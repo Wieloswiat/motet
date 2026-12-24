@@ -1,3 +1,10 @@
+// Only for decoding JSON from a record or browser storage.
+/* oxlint-disable anti-slop/no-runtime-typeof */
+export function isString(value: unknown): value is string {
+	return typeof value === 'string';
+}
+/* oxlint-enable anti-slop/no-runtime-typeof */
+
 const encoder = new TextEncoder();
 const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 

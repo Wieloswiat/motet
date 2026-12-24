@@ -39,6 +39,8 @@ craneLib.buildPackage (
     # The portal embeds this stylesheet at compile time. See ADR 0029.
     patches = [ ../patches/player-portal.patch ];
     postPatch = ''
+      substituteInPlace crates/atproto-pds/src/http/portal.rs \
+        --replace-fail '@MOTET_ICON@' "$(base64 -w0 ${../../apps/web/src/lib/assets/favicon.svg})"
       cat ${../patches/player-portal.css} >> crates/atproto-pds/src/http/portal.css
     '';
 

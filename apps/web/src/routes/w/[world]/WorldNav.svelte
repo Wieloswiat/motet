@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { worldHandle, worldLabel } from '#lib/motet/world-name.js';
 	import type { at_motet_pilot_querydefs } from '@motet/lexicons';
 
 	let {
@@ -8,15 +9,16 @@
 	}: { world: at_motet_pilot_querydefs.World; current: 'Overview' | 'All scenes' | 'Members' } =
 		$props();
 
+	const handle = $derived(worldHandle(world));
 	const params = $derived({ world: encodeURIComponent(world.did) });
 </script>
 
 <header class="m-masthead__root">
 	<svelte:element this={current === 'Overview' ? 'h1' : 'p'} class="m-masthead__title" dir="auto"
-		>{world.displayName || world.handle || 'World'}</svelte:element
+		>{worldLabel(world)}</svelte:element
 	>
 	<div class="m-masthead__byline">
-		{#if world.handle}<bdi>@{world.handle}</bdi>{/if}
+		{#if handle}<bdi>@{handle}</bdi>{/if}
 		<span class="m-meta"><span class="m-icon" aria-hidden="true">public</span>Public</span>
 		<details><summary>World ID</summary><bdi>{world.did}</bdi></details>
 	</div>

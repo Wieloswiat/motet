@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { worldLabel } from '#lib/motet/world-name.js';
 	import { resolve } from '$app/paths';
 	import WorldNav from '../WorldNav.svelte';
 	import Membership from '#lib/components/Membership.svelte';
@@ -8,7 +9,7 @@
 	let { data }: PageProps = $props();
 	let memberOf = $state('');
 	const pageRef = { world: 'motet' };
-	const name = $derived(data.world.displayName ?? data.world.handle ?? data.world.did);
+	const name = $derived(worldLabel(data.world));
 </script>
 
 <svelte:head><title>Members · {name} · Motet</title></svelte:head>

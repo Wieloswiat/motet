@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { worldLabel } from '#lib/motet/world-name.js';
 	import WorldNav from './WorldNav.svelte';
 	import PendingBackup from '#lib/world-creation/PendingBackup.svelte';
 	import SceneRows from './play/SceneRows.svelte';
@@ -12,15 +13,12 @@
 	const pageRef = { world: 'motet' };
 
 	$effect(() => {
-		recordRecentWorld(
-			data.world.handle ?? data.world.did,
-			data.world.displayName ?? data.world.handle ?? data.world.did
-		);
+		recordRecentWorld(data.world);
 	});
 </script>
 
 <svelte:head>
-	<title>{data.world.displayName ?? data.world.handle ?? data.world.did} · Motet</title>
+	<title>{worldLabel(data.world)} · Motet</title>
 </svelte:head>
 
 <div {@attach world(pageRef)} class="m-world__root">

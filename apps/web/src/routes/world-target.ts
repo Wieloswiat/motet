@@ -1,4 +1,4 @@
-import { fullHandle } from '#lib/components/players.js';
+import { validWorldHandle } from '#lib/motet/world-name.js';
 
 /** An explicit address opens a World. Bare fragments, including dotted names, remain searchable. */
 export function worldAddress(query: string): string | null {
@@ -10,5 +10,5 @@ export function worldAddress(query: string): string | null {
 
 	const handle = text.slice(1);
 
-	return fullHandle(handle) ? handle : null;
+	return validWorldHandle(handle) ? handle : null;
 }

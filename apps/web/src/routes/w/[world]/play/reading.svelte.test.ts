@@ -38,7 +38,13 @@ function post(seq: number) {
 }
 
 const layout = { canManageInvites: false, playerDomain: null, memberPlayEnabled: false };
-const homeData = { memberPlayEnabled: false, yours: null, discover: { worlds: [] } };
+
+const homeData = {
+	offerSignup: false,
+	memberPlayEnabled: false,
+	yours: null,
+	discover: { worlds: [] }
+};
 
 const props = {
 	params: { world: world.did, scene: 'gate' },

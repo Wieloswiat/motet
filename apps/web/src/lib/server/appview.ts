@@ -39,6 +39,17 @@ export async function serverMemberSceneStatus(
 	return queryAppView(request, origin, memberSceneStatusMethod, {}, 2000, 'memberStatus');
 }
 
+/** Only offer signup when the AppView has a valid provider. */
+export function signupHost(): string | null {
+	const provider = URL.parse(process.env.MOTET_APPVIEW_DEFAULT_PDS ?? '');
+
+	return provider?.protocol === 'https:' &&
+		!provider.port &&
+		provider.href === `${provider.origin}/`
+		? provider.hostname
+		: null;
+}
+
 function appViewOrigin(): URL {
 	const configured = process.env.MOTET_APPVIEW_PUBLIC_ORIGIN;
 

@@ -1,4 +1,6 @@
 import type { at_motet_pilot_querydefs } from '@motet/lexicons';
+import { storedWorldDid } from '#lib/motet/world-name.js';
+import { isString } from '#lib/text.js';
 import { isSceneKey } from './records.js';
 
 export type Place = Pick<at_motet_pilot_querydefs.Place, 'epoch' | 'seq'>;
@@ -18,18 +20,13 @@ function validPlace({ epoch, seq }: Place): boolean {
 
 function validEntry(entry: SavedPlace): boolean {
 	// The browser store may contain arbitrary JSON, including path segments.
-	/* oxlint-disable anti-slop/no-runtime-typeof */
 	return (
 		entry != null &&
-		typeof entry.world === 'string' &&
-		entry.world.length <= 2048 &&
-		/^did:[a-z0-9]+:(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+$/.test(entry.world) &&
-		!entry.world.endsWith(':') &&
-		typeof entry.scene === 'string' &&
+		storedWorldDid(entry.world) &&
+		isString(entry.scene) &&
 		isSceneKey(entry.scene) &&
 		validPlace(entry)
 	);
-	/* oxlint-enable anti-slop/no-runtime-typeof */
 }
 
 export function readPlaces(account: string): SavedPlace[] {

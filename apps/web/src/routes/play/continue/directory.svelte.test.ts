@@ -180,7 +180,13 @@ it('waits for a confirmed private membership and a click before looking for scen
 // An inferred permission from a directory row would reveal scenes before acceptance,
 // and an actor link for a private World would leave its ID in history and server logs.
 it('accepting a listed invitation still requires an explicit scene lookup', async () => {
-	const item = { did: world, displayName: title, membersOnly: true, status: 'invited' };
+	const item = {
+		did: world,
+		handle: 'handle.invalid',
+		displayName: title,
+		membersOnly: true,
+		status: 'invited'
+	};
 
 	const requests = replies(
 		Response.json({ worlds: [], cursor: 'next' }),
@@ -194,7 +200,12 @@ it('accepting a listed invitation still requires an explicit scene lookup', asyn
 	expect(requests).toEqual([]);
 	await screen.getByRole('button', { name: 'Show my Worlds and invitations' }).click();
 	await screen.getByRole('button', { name: 'More Worlds' }).click();
-	await screen.getByRole('button', { name: /A private title/ }).click();
+	const invite = screen.getByRole('button', { name: /A private title/ });
+	await expect.element(invite).toHaveTextContent(world);
+	expect(document.body.textContent).not.toContain('handle.invalid');
+	await invite.click();
+	await expect.element(screen.getByRole('heading', { name: title })).toBeVisible();
+	expect(document.body.textContent).not.toContain('handle.invalid');
 	const play = screen.getByRole('button', { name: 'Find scenes' });
 	await expect.element(play).not.toBeInTheDocument();
 	await screen.getByRole('button', { name: 'Accept invitation' }).click();

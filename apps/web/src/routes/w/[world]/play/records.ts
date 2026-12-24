@@ -4,6 +4,7 @@ import {
 	type at_motet_pilot_querydefs
 } from '@motet/lexicons';
 import { decodeRoll, type RollResult } from '#lib/components/dice.js';
+import { isString } from '#lib/text.js';
 import { ownCharacter } from './[scene]/public-draft.js';
 
 export interface SceneView {
@@ -22,13 +23,6 @@ export interface PostView {
 	roll?: RollResult;
 }
 
-// The field checks below are the boundary for untrusted record JSON.
-/* oxlint-disable anti-slop/no-runtime-typeof */
-function isString(value: unknown): value is string {
-	return typeof value === 'string';
-}
-
-/* oxlint-enable anti-slop/no-runtime-typeof */
 export function isSceneKey(key: string): boolean {
 	return (
 		!!key && key.length <= 512 && key !== '.' && key !== '..' && /^[A-Za-z0-9._~:-]+$/.test(key)

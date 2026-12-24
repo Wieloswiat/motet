@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { worldLabel } from '#lib/motet/world-name.js';
 	import DeletePost from '#lib/components/DeletePost.svelte';
 	import ProsePreview from '#lib/components/ProsePreview.svelte';
 	import { Dialog } from '@ark-ui/svelte/dialog';
@@ -83,10 +84,7 @@
 
 	onMount(() => {
 		focusMode = getPreferences().focus;
-		recordRecentWorld(
-			data.world.handle ?? data.world.did,
-			data.world.displayName ?? data.world.handle ?? data.world.did
-		);
+		recordRecentWorld(data.world);
 
 		return subscribePreferences((prefs) => {
 			focusMode = prefs.focus;
@@ -719,7 +717,7 @@
 		{:else}
 			<header class="m-world__sceneHeader scene-header">
 				<p class="world-crumb">
-					Public · {data.world.displayName ?? data.world.handle ?? data.world.did}
+					Public · {worldLabel(data.world)}
 				</p>
 				<h1 class="m-world__sceneTitle" style="overflow-wrap:anywhere">{scene.title}</h1>
 				<div class="m-world__sceneFields">

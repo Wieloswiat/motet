@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { worldLabel } from '#lib/motet/world-name.js';
 	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { at_motet_pilot_getscene } from '@motet/lexicons';
@@ -24,7 +25,7 @@
 
 		return {
 			title: scene.title,
-			world: page.world.displayName ?? page.world.handle ?? page.world.did,
+			world: worldLabel(page.world),
 			later: page.posts.length > 0
 		};
 	}

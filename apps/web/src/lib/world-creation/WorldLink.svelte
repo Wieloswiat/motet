@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { at_motet_pilot_getworld as getWorld } from '@motet/lexicons';
 	import { query, XrpcError } from '#lib/api.js';
+	import { validWorldHandle } from '#lib/motet/world-name.js';
 	import type { PublicWorld } from './receipt.js';
 
 	let { world }: { world: PublicWorld } = $props();
@@ -49,7 +50,7 @@
 			// The DID can be ready before the handle. Never follow a reassigned handle.
 			let did = await projectedDid(world.did);
 
-			if (did === null && world.handle !== 'handle.invalid') did = await projectedDid(world.handle);
+			if (did === null && validWorldHandle(world.handle)) did = await projectedDid(world.handle);
 
 			if (controller.signal.aborted) return;
 
@@ -79,7 +80,7 @@
 
 <div class="receipt">
 	<div>
-		{#if world.handle !== 'handle.invalid'}<strong>@{world.handle}</strong>{/if}
+		{#if validWorldHandle(world.handle)}<strong>@{world.handle}</strong>{/if}
 		<details>
 			<summary>World ID</summary>
 			<code>{world.did}</code>

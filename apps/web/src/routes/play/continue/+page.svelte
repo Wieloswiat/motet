@@ -27,6 +27,7 @@
 	import MemberPostControls from '#lib/member-play/MemberPostControls.svelte';
 	import MemberSceneThread from '#lib/member-play/MemberSceneThread.svelte';
 	import { world } from '#lib/motet/world.js';
+	import { worldHandle, worldLabel } from '#lib/motet/world-name.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -429,7 +430,9 @@
 				<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>
 					{directory !== null
 						? 'World scenes'
-						: selectedWorld?.displayName || selectedWorld?.handle || 'Member access'}
+						: selectedWorld
+							? worldLabel(selectedWorld)
+							: 'Member access'}
 				</h1>
 			</header>
 			{#if data.sessionUnavailable}
@@ -546,8 +549,9 @@
 				>
 			{:else if invitationActor === data.session.did}
 				{@const target = worldInput}
-				{#if selectedWorld?.displayName && selectedWorld.handle}<p class="m-field__help">
-						@{selectedWorld.handle}
+				{@const handle = selectedWorld && worldHandle(selectedWorld)}
+				{#if selectedWorld?.displayName && handle}<p class="m-field__help">
+						@{handle}
 					</p>{/if}
 				{#if membersOnly === false}
 					<a

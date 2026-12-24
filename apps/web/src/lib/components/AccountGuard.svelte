@@ -131,10 +131,11 @@
 	oncancel={(event) => {
 		if (locked || changing) event.preventDefault();
 	}}
-	onclose={() => {
-		if (dialog.open) return;
+	onclose={(event) => {
+		// The browser can deliver close after Svelte unbinds a departing dialog.
+		if (!event.currentTarget.isConnected || event.currentTarget.open) return;
 
-		if (locked || changing) dialog.showModal();
+		if (locked || changing) event.currentTarget.showModal();
 		else if (document.activeElement === document.body)
 			document.querySelector<HTMLElement>('.account-trigger')?.focus();
 	}}

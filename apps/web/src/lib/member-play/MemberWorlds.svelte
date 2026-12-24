@@ -2,6 +2,7 @@
 	import { onDestroy } from 'svelte';
 	import { at_motet_pilot_listmemberworlds as listing } from '@motet/lexicons';
 	import { procedure, XrpcError } from '#lib/api.js';
+	import { worldLabel, worldHandle } from '#lib/motet/world-name.js';
 	import type { HostedWorld } from './api.js';
 
 	let { onselect, disabled }: { onselect: (world: HostedWorld) => void; disabled: boolean } =
@@ -50,12 +51,14 @@
 			<p>{cursor ? 'No Worlds on this page.' : 'No more Worlds or invitations.'}</p>
 		{/if}
 		{#each worlds as item (item.did)}
+			{@const handle = worldHandle(item)}
 			<button class="m-page__navItem row" type="button" {disabled} onclick={() => onselect(item)}>
 				<span class="m-icon" aria-hidden="true">{item.membersOnly ? 'lock' : 'public'}</span>
 				<span
-					><strong><bdi>{item.displayName || item.handle || item.did}</bdi></strong>
+					><strong><bdi>{worldLabel(item)}</bdi></strong>
 					<small
-						>{#if item.displayName && item.handle}<bdi>@{item.handle}</bdi> ·
+						>{#if item.displayName && handle}<bdi>@{handle}</bdi> ·
+						{:else if !handle}<bdi>{item.did}</bdi> ·
 						{/if}{item.membersOnly ? 'Members only' : 'Public'} · {item.status === 'owner'
 							? 'Owner'
 							: item.status === 'member'

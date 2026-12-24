@@ -1,3 +1,4 @@
+import { signupHost } from '#lib/server/appview.js';
 import type { PageServerLoad } from './$types';
 
 function loginNotice(error: string | null): string {
@@ -16,16 +17,9 @@ function loginNotice(error: string | null): string {
 }
 
 export const load: PageServerLoad = ({ url }) => {
-	const provider = URL.parse(process.env.MOTET_APPVIEW_DEFAULT_PDS ?? '');
-
-	const signupHost =
-		provider?.protocol === 'https:' && !provider.port && provider.href === `${provider.origin}/`
-			? provider.hostname
-			: null;
-
 	return {
 		returnTo: url.searchParams.get('returnTo') ?? '/',
-		signupHost,
+		signupHost: signupHost(),
 		notice: loginNotice(url.searchParams.get('error'))
 	};
 };

@@ -26,11 +26,14 @@
 	const identifier = $derived(playerIdentifier(input, domain));
 	const title = $derived(account ? 'Add an account' : 'Sign in');
 	let pending: AbortController | undefined;
+	let ready = $state(false);
 	let starting = $state(false);
 	let authError = $state('');
 	let replaceRequired = $state(false);
 	let replace = $state(false);
-	const disabled = $derived(starting || (replaceRequired && !replace));
+
+	// A native form submission would show the authorization JSON instead of opening the provider.
+	const disabled = $derived(!ready || starting || (replaceRequired && !replace));
 
 	// The reader can return to Motet while the provider is still answering.
 	function abandon() {
@@ -42,6 +45,7 @@
 	beforeNavigate(abandon);
 
 	onMount(() => {
+		ready = true;
 		window.addEventListener('motet:changing-account', abandon);
 
 		return () => {
@@ -133,6 +137,7 @@
 >
 	<main id="main-content" tabindex="-1" class="m-page__card">
 		<h1 style="margin: 0; font: 600 26px/32px var(--font-ui)">{title}</h1>
+		<noscript>Turn on JavaScript to sign in or create an account.</noscript>
 		{#if replaceRequired}
 			<p role="alert">
 				Your session expired. Signing in again removes the other saved accounts from this browser.
@@ -169,7 +174,7 @@
 						class="m-input__control"
 						id="handle"
 						bind:value={input}
-						disabled={starting}
+						disabled={!ready || starting}
 						name="identifier"
 						type="text"
 						placeholder={domain ? 'Your name or full handle' : 'you.example.com'}
@@ -209,12 +214,17 @@
 			<div
 				style="display: flex; align-items: center; gap: 12px; color: var(--ink-muted); font-size: 13px"
 			>
-				<span style="flex: 1; height: 1px; background-color: var(--line)"></span>New here?<span
-					style="flex: 1; height: 1px; background-color: var(--line)"
-				></span>
+				<span style="flex: 1; height: 1px; background-color: var(--line)"></span>{domain
+					? 'Have an invite code?'
+					: 'New here?'}<span style="flex: 1; height: 1px; background-color: var(--line)"></span>
 			</div>
 
-			<form action="/oauth/sign-up" method="POST" onsubmit={(event) => startAuth(event, true)}>
+			<form
+				id="signup"
+				action="/oauth/sign-up"
+				method="POST"
+				onsubmit={(event) => startAuth(event, true)}
+			>
 				<input type="hidden" name="returnTo" value={returnTo} />
 				<button
 					class="m-button m-button--variant_outline"

@@ -5,9 +5,9 @@
 
 This overlay stages the pinned Rust PDS on `kourai-ovh`. It does not enable
 signup: the Deployment has zero replicas, binds only to pod loopback, and
-has no Service or public route. Applying the ordinary `ovh` overlay does
-not change this host. Leave `MOTET_APPVIEW_DEFAULT_PDS` unchanged until the
-public signup and recovery checks pass.
+has no Service or public route. **Do not apply this overlay alone to a
+running PDS.** Use [player-invited](../player-invited/) for the live service.
+The `ovh` overlay points Motet at this PDS but does not deploy it.
 
 ## First installation
 
@@ -164,5 +164,7 @@ copies and a restore from a populated OVH volume are still required.
   applies per client. Do not copy the local network's development settings.
 - Verify delivery of a signup email and a password reset; complete both with
   an invited test account. Check reciprocal handle/DID resolution, public
-  relay discovery and a Motet signup, sign-out and sign-in. Then change the
-  shared signup provider in `../app/kustomization.yaml`.
+  relay discovery and a Motet signup, sign-out and sign-in. Check the shared
+  `motet-signup` ConfigMap in the rendered `ovh` overlay. Its override in
+  `../ovh/kustomization.yaml` selects `https://pds.motet.at` for both AppView
+  and web. Keep the provider in the shared `app` base unchanged.

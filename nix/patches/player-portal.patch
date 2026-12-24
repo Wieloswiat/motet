@@ -1,20 +1,23 @@
 # Motet player portal: presentation only; keep sign_up_handle and OAuth upstream.
 --- a/crates/atproto-pds/src/http/portal.rs
 +++ b/crates/atproto-pds/src/http/portal.rs
-@@ -574,4 +574,5 @@
+@@ -574,4 +574,6 @@
++<link rel="icon" href="data:image/svg+xml;base64,@MOTET_ICON@">
  </head>
  <body>
 +<header class="motet"><b>motet</b> Player accounts</header>
  {body}
  </body>
-@@ -621,4 +622,5 @@
+@@ -621,4 +623,6 @@
++<link rel="icon" href="data:image/svg+xml;base64,@MOTET_ICON@">
  </head>
  <body>
 +<header class="motet"><b>motet</b> Player accounts</header>
  {body}
  </body>
-@@ -1567,13 +1569,9 @@
-             "On this server.".to_string(),
+@@ -1567,13 +1571,9 @@
+-            "On this server.".to_string(),
++            "Choose your player handle.".to_string(),
              format!(
 -                r#"<label for="name">Handle</label>
 -  <input id="name" name="name" type="text" required autofocus autocomplete="username"
@@ -29,7 +32,12 @@
 +                handle_field = player_handle_field(&state.service_handle_domains, prior.name.as_deref()),
              ),
          ),
-@@ -1710,4 +1708,26 @@
+@@ -1607,3 +1607,3 @@
+            <input id="invite" name="invite" type="text" required
+-                  autocomplete="off" placeholder="required by this server">"#
++                  autocomplete="off">"#
+     } else {
+@@ -1710,4 +1710,26 @@
              String::new()
          },
 +    )
@@ -65,7 +73,20 @@
 +    Onward, PortalQuery, esc, notice, player_handle_field, redirect, urlencoding_encode,
  };
  use crate::http::state::HttpState;
-@@ -132,8 +132,5 @@
+@@ -115,6 +115,5 @@
+-  <input id="invite" name="invite" type="text" required autocomplete="off"
+-         placeholder="required by this server">"#
++  <input id="invite" name="invite" type="text" required autocomplete="off">"#
+     } else {
+         ""
+     };
+     let sub = match onward.and_then(|onward| onward.client.as_deref()) {
+@@ -121,3 +120,3 @@
+         Some(client) => format!("Creating an account to continue to {}.", esc(client)),
+-        None => "On this server.".to_string(),
++        None => "Choose your player handle.".to_string(),
+     };
+@@ -132,8 +131,5 @@
  <section>
  <form method="POST" action="/account/signup/link">{next_field}
 -  <label for="name">Handle</label>
@@ -75,7 +96,13 @@
 +  {handle_field}
    <label for="email">Email address</label>
    <input id="email" name="email" type="email" required autocomplete="email" value="{email}">{invite}
-@@ -148,6 +145,5 @@
+@@ -140,4 +136,3 @@
+-  <p class="muted">We will email you a link to finish creating the account, where
+-  you choose a password or a passkey. It works for 24 hours.</p>
++  <p class="muted">Use the link within 24 hours to set a password or passkey.</p>
+   <button type="submit">Email me a link</button>
+ </form>
+@@ -148,6 +143,5 @@
          ),
          have_one = esc(&have_one),
 -        hint = sign_up_handle_hint(&state.service_handle_domains),
