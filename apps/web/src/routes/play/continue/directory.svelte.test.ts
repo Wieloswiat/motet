@@ -157,8 +157,7 @@ it('uses the live scene policy and withdraws access when membership cannot be ch
 		Response.json({
 			worlds: [{ did: world, displayName: title, status: 'owner', membersOnly: false }]
 		}),
-		Response.json({ status: 'owner', membersOnly: true, invitations: [], members: [] }),
-		new Response(null, { status: 503 })
+		Response.json({ status: 'owner', membersOnly: true, invitations: [], members: [] })
 	);
 	const screen = await render(MemberPage, props);
 	await screen.getByRole('button', { name: 'Show my Worlds and invitations' }).click();
@@ -167,7 +166,11 @@ it('uses the live scene policy and withdraws access when membership cannot be ch
 	const publicWorld = screen.getByRole('link', { name: 'View public World' });
 	await expect.element(check).toBeVisible();
 	await expect.element(publicWorld).not.toBeInTheDocument();
+	const refresh = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => refresh.promise);
 	await screen.getByRole('button', { name: 'Refresh membership' }).click();
+	await expect.element(check).toBeDisabled();
+	refresh.resolve(new Response(null, { status: 503 }));
 	await expect.element(screen.getByRole('alert')).toBeVisible();
 	await expect.element(check).not.toBeInTheDocument();
 	await expect.element(publicWorld).not.toBeInTheDocument();
@@ -252,6 +255,171 @@ it('accepting a listed invitation still requires an explicit scene lookup', asyn
 	expect(saved).not.toContain(title);
 	expect(saved).not.toContain(world);
 });
+
+async function ownerRoster(...responses: Response[]) {
+	const requests = replies(
+		Response.json({ status: 'owner', membersOnly: true, members: [], invitations: [] }),
+		...responses
+	);
+
+	const screen = await render(MemberPage, props);
+	await screen.getByRole('textbox', { name: 'World DID' }).fill(world);
+	await screen.getByRole('button', { name: 'Check invitations' }).click();
+
+	return { screen, requests };
+}
+
+async function sceneSetup(...responses: Response[]) {
+	const { screen, requests } = await ownerRoster(
+		Response.json({ did: world, access: 'member', sceneRead: 'membersOnly' }),
+		...responses
+	);
+
+	await screen.getByRole('button', { name: 'Check access to open scenes' }).click();
+	await screen.getByRole('button', { name: 'Open a scene' }).click();
+
+	return { screen, requests };
+}
+
+// Even a queued form submission could clear the editor if an invitation fails during setup.
+it('keeps the roster read-only until the owner agrees to close scene setup', async () => {
+	const { screen } = await ownerRoster();
+	const invite = screen.getByRole('button', { name: 'Invite player' });
+	const refresh = screen.getByRole('button', { name: 'Refresh membership' });
+	const player = screen.getByRole('combobox', { name: 'Player handle or DID' });
+	await player.fill('did:plc:cccccccccccccccccccccccc');
+	await expect.element(invite).toBeEnabled();
+	const access = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => access.promise);
+	await screen.getByRole('button', { name: 'Check access to open scenes' }).click();
+	await expect.element(refresh).toBeDisabled();
+	await expect.element(invite).toBeDisabled();
+	access.resolve(Response.json({ did: world, access: 'member', sceneRead: 'membersOnly' }));
+	await screen.getByRole('button', { name: 'Open a scene' }).click();
+	const draft = screen.getByRole('textbox', { name: 'Scene title' });
+	await draft.fill(title);
+	await expect.element(player).toBeDisabled();
+	await expect.element(refresh).toBeDisabled();
+	await expect.element(invite).toBeDisabled();
+	const requests = replies(new Response(null, { status: 503 }));
+	invite.element().closest('form')?.requestSubmit();
+	const close = screen.getByRole('button', { name: 'Close scene setup' });
+	vi.stubGlobal('confirm', () => false);
+	await close.click();
+	await expect.element(draft).toHaveValue(title);
+	expect(requests).toEqual([]);
+	vi.stubGlobal('confirm', () => true);
+	await close.click();
+	await expect.element(invite).toBeEnabled();
+	await refresh.click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(invite).not.toBeInTheDocument();
+	expect(requests).toEqual([{ action: 'status', world, actor }]);
+});
+
+// A veto after resetting the World would already have lost the picker or the staged attempt.
+it('keeps private scene setup until the owner agrees to leave', async () => {
+	const player = 'did:plc:cccccccccccccccccccccccc';
+
+	const { screen, requests } = await sceneSetup(
+		Response.json({ attempt: crypto.randomUUID() }),
+		Response.json({ directory: 'empty' })
+	);
+
+	const manage = screen.getByRole('button', { name: 'Manage World' });
+	const find = screen.getByRole('button', { name: 'Find scenes' });
+	const cast = screen.getByRole('combobox', { name: 'Cast members (optional)' });
+
+	const change = () =>
+		window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }));
+
+	vi.stubGlobal('confirm', () => false);
+	expect(change()).toBe(true);
+	await cast.fill(player);
+	await manage.click();
+	await expect.element(cast).toHaveValue(player);
+	await screen.getByRole('textbox', { name: 'Directory label (optional)' }).fill(label);
+	await screen.getByRole('textbox', { name: 'Scene title' }).fill(title);
+	await find.click();
+	await screen.getByRole('button', { name: 'Back to member access' }).click();
+	expect(change()).toBe(false);
+	await screen.getByRole('button', { name: 'Review scene' }).click();
+	await manage.click();
+	await expect.element(screen.getByRole('heading', { name: 'Review your scene' })).toBeVisible();
+	expect(requests.slice(2)).toEqual([
+		{ action: 'stage', world, title, cast: [player], directoryLabel: label }
+	]);
+	vi.stubGlobal('confirm', () => true);
+	await find.click();
+	await expect.element(screen.getByText('No scenes yet.')).toBeVisible();
+	expect(requests.at(-1)).toEqual({ action: 'selectRoster', world });
+	const saved = JSON.stringify([localStorage, sessionStorage, history.state]);
+
+	for (const value of [title, label, player]) expect(saved).not.toContain(value);
+});
+
+// The page can be idle while its editor is awaiting the only copy of an attempt ID.
+it('holds World navigation during staging and opening, then lets the owner continue', async () => {
+	const { screen } = await sceneSetup();
+	const stage = Promise.withResolvers<Response>();
+	const open = Promise.withResolvers<Response>();
+
+	const refresh = screen.getByRole('button', { name: 'Refresh membership' });
+
+	const navigation = [
+		'Find scenes',
+		'Manage World',
+		'Back to member access',
+		'Close scene setup'
+	].map((name) => screen.getByRole('button', { name }));
+
+	const unload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+	await screen.getByRole('textbox', { name: 'Scene title' }).fill(title);
+	vi.stubGlobal('fetch', () => stage.promise);
+	await screen.getByRole('button', { name: 'Review scene' }).click();
+
+	for (const button of navigation) await expect.element(button).toBeDisabled();
+	await expect.element(refresh).toBeDisabled();
+	stage.resolve(Response.json({ attempt: crypto.randomUUID() }));
+	await expect.element(screen.getByRole('heading', { name: 'Review your scene' })).toBeVisible();
+	await expect.element(refresh).toBeDisabled();
+	expect(unload()).toBe(false);
+	vi.stubGlobal('fetch', () => open.promise);
+	await screen.getByRole('button', { name: 'Open scene', exact: true }).click();
+
+	for (const button of navigation) await expect.element(button).toBeDisabled();
+	await expect.element(refresh).toBeDisabled();
+	open.resolve(
+		Response.json({
+			opened: true,
+			continuation: 'selected',
+			pending: { id: crypto.randomUUID(), purpose: 'read', status: 'selected' }
+		})
+	);
+	await expect.element(screen.getByRole('link', { name: 'Continue to scene' })).toBeVisible();
+
+	for (const button of navigation) await expect.element(button).toBeEnabled();
+	expect(unload()).toBe(true);
+});
+
+// A forced account change cannot wait for the owner to discard a draft or for staging to finish.
+it.each(['motet:stale-account', 'motet:leaving-account'])(
+	'clears the private scene editor immediately on %s despite a pending review',
+	async (event) => {
+		const { screen } = await sceneSetup();
+		const stage = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', () => stage.promise);
+		vi.stubGlobal('confirm', () => false);
+		await screen.getByRole('textbox', { name: 'Scene title' }).fill(title);
+		await screen.getByRole('button', { name: 'Review scene' }).click();
+		window.dispatchEvent(new Event(event));
+		expect(screen.getByRole('textbox').elements()).toHaveLength(0);
+		stage.resolve(Response.json({ attempt: crypto.randomUUID() }));
+		await expect.element(screen.getByRole('button', { name: 'Reload' })).toBeVisible();
+		await expect.element(screen.getByText(title)).not.toBeInTheDocument();
+		expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+	}
+);
 
 // A fresh open after a dropped response would duplicate the scene. The tab may
 // keep the operation ID, not the title, label, player, or an instruction to send.

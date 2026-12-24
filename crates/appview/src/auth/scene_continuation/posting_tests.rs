@@ -53,19 +53,22 @@ impl BrowserFixture {
         }
     }
 
-    async fn start_pending_post(&self, server: &Server, result: (&str, &str)) -> (Stamp, Request<Body>) {
-        let stamp = Stamp::new(Purpose::Post, Phase::Selected);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let space: SpaceUri = SPACE.parse().expect("fixture Space");
-        let choice = Choice {
+    fn choice(&self) -> Choice {
+        Choice {
             owner: OWNER.into(),
             provider: self.provider.clone(),
             target: Target::Selected {
-                space: space.clone(),
+                space: SPACE.parse().expect("fixture Space"),
                 generation: None,
                 open_attempt: None,
             },
-        };
+        }
+    }
+
+    async fn start_pending_post(&self, server: &Server, result: (&str, &str)) -> (Stamp, Request<Body>) {
+        let stamp = Stamp::new(Purpose::Post, Phase::Selected);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let choice = self.choice();
         assert!(
             server
                 .store
@@ -81,8 +84,11 @@ impl BrowserFixture {
             .expect("current choice")
             .into_selection(self.session)
             .expect("typed selection");
+        let (_, space, _) = selection.consent_target().expect("live scene choice");
         let intent = Intent::for_scene_selection(&selection, stamp.id, true).expect("post consent scope");
-        let requested = server.wanted_scene_scope(&intent).expect("configured consent scope");
+        let requested = server
+            .wanted_scene_scope(&intent, "atproto")
+            .expect("configured consent scope");
         let nonce = Uuid::new_v4();
         assert!(
             server
@@ -267,6 +273,61 @@ async fn setup() -> Fixture {
     }
 }
 
+/// An older Post approval needs no portrait permission, even on another
+/// replica. Reusing the ready flag instead of checking the live scope would
+/// still permit posting after the player switches to a read-only grant.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn legacy_scene_consent_remains_usable_only_for_the_actions_still_granted() {
+    let fixture = setup().await;
+    let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ORIGIN, APP.parse().unwrap());
+    let cookie = format!("{}={}", super::super::SESSION_COOKIE, browser.cookie);
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let store = &fixture.primary.store;
+    let mut current = store.stable_session::<Grant>(&browser.session).await.unwrap().unwrap();
+    let space: SpaceUri = SPACE.parse().unwrap();
+    let legacy = login::SCOPE.replace("blob:image/jpeg ", "");
+    let read = format!("{legacy} {}", crate::auth::pds::exact_space_read_scope(&space));
+    current.grant.scope = format!("{read} {}", crate::auth::pds::exact_space_post_scope(&space));
+    assert!(
+        store
+            .install_consent(&browser.session, 0, &current.grant)
+            .await
+            .unwrap()
+    );
+    let selected = Stamp::new(Purpose::Post, Phase::Selected);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    assert!(
+        store
+            .begin_scene_slot(&browser.session, selected, &browser.choice(), deadline)
+            .await
+            .unwrap()
+    );
+    let started = fixture
+        .replica
+        .consent_scene_choice(&headers, selected, Posting::Mounted)
+        .await
+        .unwrap();
+    assert!(started.authorize_url.is_none());
+    let resolve = |usage| fixture.primary.resolve_scene_continuation(&headers, selected.id, usage);
+    assert!(resolve(SceneUse::Post).await.is_ok());
+    current.grant.scope = read;
+    assert!(
+        store
+            .install_consent(&browser.session, 1, &current.grant)
+            .await
+            .unwrap()
+    );
+    assert!(resolve(SceneUse::Read).await.is_ok());
+    assert!(matches!(
+        resolve(SceneUse::Post).await,
+        Err(ContinuationError::ConsentRequired)
+    ));
+    assert_eq!(fixture.attempts.load(Ordering::Relaxed), 0);
+}
+
 /// A read-only replica must neither request Post consent nor revoke a grant
 /// merely because another process is still refreshing it.
 #[tokio::test]
@@ -275,15 +336,7 @@ async fn read_only_status_and_post_refusals_do_not_change_live_session_or_choice
     let fixture = setup().await;
     let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
     let router = read_only_continuation(&fixture.replica);
-    let choice = Choice {
-        owner: OWNER.into(),
-        provider: fixture.provider.clone(),
-        target: Target::Selected {
-            space: SPACE.parse().expect("fixture space"),
-            generation: None,
-            open_attempt: None,
-        },
-    };
+    let choice = browser.choice();
     let store = &fixture.primary.store;
     let read = Stamp::new(Purpose::Read, Phase::Ready);
     let deadline = Instant::now() + Duration::from_secs(30);

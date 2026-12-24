@@ -3,11 +3,10 @@ import {
 	defaultRecord,
 	presets,
 	type Compiled,
-	type Hex,
 	type WorldRecord
 } from '@motet/design/engine';
 import type { at_motet_pilot_worlddefs as defs } from '@motet/lexicons';
-import { isString } from '#lib/text.js';
+import { advancedRecord, choices, colour, editorTheme, fields } from './theme-advanced.js';
 import { toCompileOptions, type StoredPreferences } from './preferences.js';
 
 export const themeLabels = {
@@ -26,43 +25,74 @@ export function themeLabel(preset: string) {
 	return Object.entries(themeLabels).find(([key]) => key === preset)?.[1][0] ?? 'Motet';
 }
 
-export const choices = {
-	mode: ['light', 'dark'],
-	display: [
-		'motet',
-		'motet-condensed',
-		'source-serif',
-		'oxanium',
-		'big-shoulders-stencil',
-		'cormorant',
-		'grenze-gotisch',
-		'archivo',
-		'mono'
-	],
-	reading: ['serif', 'sans'],
-	paragraphs: ['spaced', 'indented'],
-	density: ['comfortable', 'standard', 'compact'],
-	corner: ['round', 'squircle', 'bevel', 'square'],
-	ornament: ['none', 'rule', 'fade', 'filigree', 'segment'],
-	finish: ['matte', 'satin', 'sheen']
-} as const;
+export { choices };
 
 function pick<T extends string>(keys: readonly T[], value: string | undefined) {
 	return keys.find((key) => key === value);
 }
 
-function colour(value: unknown): value is Hex {
-	return isString(value) && /^#[a-fA-F0-9]{6}$/.test(value);
+/** Return a fresh draft or refuse an invalid message without disturbing the current draft. */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- The Theme Creator sends a structured clone, not a trusted WorldRecord.
+export function recordTheme(record: unknown, preset = 'motet'): defs.Theme | undefined {
+	if (!fields(record)) return;
+
+	return editorTheme(record, pick(starts, preset) ?? 'motet');
+}
+
+function level(set: string) {
+	return set === 'none' ? 0 : set === 'filigree' ? 3 : 1;
+}
+
+/** A quick choice replaces the geometry or custom paths that would otherwise hide the change. */
+export function chooseTheme(theme: defs.Theme | undefined, key: string, value: string): defs.Theme {
+	const current = theme ?? { preset: 'motet' };
+	const named = Object.entries(choices).find(([name]) => name === key)?.[1];
+
+	const accepted =
+		key === 'primary' || key === 'secondary'
+			? colour(value)
+			: named?.some((option) => option === value);
+
+	if (!accepted) return current;
+	const next = { ...current, [key]: value };
+	const advanced = current.advanced;
+
+	if (advanced && key === 'corner') {
+		next.advanced = {
+			...advanced,
+			// oxlint-disable-next-line anti-slop/no-shape-in-symbol-names -- World theme field.
+			shape: { ...advanced.shape, scale: 100, profile: 'even' }
+		};
+	}
+
+	if (advanced && key === 'ornament') {
+		next.advanced = {
+			...advanced,
+			ornament: {
+				edge: advanced.ornament?.edge,
+				dropCap: advanced.ornament?.dropCap,
+				level: level(value)
+			}
+		};
+	}
+
+	return next;
 }
 
 export function startingTheme(key: string): WorldRecord {
-	return presets[pick(starts, key) ?? 'motet'] ?? defaultRecord;
+	return structuredClone(presets[pick(starts, key) ?? 'motet'] ?? defaultRecord);
 }
 
-// A projection may include fields this client has never seen. Never spread it into
-// the engine: imagery, custom paths and palette overrides are not part of this contract.
+/** Legacy records inherit the preset. An advanced theme uses the engine's own defaults. */
 export function themeRecord(theme?: defs.Theme): WorldRecord {
-	if (!theme) return defaultRecord;
+	if (!theme) return structuredClone(defaultRecord);
+
+	if (fields(theme.advanced)) {
+		const record = advancedRecord(theme.advanced, theme);
+
+		if (record) return record;
+	}
+
 	const base = startingTheme(theme.preset);
 	const set = pick(choices.ornament, theme.ornament);
 	const corner = pick(choices.corner, theme.corner);
@@ -95,7 +125,7 @@ export function themeRecord(theme?: defs.Theme): WorldRecord {
 		ornament: set
 			? {
 					set: set === 'none' ? 'rule' : set,
-					level: set === 'none' ? 0 : set === 'filigree' ? 3 : 1
+					level: level(set)
 				}
 			: base.ornament,
 		motion: base.motion,

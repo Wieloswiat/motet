@@ -3,6 +3,7 @@ import type { Subscription } from '#lib/inbox/client.js';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import AccountGuard from '#lib/components/AccountGuard.svelte';
 import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
 import { rememberWorld } from '#lib/world-creation/receipt.js';
 import { changeDraft, draftKey, readDraft } from './w/[world]/play/[scene]/public-draft.js';
@@ -33,12 +34,15 @@ const safety = {
 
 function signedIn(
 	subscriptions: Pick<Subscription, 'world' | 'worldName' | 'following'>[] = [],
-	scene?: api.GetSceneOutput
+	scene?: api.GetSceneOutput,
+	active = () => session
 ) {
 	const requests: Request[] = [];
 	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
 		const request = new Request(new URL(url, location.origin), init);
 		requests.push(request);
+
+		if (url === '/oauth/accounts') return Response.json({ accounts: [active()] });
 
 		if (url.endsWith('.moderationSafety')) return Response.json(safety);
 
@@ -218,6 +222,46 @@ describe('Motet home page', () => {
 		await expect.element(links.nth(0)).toHaveAttribute('href', '/w/did%3Aplc%3Afirst');
 		await expect.element(links.nth(1)).toHaveAttribute('href', '/w/did%3Aplc%3Asecond');
 	});
+});
+
+// A one-shot leave handler would either strand Home or expose the original player on a later switch.
+it('restores personal and public shelves only for the verified player, including after Back', async () => {
+	let active = { did: 'did:plc:other', handle: 'other.example.net' };
+	signedIn([], undefined, () => active);
+	const guard = await render(AccountGuard, { active: session.did });
+
+	const screen = await render(HomePage, {
+		data: {
+			...empty,
+			session,
+			yours: { worlds: [{ did: origin.world, displayName: 'North' }] },
+			discover: { worlds: [{ did: 'did:plc:south', displayName: 'South' }] }
+		}
+	});
+
+	const personal = screen.getByText('North', { exact: true });
+	const discover = screen.getByText('South', { exact: true });
+	await expect.element(personal).toBeVisible();
+	await expect.element(discover).toBeVisible();
+
+	window.dispatchEvent(new Event('motet:stale-account'));
+	const dialog = guard.getByRole('dialog', { name: 'Check your account' });
+	const check = dialog.getByRole('button', { name: 'Check again' });
+	await check.click();
+	await expect.element(dialog.getByRole('alert')).toBeVisible();
+	await expect.element(personal).not.toBeInTheDocument();
+	await expect.element(discover).not.toBeInTheDocument();
+
+	active = session;
+	await check.click();
+	await expect.element(personal).toBeVisible();
+	await expect.element(discover).toBeVisible();
+	window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+	await expect.element(personal).not.toBeInTheDocument();
+	await expect.element(discover).not.toBeInTheDocument();
+	window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+	await expect.element(personal).toBeVisible();
+	await expect.element(discover).toBeVisible();
 });
 
 // A global slash handler must not eat the same key while editing a search term.

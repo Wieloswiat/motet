@@ -3,6 +3,7 @@ import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { contrast, themes } from './contrast.js';
 import * as motet from './engine/motet.js';
+import { globalCss } from './panda/global.js';
 
 const css = readFileSync(new URL('./tokens.css', import.meta.url), 'utf8');
 
@@ -356,6 +357,43 @@ describe('World theme engine contrast guarantees', () => {
 		}
 	);
 
+	// At positive depth, solving only the foreground can leave even white text below 15:1.
+	it('keeps high-contrast text readable on generated raised surfaces and overlays', () => {
+		for (const dark of [1, 2] as const) {
+			const { hex } = motet.buildPalette(
+				{ name: 'Depth', palette: { primary: '#123456', depth: { dark } } },
+				'dark',
+				{ contrast: 'high' }
+			);
+
+			for (const role of ['surface-raised', 'surface-overlay']) {
+				expect(contrast(hex.ink!, hex[role]!)).toBeGreaterThanOrEqual(15);
+			}
+		}
+	});
+
+	// Page ink can pass every surface check yet disappear on a custom selection fill.
+	it('keeps selected text readable when the author changes both ink and the soft accent', () => {
+		const selection = globalCss['::selection'];
+
+		for (const mode of ['light', 'dark'] as const) {
+			const overrides = { [mode]: { ink: '#808080', 'accent-soft': '#888888' } } as const;
+
+			for (const level of ['standard', 'high'] as const) {
+				const { vars } = motet.compileWorld(
+					{ name: 'Selection', palette: { primary: '#123456', overrides } },
+					{ mode, contrast: level }
+				);
+
+				const resolve = (value: string) => vars[value.slice('var(--'.length, -1)]!;
+
+				expect(
+					contrast(resolve(selection.color), resolve(selection.backgroundColor))
+				).toBeGreaterThanOrEqual(level === 'high' ? 7 : 4.5);
+			}
+		}
+	});
+
 	// Authored overrides on grounds, soft fills, or accent must never collapse text contrast
 	// below WCAG floors regardless of the chosen hex.
 	it('keeps text and button contrast above WCAG floors under arbitrary surface and accent overrides', () => {
@@ -398,6 +436,40 @@ describe('World theme engine contrast guarantees', () => {
 			),
 			{ ...propertySettings, numRuns: 60 }
 		);
+	});
+
+	// The label may need to get lighter even on a light page. Solving it before the fill
+	// also lets changing key order break contrast or cause an unnecessary adjustment.
+	it('keeps authored labels readable against the final button fill in either override order', () => {
+		for (const mode of ['light', 'dark'] as const) {
+			for (const level of ['standard', 'high'] as const) {
+				const compile = (values: Record<string, motet.Hex>) =>
+					motet.buildPalette(
+						{
+							name: 'Button',
+							palette: { primary: '#2b6b8a', overrides: { [mode]: values } }
+						},
+						mode,
+						{ contrast: level }
+					);
+
+				const label = { 'on-accent': '#777777' } as const;
+				const both = compile({ ...label, accent: '#777777' });
+
+				expect(compile({ accent: '#777777', ...label })).toEqual(both);
+
+				for (const palette of [compile(label), both]) {
+					expect(contrast(palette.hex['on-accent']!, palette.hex.accent!)).toBeGreaterThanOrEqual(
+						level === 'high' ? 7 : 4.5
+					);
+					expect(palette.adjustments.filter(({ role }) => role === 'on-accent')).toHaveLength(1);
+				}
+
+				const readable = mode === 'light' ? '#fffafa' : '#000011';
+
+				expect(compile({ 'on-accent': readable }).hex['on-accent']).toBe(readable);
+			}
+		}
 	});
 
 	// Reader overrides for display typography, paragraph spacing, badge counts, and focus mode

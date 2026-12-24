@@ -11,6 +11,9 @@ pub const NSID: &str = "at.motet.pilot.inboxUpdate";
 #[serde(rename_all = "camelCase")]
 pub struct InboxUpdateInput {
     pub actor: String,
+    /// Clear all currently unavailable watches and overrides only if their count matches. Send with actor alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_unavailable: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

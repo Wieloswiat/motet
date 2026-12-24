@@ -105,22 +105,14 @@ async fn manage(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
     if !request.valid() {
         return Err(invalid("invalid World settings"));
     }
-    let target = state.client.world_target(&request.world).await.map_err(client_error)?;
-    let read = ManageWorldInput {
-        world: request.world.clone(),
-        action: "get".into(),
-        revision: None,
-        op: None,
-        details: None,
-        extra: serde_json::Map::new(),
-    };
-    // Never send an edit first and only then discover that this session
-    // cannot manage a members-only World. The tenor checks visibility in
-    // the revision under its write lock and recognizes completed retries.
-    let current = settings(&state, &current_session, &target, &read).await?;
-    if current.members_only {
-        super::member_worlds::require_private_session(&state, &input.headers, &form.actor).await?;
-    }
+    let (target, current) = Box::pin(current_settings(
+        &state,
+        &current_session,
+        &input,
+        &form.actor,
+        &request.world,
+    ))
+    .await?;
     if request.action == "get" {
         return Ok(Json(current).into_response());
     }
@@ -130,6 +122,32 @@ async fn manage(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
         return Err(upstream());
     }
     Ok(Json(saved).into_response())
+}
+
+pub(crate) async fn current_settings(
+    state: &State,
+    session: &SessionRef,
+    input: &Input,
+    actor: &str,
+    world: &str,
+) -> Result<(Target, ManageWorldOutput), XrpcError> {
+    let target = state.client.world_target(world).await.map_err(client_error)?;
+    let read = ManageWorldInput {
+        world: world.into(),
+        action: "get".into(),
+        revision: None,
+        op: None,
+        details: None,
+        extra: serde_json::Map::new(),
+    };
+    // Never send an edit first and only then discover that this session
+    // cannot manage a members-only World. The tenor checks visibility in
+    // the revision under its write lock and recognizes completed retries.
+    let current = settings(state, session, &target, &read).await?;
+    if current.members_only {
+        super::member_worlds::require_private_session(state, &input.headers, actor).await?;
+    }
+    Ok((target, current))
 }
 
 async fn settings(
@@ -177,6 +195,7 @@ async fn apply(state: Arc<State>, caller: Caller, input: Input) -> Result<Respon
         action: form.action,
         op: form.op,
         revision: form.revision,
+        review_revision: form.review_revision,
         version: form.version,
         member: form.member,
         answers: form.answers,
@@ -200,6 +219,7 @@ fn matches_application(request: &ApplicationsInput, actor: &str, reply: &Applica
         || !reply.extra.is_empty()
         || !super::membership::valid_revision(&reply.revision)
         || (reply.member && reply.invited == Some(true))
+        || !reply.valid_review(&request.action, actor)
         || !reply.details.readable()
         || reply.join_policy != reply.details.join_policy
         || (!reply.closed && (reply.join_policy == "invite" || reply.details.config.is_none()))
@@ -233,6 +253,38 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A replayed decision can return a personal note to an owner but not to
+    /// a delegate. A roster must never be bundled with a reviewer's result.
+    #[test]
+    fn delegated_replies_cannot_repeat_private_decisions_or_expose_other_reviewers() {
+        let reviewer = "did:web:reviewer.test";
+        let request: ApplicationsInput = serde_json::from_value(json!({
+            "world":"did:web:game.test", "action":"decline", "member":"did:web:player.test",
+            "op":"decision", "version":"3jzfcijpj2z2a"
+        }))
+        .unwrap();
+        let mut reply: ApplicationsOutput = serde_json::from_value(json!({
+            "world":"did:web:game.test", "revision":"current", "closed":true, "member":true,
+            "reviewer":true, "reviewRevision":"a".repeat(43), "joinPolicy":"invite",
+            "details":{"displayName":"The watch", "joinPolicy":"invite"}, "applications":[]
+        }))
+        .unwrap();
+        assert!(matches_application(&request, reviewer, &reply));
+        reply.reviewers = Some(Vec::new());
+        assert!(!matches_application(&request, reviewer, &reply));
+        reply.reviewers = None;
+        reply.applications.push(
+            serde_json::from_value(json!({
+                "member":"did:web:player.test", "version":"3jzfcijpj2z2b", "revision":"old",
+                "status":"declined", "updatedAt":"2026-01-02T03:04:05Z", "note":"Only for you"
+            }))
+            .unwrap(),
+        );
+        assert!(!matches_application(&request, reviewer, &reply));
+        reply.reviewer = None;
+        assert!(matches_application(&request, "did:web:owner.test", &reply));
+    }
 
     /// An owner-only list accidentally returned to a status request would
     /// disclose another player's application, even on a single-row page.

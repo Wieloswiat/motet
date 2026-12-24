@@ -78,6 +78,10 @@
 				"sheet": {
 					"type": "ref",
 					"ref": "at.motet.pilot.character#sheet"
+				},
+				"hasPortrait": {
+					"type": "boolean",
+					"description": "Omitted for a card without a portrait. False means a portrait is present but Motet cannot display its format or size. When true, request the public JPEG from at.motet.pilot.getCharacterPortrait with author, rkey and this card’s cid."
 				}
 			}
 		}

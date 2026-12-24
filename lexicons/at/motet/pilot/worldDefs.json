@@ -116,15 +116,76 @@
 					"type": "ref",
 					"ref": "at.motet.pilot.worldDefs#theme"
 				},
+				"locations": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#place"
+					},
+					"maxLength": 48
+				},
+				"arcs": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#place"
+					},
+					"maxLength": 48
+				},
+				"announcement": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#announcement"
+				},
 				"recruiting": {
 					"type": "ref",
 					"ref": "at.motet.pilot.worldDefs#recruiting"
 				}
 			}
 		},
+		"place": {
+			"type": "object",
+			"description": "A public location or story arc. Keep its ID when editing. Archive it instead of removing it so older scenes still refer to it.",
+			"required": ["id", "name"],
+			"properties": {
+				"id": {
+					"type": "string",
+					"format": "tid"
+				},
+				"name": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 160
+				},
+				"description": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 480
+				},
+				"archived": {
+					"type": "boolean"
+				}
+			}
+		},
+		"announcement": {
+			"type": "object",
+			"description": "The current public announcement on the World overview.",
+			"required": ["title", "body"],
+			"properties": {
+				"title": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 240
+				},
+				"body": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 3000
+				}
+			}
+		},
 		"theme": {
 			"type": "object",
-			"description": "Only preset IDs, named treatments and six-digit hex colours. Never CSS or external resources.",
+			"description": "A World theme. Colours are six hex digits after a hash. Never CSS, markup, URLs or image data.",
 			"required": ["preset"],
 			"properties": {
 				"preset": {
@@ -182,6 +243,499 @@
 					"type": "string",
 					"maxLength": 7,
 					"minLength": 7
+				},
+				"advanced": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeAdvanced"
+				}
+			}
+		},
+		"themeAdvanced": {
+			"type": "object",
+			"description": "Motet engine 2. When present, use the authored fields on the theme and here. Unspecified fields use engine defaults instead of the preset.",
+			"properties": {
+				"palette": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themePalette"
+				},
+				"material": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeMaterial"
+				},
+				"shape": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeShape"
+				},
+				"ornament": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeOrnament"
+				},
+				"typography": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeTypography"
+				},
+				"icons": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeIcons"
+				},
+				"motion": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeMotion"
+				},
+				"composition": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeComposition"
+				},
+				"imagery": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeImagery"
+				},
+				"chrome": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeChrome"
+				}
+			}
+		},
+		"themePalette": {
+			"type": "object",
+			"properties": {
+				"neutral": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"scheme": {
+					"type": "string",
+					"enum": ["neutral", "tonal", "vibrant", "expressive", "fidelity", "monochrome"]
+				},
+				"chroma": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 200
+				},
+				"temperature": {
+					"type": "integer",
+					"minimum": -100,
+					"maximum": 100
+				},
+				"depth": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeDepth"
+				},
+				"overrides": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeOverrides"
+				}
+			}
+		},
+		"themeDepth": {
+			"type": "object",
+			"properties": {
+				"light": {
+					"type": "integer",
+					"minimum": -2,
+					"maximum": 2
+				},
+				"dark": {
+					"type": "integer",
+					"minimum": -2,
+					"maximum": 2
+				}
+			}
+		},
+		"themeMaterial": {
+			"type": "object",
+			"properties": {
+				"grain": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 4
+				},
+				"tint": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 12
+				},
+				"edge": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 2
+				},
+				"shadow": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 2
+				},
+				"mica": {
+					"type": "boolean"
+				},
+				"sheet": {
+					"type": "string",
+					"enum": ["solid", "veil", "frosted"]
+				}
+			}
+		},
+		"themeShape": {
+			"type": "object",
+			"properties": {
+				"scale": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 150
+				},
+				"profile": {
+					"type": "string",
+					"enum": ["even", "cut", "clipped"]
+				},
+				"border": {
+					"type": "string",
+					"enum": ["none", "hairline", "rule", "heavy"]
+				},
+				"tone": {
+					"type": "string",
+					"enum": ["neutral", "ornament"]
+				},
+				"frame": {
+					"type": "string",
+					"enum": ["none", "double"]
+				}
+			}
+		},
+		"themeOrnament": {
+			"type": "object",
+			"properties": {
+				"level": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 3,
+					"description": "Must be zero or absent if the theme sets ornament to none."
+				},
+				"edge": {
+					"type": "string",
+					"enum": ["fade", "straight", "torn", "burned", "arch"]
+				},
+				"dropCap": {
+					"type": "boolean"
+				},
+				"custom": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeCustom"
+				}
+			}
+		},
+		"themeTypography": {
+			"type": "object",
+			"properties": {
+				"case": {
+					"type": "string",
+					"enum": ["none", "upper"]
+				},
+				"tracking": {
+					"type": "integer",
+					"minimum": -40,
+					"maximum": 160
+				},
+				"weight": {
+					"type": "integer",
+					"minimum": 100,
+					"maximum": 900
+				},
+				"names": {
+					"type": "string",
+					"enum": ["ui", "display"]
+				},
+				"numerals": {
+					"type": "string",
+					"enum": ["proportional", "tabular", "oldstyle"]
+				}
+			}
+		},
+		"themeIcons": {
+			"type": "object",
+			"properties": {
+				"style": {
+					"type": "string",
+					"enum": ["outlined", "rounded", "sharp"]
+				},
+				"weight": {
+					"type": "integer",
+					"minimum": 200,
+					"maximum": 600
+				}
+			}
+		},
+		"themeMotion": {
+			"type": "object",
+			"properties": {
+				"character": {
+					"type": "string",
+					"enum": ["standard", "crisp", "soft", "eerie"]
+				}
+			}
+		},
+		"themeComposition": {
+			"type": "object",
+			"properties": {
+				"post": {
+					"type": "string",
+					"enum": ["open", "card", "dossier", "log"]
+				},
+				"portrait": {
+					"type": "string",
+					"enum": ["gutter", "inline", "none"]
+				},
+				"names": {
+					"type": "string",
+					"enum": ["plain", "plate"]
+				},
+				"plate": {
+					"type": "string",
+					"enum": ["ink", "accent"]
+				}
+			}
+		},
+		"themeImagery": {
+			"type": "object",
+			"properties": {
+				"placement": {
+					"type": "string",
+					"enum": ["continuous", "backdrop", "header"]
+				},
+				"treatments": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeTreatments"
+				},
+				"title": {
+					"type": "string",
+					"enum": ["page", "art", "hidden"]
+				},
+				"titleBacking": {
+					"type": "string",
+					"enum": ["shade", "halo", "none"]
+				},
+				"focus": {
+					"type": "array",
+					"items": {
+						"type": "integer",
+						"minimum": 0,
+						"maximum": 100
+					},
+					"minLength": 2,
+					"maxLength": 2
+				},
+				"dominant": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"range": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"maxLength": 7,
+						"minLength": 7
+					},
+					"minLength": 2,
+					"maxLength": 2
+				}
+			}
+		},
+		"themeTreatments": {
+			"type": "object",
+			"properties": {
+				"veil": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100
+				},
+				"vignette": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100
+				},
+				"duotone": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100
+				},
+				"blur": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100
+				},
+				"parallax": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100
+				}
+			}
+		},
+		"themeChrome": {
+			"type": "object",
+			"properties": {
+				"tint": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 8
+				}
+			}
+		},
+		"themeOverrides": {
+			"type": "object",
+			"properties": {
+				"light": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeRoles"
+				},
+				"dark": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeRoles"
+				}
+			}
+		},
+		"themeRoles": {
+			"type": "object",
+			"description": "Palette roles in one mode. Reader contrast requirements still apply.",
+			"properties": {
+				"ink": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"inkMuted": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"lineStrong": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"accent": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"onAccent": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"accentInk": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"onAccentSoft": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"ornament": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"focus": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"canvas": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"surface": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"surfaceRaised": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"accentSoft": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"ornamentSoft": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				}
+			}
+		},
+		"themeCustom": {
+			"type": "object",
+			"description": "The paths in all three slots together may contain at most 12000 bytes of path data.",
+			"properties": {
+				"motif": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeVector"
+				},
+				"corner": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeVector"
+				},
+				"flank": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#themeVector"
+				}
+			}
+		},
+		"themeVector": {
+			"type": "object",
+			"description": "A single-ink ornament. The view box gives width and height in that order.",
+			"required": ["vb", "p"],
+			"properties": {
+				"vb": {
+					"type": "array",
+					"items": {
+						"type": "integer",
+						"minimum": 1,
+						"maximum": 512
+					},
+					"minLength": 2,
+					"maxLength": 2
+				},
+				"p": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#themePath"
+					},
+					"minLength": 1,
+					"maxLength": 16
+				}
+			}
+		},
+		"themePath": {
+			"type": "object",
+			"required": ["d"],
+			"properties": {
+				"d": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 4000,
+					"description": "Only SVG path commands and numbers. Start with M or m. Use ASCII spaces, no controls, and numbers of absolute value at most 1000000."
+				},
+				"stroke": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 800,
+					"description": "Stroke width in hundredths of a unit. Omit for a filled path."
+				},
+				"m": {
+					"type": "boolean",
+					"description": "Also draw a horizontal reflection."
+				},
+				"rule": {
+					"type": "string",
+					"enum": ["evenodd"]
 				}
 			}
 		},

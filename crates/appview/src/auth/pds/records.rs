@@ -2,15 +2,127 @@
 
 use atproto_client::client::XrpcResponse;
 use atproto_dasl::Cid;
+use axum::http::HeaderMap;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{
-    GET_RECORD, Grant, PdsClient, PdsError, SessionRef, method_url, resource_call, successful_body, xrpc_error,
+    GET_RECORD, Grant, PdsClient, PdsError, Session, SessionRef, method_url, resource_call, successful_body,
+    validate_endpoint, xrpc_error,
 };
+use crate::auth::{SESSION_COOKIE, Server, accounts, login::named_pds, unique_cookie};
 
 const PUT_RECORD: &str = "com.atproto.repo.putRecord";
 const DELETE_RECORD: &str = "com.atproto.repo.deleteRecord";
+
+// An OAuth renewal can replace a grant without changing the session ID.
+// A read, conditional delete and read-back must all use the same grant.
+pub(crate) struct AccountRepo<'a> {
+    server: &'a Server,
+    cookie: &'a str,
+    current: Session<Grant>,
+}
+
+impl Server {
+    async fn check_account_host(&self, author: &str, host: &str) -> Result<(), PdsError> {
+        let document = self.client.document(author).await.map_err(|_| PdsError::Endpoint)?;
+        let endpoint = named_pds(&document).ok_or(PdsError::Endpoint)?;
+        validate_endpoint(&self.pds.fetcher, endpoint)?;
+        if endpoint != host {
+            return Err(PdsError::Session);
+        }
+        Ok(())
+    }
+
+    async fn selected_account_host(&self, cookie: &str, author: &str) -> Result<String, PdsError> {
+        accounts::authenticate(&self.store, cookie, false)
+            .await?
+            .filter(|session| session.grant.did == author)
+            .map(|session| session.grant.pds)
+            .ok_or(PdsError::Session)
+    }
+
+    pub(crate) async fn account_repo<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+        author: &str,
+    ) -> Result<AccountRepo<'a>, PdsError> {
+        let cookie = unique_cookie(headers, SESSION_COOKIE)
+            .map_err(|()| PdsError::Session)?
+            .ok_or(PdsError::Session)?;
+        let session = SessionRef::from_cookie(accounts::active(cookie)).ok_or(PdsError::Session)?;
+        let host = self.selected_account_host(cookie, author).await?;
+        self.check_account_host(author, &host).await?;
+        // A switch or renewal can keep the session ID. Check the whole cookie
+        // before refreshing, then pin the generation used for all repo calls.
+        if self.selected_account_host(cookie, author).await? != host {
+            return Err(PdsError::Session);
+        }
+        let current = self.pds.fresh_session(&session).await?;
+        if current.grant.did != author || current.grant.pds != host {
+            return Err(PdsError::Session);
+        }
+        let repo = AccountRepo {
+            server: self,
+            cookie,
+            current,
+        };
+        repo.check_browser().await?;
+        Ok(repo)
+    }
+}
+
+impl AccountRepo<'_> {
+    pub(crate) async fn ensure_current(&self) -> Result<(), PdsError> {
+        let grant = &self.current.grant;
+        self.server.check_account_host(&grant.did, &grant.pds).await?;
+        self.check_browser().await
+    }
+
+    pub(crate) async fn check_browser(&self) -> Result<(), PdsError> {
+        let live = accounts::authenticate(&self.server.store, self.cookie, true).await?;
+        if live.is_none_or(|session| {
+            session.generation != self.current.generation || session.grant.did != self.current.grant.did
+        }) {
+            return Err(PdsError::Session);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list(&self, collection: &str, limit: usize, cursor: Option<&str>) -> Result<Value, PdsError> {
+        let grant = &self.current.grant;
+        let page = self
+            .server
+            .pds
+            .list_records_with_grant(grant, collection, limit, cursor)
+            .await?;
+        self.server.check_account_host(&grant.did, &grant.pds).await?;
+        Ok(page)
+    }
+
+    pub(crate) async fn read(&self, collection: &str, key: &str) -> Result<Option<Value>, PdsError> {
+        current_record(
+            self.server
+                .pds
+                .record_response(&self.current.grant, collection, key)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn delete(&self, collection: &str, key: &str, cid: &str) -> Result<Option<Value>, PdsError> {
+        self.ensure_current().await?;
+        // A lost response can follow either a refused or a committed swap.
+        let _ = self
+            .server
+            .pds
+            .delete_record(&self.current.grant, collection, key, cid)
+            .await;
+        self.ensure_current().await?;
+        let remaining = self.read(collection, key).await?;
+        self.ensure_current().await?;
+        Ok(remaining)
+    }
+}
 
 impl PdsClient {
     async fn record_grant(
@@ -84,9 +196,13 @@ impl PdsClient {
         swap: &str,
     ) -> Result<(), PdsError> {
         let grant = self.record_grant(session, author, collection, rkey).await?;
+        self.delete_record(&grant, collection, rkey, swap).await
+    }
+
+    async fn delete_record(&self, grant: &Grant, collection: &str, rkey: &str, swap: &str) -> Result<(), PdsError> {
         let url = method_url(&self.fetcher, &grant.pds, DELETE_RECORD)?;
         let body = guarded_write(&grant.did, collection, rkey, swap)?;
-        successful_body(resource_call(&self.fetcher, &grant, Method::POST, &url, Some(&body)).await?).map(drop)
+        successful_body(resource_call(&self.fetcher, grant, Method::POST, &url, Some(&body)).await?).map(drop)
     }
 }
 

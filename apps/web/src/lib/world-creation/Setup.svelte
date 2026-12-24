@@ -18,6 +18,7 @@
 
 	let {
 		details = $bindable(),
+		creatorDirty = $bindable(false),
 		input = $bindable(),
 		domain,
 		owner,
@@ -26,6 +27,7 @@
 		onprepare
 	}: {
 		details: defs.Details;
+		creatorDirty?: boolean;
 		input: string;
 		domain: string | null;
 		owner: string;
@@ -187,6 +189,7 @@
 				<About bind:details tableOnly />
 			{:else if step === 2 && details.config}
 				<ThemeEditor
+					bind:creatorDirty
 					bind:theme={details.config.theme}
 					name={details.displayName}
 					description={details.description}

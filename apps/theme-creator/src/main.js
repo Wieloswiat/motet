@@ -1,5 +1,7 @@
 // Sets window.Motet and window.MotetDemo, which the export's script reads.
 import './motet.js';
+import { pathData } from '@motet/design/world-path';
+import { connectWorld } from './world.js';
 
 (function () {
   'use strict';
@@ -7,6 +9,9 @@ import './motet.js';
   var M = window.Motet, D = window.MotetDemo, h = M.h, icon = M.icon, C = M.color;
   var $ = function (id) { return document.getElementById(id); };
   var clone = function (o) { return JSON.parse(JSON.stringify(o)); };
+
+  var embedded = new URLSearchParams(location.search).get('motet') === 'world';
+  var session, original, worldTitle;
 
   /* The editor wears Motet itself, in the viewer's light, dark or contrast theme. */
   var platform = M.mountWorld(document.documentElement, M.defaultRecord, {});
@@ -19,6 +24,7 @@ import './motet.js';
   /* ---------------------------------------------------------------- capabilities (optional) */
   var caps = {};
   function cap(name) {
+    if (embedded) return Promise.resolve(null);
     if (!caps[name]) caps[name] = (window.claude && typeof window.claude.use === 'function')
       ? Promise.resolve(window.claude.use(name)).catch(function () { return null; })
       : Promise.resolve(null);
@@ -37,7 +43,7 @@ import './motet.js';
     'palette.depth.light': I(-2, 2, 0), 'palette.depth.dark': I(-2, 2, 0), 'palette.mode': E(['light', 'dark']),
     'material.finish': E(['matte', 'satin', 'sheen'], 'matte'), 'material.grain': I(0, 4, 0), 'material.tint': I(0, 12, 0),
     'material.edge': I(0, 2, 0), 'material.shadow': I(0, 2, 1), 'material.mica': { t: 'bool', def: false }, 'material.sheet': E(['solid', 'veil', 'frosted'], 'solid'),
-    'shape.corner': E(['round', 'squircle', 'bevel', 'square'], 'squircle'), 'shape.scale': I(0, 150, 100), 'shape.profile': E(['even', 'cut', 'clipped'], 'even'),
+    'shape.corner': E(['round', 'squircle', 'bevel', 'square'], embedded ? 'round' : 'squircle'), 'shape.scale': I(0, 150, 100), 'shape.profile': E(['even', 'cut', 'clipped'], 'even'),
     'shape.border': E(['none', 'hairline', 'rule', 'heavy'], 'hairline'), 'shape.tone': E(['neutral', 'ornament'], 'neutral'), 'shape.frame': E(['none', 'double'], 'none'),
     'ornament.set': E(['rule', 'fade', 'filigree', 'segment'], 'rule'), 'ornament.level': I(0, 3, 0),
     'ornament.edge': E(['fade', 'straight', 'torn', 'burned', 'arch'], 'fade'), 'ornament.dropCap': { t: 'bool', def: false },
@@ -83,14 +89,28 @@ import './motet.js';
   }
   function cleanOrnament(o) {
     if (!o || typeof o !== 'object' || !Array.isArray(o.vb) || !Array.isArray(o.p)) return null;
+    if (embedded && (o.vb.length !== 2 || o.p.length > 16)) return null;
     var c = { vb: o.vb.slice(0, 2).map(Number), p: o.p.slice(0, 16).map(function (x) {
-      var y = { d: String(x && x.d || '') };
+      var y = { d: embedded ? x && x.d : String(x && x.d || '') };
       if (x && x.s != null) y.s = Number(x.s);
       if (x && x.m) y.m = true;
       if (x && x.rule === 'evenodd') y.rule = 'evenodd';
       return y;
     }) };
     return M.validateOrnament(c).ok ? c : null;
+  }
+  var pathError = 'Use complete SVG path commands with coordinates between −1,000,000 and 1,000,000.';
+  // World settings bound the sum across all three slots in addition to the engine's per-path limit.
+  function worldOrnamentIssue(slots) {
+    var size = 0;
+    for (var slot of Object.values(slots)) {
+      for (var path of slot.p) {
+        size += path.d.length;
+        if (size > 12000) return 'Use at most 12,000 path characters across all three ornaments.';
+        if (!pathData(path.d)) return pathError;
+        if (path.s != null && path.s < 0.005) return 'Use a stroke of at least 0.01.';
+      }
+    }
   }
   /* Records name the engine they were made for. Engine 2 split grain into five levels (old 1–3
      are 2–4 now) and dropped the ledger post layout. */
@@ -135,13 +155,19 @@ import './motet.js';
       var o = cleanOrnament(cu[slot]);
       if (o) put(out, 'ornament.custom.' + slot, o); else issues.push('ornament.custom.' + slot);
     });
+    if (embedded) {
+      if (!get(out, 'palette.primary') && !issues.includes('palette.primary')) issues.push('palette.primary');
+      var reason = worldOrnamentIssue(get(out, 'ornament.custom') || {});
+      if (reason) issues.push(reason);
+    }
     return { record: out, issues: issues };
   }
   /* the value the engine will use: the record's, else the field's default */
   function val(path) {
     var v = get(S.record, path);
     if (v !== undefined) return v;
-    var d = get(M.defaultRecord, path);
+    // A World record is complete. Omitted fields use compiler defaults, not the Motet preset.
+    var d = embedded ? undefined : get(M.defaultRecord, path);
     return d !== undefined ? d : SPEC[path] && SPEC[path].def;
   }
 
@@ -152,18 +178,25 @@ import './motet.js';
     view: 'scene', mode: 'world', device: 'desktop',
     reader: { contrast: false, decoration: true, reduceTransparency: false, plain: false, plainDisplay: false, spacedParagraphs: false }
   };
-  var presetName = function (key) { var w = D.byKey(key); return key === 'saltroad' ? 'The Salt Road' : w ? w.name : key; };
+  // The standalone editor includes extra demo Worlds. Only engine presets can start a World theme.
+  function presetKey(key) { return key === 'saltroad' ? 'motet' : key; }
+  var starts = embedded ? D.worlds.filter(function (w) { return Object.hasOwn(M.presets, presetKey(w.key)); }) : D.worlds;
+  function presetName(key) {
+    if (embedded) return M.presets[presetKey(key)].name;
+    var w = D.byKey(key);
+    return key === 'saltroad' ? 'The Salt Road' : w ? w.name : key;
+  }
   var PRESET_NOTES = { saltroad: 'Motet’s own look', neon: 'Angular sci-fi', ashfall: 'Post-apocalyptic', vellum: 'Decorated fantasy', hollow: 'Gothic horror', ledger: 'Modern strategy', kepler: 'Diegetic terminal',
     elarid: 'Heroic fantasy, Wieloświat', oskad: 'Weird west, Wieloświat', mglawica: 'Space opera archive' };
   function presetRecord(key) {
     var w = D.byKey(key) || D.worlds[0];
-    return sanitize(w.record).record;
+    return sanitize(embedded ? M.presets[presetKey(w.key)] : w.record).record;
   }
   function applyPreset(key, keepName) {
     S.record = presetRecord(key);
     S.basedOn = key; S.sample = key;
-    S.art = { kind: 'sample', key: key };
-    if (!keepName) S.name = presetName(key);
+    S.art = embedded ? null : { kind: 'sample', key: key };
+    if (!embedded && !keepName) S.name = presetName(key);
   }
 
   function artUrl(a) {
@@ -197,23 +230,27 @@ import './motet.js';
     var o = JSON.parse(snap);
     S.record = o.record; S.name = o.name; S.art = o.art; S.basedOn = o.basedOn;
     lastSnap = snap;
-    syncControls(); changed(true);
+    syncControls(); changed();
   }
   function undo() { if (!past.length) return; future.push(lastSnap); restore(past.pop()); }
   function redo() { if (!future.length) return; past.push(lastSnap); restore(future.pop()); }
 
   var DRAFT_KEY = 'motet.themeCreator.draft.v1';  /* the draft carries its own engine version */
   var draftTimer = 0;
-  function saveDraft() {
+  function writeDraft() {
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({
+        engine: ENGINE, record: S.record, name: S.name, art: S.art && S.art.kind !== 'local' ? S.art : null, basedOn: S.basedOn, sample: S.sample,
+        docId: S.docId, savedSnap: S.savedSnap, view: S.view, mode: S.mode, device: S.device
+      }));
+      return true;
+    } catch { return false; }
+  }
+  function saveDraft(immediate) {
+    if (embedded) return;
     clearTimeout(draftTimer);
-    draftTimer = setTimeout(function () {
-      try {
-        localStorage.setItem(DRAFT_KEY, JSON.stringify({
-          engine: ENGINE, record: S.record, name: S.name, art: S.art && S.art.kind !== 'local' ? S.art : null, basedOn: S.basedOn, sample: S.sample,
-          docId: S.docId, savedSnap: S.savedSnap, view: S.view, mode: S.mode, device: S.device
-        }));
-      } catch (e) {}
-    }, 400);
+    if (immediate) return writeDraft();
+    draftTimer = setTimeout(writeDraft, 400);
   }
   function loadDraft() {
     try {
@@ -244,10 +281,14 @@ import './motet.js';
   /* ---------------------------------------------------------------- preview frame */
   var frame = $('frame'), frameReady = false;
   window.addEventListener('message', function (e) {
-    if (e.source !== frame.contentWindow) return;
+    if (e.origin !== location.origin || e.source !== frame.contentWindow) return;
     var m = e.data || {};
     if (m.type === 'ready') { frameReady = true; renderFrame(true); }
-    else if (m.type === 'error' && window.console) console.warn('Preview:', m.message);
+    if (m.type === 'rendered') $('previewStatus').hidden = true;
+    if (m.type === 'error') {
+      $('previewStatus').textContent = 'Preview unavailable. Undo the last change or reopen the editor.';
+      $('previewStatus').hidden = false;
+    }
   });
   function previewMode() {
     if (S.mode !== 'world') return S.mode;
@@ -269,14 +310,17 @@ import './motet.js';
   }
   function renderFrame(top) {
     if (!frameReady) return;
-    frame.contentWindow.postMessage({ type: 'render', view: S.view, sample: S.sample, record: liveRecord(), mount: mountOpts(), scroll: top ? 'top' : null }, '*');
+    frame.contentWindow.postMessage({
+      type: 'render', view: S.view, sample: S.sample, record: liveRecord(),
+      title: worldTitle, mount: mountOpts(), scroll: top ? 'top' : null
+    }, location.origin);
   }
   var upRaf = 0;
   function updateFrame() {
     if (!frameReady || upRaf) return;
     upRaf = requestAnimationFrame(function () {
       upRaf = 0;
-      frame.contentWindow.postMessage({ type: 'update', record: liveRecord(), mount: mountOpts() }, '*');
+      frame.contentWindow.postMessage({ type: 'update', record: liveRecord(), mount: mountOpts() }, location.origin);
     });
   }
   var zoomLabel = h('span', { 'class': 'tc-zoom', 'aria-hidden': 'true' });
@@ -301,7 +345,7 @@ import './motet.js';
   var refreshers = [];
   var syncing = false;
   function syncControls() { syncing = true; try { refreshers.forEach(function (f) { f(); }); } finally { syncing = false; } }
-  function live() { updateFrame(); scheduleDerived(); }
+  function live(snap) { reportChanges(snap); updateFrame(); scheduleDerived(); }
   function setPath(path, v) { put(S.record, path, v); }
 
   function label(text, forId) { return h(forId ? 'label' : 'span', { 'class': 'm-field__label', 'for': forId || null }, text); }
@@ -380,7 +424,7 @@ import './motet.js';
   nameEl.addEventListener('input', function () { S.name = nameEl.value; $('docName').textContent = S.name || 'Untitled theme'; });
   nameEl.addEventListener('change', function () { S.name = nameEl.value.trim().slice(0, 64); commit(); });
   refreshers.push(function () { if (document.activeElement !== nameEl) nameEl.value = S.name; });
-  var worldOptions = D.worlds.map(function (w) { return { value: w.key, label: presetName(w.key), description: PRESET_NOTES[w.key] }; });
+  var worldOptions = starts.map(function (w) { return { value: w.key, label: presetName(w.key), description: PRESET_NOTES[w.key] }; });
   var basedSel = M.Select({ label: 'Based on', value: S.basedOn, options: worldOptions, help: 'Replaces every setting. Undo brings yours back.' });
   basedSel.addEventListener('change', function (e) {
     if (syncing) return;
@@ -390,17 +434,18 @@ import './motet.js';
     M.toast({ message: 'Started from ' + presetName(e.detail.value), action: { label: 'Undo', onClick: undo }, duration: 6000 });
   });
   refreshers.push(function () { basedSel.setValue(S.basedOn); });
-  var sampleSel = M.Select({ label: 'Sample scene', value: S.sample, options: D.worlds.map(function (w) { return { value: w.key, label: w.scene.title, description: presetName(w.key) }; }), help: 'Preview text and characters only; not part of the theme.' });
+  var sampleSel = M.Select({ label: 'Sample scene', value: S.sample, options: starts.map(function (w) { return { value: w.key, label: w.scene.title, description: presetName(w.key) }; }), help: 'Preview text and characters only; not part of the theme.' });
   sampleSel.addEventListener('change', function (e) { if (syncing) return; S.sample = e.detail.value; saveDraft(); renderFrame(true); });
   refreshers.push(function () { sampleSel.setValue(S.sample); });
-  panel.appendChild(h('div', { 'class': 'tc-ident' }, nameInput, h('div', { 'class': 'tc-pair' }, basedSel, sampleSel)));
+  panel.appendChild(h('div', { 'class': 'tc-ident' }, embedded ? null : nameInput, h('div', { 'class': 'tc-pair' }, basedSel, sampleSel)));
 
   /* colour */
-  var presetSwatches = D.worlds.map(function (w) { return { value: w.record.palette.primary, label: presetName(w.key) }; });
+  var presetSwatches = starts.map(function (w) { return { value: w.record.palette.primary, label: presetName(w.key) }; });
   var resolvedBox = h('div', { 'class': 'tc-resolved' });
   var notesBox = h('ul', { 'class': 'tc-notes' });
   var primary = color('palette.primary', { label: 'Primary', help: 'Accent, links, buttons and the focus ring.', swatches: presetSwatches });
-  var secondary = color('palette.secondary', { label: 'Secondary', help: 'Ornaments, dividers and flourishes.', swatches: D.worlds.map(function (w) { return { value: w.record.palette.secondary, label: presetName(w.key) }; }) });
+  var secondary = color('palette.secondary', { label: 'Secondary', clearable: embedded, placeholder: embedded ? 'From primary' : undefined,
+    help: 'Ornaments, dividers and flourishes.', swatches: starts.map(function (w) { return { value: w.record.palette.secondary, label: presetName(w.key) }; }) });
   var neutral = color('palette.neutral', { label: 'Neutral', clearable: true, placeholder: 'From temperature', help: 'Leave empty to tint the greys by temperature.' });
   var overridesBox = h('div', { 'class': 'tc-overrides' });
   var ovMode = 'light';
@@ -516,8 +561,8 @@ import './motet.js';
     slider('material.tint', { label: 'Accent tint', min: 0, max: 12, format: function (v) { return v + '%'; }, help: 'Pulls the surfaces toward the accent.' }),
     seg('material.edge', [[0, 'None'], [1, 'Soft'], [2, 'Bright']], 'Edge light'),
     seg('material.shadow', [[0, 'Flat'], [1, 'Soft'], [2, 'Deep']], 'Shadows'),
-    toggle('material.mica', 'Mica', 'Tints the surfaces with the art’s dominant colour.'),
-    h('div', { 'class': 'tc-field' }, sheetPick, sheetNote));
+    embedded ? null : toggle('material.mica', 'Mica', 'Tints the surfaces with the art’s dominant colour.'),
+    embedded ? null : h('div', { 'class': 'tc-field' }, sheetPick, sheetNote));
 
   /* shape */
   var shapeSec = h('div', { 'class': 'tc-sec' },
@@ -532,6 +577,7 @@ import './motet.js';
   var ornSlot = 'motif';
   var ornText = M.Textarea({ label: 'SVG or path data', rows: 4, maxRows: 10, face: 'ui', placeholder: '<svg viewBox="0 0 64 8"><path d="M0 3h44v2H0z"/></svg>' });
   var ornTa = ornText.querySelector('textarea');
+  ornTa.autocomplete = 'off'; ornTa.spellcheck = false;
   var ornErr = help('', 'caution'); ornErr.hidden = true;
   var ornPrev = h('div', { 'class': 'tc-orn__preview' });
   var ornApply = M.Button({ variant: 'tonal', size: 'sm', icon: 'check', label: 'Use as motif' });
@@ -543,6 +589,7 @@ import './motet.js';
   function parseOrnament(text) {
     text = String(text || '').trim();
     if (!text) return { errors: [] };
+    if (embedded && text.length > 65536) return { errors: ['Use a smaller SVG.'] };
     var o, skipped = 0;
     if (/^</.test(text)) {
       var doc = new DOMParser().parseFromString(text, 'image/svg+xml');
@@ -559,15 +606,18 @@ import './motet.js';
         if (p.getAttribute('fill-rule') === 'evenodd') x.rule = 'evenodd';
         return x;
       });
+      if (embedded && paths.some(function (path) { return !pathData(path.d); })) return { errors: [pathError] };
       skipped = svg.querySelectorAll('circle, rect, ellipse, line, polyline, polygon, text, image, use').length;
       o = { vb: [Math.round(w), Math.round(hh)], p: paths };
     } else {
+      var pathText = text.replace(/\s+/g, ' ');
+      if (embedded && !pathData(pathText)) return { errors: [pathError] };
       var ns = 'http://www.w3.org/2000/svg';
       var tmp = document.createElementNS(ns, 'svg'); tmp.setAttribute('width', '0'); tmp.setAttribute('height', '0'); tmp.style.position = 'absolute';
-      var path = document.createElementNS(ns, 'path'); path.setAttribute('d', text); tmp.appendChild(path); document.body.appendChild(tmp);
+      var path = document.createElementNS(ns, 'path'); path.setAttribute('d', embedded ? pathText : text); tmp.appendChild(path); document.body.appendChild(tmp);
       var bb; try { bb = path.getBBox(); } catch (e) { bb = null; } tmp.remove();
       if (!bb || !(bb.width + bb.x > 0)) return { errors: ['That path doesn’t draw anything.'] };
-      o = { vb: [Math.max(1, Math.ceil(bb.x + bb.width)), Math.max(1, Math.ceil(bb.y + bb.height))], p: [{ d: text.replace(/\s+/g, ' ') }] };
+      o = { vb: [Math.max(1, Math.ceil(bb.x + bb.width)), Math.max(1, Math.ceil(bb.y + bb.height))], p: [{ d: pathText }] };
     }
     var v = M.validateOrnament(o);
     var errors = v.errors.map(function (e) { return e.replace(/^vb/, 'Size').replace(/^p must/, 'Artwork must').replace(/^path (\d+)/, function (m, i) { return 'Path ' + (+i + 1); }); });
@@ -590,15 +640,22 @@ import './motet.js';
   }
   ornTa.addEventListener('input', function () {
     var r = parseOrnament(ornTa.value);
+    reportChanges();
     pendingOrn = r.o || null;
     ornErr.textContent = r.errors.join(' '); ornErr.hidden = !r.errors.length;
     ornApply.disabled = !pendingOrn;
     showOrn(pendingOrn || get(S.record, 'ornament.custom.' + ornSlot) || null);
   });
-  ornSeg.addEventListener('change', function (e) { ornSlot = e.detail.value; pendingOrn = null; ornTa.value = ''; ornErr.hidden = true; ornApply.disabled = true; refreshOrn(); });
+  ornSeg.addEventListener('change', function (e) { ornSlot = e.detail.value; pendingOrn = null; ornTa.value = ''; ornErr.hidden = true; ornApply.disabled = true; refreshOrn(); reportChanges(); });
   ornApply.disabled = true;
   ornApply.addEventListener('click', function () {
     if (!pendingOrn) return;
+    if (embedded) {
+      var slots = Object.assign({}, get(S.record, 'ornament.custom'));
+      slots[ornSlot] = pendingOrn;
+      var issue = worldOrnamentIssue(slots);
+      if (issue) { ornErr.textContent = issue; ornErr.hidden = false; return; }
+    }
     setPath('ornament.custom.' + ornSlot, pendingOrn);
     if (!(val('ornament.level') >= (ornSlot === 'corner' ? 2 : 1))) setPath('ornament.level', ornSlot === 'corner' ? 2 : 1);
     pendingOrn = null; ornTa.value = ''; ornApply.disabled = true;
@@ -614,7 +671,7 @@ import './motet.js';
   var ornamentSec = h('div', { 'class': 'tc-sec' },
     seg('ornament.set', [['rule', 'Rule'], ['fade', 'Fade'], ['filigree', 'Filigree'], ['segment', 'Segment']], 'Set'),
     seg('ornament.level', [[0, 'Off'], [1, 'Dividers'], [2, 'Surfaces'], [3, 'Rich']], 'Level', { help: 'Dividers adds the motif and heading flanks; Surfaces adds corner pieces or the segment mark to framed panels.' }),
-    select('ornament.edge', [['fade', 'Fade', 'Dissolves into the page across the full width'], ['straight', 'Straight', 'A clean edge; the art shows in the margins'], ['torn', 'Torn', 'Ragged paper'], ['burned', 'Burned', 'A scorched, uneven edge'], ['arch', 'Arch', 'A shallow arch, like a chapter opening']].map(function (e) { return { value: e[0], label: e[1], description: e[2] }; }), 'Where art meets the page'),
+    embedded ? null : select('ornament.edge', [['fade', 'Fade', 'Dissolves into the page across the full width'], ['straight', 'Straight', 'A clean edge; the art shows in the margins'], ['torn', 'Torn', 'Ragged paper'], ['burned', 'Burned', 'A scorched, uneven edge'], ['arch', 'Arch', 'A shallow arch, like a chapter opening']].map(function (e) { return { value: e[0], label: e[1], description: e[2] }; }), 'Where art meets the page'),
     toggle('ornament.dropCap', 'Drop cap', 'On the first paragraph of each scene’s opening post.'),
     M.Collapsible({ label: 'Your own artwork', content: h('div', { 'class': 'tc-orn', style: { 'padding-top': '10px' } },
       help('Single-colour vector paths only, drawn in the ornament colour. Up to 16 paths in a box of at most 512 by 512.'),
@@ -644,7 +701,7 @@ import './motet.js';
     return b;
   }
   artGrid.appendChild(artTile(null, 'None', icon('hide_image')));
-  D.worlds.forEach(function (w) { artGrid.appendChild(artTile({ kind: 'sample', key: w.key }, presetName(w.key), h('img', { src: D.art[w.key], alt: '' }))); });
+  if (!embedded) D.worlds.forEach(function (w) { artGrid.appendChild(artTile({ kind: 'sample', key: w.key }, presetName(w.key), h('img', { src: D.art[w.key], alt: '' }))); });
   var fileInput = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp', tabindex: '-1', 'aria-hidden': 'true' });
   var uploadImg = h('span', { 'class': 'tc-art__img' }, icon('add_photo_alternate'));
   var uploadLabel = h('span', { 'class': 'tc-art__label' }, 'Upload');
@@ -777,7 +834,7 @@ import './motet.js';
     hp.textContent = a ? a.text : 'Shade tints the art under the title just enough for 4.6:1, and not at all where the art already contrasts. Halo outlines the letters only. None holds only while the art itself gives 4.6:1.';
     hp.setAttribute('data-tone', a ? 'caution' : '');
   });
-  var imagerySec = h('div', { 'class': 'tc-sec' },
+  var imagerySec = embedded ? help('World themes don’t include background images.') : h('div', { 'class': 'tc-sec' },
     h('div', { 'class': 'tc-field' }, label('Art'), artGrid, help('One image per World: behind the page, at its top, or both. Drop a file on the grid to upload.')),
     radios('imagery.placement', [['continuous', 'Continuous', 'Fixed behind the page; seen in full at the top and in the margins'], ['backdrop', 'Backdrop', 'Behind the page; a band shows under the chrome'], ['header', 'Header', 'At the top of the page; scrolls away and ends in the World’s edge']], 'Placement'),
     h('div', { 'class': 'tc-field' }, label('Focus'), focusBox, h('div', { 'class': 'tc-pair' }, fxS, fyS), help('The part of the image that stays in view on narrow screens.')),
@@ -817,7 +874,7 @@ import './motet.js';
 
   var SUMMARY = {
     colour: function () { var s = SCHEMES.filter(function (x) { return x[0] === val('palette.scheme'); })[0]; return (s ? s[1] : '') + ', ' + nf3.format(val('palette.chroma') / 1000); },
-    surfaces: function () { return cap1(val('material.finish')) + ', ' + val('material.sheet') + ' sheet'; },
+    surfaces: function () { return cap1(val('material.finish')) + (embedded ? ', grain ' + val('material.grain') : ', ' + val('material.sheet') + ' sheet'); },
     shape: function () { return cap1(val('shape.corner')) + ', ' + val('shape.border'); },
     ornament: function () { var l = val('ornament.level'); return cap1(val('ornament.set')) + (l ? ', level ' + l : ', off'); },
     type: function () { return FACE_NAMES[val('type.display')] || ''; },
@@ -851,8 +908,8 @@ import './motet.js';
   var bar = $('barActions');
   var undoBtn = M.IconButton({ icon: 'undo', label: 'Undo' }), redoBtn = M.IconButton({ icon: 'redo', label: 'Redo' });
   undoBtn.addEventListener('click', undo); redoBtn.addEventListener('click', redo);
-  var libBtn = M.Button({ variant: 'text', icon: 'folder_open', label: 'Library' });
-  libBtn.setAttribute('aria-label', 'Library');
+  var libraryLabel = embedded ? 'Import' : 'Library';
+  var libBtn = M.Button({ variant: 'text', icon: 'folder_open', label: libraryLabel, ariaLabel: libraryLabel });
   var exportBtn = M.Button({ variant: 'text', icon: 'ios_share', label: 'Export' });
   exportBtn.setAttribute('aria-label', 'Export');
   var saveBtn = M.Button({ variant: 'filled', icon: 'cloud_upload', label: 'Save' });
@@ -861,10 +918,39 @@ import './motet.js';
   bar.appendChild(undoBtn); bar.appendChild(redoBtn); bar.appendChild(h('span', { 'class': 'm-chrome__sep', 'aria-hidden': 'true' }));
   bar.appendChild(libBtn); bar.appendChild(exportBtn); bar.appendChild(saveBtn);
   var dbRef = null;
+  if (embedded) {
+    var cancelBtn = M.Button({ variant: 'text', icon: 'close', label: 'Cancel', 'class': 'tc-decision' });
+    var applyBtn = M.Button({ variant: 'filled', icon: 'check', label: 'Apply', 'class': 'tc-decision', disabled: true });
+    bar.appendChild(cancelBtn); bar.appendChild(applyBtn);
+    cancelBtn.addEventListener('click', function () { session.cancel(); });
+    applyBtn.addEventListener('click', function () {
+      var invalid = panel.querySelector('[aria-invalid=true]');
+      if (invalid) {
+        invalid.focus();
+        M.toast({ tone: 'caution', message: 'Check the highlighted field before applying.' });
+        return;
+      }
+      if (ornTa.value.trim()) {
+        M.toast({ tone: 'caution', message: 'Use or clear the pending ornament before applying.' });
+        return;
+      }
+      session.apply(S.record, presetKey(S.basedOn));
+    });
+  }
+  function reportChanges(snap) {
+    if (!session) return;
+    var dirty = (snap || snapshot()) !== original;
+    applyBtn.disabled = !dirty;
+    session.dirty(dirty || !!ornTa.value.trim());
+  }
   function refreshBar() {
     undoBtn.disabled = !past.length; redoBtn.disabled = !future.length;
-    $('docName').textContent = S.name || 'Untitled theme';
+    $('docName').textContent = worldTitle || S.name || 'Untitled theme';
     var st = $('docState'); st.innerHTML = '';
+    if (embedded) {
+      st.textContent = applyBtn.disabled ? 'Theme preview' : 'Theme preview · Edited';
+      return;
+    }
     var snap = snapshot();
     var state = !dbRef ? ['smartphone', 'Draft on this device'] : !S.docId ? ['draft', 'Not in the library yet'] : S.savedSnap === snap ? ['cloud_done', 'Saved to the library'] : ['draft', 'Changes not saved'];
     st.appendChild(icon(state[0])); st.appendChild(h('span', null, state[1]));
@@ -934,6 +1020,7 @@ import './motet.js';
     checksBtn.setAttribute('aria-label', notes ? 'Checks, ' + notes + (notes === 1 ? ' adjustment' : ' adjustments') : 'Checks');
   }
   derived.push(renderChecks);
+  if (embedded) tb.appendChild(h('span', { 'class': 'tc-help' }, 'Sample preview'));
   tb.appendChild(viewSeg); tb.appendChild(modeSeg); tb.appendChild(devSeg);
   tb.appendChild(h('div', { 'class': 'tc-toolbar__end' }, zoomLabel, checksPop, readerPop));
 
@@ -942,7 +1029,7 @@ import './motet.js';
   var exportCode = h('pre', { 'class': 'tc-code', tabindex: '0', 'aria-label': 'Exported JSON' });
   var exportNote = help('');
   var EXPORT_NOTES = {
-    record: 'The at.motet.theme record your repository keeps. The art travels as a blob; its CID is computed from the image.',
+    record: 'A Theme Creator file to import later. Images aren’t bundled.',
     standard: 'A place.mode.standard.theme in the World’s preferred mode, so other mode-aware apps show its colours and type.',
     dtcg: 'Resolved light and dark roles, radii and durations as DTCG 2025.10 tokens for design tools.'
   };
@@ -1035,6 +1122,7 @@ import './motet.js';
   var savedDocs = [];
   var importText = M.Textarea({ label: 'Paste a Motet record', rows: 4, maxRows: 10, face: 'ui', placeholder: '{ "$type": "at.motet.theme", … }' });
   var importTa = importText.querySelector('textarea');
+  importTa.autocomplete = 'off'; importTa.spellcheck = false;
   importTa.style.fontFamily = 'var(--font-mono)'; importTa.style.fontSize = '12px';
   var importBtn = M.Button({ variant: 'tonal', icon: 'input', label: 'Import' });
   var importMsg = help('');
@@ -1048,8 +1136,8 @@ import './motet.js';
     var pal = M.buildPalette(rec, (rec.palette && rec.palette.mode) || 'light');
     return h('div', { 'class': 'tc-strip', 'aria-hidden': 'true' }, ['canvas', 'surface', 'accent', 'ornament', 'ink'].map(function (k) { return h('span', { style: { background: pal.hex[k] } }); }));
   }
-  var presetGrid = h('div', { 'class': 'tc-presets' }, D.worlds.map(function (w) {
-    var b = h('button', { 'class': 'tc-preset', type: 'button' }, presetStrip(sanitize(w.record).record), h('span', null, presetName(w.key)), h('small', null, PRESET_NOTES[w.key]));
+  var presetGrid = h('div', { 'class': 'tc-presets' }, starts.map(function (w) {
+    var b = h('button', { 'class': 'tc-preset', type: 'button' }, presetStrip(presetRecord(w.key)), h('span', null, presetName(w.key)), h('small', null, PRESET_NOTES[w.key]));
     b.addEventListener('click', function () {
       applyPreset(w.key); S.docId = null; S.savedSnap = null;
       commit(); syncControls(); renderFrame(true); measureArt();
@@ -1114,27 +1202,45 @@ import './motet.js';
     libDrawer.close();
     M.toast({ message: asCopy ? 'Opened a copy of “' + data.name + '”' : 'Opened “' + data.name + '”', action: { label: 'Undo', onClick: undo }, duration: 6000 });
   }
+  function importProblem(message) {
+    importMsg.hidden = false;
+    importMsg.setAttribute('data-tone', 'caution');
+    importMsg.textContent = message;
+  }
   importBtn.addEventListener('click', function () {
-    var obj;
-    try { obj = JSON.parse(importTa.value); } catch (e) { importMsg.hidden = false; importMsg.setAttribute('data-tone', 'caution'); importMsg.textContent = 'That isn’t valid JSON.'; return; }
-    if (obj && obj.value && obj.value.$type === 'at.motet.theme') obj = obj.value;
-    if (!obj || typeof obj !== 'object' || (obj.$type && obj.$type !== 'at.motet.theme')) { importMsg.hidden = false; importMsg.setAttribute('data-tone', 'caution'); importMsg.textContent = 'That isn’t an at.motet.theme record.'; return; }
-    var clean = sanitize(migrate(obj, obj.engine));
+    var obj, clean;
+    if (embedded && importTa.value.length > 65536) return importProblem('Choose a smaller theme.');
+    try {
+      obj = JSON.parse(importTa.value);
+      if (obj && obj.value && obj.value.$type === 'at.motet.theme') obj = obj.value;
+      if (!obj || typeof obj !== 'object' || (obj.$type && obj.$type !== 'at.motet.theme')) {
+        return importProblem('That isn’t an at.motet.theme record.');
+      }
+      if (embedded && obj.engine != null && ![1, ENGINE].includes(obj.engine)) {
+        return importProblem('This file needs a different version of Theme Creator.');
+      }
+      clean = sanitize(migrate(obj, obj.engine));
+    } catch { return importProblem('That isn’t valid theme JSON.'); }
+    if (embedded && clean.issues.length) return importProblem('Check the theme: ' + clean.issues.slice(0, 4).join(', '));
     S.record = clean.record;
-    S.name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 64) : 'Imported theme';
+    if (!embedded) S.name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 64) : 'Imported theme';
     S.art = null; S.docId = null; S.savedSnap = null;
     commit(); syncControls(); renderFrame(true);
     importTa.value = ''; importMsg.hidden = true;
     libDrawer.close();
     var hasArt = obj.imagery && obj.imagery.art;
+    if (embedded) {
+      M.toast({ message: hasArt ? 'Imported without the background image.' : 'Imported theme.', action: { label: 'Undo', onClick: undo } });
+      return;
+    }
     M.toast({ tone: clean.issues.length ? 'caution' : 'positive', duration: 9000,
       message: 'Imported “' + S.name + '”.' + (clean.issues.length ? ' Not used as written: ' + clean.issues.slice(0, 4).join(', ') + (clean.issues.length > 4 ? ' and ' + (clean.issues.length - 4) + ' more' : '') + '.' : '') + (hasArt ? ' Add the art under Imagery.' : '') });
   });
-  var libDrawer = M.Drawer({ title: 'Library', content: h('div', { 'class': 'tc-drawer-body' },
+  var libDrawer = M.Drawer({ title: libraryLabel, content: h('div', { 'class': 'tc-drawer-body' },
     h('section', null, h('h3', { 'class': 'tc-h' }, 'Start a new theme'), presetGrid),
-    h('section', null, h('h3', { 'class': 'tc-h' }, 'Saved themes'), savedNote, savedList),
+    embedded ? null : h('section', null, h('h3', { 'class': 'tc-h' }, 'Saved themes'), savedNote, savedList),
     h('section', null, h('h3', { 'class': 'tc-h' }, 'Import'), h('div', { 'class': 'tc-sec' }, importText, importMsg, h('div', null, importBtn)))) });
-  libBtn.addEventListener('click', function () { renderSaved(); libDrawer.openModal(); });
+  libBtn.addEventListener('click', function () { if (!embedded) renderSaved(); libDrawer.openModal(); });
 
   function saveTheme() {
     if (!dbRef) return;
@@ -1153,7 +1259,7 @@ import './motet.js';
     });
   }
   saveBtn.addEventListener('click', saveTheme);
-  cap('db').then(function (db) {
+  if (!embedded) cap('db').then(function (db) {
     if (!db) { refreshBar(); return; }
     dbRef = db; saveBtn.hidden = false; refreshBar();
     db.collection('themes').orderBy('updatedAt', 'desc').limit(200).onSnapshot(function (snap) {
@@ -1169,7 +1275,7 @@ import './motet.js';
     if (derivedRaf) return;
     derivedRaf = requestAnimationFrame(function () { derivedRaf = 0; derived.forEach(function (f) { f(); }); refreshBar(); });
   }
-  function changed() { updateFrame(); scheduleDerived(); saveDraft(); }
+  function changed() { live(lastSnap); saveDraft(); }
   document.addEventListener('keydown', function (e) {
     var mod = e.metaKey || e.ctrlKey;
     if (!mod) return;
@@ -1177,19 +1283,54 @@ import './motet.js';
     var k = e.key.toLowerCase();
     if (k === 'z' && !typing) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
     else if (k === 'y' && !typing) { e.preventDefault(); redo(); }
-    else if (k === 's') { e.preventDefault(); if (dbRef) saveTheme(); else { saveDraft(); M.toast({ tone: 'info', message: 'Draft saved in this browser. Use Export to download JSON.' }); } }
+    else if (k === 's') {
+      e.preventDefault();
+      if (embedded) M.toast({ message: 'Choose Apply, then save your World settings.' });
+      else if (dbRef) saveTheme();
+      else if (saveDraft(true)) M.toast({ tone: 'info', message: 'Draft saved in this browser. Use Export to download JSON.' });
+      else M.toast({ tone: 'danger', message: 'Couldn’t save the draft in this browser. Use Export to download JSON.' });
+    }
   });
 
   /* ---------------------------------------------------------------- start */
-  var restored = loadDraft();
-  if (!restored) applyPreset('saltroad');
-  lastSnap = snapshot();
-  setSeg(viewSeg, S.view); setSeg(modeSeg, S.mode); setSeg(devSeg, S.device);
-  if (!restored && matchMedia('(max-width: 860px)').matches) { S.device = 'phone'; setSeg(devSeg, 'phone'); }
-  M.enhance(document.getElementById('tc'));
-  syncControls();
-  layoutDevice();
-  scheduleDerived();
-  measureArt();
-  if (restored) M.toast({ message: 'Picked up your draft of “' + (S.name || 'Untitled theme') + '”', action: { label: 'Start over', onClick: function () { applyPreset('saltroad'); S.docId = null; S.savedSnap = null; commit(); syncControls(); renderFrame(true); measureArt(); } }, duration: 8000 });
+  function start(data, connection) {
+    var restored = false;
+    if (embedded) {
+      var clean = sanitize(data.record);
+      if (clean.issues.length || typeof data.title !== 'string') {
+        throw new Error('Invalid World theme');
+      }
+      session = connection;
+      S.record = clean.record;
+      S.basedOn = starts.some(function (w) { return w.key === data.basedOn; }) ? data.basedOn : 'saltroad';
+      S.sample = S.basedOn;
+      // A file export must not carry a private World name.
+      worldTitle = data.title || 'World';
+      S.name = 'World theme';
+    } else {
+      restored = loadDraft();
+      if (!restored) applyPreset('saltroad');
+    }
+    $('status').hidden = true;
+    $('tc').hidden = false;
+    lastSnap = snapshot();
+    original = lastSnap;
+    setSeg(viewSeg, S.view); setSeg(modeSeg, S.mode); setSeg(devSeg, S.device);
+    if (!restored && matchMedia('(max-width: 860px)').matches) { S.device = 'phone'; setSeg(devSeg, 'phone'); }
+    M.enhance($('tc'));
+    syncControls();
+    layoutDevice();
+    scheduleDerived();
+    measureArt();
+    if (restored) M.toast({ message: 'Picked up your draft of “' + (S.name || 'Untitled theme') + '”', action: { label: 'Start over', onClick: function () { applyPreset('saltroad'); S.docId = null; S.savedSnap = null; commit(); syncControls(); renderFrame(true); measureArt(); } }, duration: 8000 });
+    // The preview may load faster than the editor. Install the listener before navigating it.
+    frame.src = 'frame.html';
+  }
+  if (embedded) {
+    connectWorld(window, start, function () {
+      $('tc').hidden = true;
+      $('status').hidden = false;
+      $('status').textContent = 'Could not open this theme. Reopen Theme Creator from World settings.';
+    });
+  } else start();
 })();

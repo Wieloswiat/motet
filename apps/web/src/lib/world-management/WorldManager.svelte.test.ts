@@ -21,6 +21,35 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+// Rebuilding a paused call from the form could otherwise discard its saved questions or change its identity.
+it('saves a theme change without rewriting recruiting, place or rules settings', async () => {
+	await page.viewport(390, 844);
+
+	const config = {
+		...details.config,
+		recruiting: {
+			title: 'The harbour',
+			fields: [{ id: 'memory', label: 'What did you bring?', kind: 'short' }]
+		},
+		locations: [{ id: '3jzfcijpj2z2a', name: 'Quay', archived: false }]
+	};
+
+	const requests = replies(
+		Response.json({ ...settings, details: { ...details, config } }),
+		Response.error()
+	);
+
+	const screen = await render(WorldManager, { world, actor });
+	await screen.getByRole('button', { name: 'Theme', exact: true }).click();
+	await screen.getByRole('radio', { name: /Court/ }).click();
+	await screen.getByRole('button', { name: 'Save changes' }).click();
+	await expect.element(screen.getByRole('button', { name: /Retry/ })).toBeVisible();
+	expect(requests[1]).toMatchObject({
+		revision: settings.revision,
+		details: { ...details, config: { ...config, theme: { preset: 'vellum' } } }
+	});
+});
+
 // Closing applications must remove the public call even if the owner kept a draft form.
 it('stops advertising recruitment without hiding public rules after closing', async () => {
 	const overview = {
@@ -53,6 +82,102 @@ it('preserves one draft across panels without sending it', async () => {
 	await expect.element(screen.getByRole('button', { name: 'Remove Fog' })).toBeVisible();
 	await expect.element(screen.getByRole('button', { name: /Remove Ships/i })).toBeVisible();
 	expect(requests).toEqual([{ world, actor, action: 'get' }]);
+});
+
+// Leaving a panel or losing the response must not drop its edits or mint another ID on retry.
+it('saves locations, arcs and the announcement together under one owner revision', async () => {
+	await page.viewport(390, 844);
+	const quay = { id: '3jzfcijpj2z2a', name: 'Quay' };
+	const config = { ...details.config, locations: [quay] };
+
+	const requests = replies(
+		Response.json({ ...settings, details: { ...details, config } }),
+		Response.error(),
+		Response.error()
+	);
+
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Locations').click();
+	await button('Archive Quay').click();
+	await expect.element(button('Restore Quay')).toBeVisible();
+	await button('Add location').click();
+	await screen.getByRole('textbox', { name: 'Location name' }).fill('  Beacon ');
+	await screen.getByRole('textbox', { name: 'Description' }).fill('On the headland. ');
+	await button('Manage').click();
+	await button('Story arcs').click();
+	await button('Add arc').click();
+	await screen.getByRole('textbox', { name: 'Arc name' }).fill(' Blockade');
+	await button('Manage').click();
+	await button('Announcement').click();
+	await screen.getByRole('textbox', { name: 'Announcement title' }).fill(' Dusk ');
+	await button('Save changes').click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/announcement/i);
+	expect(requests).toHaveLength(1);
+	await screen.getByRole('textbox', { name: 'Message' }).fill(' Light the beacon. ');
+	await button('Save changes').click();
+	await button('Retry save').click();
+	await expect.poll(() => requests.length).toBe(3);
+	const id = expect.stringMatching(/^[2-7a-z]{13}$/);
+	expect(requests[1]).toEqual({
+		world,
+		actor,
+		action: 'save',
+		op: expect.any(String),
+		revision: 'first',
+		details: {
+			...details,
+			config: {
+				...config,
+				locations: [
+					{ ...quay, archived: true },
+					{ id, name: 'Beacon', description: 'On the headland.' }
+				],
+				arcs: [{ id, name: 'Blockade' }],
+				announcement: { title: 'Dusk', body: 'Light the beacon.' }
+			}
+		}
+	});
+	expect(requests[2]).toEqual(requests[1]);
+});
+
+// A cleared notice must not erase the arc or silently turn a rename into a new reference.
+it('can restore and rename an archived arc while taking down the announcement', async () => {
+	await page.viewport(390, 844);
+	const id = '3jzfcijpj2z2a';
+
+	const config = {
+		...details.config,
+		arcs: [{ id, name: 'Storm', archived: true }],
+		announcement: { title: 'Storm warning', body: 'Stay inside.' }
+	};
+
+	const requests = replies(
+		Response.json({ ...settings, details: { ...details, config } }),
+		Response.error()
+	);
+
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Announcement').click();
+	await button('Clear announcement').click();
+	await button('Manage').click();
+	await button('Story arcs').click();
+	await button('Restore Storm').click();
+	await button('Storm').click();
+	const name = screen.getByRole('textbox', { name: 'Arc name' });
+	await name.fill('é'.repeat(81));
+	await button('Save changes').click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/Story arcs/);
+	expect(requests).toHaveLength(1);
+	await name.fill('After the storm');
+	await button('Save changes').click();
+	await expect.element(button('Retry save')).toBeVisible();
+	expect(requests[1]).toMatchObject({ action: 'save', revision: 'first' });
+	expect(requests[1]).toHaveProperty('details.config', {
+		...details.config,
+		arcs: [{ id, name: 'After the storm' }]
+	});
 });
 
 // The first page may include past decisions. Count only outstanding reviews and never leak answers.
@@ -153,7 +278,9 @@ it('keeps unsaved text after conflict and asks before switching accounts', async
 	);
 
 	const screen = await render(WorldManager, { world, actor });
-	await expect.element(screen.getByRole('button', { name: /Recruiting/ })).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: /Recruiting|Locations|Story arcs|Announcement/ }))
+		.not.toBeInTheDocument();
 	const about = screen.getByRole('textbox', { name: 'About' });
 	await about.fill('Private description');
 	const save = screen.getByRole('button', { name: 'Save changes' });

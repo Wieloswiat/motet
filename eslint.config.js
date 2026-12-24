@@ -14,6 +14,7 @@ export default defineConfig(
 		'**/.svelte-kit/',
 		'**/build/',
 		'**/dist/',
+		'apps/web/static/theme-creator/',
 		'**/styled-system/',
 		'**/reports/mutation/',
 		'**/.stryker-tmp/',

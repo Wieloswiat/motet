@@ -165,11 +165,14 @@
 		disposed = true;
 	});
 
+	let creatorDirty = $state(false);
+
 	const confirmLeave = guardProse(
 		() =>
 			(phase === 'details' || phase === 'expired') &&
 			!members &&
 			!!(
+				creatorDirty ||
 				name ||
 				input ||
 				details.description ||
@@ -399,6 +402,7 @@
 					{:else}
 						<Setup
 							domain={worldHandleDomain}
+							bind:creatorDirty
 							bind:details
 							bind:input
 							{owner}

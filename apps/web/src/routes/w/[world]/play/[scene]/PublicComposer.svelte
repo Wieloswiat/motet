@@ -6,13 +6,18 @@
 	import ProsePreview from '#lib/components/ProsePreview.svelte';
 	import { resolve } from '$app/paths';
 	import { guardProse, composerKeydown } from '#lib/member-play/leave.js';
-	import { onDestroy, onMount, tick } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import {
 		at_motet_pilot_auth_getsession as getSession,
+		at_motet_pilot_getcharacter as getCharacter,
 		at_motet_pilot_listcharacters as listCharacters,
 		type at_motet_pilot_createpost
 	} from '@motet/lexicons';
 	import { query } from '#lib/api.js';
+	import { cardMatches } from '../../../../characters/card.js';
+	import { portraitUrl } from '../../../../characters/portrait.js';
+	import CharacterMark from '../../../../characters/CharacterMark.svelte';
 	import { nextTid } from '#lib/tid.js';
 	import {
 		changeDraft,
@@ -34,6 +39,8 @@
 
 	type Props = Destination & {
 		player?: string;
+		opening?: string;
+		requestedCharacter?: string;
 		placeOf?: (target: Reply) => Place | undefined;
 		blocked: boolean;
 		closed: boolean;
@@ -43,10 +50,22 @@
 		) => Promise<void>;
 	};
 
-	let { author, world, scene, blocked, closed, onpost, player, placeOf }: Props = $props();
+	let {
+		author,
+		world,
+		scene,
+		blocked,
+		closed,
+		onpost,
+		player,
+		placeOf,
+		opening,
+		requestedCharacter
+	}: Props = $props();
+
 	let destination = $derived({ author, world, scene });
 	const prefs = localPreferences();
-	let body = $state('');
+	let body = $state(untrack(() => opening ?? ''));
 	let tooLong = $derived(byteLength(body) > 65_536);
 	let register = $state('in-character');
 	let reply = $state.raw<Reply>();
@@ -64,10 +83,42 @@
 		{ label: 'Quote selection', icon: 'format_quote', mark: '“' }
 	];
 
-	let speaker = $state('');
+	// A failed return link must not silently select “No character” (the empty option).
+	const pendingSpeaker = 'choose';
+	let speaker = $state<string>(untrack(() => (requestedCharacter ? pendingSpeaker : '')));
 	let roll = $state<RollRequest>();
-	let character = $derived(register === 'in-character' && speaker ? speaker : undefined);
-	let characters = $state<{ name: string; uri: string }[]>();
+	const inCharacter = $derived(register === 'in-character');
+	const needsSpeaker = $derived(inCharacter && speaker === pendingSpeaker);
+	const character = $derived(inCharacter && !needsSpeaker && speaker ? speaker : undefined);
+	let characters = $state.raw<listCharacters.Card[]>();
+	let retained = $state.raw<listCharacters.Card>();
+	let linked = $state.raw<listCharacters.Card>();
+
+	const options = $derived.by(() => {
+		// Paging must not change who is speaking or lose the return link's choice.
+		const cards = new SvelteMap<string, listCharacters.Card>();
+
+		if (linked) cards.set(linked.uri, linked);
+
+		if (retained) cards.set(retained.uri, retained);
+
+		for (const card of characters ?? []) cards.set(card.uri, card);
+
+		return cards;
+	});
+
+	const selected = $derived(speaker ? options.get(speaker) : undefined);
+
+	const byline = $derived(
+		character
+			? (selected?.name ?? `Saved character · ${character.split('/').at(-1)}`)
+			: (player ?? author)
+	);
+
+	const prompt = $derived(
+		!inCharacter ? 'Talk to the table…' : character ? `Write as ${byline}…` : 'Write a post…'
+	);
+
 	let cursor = $state<string>();
 	let laterPage = $state(false);
 	let saved = $state.raw<SavedDraft | null>(null);
@@ -255,12 +306,26 @@
 
 	guardProse(() => unsaved);
 
-	onMount(checkStorage);
+	let accountVersion = 0;
+
+	onMount(() => {
+		window.addEventListener('motet:stale-account', () => accountVersion++, { signal });
+		checkStorage();
+
+		if (requestedCharacter && !closed) chooseFromLink(requestedCharacter);
+	});
 
 	onDestroy(() => controller.abort());
 
 	const boundedFetch: typeof fetch = (input, init) =>
-		fetch(input, { ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+		fetch(input, {
+			...init,
+			mode: 'same-origin',
+			cache: 'no-store',
+			redirect: 'error',
+			headers: { accept: 'application/json', 'X-Motet-Account': author },
+			signal: AbortSignal.any([signal, AbortSignal.timeout(5000)])
+		});
 
 	// A different tab can sign in as another writer while this editor is open.
 	async function run(name: string, perform: () => Promise<void> | void): Promise<void> {
@@ -269,6 +334,7 @@
 		action = name;
 		notice = '';
 		let checked = false;
+		const version = accountVersion;
 
 		try {
 			const session = await query<getSession.GetSessionOutput>(
@@ -278,7 +344,7 @@
 
 			if (signal.aborted) return;
 
-			if (session.did !== author) {
+			if (version !== accountVersion || session.did !== author) {
 				notice = 'Your account changed. Copy any unsaved text, then reload this scene.';
 
 				return;
@@ -303,25 +369,63 @@
 		}
 	}
 
+	async function currentCard(uri: string) {
+		if (!ownCharacter(author, uri)) throw new Error('Invalid character.');
+		const rkey = uri.slice(uri.lastIndexOf('/') + 1);
+		const version = accountVersion;
+
+		const card = await query<getCharacter.GetCharacterOutput>(
+			boundedFetch,
+			getCharacter.GetCharacterNsid,
+			{ rkey }
+		);
+
+		if (signal.aborted || version !== accountVersion || !cardMatches(card, author, rkey))
+			throw new Error('Unexpected character.');
+
+		return card;
+	}
+
+	function chooseFromLink(uri: string) {
+		void run('load this character', async () => {
+			const card = await currentCard(uri);
+
+			if (closed) return;
+			linked = card;
+
+			// A link must not resume a saved draft or choose its speaker.
+			if (!available && !body && speaker === pendingSpeaker) speaker = card.uri;
+		});
+	}
+
 	function loadCharacters(next?: string): void {
 		void run('load characters', async () => {
+			const version = accountVersion;
+
 			const result = await query<listCharacters.ListCharactersOutput>(
 				boundedFetch,
 				listCharacters.ListCharactersNsid,
 				{ cursor: next }
 			);
 
-			if (result.characters.some((card) => !ownCharacter(author, card.uri)))
+			if (signal.aborted || version !== accountVersion) return;
+
+			if (
+				result.characters.some(
+					(card) => !ownCharacter(author, card.uri) || !cardMatches(card, author, card.rkey)
+				)
+			)
 				throw new Error('Character owner mismatch.');
 
-			characters = result.characters.map(({ name, uri }) => ({ name, uri }));
+			retained = selected;
+			characters = result.characters;
 			cursor = result.cursor;
 			laterPage = next !== undefined;
 		});
 	}
 
 	function resume(): void {
-		void run('resume the draft', () => {
+		void run('resume the draft', async () => {
 			if (body) return;
 
 			const copy = readDraft(destination);
@@ -335,12 +439,21 @@
 			speaker = copy.draft.character ?? '';
 			reply = copy.draft.reply;
 			roll = copy.draft.roll && { ...copy.draft.roll };
+
+			if (speaker && !closed && !selected) {
+				try {
+					retained = await currentCard(speaker);
+				} catch {
+					// The same operation may already have succeeded before the card disappeared.
+					notice = 'Could not load the saved character. The draft keeps its original speaker.';
+				}
+			}
 		});
 	}
 
 	function save(): void {
 		void run('save the draft', async () => {
-			if (!prefs.current.saveDrafts) return;
+			if (!prefs.current.saveDrafts || needsSpeaker) return;
 			saved = await changeDraft(destination, saved, snapshot(), signal);
 			available = true;
 		});
@@ -369,7 +482,7 @@
 	function post(event: SubmitEvent): void {
 		event.preventDefault();
 
-		if (closed || tooLong) return;
+		if (closed || tooLong || needsSpeaker) return;
 
 		if (!hasText()) {
 			notice = 'Write something before posting.';
@@ -408,6 +521,18 @@
 	}}
 />
 
+{#snippet face()}
+	{#if character && selected}
+		<span class="m-avatar m-avatar--kind_character m-avatar--size_sm portrait" aria-hidden="true">
+			<CharacterMark name={selected.name} src={portraitUrl(author, selected)} />
+		</span>
+	{:else}
+		<span class="m-avatar m-avatar--kind_account m-avatar--size_sm" aria-hidden="true"
+			>{Array.from((player ?? author).replace(/^@/, ''))[0]?.toUpperCase()}</span
+		>
+	{/if}
+{/snippet}
+
 {#snippet discardButton()}
 	{#if saved || unreadable}
 		<button
@@ -436,12 +561,8 @@
 	{#if (folded || below) && !expanded}
 		<div class="dock-bar">
 			<button class="dock-write" type="button" bind:this={shortcut} onclick={openEditor}>
-				<span class="m-avatar m-avatar--kind_account m-avatar--size_sm" aria-hidden="true"
-					>{(player ?? author).replace(/^@/, '')[0]?.toUpperCase()}</span
-				>
-				<span
-					>{body ? 'Continue writing' : available ? 'Open draft controls' : 'Write a post…'}</span
-				>
+				{@render face()}
+				<span>{body ? 'Continue writing' : available ? 'Open draft controls' : prompt}</span>
 				<span class="m-icon" aria-hidden="true">edit_note</span>
 			</button>
 		</div>
@@ -491,28 +612,25 @@
 					<option value="in-character">In character</option>
 					<option value="out-of-character">Out of character</option>
 				</select>
-				{#if register === 'in-character'}
-					{#if characters?.length || speaker}
-						<label class="m-visually-hidden" for="post-character">Character</label>
-						<select
-							id="post-character"
-							class="m-field__control register-select"
-							bind:value={speaker}
-							disabled={busy}
-						>
-							<option value="">No character</option>
-							{#if speaker && !characters?.some((card) => card.uri === speaker)}
-								<option value={speaker}>Saved character · {speaker.split('/').at(-1)}</option>
-							{/if}
-							{#each characters ?? [] as card (card.uri)}
-								<option value={card.uri}>{card.name}</option>
-							{/each}
-						</select>
-					{:else if characters}
-						<a
-							class="m-button m-button--variant_text m-button--size_sm"
-							href={resolve('/characters')}>Create a character</a
-						>
+				{#if inCharacter}
+					{#if options.size || speaker}
+						<label class="m-composer__speaker picker">
+							{@render face()}
+							<select
+								class="m-composer__speakerName"
+								bind:value={speaker}
+								disabled={busy}
+								aria-label="Character"
+							>
+								{#if needsSpeaker}<option value={pendingSpeaker} disabled>Choose speaker</option
+									>{/if}
+								<option value="">No character</option>
+								{#if character && !selected}<option value={character}>{byline}</option>{/if}
+								{#each options.values() as card (card.uri)}
+									<option value={card.uri}>{card.name}</option>
+								{/each}
+							</select>
+						</label>
 					{/if}
 					{#if laterPage}
 						<button
@@ -531,8 +649,28 @@
 							>{cursor ? 'More characters' : 'Choose character'}</button
 						>
 					{/if}
+					{#if !blocked && !busy}
+						<a
+							class="m-button m-button--variant_text m-button--size_sm"
+							href={resolve(`/w/[world]/characters/new?scene=${encodeURIComponent(scene)}`, {
+								world: encodeURIComponent(world)
+							})}
+							aria-label="Create a character"
+							title="Create a character"
+							><span class="m-icon" aria-hidden="true">person_add</span
+							>{#if characters && !options.size}Create a character{/if}</a
+						>
+					{/if}
+				{:else}
+					{@render face()}<bdi class="m-composer__speakerName">{byline}</bdi>
 				{/if}
 			</div>
+			{#if needsSpeaker && !busy}
+				<p class="m-field__help">
+					{#if available}Resume your draft to keep its original speaker, or choose a speaker for a
+						new post.{:else}Choose a speaker before posting.{/if}
+				</p>
+			{/if}
 			{#if reply}
 				<div class="replying">
 					<span class="m-icon" aria-hidden="true">reply</span>
@@ -563,7 +701,7 @@
 					spellcheck={prefs.current.spellcheck}
 					maxlength="65536"
 					bind:this={editor}
-					placeholder="Write a post…"
+					placeholder={prompt}
 					rows="4"
 					required
 					aria-describedby="post-format-help"
@@ -595,7 +733,11 @@
 						<button
 							type="button"
 							class="m-button m-button--variant_outline m-button--size_sm"
-							disabled={blocked || busy || !unsaved || (!!roll && !rollRequest(roll))}
+							disabled={blocked ||
+								busy ||
+								needsSpeaker ||
+								!unsaved ||
+								(!!roll && !rollRequest(roll))}
 							onclick={save}>Save draft</button
 						>
 					{/if}
@@ -612,7 +754,7 @@
 					<button
 						type="submit"
 						class="m-button m-button--variant_filled"
-						disabled={blocked || busy || tooLong}
+						disabled={blocked || busy || needsSpeaker || tooLong}
 					>
 						<span class="m-icon" aria-hidden="true">send</span>{action === 'post'
 							? 'Posting…'
@@ -748,6 +890,28 @@
 		flex-wrap: wrap;
 		padding-inline: 14px;
 		padding-block: 10px;
+	}
+	.portrait {
+		position: relative;
+		overflow: hidden;
+	}
+	.picker {
+		max-width: 100%;
+	}
+	.picker select {
+		min-width: 0;
+		min-height: 44px;
+		color: inherit;
+		background: transparent;
+		border: 0;
+		cursor: pointer;
+	}
+	.picker option {
+		background: var(--surface-raised);
+	}
+	.dock-write,
+	.m-composer__speakerName {
+		overflow-wrap: anywhere;
 	}
 	.register-select {
 		width: auto;

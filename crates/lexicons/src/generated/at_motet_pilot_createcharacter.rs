@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Create a public character in the signed-in player's repository. Retry the same operation with the same text. Never replaces an existing record.
+/// Create a public character in the signed-in player's repository. Retry the same operation with the same text and portrait. Never replaces an existing record.
 pub const NSID: &str = "at.motet.pilot.createCharacter";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +15,9 @@ pub struct CreateCharacterInput {
     pub name: String,
     /// Record key. Its timestamp supplies createdAt so retries produce the same record.
     pub op: String,
+    /// Public JPEG in standard padded base64, at most 240000 bytes and 1024 pixels on each side. Requires a browser session pinned to the author. Motet re-encodes the pixels before upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_jpeg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<super::at_motet_pilot_character::Sheet>,
     /// Typst source.

@@ -4,7 +4,9 @@ The Theme Creator edits a World's theme record and previews it on sample
 screens. It was designed outside this repository and exported as a static
 site. This app serves that export through Vite, with the engine, demo
 content and styles taken from `@motet/design` instead of the export's copies.
-It is not wired to Motet: a theme is kept in the browser only.
+Run `theme-creator` for the standalone editor. It keeps a browser draft.
+World settings embeds `index.html?motet=world`. Apply returns edits to the
+settings form. Only the form can save a theme to a World.
 
 ## Source
 
@@ -28,7 +30,7 @@ rebuilt here from the design system's Panda preset.
 ## Left out
 
 - `motet/fonts/`: the editor uses the shared design package’s licensed Material
-  Symbols instead. The export’s other fonts are not bundled (ADR 0009).
+  Symbols and text faces instead.
 - `motet/mglawica-bg.jpg`: the Mgławica Mocy forum's own art, not ours to
   publish.
 
@@ -47,5 +49,21 @@ rebuilt here from the design system's Panda preset.
     whose text hides at `<= 520px`, adds `tabindex="0"` to swatch chips, revokes
     replaced local art ObjectURLs, fixes the `measureArt()` undo snapshot race,
     adds `Plain display text` and `Spaced paragraphs` toggles to the Reader
-    simulation popover, listens to `prefers-contrast: more`, and reports local
-    draft saves on `Cmd/Ctrl+S`.
+    simulation popover and listens to `prefers-contrast: more`. In standalone
+    mode, `Cmd/Ctrl+S` writes the local draft immediately and reports whether
+    the browser saved it.
+- `vite.config.ts` uses relative URLs so the built pages work in a subdirectory.
+- `index.html` and `src/main.js` wait to load the preview until the listener
+  is ready. `src/frame.js` releases old theme subscriptions when switching views.
+  Both pages use same-origin messages to a specific window.
+- `src/world.js` connects an embedded editor to a single World settings
+  dialog. The parent sends a new ID with the initial engine record. The
+  editor reports whether the theme changed. It returns the record only on
+  Apply. `src/world.test.js` checks isolation and error handling.
+- In this mode `src/main.js` skips drafts, shared storage, image selection and
+  external capabilities. Export omits the World title. Import keeps the title
+  and checks colours and ornament limits before replacing the draft.
+  The editor and web app share `@motet/design/world-path` for SVG path
+  checks. Controls show the compiler’s defaults for omitted fields, not
+  values from the Motet preset.
+  `src/frame.js` labels sample scenes and omits the demo draft composer.

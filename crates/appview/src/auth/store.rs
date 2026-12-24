@@ -39,6 +39,7 @@ const SECRET_LEN: usize = 32;
 const COOKIE_LEN: usize = 43;
 const FORMAT: u8 = 1;
 const SESSION_PURPOSE: &[u8; 28] = b"motet/appview/oauth/session\0";
+const REENTRY_PURPOSE: &[u8; 28] = b"motet/appview/oauth/reentry\0";
 const PENDING_PURPOSE: &[u8; 28] = b"motet/appview/oauth/pending\0";
 const PRIVATE_PENDING_PURPOSE: &[u8; 28] = b"motet/appview/oauth/consent\0";
 const RECEIPT_PURPOSE: &[u8; 28] = b"motet/appview/oauth/receipt\0";
@@ -409,6 +410,16 @@ impl SessionStore {
         self.open(SESSION_PURPOSE, &reference.0, sealed)
     }
 
+    // A remote sign-out must leave no provider credentials. Keep just the DID
+    // to check a fresh login, under a purpose that cannot open as a session.
+    pub(super) fn seal_reentry(&self, reference: SessionRef, did: &str) -> Result<Vec<u8>, StoreError> {
+        self.seal(REENTRY_PURPOSE, &reference.0, &did)
+    }
+
+    pub(super) fn open_reentry(&self, reference: SessionRef, sealed: Vec<u8>) -> Result<String, StoreError> {
+        self.open(REENTRY_PURPOSE, &reference.0, sealed)
+    }
+
     /// Reads a live grant. An active refresh is awaited rather than mistaken
     /// for a logout; an abandoned refresh invalidates the session. If the
     /// wait limit is reached, it returns [`StoreError::Busy`] without a grant.
@@ -437,8 +448,8 @@ impl SessionStore {
         };
         let result = match self.read_session(id).await? {
             Some(row) if !row.2 => Some(self.open_session(id, row)?),
-            Some(_) => {
-                invalidate_locked(&mut tx, id).await?;
+            Some(row) => {
+                invalidate_locked(&mut tx, id, Some(row.1)).await?;
                 None
             }
             None => None,
@@ -610,7 +621,7 @@ impl SessionStore {
             return Ok(None);
         };
         if row.2 {
-            invalidate_locked(&mut tx, id).await?;
+            invalidate_locked(&mut tx, id, Some(row.1)).await?;
             tx.commit().await?;
             return Ok(None);
         }
@@ -639,14 +650,14 @@ impl SessionStore {
             return Ok(None);
         }
         let Ok(grant) = refresh(grant).await else {
-            invalidate_locked(&mut tx, id).await?;
+            invalidate_locked(&mut tx, id, Some(observed_generation)).await?;
             tx.commit().await?;
             return Err(StoreError::Refresh);
         };
         let sealed = match self.seal(SESSION_PURPOSE, id, &grant) {
             Ok(sealed) => sealed,
             Err(error) => {
-                invalidate_locked(&mut tx, id).await?;
+                invalidate_locked(&mut tx, id, Some(observed_generation)).await?;
                 tx.commit().await?;
                 return Err(error);
             }
@@ -679,7 +690,7 @@ impl SessionStore {
                         tx.commit().await?;
                         return Ok(Some(session));
                     }
-                    invalidate_locked(&mut tx, id).await?;
+                    invalidate_locked(&mut tx, id, Some(observed_generation)).await?;
                 }
                 tx.commit().await?;
                 Err(StoreError::Database(error))
@@ -698,7 +709,7 @@ impl SessionStore {
             .execute(&self.pool)
             .await?;
         if let Some(mut tx) = self.lock_session(&id).await? {
-            invalidate_locked(&mut tx, &id).await?;
+            invalidate_locked(&mut tx, &id, None).await?;
             tx.commit().await?;
         }
         Ok(())
@@ -732,7 +743,7 @@ impl SessionStore {
             _ => Ok(None),
         };
         // Even corrupt ciphertext must not leave a usable local session.
-        invalidate_locked(&mut tx, &id).await?;
+        invalidate_locked(&mut tx, &id, None).await?;
         tx.commit().await?;
         session
     }
@@ -1153,11 +1164,24 @@ impl Drop for SessionWaiter<'_> {
     }
 }
 
-async fn invalidate_locked(tx: &mut Transaction<'_, Postgres>, id: &RowId) -> Result<(), StoreError> {
-    sqlx::query("DELETE FROM service.oauth_sessions WHERE id = $1")
-        .bind(id.as_slice())
-        .execute(&mut **tx)
-        .await?;
+// Explicit revocation is unconditional. Failed or interrupted refreshes can
+// remove only their own marker, never the DID left by a remote sign-out.
+async fn invalidate_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    id: &RowId,
+    refresh_generation: Option<i64>,
+) -> Result<(), StoreError> {
+    let removed = sqlx::query(
+        "DELETE FROM service.oauth_sessions WHERE id = $1 \
+         AND ($2::bigint IS NULL OR (refreshing AND generation = $2))",
+    )
+    .bind(id.as_slice())
+    .bind(refresh_generation)
+    .execute(&mut **tx)
+    .await?;
+    if refresh_generation.is_some() && removed.rows_affected() == 0 {
+        return Ok(());
+    }
     sqlx::query("DELETE FROM service.oauth_session_locks WHERE id = $1")
         .bind(id.as_slice())
         .execute(&mut **tx)

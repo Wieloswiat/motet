@@ -30,10 +30,13 @@
 	let starting = $state(false);
 	let authError = $state('');
 	let replaceRequired = $state(false);
+	let canResume = $state(false);
 	let replace = $state(false);
 
 	// A native form submission would show the authorization JSON instead of opening the provider.
-	const disabled = $derived(!ready || starting || (replaceRequired && !replace));
+	const resume = $derived(canResume && !replace);
+	const loginDisabled = $derived(!ready || starting || (replaceRequired && !replace && !resume));
+	const signupDisabled = $derived(loginDisabled || resume);
 
 	// The reader can return to Motet while the provider is still answering.
 	function abandon() {
@@ -57,7 +60,7 @@
 	async function startAuth(event: SubmitEvent, signup: boolean) {
 		event.preventDefault();
 
-		if (disabled) return;
+		if (signup ? signupDisabled : loginDisabled) return;
 		pending = new AbortController();
 		const { signal } = pending;
 		starting = true;
@@ -68,6 +71,7 @@
 		if (!signup) params.set('identifier', identifier);
 
 		if (account) params.set('add', 'true');
+		else if (resume) params.set('resume', 'true');
 		else if (replaceRequired && replace) params.set('replace', 'true');
 		const headers = new Headers({ 'content-type': 'application/x-www-form-urlencoded' });
 
@@ -87,7 +91,8 @@
 				const conflict: { reason?: string } | null = await response.json().catch(() => null);
 
 				if (signal.aborted) return;
-				replaceRequired = !account && conflict?.reason === 'replace';
+				canResume = !account && conflict?.reason === 'resume';
+				replaceRequired = canResume || (!account && conflict?.reason === 'replace');
 				replace = false;
 
 				if (conflict?.reason === 'limit') {
@@ -140,7 +145,12 @@
 		<noscript>Turn on JavaScript to sign in or create an account.</noscript>
 		{#if replaceRequired}
 			<p role="alert">
-				Your session expired. Signing in again removes the other saved accounts from this browser.
+				{#if canResume}
+					You signed out of Motet in every browser. Sign back in with the same account to keep the
+					other accounts saved here, or remove them to use a different account.
+				{:else}
+					Your session expired. Signing in again removes the other saved accounts from this browser.
+				{/if}
 			</p>
 			<label class="m-checkbox__root">
 				<input
@@ -205,8 +215,11 @@
 				class="m-button m-button--variant_filled"
 				type="submit"
 				style="justify-content: center; min-height: 48px"
-				{disabled}
-				><span>Continue</span><span class="m-icon" aria-hidden="true">arrow_forward</span></button
+				disabled={loginDisabled}
+				><span>{resume ? 'Sign in and keep accounts' : 'Continue'}</span><span
+					class="m-icon"
+					aria-hidden="true">arrow_forward</span
+				></button
 			>
 		</form>
 
@@ -228,7 +241,7 @@
 				<input type="hidden" name="returnTo" value={returnTo} />
 				<button
 					class="m-button m-button--variant_outline"
-					{disabled}
+					disabled={signupDisabled}
 					type="submit"
 					style="justify-content: center; min-height: 44px; width: 100%"
 					><span class="m-icon" aria-hidden="true">person_add</span>

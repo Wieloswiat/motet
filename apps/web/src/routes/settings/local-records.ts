@@ -37,9 +37,9 @@ export type LocalRecords = ReturnType<typeof localRecords>;
 // A downloaded copy must not contain raw storage fields or a post retry ID.
 export function exportRecords({ author, drafts, places }: LocalRecords): string {
 	const copies = drafts.map(({ destination: { world, scene }, saved }) => {
-		const { body, register, character, roll } = saved.draft;
+		const { body, register, character, roll, reply } = saved.draft;
 
-		return { world, scene, body, register, character, roll };
+		return { world, scene, body, register, character, roll, reply };
 	});
 
 	return JSON.stringify({ author, drafts: copies, places }, null, 2);

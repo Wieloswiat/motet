@@ -44,4 +44,5 @@ prefer concrete actions and examples to new jargon.
 | [0028](0028-atmosphere-groups-beta.md)          | Read public Atmosphere Groups metadata without changing hosted Worlds | Accepted for public reads                                          |
 | [0029](0029-player-portal.md)                   | Style the hosted player account pages in the Rust PDS                 | Accepted; extends 0017 for presentation only                       |
 | [0030](0030-reserved-handles.md)                | Check reserved player handles on rename                               | Accepted; extends 0017 and 0029                                    |
-| [0031](0031-world-settings-and-applications.md) | Publish World settings without publishing applications                | Accepted; supersedes part of 0015 and narrows 0021                 |
+| [0031](0031-world-settings-and-applications.md) | Publish World settings without publishing applications                | Accepted; amends 0015 and 0021; reviewer limit superseded by 0032  |
+| [0032](0032-application-reviewers.md)           | Let applicants share a submission with appointed reviewers            | Accepted; supersedes the owner-only review rule in 0031            |

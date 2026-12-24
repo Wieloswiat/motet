@@ -118,23 +118,32 @@ it('applies the selected time zone to both the day and the clock on a post', asy
 });
 
 // A prefix match or spreading the raw value could include another player's data or browser secrets.
-it('exports only the account’s validated drafts and places without extra fields or retry IDs', async () => {
+it('exports the account’s drafts, pinned replies and places without extra fields or retry IDs', async () => {
+	const reply = { uri: `at://${second.author}/at.motet.pilot.post/abc`, cid: 'original' };
 	await changeDraft(second, null, { ...draft, body: 'Other player' }, signal);
 	setPlace(second.author, world, second.scene, { epoch: 0, seq: 7 });
 	setPlace(author, world, first.scene, { epoch: 0, seq: 2 });
 	localStorage.setItem(
 		draftKey(first),
-		JSON.stringify({ ...first, ...draft, extra: 'Unexpected' })
+		JSON.stringify({ ...first, ...draft, reply, session: 'Secret', extra: 'Unexpected' })
 	);
 	localStorage.setItem(
 		draftKey({ ...first, scene: 'stolen' }),
 		JSON.stringify({ ...second, ...draft, body: 'Injection' })
 	);
+	const malformed = { ...first, scene: 'malformed' };
+	localStorage.setItem(
+		draftKey(malformed),
+		JSON.stringify({ ...malformed, ...draft, reply: { ...reply, session: 'Secret' } })
+	);
 	const result = exportRecords(localRecords(author));
-	expect(result).toContain(draft.body);
-	expect(JSON.parse(result).places).toEqual([{ world, scene: first.scene, epoch: 0, seq: 2 }]);
+	expect(JSON.parse(result)).toEqual({
+		author,
+		drafts: [{ world, scene: first.scene, body: draft.body, register: draft.register, reply }],
+		places: [{ world, scene: first.scene, epoch: 0, seq: 2 }]
+	});
 	expect(result).not.toContain(draft.op);
-	expect(result).not.toMatch(/night|Other player|Unexpected|Injection/);
+	expect(result).not.toMatch(/night|Other player|Unexpected|Injection|Secret/);
 });
 
 // A newer mark in another tab must survive clearing an outdated list.

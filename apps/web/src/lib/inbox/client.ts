@@ -19,6 +19,7 @@ export type Patch = Pick<
 	| 'world'
 	| 'scene'
 	| 'following'
+	| 'clearUnavailable'
 	| 'level'
 	| 'player'
 	| 'watching'

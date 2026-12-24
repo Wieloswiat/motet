@@ -233,7 +233,7 @@
 		flex-wrap: nowrap;
 		overflow-x: auto;
 	}
-	:global([data-hide-counts]) .count {
+	:global([data-hide-counts='on']) .count {
 		display: none;
 	}
 	.count {

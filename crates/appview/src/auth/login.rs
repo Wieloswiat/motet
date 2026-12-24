@@ -33,6 +33,7 @@ pub const SCOPE: &str = concat!(
     "repo:at.motet.pilot.post ",
     "repo:at.motet.pilot.profile ",
     "repo:at.motet.pilot.character ",
+    "blob:image/jpeg ",
     "rpc:at.motet.pilot.tenor.reserveWorld?aud=* ",
     "rpc:at.motet.pilot.tenor.createWorld?aud=* ",
     "rpc:at.motet.pilot.play.openScene?aud=* ",
@@ -46,6 +47,37 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.listMemberWorlds?aud=* ",
     "rpc:at.motet.pilot.play.submitAdmission?aud=*",
 );
+
+// Check optional methods on use: refreshing an older grant cannot add permissions.
+const REQUIRED_METHODS: [&str; 6] = [
+    "at.motet.pilot.tenor.reserveWorld",
+    "at.motet.pilot.tenor.createWorld",
+    "at.motet.pilot.play.openScene",
+    "at.motet.pilot.play.setSceneCast",
+    "at.motet.pilot.play.closeScene",
+    "at.motet.pilot.play.submitAdmission",
+];
+
+// A private approval replaces the whole grant. Carry forward only permissions
+// from ordinary login, never an earlier private action or Space. Optional
+// permissions such as portrait upload need a separate login or renewal to add.
+pub(super) fn replacement_scope(current: &str, private: &str) -> String {
+    let mut scope = String::with_capacity(SCOPE.len() + 1 + private.len());
+    for permission in SCOPE.split_ascii_whitespace() {
+        let required = permission == "atproto"
+            || permission.starts_with("repo:")
+            || permission
+                .strip_prefix("rpc:")
+                .and_then(|rpc| rpc.strip_suffix("?aud=*"))
+                .is_some_and(|method| REQUIRED_METHODS.contains(&method));
+        if required || current.split_ascii_whitespace().any(|token| token == permission) {
+            scope.push_str(permission);
+            scope.push(' ');
+        }
+    }
+    scope.push_str(private);
+    scope
+}
 
 const LOGIN_SECONDS: i64 = 600;
 const MAX_METADATA_BYTES: usize = 256 * 1024;
@@ -384,7 +416,12 @@ impl Client {
         self.verified_handle(&document).await.ok()
     }
 
-    async fn document(&self, did: &str) -> Result<Document, Error> {
+    pub(super) async fn public_pds(&self, did: &str) -> Result<String, Error> {
+        let document = self.document(did).await?;
+        pds_endpoint(&self.fetcher, &document).map(str::to_owned)
+    }
+
+    pub(super) async fn document(&self, did: &str) -> Result<Document, Error> {
         match parse_input(did) {
             Ok(InputType::Plc(parsed) | InputType::Web(parsed)) if parsed == did => {}
             _ => return Err(Error::Invalid("the authenticated subject is not a supported DID")),
@@ -542,17 +579,21 @@ fn permitted_endpoint(fetcher: &Fetcher, endpoint: &str) -> Result<Url, Error> {
     Ok(url)
 }
 
+// Account operations and OAuth must agree on one service, even when a DID
+// document uses both relative and absolute service IDs.
+pub(super) fn named_pds(document: &Document) -> Option<&str> {
+    let mut matching = document.service.iter().filter(|service| {
+        service.id == "#atproto_pds" || service.id.strip_prefix(document.id.as_str()) == Some("#atproto_pds")
+    });
+    let service = matching.next()?;
+    if matching.next().is_some() || service.r#type.as_str() != Some("AtprotoPersonalDataServer") {
+        return None;
+    }
+    service.service_endpoint.as_uri()
+}
+
 fn pds_endpoint<'a>(fetcher: &Fetcher, document: &'a Document) -> Result<&'a str, Error> {
-    // A different service of the same type is not the account's PDS.
-    let pds = document
-        .service
-        .iter()
-        .find(|service| {
-            service.id == "#atproto_pds" || service.id.strip_prefix(document.id.as_str()) == Some("#atproto_pds")
-        })
-        .filter(|service| service.r#type.as_str() == Some("AtprotoPersonalDataServer"))
-        .and_then(|service| service.service_endpoint.as_uri())
-        .ok_or(Error::Invalid("the identity names no PDS"))?;
+    let pds = named_pds(document).ok_or(Error::Invalid("the identity names no unique PDS"))?;
     permitted_endpoint(fetcher, pds)?;
     Ok(pds)
 }
@@ -582,20 +623,13 @@ pub(super) fn has_required_scope(scope: &str) -> bool {
         "at.motet.pilot.profile",
         "at.motet.pilot.character",
     ];
-    // Check optional methods on use: refreshing an older grant cannot add permissions.
-    let methods = [
-        "at.motet.pilot.tenor.reserveWorld",
-        "at.motet.pilot.tenor.createWorld",
-        "at.motet.pilot.play.openScene",
-        "at.motet.pilot.play.setSceneCast",
-        "at.motet.pilot.play.closeScene",
-        "at.motet.pilot.play.submitAdmission",
-    ];
     repos.into_iter().all(|collection| {
         [RepoAction::Create, RepoAction::Update, RepoAction::Delete]
             .into_iter()
             .all(|action| granted.allows_repo(collection, &action))
-    }) && methods.into_iter().all(|method| granted.allows_rpc(method, "*"))
+    }) && REQUIRED_METHODS
+        .into_iter()
+        .all(|method| granted.allows_rpc(method, "*"))
 }
 
 fn oauth_response<T: DeserializeOwned>(response: atproto_client::client::XrpcResponse) -> Result<T, Error> {

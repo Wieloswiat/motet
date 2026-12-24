@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub struct Card {
     pub cid: String,
     pub created_at: String,
+    /// Omitted for a card without a portrait. False means a portrait is present but Motet cannot display its format or size. When true, request the public JPEG from at.motet.pilot.getCharacterPortrait with author, rkey and this card’s cid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_portrait: Option<bool>,
     pub name: String,
     pub rkey: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

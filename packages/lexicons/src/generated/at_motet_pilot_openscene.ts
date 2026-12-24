@@ -4,8 +4,10 @@
 export const OpenSceneNsid = 'at.motet.pilot.openScene' as const;
 
 export interface OpenSceneInput {
+  arc?: string;
   /** Members' handles or DIDs. The opener is added automatically. */
   cast?: string[];
+  location?: string;
   /** A caller-chosen operation ID, unique to this World and actor. Reuse it when retrying the same request. */
   op: string;
   title: string;

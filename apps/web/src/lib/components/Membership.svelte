@@ -5,13 +5,19 @@
 	import AccountPicker from './AccountPicker.svelte';
 	import RenewSession from './RenewSession.svelte';
 	import { playerLabels } from './players.js';
+	import Reviewers from '#lib/world-management/Reviewers.svelte';
 
 	let {
 		world,
 		actor,
-		onstatus
-	}: { world: string; actor: string; onstatus?: (status: string, membersOnly?: boolean) => void } =
-		$props();
+		onstatus,
+		disabled = false
+	}: {
+		world: string;
+		actor: string;
+		onstatus?: (status: string, membersOnly?: boolean) => void;
+		disabled?: boolean;
+	} = $props();
 
 	type Change =
 		| { action: 'invite'; member: string }
@@ -25,6 +31,7 @@
 	let labels = $state.raw<Map<string, string>>(new Map());
 	let removing = $state('');
 	let busy = $state(false);
+	const locked = $derived(busy || disabled);
 	let issue = $state('');
 	let renew = $state(false);
 	let hidden = $state(false);
@@ -47,6 +54,9 @@
 	});
 
 	onMount(() => {
+		const { signal } = requests;
+		window.addEventListener('motet:stale-account', hide, { signal });
+		window.addEventListener('motet:leaving-account', hide, { signal });
 		void refresh();
 	});
 
@@ -64,6 +74,10 @@
 		});
 	}
 
+	export function isBusy(): boolean {
+		return busy;
+	}
+
 	function refresh() {
 		return send({ world, actor, action: 'status' });
 	}
@@ -73,7 +87,7 @@
 	}
 
 	async function send(input: membership.MembershipInput): Promise<void> {
-		if (busy || requests.signal.aborted) return;
+		if (locked || requests.signal.aborted) return;
 
 		busy = true;
 		renew = false;
@@ -174,9 +188,9 @@
 					label="Player handle or DID"
 					bind:input
 					bind:did={target}
-					disabled={busy}
+					disabled={locked}
 				/>
-				<button class="m-button m-button--variant_filled" type="submit" disabled={busy || !target}
+				<button class="m-button m-button--variant_filled" type="submit" disabled={locked || !target}
 					>Invite player</button
 				>
 			</form>
@@ -189,7 +203,7 @@
 							<button
 								class="m-button m-button--variant_text m-button--size_sm"
 								type="button"
-								disabled={busy}
+								disabled={locked}
 								onclick={() => change({ action: 'cancel', member, revision })}
 								>Cancel invitation</button
 							>
@@ -208,27 +222,32 @@
 								<button
 									class="m-button m-button--variant_outline m-button--size_sm"
 									type="button"
-									disabled={busy}
+									disabled={locked}
 									onclick={() => change({ action: 'remove', member, revision })}
 									>Confirm removal</button
 								>
 								<button
 									class="m-button m-button--variant_text m-button--size_sm"
 									type="button"
-									disabled={busy}
+									disabled={locked}
 									onclick={() => (removing = '')}>Keep member</button
 								>
 							{:else}
 								<button
 									class="m-button m-button--variant_text m-button--size_sm"
 									type="button"
-									disabled={busy}
+									disabled={locked}
 									onclick={() => (removing = member)}>Remove member</button
 								>
 							{/if}
 						</li>
 					{/each}
 				</ul>
+			{/if}
+			{#if result.membersOnly === false && result.members.length}
+				{#key result}
+					<Reviewers {actor} {world} members={result.members} {labels} disabled={locked} />
+				{/key}
 			{/if}
 		{:else if result?.status === 'invited' && result.revision}
 			{@const revision = result.revision}
@@ -237,13 +256,13 @@
 				<button
 					class="m-button m-button--variant_filled"
 					type="button"
-					disabled={busy}
+					disabled={locked}
 					onclick={() => change({ action: 'accept', revision })}>Accept invitation</button
 				>
 				<button
 					class="m-button m-button--variant_text"
 					type="button"
-					disabled={busy}
+					disabled={locked}
 					onclick={() => change({ action: 'decline', revision })}>Decline invitation</button
 				>
 			</div>
@@ -255,7 +274,7 @@
 					<button
 						class="m-button m-button--variant_text m-button--tone_danger"
 						type="button"
-						disabled={busy}
+						disabled={locked}
 						onclick={() => leaveDialog?.showModal()}>Leave World</button
 					>
 				</div>
@@ -299,12 +318,13 @@
 		{/if}
 		{#if issue}<p role="alert">{issue}</p>{/if}
 		<div class="choices">
-			{#if renew}<RenewSession {actor} />{/if}
+			{#if renew}<RenewSession {actor} {disabled} />{/if}
 			{#if retry}
 				{@const pending = retry}
 				<button
 					class="m-button m-button--variant_outline"
 					type="button"
+					disabled={locked}
 					onclick={() => send(pending)}>Retry change</button
 				>
 			{/if}
@@ -312,7 +332,7 @@
 				class="m-button m-button--variant_text m-button--size_sm"
 				type="button"
 				onclick={refresh}
-				disabled={busy}
+				disabled={locked}
 			>
 				<span class="m-icon" aria-hidden="true">refresh</span>Refresh membership
 			</button>

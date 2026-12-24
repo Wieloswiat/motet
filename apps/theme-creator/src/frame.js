@@ -11,9 +11,16 @@ import './motet.js';
   var ROLE = { ink: 'Text', 'ink-muted': 'Secondary text', 'line-strong': 'Strong line', accent: 'Accent', 'on-accent': 'Text on accent', 'accent-ink': 'Links and accent text',
     'on-accent-soft': 'Text on soft accent', ornament: 'Ornament', focus: 'Focus ring', 'danger-ink': 'Danger text', 'on-danger': 'Text on danger' };
 
-  function world(sample, record) {
+  function world(sample, record, title) {
     var w = D.byKey(sample) || D.worlds[0];
-    return Object.assign({}, w, { record: record });
+    if (!title) return Object.assign({}, w, { record: record });
+    return Object.assign({}, w, {
+      record: record, name: title, preview: true, gms: ['Sample preview'], state: null,
+      cast: w.cast.map(function (c, i) { return Object.assign({}, c, { account: 'player' + (i + 1) + '.example' }); })
+    });
+  }
+  function chrome(w) {
+    return M.Chrome({ world: w.name, worldMark: w.mark, account: w.preview ? 'preview.example' : 'lena.bsky.social', inbox: w.preview ? 0 : 3 });
   }
   function setTheme(m) {
     document.documentElement.setAttribute('data-theme', (m.contrast === 'high' ? 'contrast-' : '') + m.mode);
@@ -29,10 +36,10 @@ import './motet.js';
 
   function front(w, m) {
     var s = scope(w.record, m);
-    s.appendChild(M.Chrome({ world: w.name, worldMark: w.mark, account: 'lena.bsky.social', inbox: 3 }));
+    s.appendChild(chrome(w));
     s.appendChild(M.Masthead({ name: w.name, mark: w.mark, gms: w.gms, state: w.state, stateIcon: w.stateIcon, language: w.language, current: 'Overview' }));
     var cast = w.cast.map(function (c) { return c.name; });
-    var facts = [['Played since', 'March 2026'], ['Scenes', '4']];
+    var facts = w.preview ? [['Home', w.scene.location], ['Arc', w.scene.arc]] : [['Played since', 'March 2026'], ['Scenes', '4']];
     s.appendChild(h('main', { 'class': 'm-world__page' },
       h('div', { 'class': 'm-world__sceneHeader' }, h('h2', { 'class': 'm-world__sceneTitle m-flanked' }, w.scene.arc)),
       h('div', { style: { 'container-type': 'inline-size' } },
@@ -49,7 +56,7 @@ import './motet.js';
 
   function components(w, m) {
     var s = scope(w.record, m);
-    s.appendChild(M.Chrome({ world: w.name, worldMark: w.mark, account: 'lena.bsky.social', inbox: 3 }));
+    s.appendChild(chrome(w));
     s.appendChild(M.Masthead({ name: w.name, mark: w.mark, gms: w.gms, state: w.state, stateIcon: w.stateIcon, language: w.language, size: 'slim', current: 'Characters' }));
     var card = function (title, body) { return h('div', { 'class': 'm-character__root m-ornamented m-marked pv-card' }, h('h3', null, title), body); };
     var c0 = w.cast[0];
@@ -136,16 +143,24 @@ import './motet.js';
   }
 
   function render(msg) {
+    cur.mounted.forEach(function (mounted) { mounted.destroy(); });
     root.innerHTML = '';
     cur.mounted = [];
     cur.view = msg.view; cur.sample = msg.sample;
     var m = msg.mount || {};
     setTheme(m);
-    var w = world(msg.sample, msg.record);
+    var w = world(msg.sample, msg.record, msg.title);
     if (msg.view === 'front') front(w, m);
     else if (msg.view === 'components') components(w, m);
     else if (msg.view === 'palette') palette(w, m);
-    else { var mounted = D.scenePage(root, w, { mountOpts: m }); cur.mounted.push(mounted); }
+    else {
+      cur.mounted.push(D.scenePage(root, w, { mountOpts: m, chrome: !w.preview }));
+      if (w.preview) {
+        root.firstElementChild.prepend(chrome(w));
+        // The standalone demo composer claims to save drafts. This preview has no storage.
+        root.querySelector('.m-composer__root')?.remove();
+      }
+    }
     if (msg.scroll === 'top') window.scrollTo(0, 0);
   }
   function update(msg) {
@@ -154,15 +169,20 @@ import './motet.js';
     if (cur.view === 'palette' || !cur.mounted.length) { var y = window.scrollY; render(Object.assign({}, msg, { view: cur.view, sample: cur.sample })); window.scrollTo(0, y); return; }
     cur.mounted.forEach(function (x) { x.update(msg.record, m); });
   }
+  var rendered = false;
   window.addEventListener('message', function (e) {
-    if (e.source !== window.parent) return;
+    if (e.origin !== location.origin || e.source !== window.parent) return;
     var msg = e.data || {};
     try {
       if (msg.type === 'render') render(msg);
       else if (msg.type === 'update') update(msg);
-    } catch (err) {
-      window.parent.postMessage({ type: 'error', message: String(err && err.message || err) }, '*');
+      else return;
+      if (!rendered) window.parent.postMessage({ type: 'rendered' }, location.origin);
+      rendered = true;
+    } catch {
+      rendered = false;
+      window.parent.postMessage({ type: 'error' }, location.origin);
     }
   });
-  window.parent.postMessage({ type: 'ready' }, '*');
+  if (window.parent !== window) window.parent.postMessage({ type: 'ready' }, location.origin);
 })();

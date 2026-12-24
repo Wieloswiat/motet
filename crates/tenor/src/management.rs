@@ -131,7 +131,8 @@ impl Op for Manage {
         }
         match self.save {
             None => Ok(snapshot.settings),
-            Some(save) => save.apply(txn, &actor, &policy, &meta, snapshot).await,
+            // The previous and replacement themes can each contain all editor controls.
+            Some(save) => Box::pin(save.apply(txn, &actor, &policy, &meta, snapshot)).await,
         }
     }
 }
@@ -391,7 +392,8 @@ impl Save {
             };
             return Ok(settings);
         }
-        if settings.revision != self.revision {
+        if settings.revision != self.revision || !config.can_replace(settings.details.config.as_ref(), settings.public)
+        {
             return Err(SpaceError::Conflict);
         }
         let profile = Profile {

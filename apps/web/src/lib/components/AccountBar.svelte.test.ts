@@ -50,24 +50,72 @@ it('opens one account panel by keyboard and returns focus on Escape', async () =
 	expect(screen.getByRole('dialog').elements()).toHaveLength(0);
 });
 
-// A failed request must still reach a reader if focusing the dialog closed the menu.
-it('reports a failed sign-out even when the saved account list is unavailable', async () => {
+// Closing a network error would expose an unverified editor. Treating the
+// outage as a confirmed account change could discard its unsaved text.
+it('protects an editor until a failed sign-out can be checked', async () => {
 	vi.stubGlobal('fetch', () => Promise.reject(new TypeError('network down')));
 	const guard = await render(AccountGuard, { active: session.did });
 	const screen = await render(AccountBar, { session });
 
+	const form = await render(CharacterForm, { player: session });
+	const name = form.getByRole('textbox', { name: 'Name', exact: true });
+	await name.fill('Osprey');
+	vi.stubGlobal('confirm', () => true);
 	await screen.getByRole('button', { name: 'Account menu' }).click();
 	const panel = screen.getByRole('dialog', { name: 'Account', exact: true });
 
 	await panel.getByRole('button', { name: `Sign out of @${session.handle}` }).click();
-	await expect
-		.element(guard.getByRole('alert'))
-		.toHaveTextContent('Could not sign out. Please try again.');
-	await guard.getByRole('button', { name: 'Close', exact: true }).click();
-	await expect.element(panel).not.toBeInTheDocument();
-	await expect
-		.element(guard.getByRole('dialog', { name: 'Check your account' }))
-		.not.toBeInTheDocument();
+	await expect.element(guard.getByRole('alert')).toHaveTextContent(/connection/);
+	await userEvent.keyboard('{Escape}');
+	await expect.element(guard.getByRole('button', { name: 'Close' })).not.toBeInTheDocument();
+	vi.stubGlobal('fetch', () => Promise.resolve(Response.json({ accounts: [session] })));
+	await guard.getByRole('button', { name: 'Check again' }).click();
+	await expect.element(guard.getByRole('dialog')).not.toBeInTheDocument();
+	await expect.element(name).toHaveValue('Osprey');
+});
+
+// A dropped reply does not mean that sign-out failed. Escape must not
+// restore the old page while the outcome is unknown or after revocation.
+it('checks a lost sign-out reply and locks the signed-out tab', async () => {
+	const verification = Promise.withResolvers<Response>();
+	let signedOut = false;
+	vi.stubGlobal('fetch', (_url: RequestInfo | URL, init?: RequestInit) => {
+		if (init?.method === 'POST') {
+			signedOut = true;
+
+			return Promise.reject(new TypeError('reply lost'));
+		}
+
+		return signedOut
+			? verification.promise
+			: Promise.resolve(Response.json({ accounts: [session] }));
+	});
+	const guard = await render(AccountGuard, { active: session.did });
+	const screen = await render(AccountBar, { session });
+	await screen.getByRole('button', { name: 'Account menu' }).click();
+	await screen.getByRole('button', { name: 'Sign out', exact: true }).click();
+	const dialog = guard.getByRole('dialog', { name: 'Check your account' });
+	await expect.element(dialog.getByRole('status')).toBeVisible();
+	await userEvent.keyboard('{Escape}');
+	await expect.element(dialog).toBeVisible();
+	verification.resolve(Response.json({ accounts: [] }));
+	await expect.element(dialog.getByRole('alert')).toHaveTextContent(/signed out/);
+	await userEvent.keyboard('{Escape}');
+	await expect.element(dialog.getByRole('button', { name: 'Check again' })).toBeVisible();
+});
+
+// A response that predates a switch cannot unlock a restored document.
+it('keeps a returning page covered when the account changes during verification', async () => {
+	const verification = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => verification.promise);
+	const guard = await render(AccountGuard, { active: session.did });
+	window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+	const dialog = guard.getByRole('dialog', { name: 'Check your account' });
+	await expect.element(dialog.getByRole('status')).toBeVisible();
+	window.dispatchEvent(new Event('motet:stale-account'));
+	verification.resolve(Response.json({ accounts: [session] }));
+	await userEvent.keyboard('{Escape}');
+	await expect.element(dialog.getByRole('button', { name: 'Check again' })).toBeVisible();
 });
 
 // A switch can take longer than closing the menu and starting a new draft.

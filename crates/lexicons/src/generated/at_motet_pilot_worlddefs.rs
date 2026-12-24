@@ -4,6 +4,17 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The current public announcement on the World overview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Announcement {
+    pub body: String,
+    pub title: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Answer {
@@ -38,11 +49,17 @@ pub struct Application {
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<Announcement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arcs: Option<Vec<Place>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genre: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locations: Option<Vec<Place>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub never: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +118,21 @@ pub struct Field {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// A public location or story arc. Keep its ID when editing. Archive it instead of removing it so older scenes still refer to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Place {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub id: String,
+    pub name: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 /// The seat limit counts ordinary members and outstanding invitations. Applications require a name and a pace question.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,10 +166,12 @@ pub struct Settings {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Only preset IDs, named treatments and six-digit hex colours. Never CSS or external resources.
+/// A World theme. Colours are six hex digits after a hash. Never CSS, markup, URLs or image data.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Theme {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<ThemeAdvanced>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +193,321 @@ pub struct Theme {
     pub reading: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary: Option<String>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Motet engine 2. When present, use the authored fields on the theme and here. Unspecified fields use engine defaults instead of the preset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeAdvanced {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome: Option<ThemeChrome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<ThemeComposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icons: Option<ThemeIcons>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imagery: Option<ThemeImagery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<ThemeMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<ThemeMotion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ornament: Option<ThemeOrnament>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette: Option<ThemePalette>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ThemeShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typography: Option<ThemeTypography>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeChrome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeComposition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<String>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The paths in all three slots together may contain at most 12000 bytes of path data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeCustom {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner: Option<ThemeVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flank: Option<ThemeVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motif: Option<ThemeVector>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeDepth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeIcons {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeImagery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dominant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_backing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treatments: Option<ThemeTreatments>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeMaterial {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mica: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeMotion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<String>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeOrnament {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<ThemeCustom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_cap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<String>,
+    /// Must be zero or absent if the theme sets ornament to none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<ThemeRoles>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<ThemeRoles>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePalette {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<ThemeDepth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<ThemeOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePath {
+    /// Only SVG path commands and numbers. Start with M or m. Use ASCII spaces, no controls, and numbers of absolute value at most 1000000.
+    pub d: String,
+    /// Also draw a horizontal reflection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Stroke width in hundredths of a unit. Omit for a filled path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Palette roles in one mode. Reader contrast requirements still apply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeRoles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_ink: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_soft: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink_muted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_strong: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_accent_soft: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ornament: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ornament_soft: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_raised: Option<String>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeShape {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeTreatments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duotone: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallax: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub veil: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vignette: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeTypography {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numerals: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<i64>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A single-ink ornament. The view box gives width and height in that order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeVector {
+    pub p: Vec<ThemePath>,
+    pub vb: Vec<i64>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

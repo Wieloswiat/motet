@@ -129,8 +129,10 @@ fn register(
     let service = crate::directory::register(service);
     let service = crate::inbox::register(service);
     let service = crate::lore::register(service);
+    let service = crate::theme_history::register(service);
     let service = writes::characters::register(service);
     let service = writes::profile::register(service);
+    let service = writes::records::register(service);
     let service = writes::delete_post::register(service);
     let controlled = state.auth.private_consent_enabled();
     let service = if controlled { entry::register(service) } else { service };

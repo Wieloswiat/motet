@@ -55,6 +55,9 @@ pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request:
                     | motet_lexicons::at_motet_pilot_manageworld::NSID
                     | motet_lexicons::at_motet_pilot_editlore::NSID
                     | motet_lexicons::at_motet_pilot_applications::NSID
+                    | motet_lexicons::at_motet_pilot_themehistory::NSID
+                    | motet_lexicons::at_motet_pilot_accountrecords::NSID
+                    | motet_lexicons::at_motet_pilot_removeaccountrecord::NSID
                     | motet_lexicons::at_motet_pilot_getprofile::NSID
                     | motet_lexicons::at_motet_pilot_updateprofile::NSID
             )

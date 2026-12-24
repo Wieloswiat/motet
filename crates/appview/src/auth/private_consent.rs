@@ -223,25 +223,21 @@ fn members(world: &str) -> Option<SpaceUri> {
 }
 
 impl Target {
-    fn scope(&self, config: &Config) -> String {
-        match self {
-            Self::Prepare => format!("{SCOPE} {}", config.reserve),
-            Self::Manage { space, .. } => format!("{} {}", management_scope(&space.space_did), config.create),
-            Self::OwnerReentry(space) | Self::PlayReentry(space) => management_scope(&space.space_did),
-            Self::Receipt(_) => format!("{SCOPE} {}", config.receipt),
-            // Installing consent replaces the session grant. Preserve ordinary
-            // login permissions, but add only this roster read. Any scene grant
-            // needs explicit consent again before its next use.
-            Self::Roster(space) => format!("{SCOPE} {}", exact_space_read_scope(space)),
-            Self::Scene { space, write, .. } => {
-                let mut scope = format!("{SCOPE} {}", exact_space_read_scope(space));
-                if *write {
-                    scope.push(' ');
-                    scope.push_str(&exact_space_post_scope(space));
-                }
-                scope
+    fn scope(&self, config: &Config, current: &str) -> String {
+        let private = match self {
+            Self::Prepare => &config.reserve,
+            Self::Manage { space, .. } => &format!("{} {}", management_scope(&space.space_did), config.create),
+            Self::OwnerReentry(space) | Self::PlayReentry(space) => &management_scope(&space.space_did),
+            Self::Receipt(_) => &config.receipt,
+            Self::Roster(space)
+            | Self::Scene {
+                space, write: false, ..
+            } => &exact_space_read_scope(space),
+            Self::Scene { space, write: true, .. } => {
+                &format!("{} {}", exact_space_read_scope(space), exact_space_post_scope(space))
             }
-        }
+        };
+        login::replacement_scope(current, private)
     }
 
     fn space(&self) -> Option<&SpaceUri> {
@@ -282,9 +278,7 @@ impl Target {
 }
 
 fn management_scope(world: &str) -> String {
-    format!(
-        "{SCOPE} rpc:{OPEN_SCENE}?aud=* rpc:{CHECK_READER}?aud=* space:{MEMBERS}?authority={world}&skey=self&action=read"
-    )
+    format!("rpc:{OPEN_SCENE}?aud=* rpc:{CHECK_READER}?aud=* space:{MEMBERS}?authority={world}&skey=self&action=read")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -383,7 +377,7 @@ impl Server {
     /// Does not finish a World or perform any scene operation.
     pub async fn start_private_consent(&self, headers: &HeaderMap, intent: Intent) -> Result<Response, ConsentError> {
         let (config, current) = self.bound_owner_grant(headers, &intent).await?;
-        let requested = intent.target.scope(config);
+        let requested = intent.target.scope(config, &current.grant.scope);
         if !matches!(intent.target, Target::Receipt(_)) && covers(&current.grant, &requested) {
             return Ok(no_store(Json(json!({})).into_response()));
         }
@@ -435,9 +429,9 @@ impl Server {
         Ok((started, consent))
     }
 
-    pub(super) fn wanted_scene_scope(&self, intent: &Intent) -> Result<String, ConsentError> {
+    pub(super) fn wanted_scene_scope(&self, intent: &Intent, current: &str) -> Result<String, ConsentError> {
         let config = self.private_consent.as_ref().ok_or(ConsentError::Unsupported)?;
-        Ok(intent.target.scope(config))
+        Ok(intent.target.scope(config, current))
     }
 
     /// Check consent for a trusted continuation without starting PAR or finalizing anything.
@@ -495,7 +489,7 @@ impl Server {
         intent: &Intent,
     ) -> Result<Option<(&Config, super::store::Session<Grant>)>, ConsentError> {
         let (config, current) = self.bound_owner_grant(headers, intent).await?;
-        if !covers(&current.grant, &intent.target.scope(config)) {
+        if !covers(&current.grant, &intent.target.scope(config, &current.grant.scope)) {
             return Ok(None);
         }
         if let Some(space) = intent.target.space()
@@ -691,7 +685,7 @@ impl Server {
             || !consent.matches(&current.grant)
             || !config.accepts(&current.grant)
             || !consent.target.matches_owner(config, &current.grant)
-            || consent.requested != consent.target.scope(config)
+            || consent.requested != consent.target.scope(config, &current.grant.scope)
         {
             return None;
         }

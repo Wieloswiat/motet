@@ -43,6 +43,7 @@ pub mod projection;
 pub mod public_space;
 mod search;
 pub mod tap;
+mod theme_history;
 mod world_details;
 pub mod writes;
 

@@ -420,7 +420,7 @@ impl Server {
         let selection = slot.into_selection(browser.session)?;
         let intent = Intent::for_scene_selection(&selection, expected.id, expected.purpose == Purpose::Post)
             .ok_or(ContinuationError::Gone)?;
-        let requested = self.wanted_scene_scope(&intent)?;
+        let requested = self.wanted_scene_scope(&intent, &browser.current.grant.scope)?;
         let generation = browser.current.generation;
         if covers(&browser.current.grant, &requested) {
             if !self
@@ -535,8 +535,8 @@ impl Server {
         let selection = slot.into_selection(browser.session)?;
         let intent = Intent::for_scene_selection(&selection, id, matches!(usage, SceneUse::Post))
             .ok_or(ContinuationError::Gone)?;
-        let wanted = self.wanted_scene_scope(&intent)?;
         let live = self.scene_browser(headers).await?;
+        let wanted = self.wanted_scene_scope(&intent, &live.current.grant.scope)?;
         if live.session != browser.session || !covers(&live.current.grant, &wanted) {
             return Err(ContinuationError::ConsentRequired);
         }

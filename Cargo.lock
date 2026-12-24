@@ -3192,6 +3192,7 @@ dependencies = [
  "clap",
  "futures",
  "getrandom 0.4.3",
+ "image",
  "motet-lexicons",
  "motet-log",
  "motet-net",
@@ -3252,6 +3253,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "svgtypes",
  "unicode-segmentation",
 ]
 

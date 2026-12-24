@@ -3,6 +3,7 @@
 	import { SvelteURLSearchParams } from 'svelte/reactivity';
 	import { worldLabel } from '#lib/motet/world-name.js';
 	import WorldNav from '../WorldNav.svelte';
+	import PersonalCard from '../../../characters/PersonalCard.svelte';
 	import CharacterTile from './CharacterTile.svelte';
 	import type { PageProps } from './$types';
 
@@ -82,11 +83,31 @@
 				{/each}
 			</div>
 			{#if data.session}
-				<a class="m-button m-button--variant_tonal m-button--size_sm" href={resolve('/characters')}>
+				<a
+					class="m-button m-button--variant_tonal m-button--size_sm"
+					href={resolve('/w/[world]/characters/new', { world })}
+				>
 					<span class="m-icon" aria-hidden="true">add</span>New character
 				</a>
 			{/if}
 		</div>
+		{#if data.session}
+			{#if data.personal?.characters.length}
+				<div class="personal">
+					<h2>Your recent public cards · all Worlds</h2>
+					{#each data.personal.characters.slice(0, 3) as card (card.uri)}
+						<PersonalCard {card} player={data.session} context={{ world: data.world.did }} />
+					{/each}
+				</div>
+			{:else if data.personal === null}
+				<p role="alert">Couldn’t load your cards.</p>
+			{/if}
+			<p>
+				The World directory lists characters played in public scenes here. <a
+					href={resolve(`/characters?world=${world}#published`)}>All your cards</a
+				>
+			</p>
+		{/if}
 		{#if !data.listing.characters.length}
 			<p role="status">
 				{data.q
@@ -185,6 +206,11 @@
 	}
 	.rows {
 		border-top: 1px solid var(--line);
+	}
+	.personal {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+		gap: 16px;
 	}
 	.grid {
 		display: grid;

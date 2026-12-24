@@ -18,6 +18,8 @@
 						},
 						"world": { "type": "string", "format": "did" },
 						"title": { "type": "string", "maxGraphemes": 120, "maxLength": 1200 },
+						"location": { "type": "string", "format": "record-key" },
+						"arc": { "type": "string", "format": "record-key" },
 						"cast": {
 							"type": "array",
 							"maxLength": 100,

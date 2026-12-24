@@ -1,10 +1,11 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { onMount } from 'svelte';
+	import { flushSync, onMount } from 'svelte';
 	import { browserAccounts } from '#lib/components/accounts.js';
 	import { clearPlaces, type Place } from '../w/[world]/play/reading.js';
 	import { changeDraft, draftKey, DraftConflict } from '../w/[world]/play/[scene]/public-draft.js';
 	import { exportRecords, localRecords, type LocalRecords } from './local-records.js';
+	import PublicRecords from './PublicRecords.svelte';
 
 	let { did }: { did: string } = $props();
 	let records = $state.raw<LocalRecords>();
@@ -12,6 +13,7 @@
 	let issue = $state('');
 	let status = $state('');
 	let pending: AbortController | undefined;
+	let generation = $state(0);
 
 	function reset() {
 		pending?.abort();
@@ -25,13 +27,20 @@
 		const controller = new AbortController();
 		const { signal } = controller;
 
+		function clearAccount() {
+			flushSync(() => {
+				reset();
+				generation++;
+			});
+		}
+
 		for (const event of [
 			'motet:changing-account',
 			'motet:stale-account',
 			'motet:leaving-account',
 			'pagehide'
 		]) {
-			window.addEventListener(event, reset, { signal });
+			window.addEventListener(event, clearAccount, { signal });
 		}
 
 		document.addEventListener(
@@ -144,6 +153,10 @@
 		<bdi>{scene}</bdi> · <bdi>{world}</bdi>
 	</a>
 {/snippet}
+
+{#key `${did}:${generation}`}
+	<PublicRecords {did} />
+{/key}
 
 <div class="copies" aria-busy={busy}>
 	<div class="row">

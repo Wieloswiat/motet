@@ -50,6 +50,7 @@ export async function filters(input: safety.ModerationSafetyInput, signal: Abort
 	);
 
 	if (
+		!isString(result.revision) ||
 		!result.revision ||
 		![result.words, result.muted, result.blocked].every(
 			(values) => Array.isArray(values) && values.every(isString)

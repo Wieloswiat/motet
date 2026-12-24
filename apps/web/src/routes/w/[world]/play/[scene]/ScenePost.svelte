@@ -43,6 +43,9 @@
 
 	const lane = $derived(content.register === 'out-of-character' ? 'ooc' : 'ic');
 
+	// Retain the separators for downloads, but let the reader choose paragraph spacing.
+	const paragraphs = $derived(lane === 'ic' ? content.body.split(/(\r?\n(?:[ \t]*\r?\n)+)/) : []);
+
 	const speaker = $derived(
 		(content.characterKey && post.characterName) || post.authorName || author
 	);
@@ -158,10 +161,20 @@
 				><span class="m-icon" aria-hidden="true">reply</span>In reply to place {parent.seq + 1} · epoch
 				{parent.epoch}</a
 			>{/if}
-		<pre
-			dir="auto"
-			class="m-post__body m-post__body--lane_{lane} m-prose"
-			class:m-prose--ui={lane === 'ooc'}>{content.body}</pre>
+		{#if lane === 'ooc'}
+			<pre
+				dir="auto"
+				class="m-post__body m-post__body--lane_ooc m-prose m-prose--ui">{content.body}</pre>
+		{:else}
+			<div
+				class="m-post__body m-post__body--lane_ic m-prose"
+				class:m-prose--lead={post.place.seq === 0}
+			>
+				{#each paragraphs as part, index (index)}{#if index % 2}{part}{:else if part}<p dir="auto">
+							{part}
+						</p>{/if}{/each}
+			</div>
+		{/if}
 		{#if content.roll}<WorldRoll roll={content.roll} />{/if}
 		{#if actor}
 			<div class="m-post__actions m-post__actions--lane_{lane}">
@@ -211,11 +224,13 @@
 </article>
 
 <style>
-	pre {
+	pre,
+	.m-post__body p {
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 	}
 	.m-post__body {
+		display: flow-root;
 		margin-block-end: 0;
 	}
 	.m-post__name :global(summary) {

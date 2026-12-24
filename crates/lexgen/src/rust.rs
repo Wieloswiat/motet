@@ -64,7 +64,11 @@ fn document(doc: &Doc) -> String {
     if doc.defs.values().any(|def| match def {
         Def::Record { .. } | Def::Object(_) => true,
         Def::Query(rpc) | Def::Procedure(rpc) => {
-            rpc.parameters.is_some() || rpc.input.is_some() || rpc.output.is_some()
+            rpc.parameters.is_some()
+                || [&rpc.input, &rpc.output]
+                    .into_iter()
+                    .flatten()
+                    .any(|body| matches!(body.schema, BodySchema::Object(_)))
         }
         _ => false,
     }) {

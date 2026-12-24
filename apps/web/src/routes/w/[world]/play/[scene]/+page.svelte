@@ -43,7 +43,7 @@
 		untrack(() => data.scenePage)
 	);
 
-	let posts = $state<at_motet_pilot_querydefs.AdmittedPost[]>(
+	let posts = $state.raw<at_motet_pilot_querydefs.AdmittedPost[]>(
 		untrack(() => data.scenePage?.posts ?? [])
 	);
 
@@ -92,14 +92,16 @@
 		return validReply(reply) ? placeOf(reply) : undefined;
 	}
 
-	const filtered = $derived(
-		posts.flatMap((post) => {
+	const filtered = $derived(filterPosts(posts));
+
+	function filterPosts(items: at_motet_pilot_querydefs.AdmittedPost[]) {
+		return items.flatMap((post) => {
 			const content = decodePost(post);
 			const lane = content?.register === 'out-of-character' ? 'ooc' : 'ic';
 
 			return laneFilter === 'both' || lane === laneFilter ? [{ post, content }] : [];
-		})
-	);
+		});
+	}
 
 	let focusMode = $state(false);
 	let closeDialogOpen = $state(false);
@@ -881,54 +883,61 @@
 						{/if}
 						{#if posts.length}
 							{#key data.session?.did}
-								<SafetyReader actor={data.session?.did}>
-									{#if !filtered.length}<p class="empty-note">
-											No posts in this lane on this page.
-										</p>{/if}
-									{#each filtered as { post, content }, index (`${post.uri}:${post.cid}:${index}`)}
-										<div
-											class="post-place"
-											id={index === filtered.length - 1 ? 'latest-post' : undefined}
-										>
-											<SafePost
-												author={post.author}
-												text={`${post.authorName ?? ''} ${content?.characterKey && post.characterName ? post.characterName : ''} ${content?.body ?? ''}`}
-												record={post.value}
+								<SafetyReader actor={data.session?.did} page={data.scenePage} items={posts}>
+									{#snippet children(checked)}
+										{@const visible = checked === posts ? filtered : filterPosts(checked ?? [])}
+										{#if checked && !visible.length}<p class="empty-note">
+												No posts in this lane on this page.
+											</p>{/if}
+										{#each visible as { post, content }, index (`${post.uri}:${post.cid}:${index}`)}
+											<div
+												class="post-place"
+												id={index === visible.length - 1 ? 'latest-post' : undefined}
 											>
-												{#if atPlace(saved, post.place)}
-													<div class="new-line" role="separator">Your saved place</div>
-												{:else if index}
-													<div class="m-divider__root" role="separator">
-														<span class="m-divider__line"></span><span class="m-divider__motif"
-														></span><span class="m-divider__line"></span>
-													</div>
-												{/if}
-												{#if content}
-													<ScenePost
-														{post}
-														{content}
-														actor={data.session?.did}
-														{identity}
-														author={playerName(post.author)}
-														date={prefs.dateLabel(content.createdAt)}
-														marked={atPlace(saved, post.place)}
-														failed={atPlace(saveFailed, post.place)}
-														save={(unread) => togglePlace(post.place, unread)}
-														path={`${scenePath}?from=${post.place.epoch}:${post.place.seq}`}
-														parent={replyPlace(post)}
-														target={{ world: worldParam, scene: encodeURIComponent(data.sceneKey) }}
-														reply={writable
-															? (quote) => composer?.answer(post, quote ? content.body : undefined)
-															: undefined}
-													/>
-												{:else}
-													<p class="empty-note">
-														This admitted post cannot be displayed because its record is invalid.
-													</p>
-												{/if}
-											</SafePost>
-										</div>
-									{/each}
+												<SafePost
+													author={post.author}
+													text={`${post.authorName ?? ''} ${content?.characterKey && post.characterName ? post.characterName : ''} ${content?.body ?? ''}`}
+													record={post.value}
+												>
+													{#if atPlace(saved, post.place)}
+														<div class="new-line" role="separator">Your saved place</div>
+													{:else if index}
+														<div class="m-divider__root" role="separator">
+															<span class="m-divider__line"></span><span class="m-divider__motif"
+															></span><span class="m-divider__line"></span>
+														</div>
+													{/if}
+													{#if content}
+														<ScenePost
+															{post}
+															{content}
+															actor={data.session?.did}
+															{identity}
+															author={playerName(post.author)}
+															date={prefs.dateLabel(content.createdAt)}
+															marked={atPlace(saved, post.place)}
+															failed={atPlace(saveFailed, post.place)}
+															save={(unread) => togglePlace(post.place, unread)}
+															path={`${scenePath}?from=${post.place.epoch}:${post.place.seq}`}
+															parent={replyPlace(post)}
+															target={{
+																world: worldParam,
+																scene: encodeURIComponent(data.sceneKey)
+															}}
+															reply={writable
+																? (quote) =>
+																		composer?.answer(post, quote ? content.body : undefined)
+																: undefined}
+														/>
+													{:else}
+														<p class="empty-note">
+															This admitted post cannot be displayed because its record is invalid.
+														</p>
+													{/if}
+												</SafePost>
+											</div>
+										{/each}
+									{/snippet}
 								</SafetyReader>
 							{/key}
 						{/if}
@@ -957,8 +966,8 @@
 						{/if}
 					</section>
 
-					<section aria-labelledby="compose-heading" class="compose-section">
-						<h2 id="compose-heading" class="m-visually-hidden">Write a post</h2>
+					<section id="compose-heading" aria-labelledby="compose-title" class="compose-section">
+						<h2 id="compose-title" class="m-visually-hidden">Write a post</h2>
 						{#if closed}
 							<p class="empty-note" role="status">
 								This scene is closed. New posts are not accepted.
@@ -976,6 +985,7 @@
 								<PublicComposer
 									bind:this={composer}
 									{placeOf}
+									requestedCharacter={data.requestedCharacter}
 									player={playerName(data.session.did)}
 									closed={closed || !scene.cast.includes(data.session.did)}
 									author={data.session.did}

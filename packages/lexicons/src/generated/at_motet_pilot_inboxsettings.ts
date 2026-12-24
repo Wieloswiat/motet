@@ -12,6 +12,8 @@ export interface InboxSettingsOutput {
   quietStart?: string;
   subscriptions: Subscription[];
   timeZone: string;
+  /** Number of saved watches and overrides whose World or scene is no longer public. Omitted if none. */
+  unavailable?: number;
   watching: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;

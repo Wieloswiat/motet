@@ -1,12 +1,16 @@
 //! Validate owner edits, projected configuration and form snapshots the same way.
 
+mod theme;
+
 use atproto_lexicon::validation::ValidateFlags;
-use atproto_lexicon::validation::syntax::{validate_datetime, validate_did, validate_language, validate_record_key};
+use atproto_lexicon::validation::syntax::{
+    validate_datetime, validate_did, validate_language, validate_record_key, validate_tid,
+};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::application::text;
 use crate::at_motet_pilot_play_manageworld::ManageWorldInput;
-use crate::at_motet_pilot_worlddefs::{Config, Details, Field, Recruiting, Theme};
+use crate::at_motet_pilot_worlddefs::{Config, Details, Field, Place, Recruiting, Theme};
 
 impl ManageWorldInput {
     /// A read never carries an operation ID. A write must identify exactly the
@@ -18,7 +22,11 @@ impl ManageWorldInput {
             && match (self.action.as_str(), &self.op, &self.revision, &self.details) {
                 ("get", None, None, None) => true,
                 ("save", Some(op), Some(revision), Some(details)) => {
-                    op.len() <= 128 && validate_record_key(op).is_ok() && text(revision, 512, false) && details.valid()
+                    op.len() <= 128
+                        && validate_record_key(op).is_ok()
+                        && text(revision, 512, false)
+                        && details.valid()
+                        && details.config.as_ref().is_none_or(Config::fits_record)
                 }
                 _ => false,
             }
@@ -89,7 +97,54 @@ impl Config {
             && self.rules.as_deref().is_none_or(|v| text(v, 8000, true))
             && self.recruiting.as_ref().is_none_or(Recruiting::valid)
             && self.theme.as_ref().is_none_or(Theme::valid)
+            && self.announcement.as_ref().is_none_or(|notice| {
+                notice.extra.is_empty() && text(&notice.title, 240, false) && text(&notice.body, 3000, true)
+            })
+            && self.valid_places()
     }
+
+    fn valid_places(&self) -> bool {
+        let locations = self.locations.as_deref().unwrap_or_default();
+        let arcs = self.arcs.as_deref().unwrap_or_default();
+        if locations.len() > 48 || arcs.len() > 48 {
+            return false;
+        }
+        let mut ids = std::collections::HashSet::with_capacity(locations.len() + arcs.len());
+        locations.iter().chain(arcs).all(|place| {
+            place.extra.is_empty()
+                && validate_tid(&place.id).is_ok()
+                && ids.insert(&place.id)
+                && text(&place.name, 160, false)
+                && place.description.as_deref().is_none_or(|v| text(v, 480, true))
+        })
+    }
+
+    // The AppView bounds the entire PostgreSQL JSON record at 96 KiB. Count
+    // escaped bytes on saves. Reserve 2 KiB for the envelope (128 bytes)
+    // and jsonb's spaces after separators (at most 1,757 with this schema).
+    fn fits_record(&self) -> bool {
+        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= 94 * 1024)
+    }
+
+    /// Check a validated save against the current settings on the World writer.
+    /// Existing scenes must keep their references, even after archival or rename.
+    #[must_use]
+    pub fn can_replace(&self, current: Option<&Self>, public: bool) -> bool {
+        if !public && (self.announcement.is_some() || self.locations.is_some() || self.arcs.is_some()) {
+            return false;
+        }
+        current.is_none_or(|old| {
+            preserves_ids(old.locations.as_deref(), self.locations.as_deref())
+                && preserves_ids(old.arcs.as_deref(), self.arcs.as_deref())
+        })
+    }
+}
+
+fn preserves_ids(current: Option<&[Place]>, next: Option<&[Place]>) -> bool {
+    current
+        .unwrap_or_default()
+        .iter()
+        .all(|place| next.is_some_and(|places| places.iter().any(|entry| entry.id == place.id)))
 }
 
 fn unique_labels(labels: &[String]) -> bool {
@@ -204,5 +259,99 @@ impl Theme {
                         | "mono"
                 )
             })
+            && self.advanced.as_ref().is_none_or(|v| v.valid(self.ornament.as_deref()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{Config, ManageWorldInput};
+
+    fn config(value: Value) -> Config {
+        serde_json::from_value(value).unwrap()
+    }
+
+    // A replacement that only checks active entries could recycle an archived location's ID as an arc.
+    #[test]
+    fn archival_and_renames_keep_each_scene_reference_in_its_original_list() {
+        let dock = json!({"id": "3jzfcijpj2z2a", "name": "Docks"});
+        let storm = json!({"id": "3jzfcijpj2z2b", "name": "Storm"});
+        let original = config(json!({"locations": [dock], "arcs": [storm]}));
+        let archived = config(json!({
+            "locations": [{"id": dock["id"], "name": "Old docks", "archived": true}], "arcs": [storm]
+        }));
+        assert!(original.valid() && archived.valid());
+        assert!(archived.can_replace(Some(&original), true));
+        assert!(original.can_replace(Some(&archived), true));
+        for next in [
+            json!({"locations": [dock]}),
+            json!({"arcs": [storm]}),
+            json!({"locations": [storm], "arcs": [dock]}),
+        ] {
+            assert!(!config(next).can_replace(Some(&archived), true));
+        }
+    }
+
+    // A shared owner procedure is not permission to attach public notices to private settings.
+    #[test]
+    fn only_a_public_world_can_configure_scene_choices_and_an_announcement() {
+        for value in [
+            json!({"locations": [{"id": "3jzfcijpj2z2a", "name": "Docks"}]}),
+            json!({"arcs": [{"id": "3jzfcijpj2z2a", "name": "Storm"}]}),
+            json!({"announcement": {"title": "Next session", "body": "Thursday\nat noon"}}),
+        ] {
+            let next = config(value);
+            assert!(next.valid() && next.can_replace(None, true));
+            assert!(!next.can_replace(None, false));
+        }
+        assert!(config(json!({"rules": "Take turns."})).can_replace(None, false));
+    }
+
+    // Deserialization alone admits ambiguous references, unknown private fields and overlong UTF-8.
+    #[test]
+    fn public_scene_choices_and_announcements_are_unambiguous_and_bounded() {
+        let id = "3jzfcijpj2z2a";
+        let dock = json!({"id": id, "name": "Docks"});
+        for value in [
+            json!({"locations": [dock, dock]}),
+            json!({"locations": [dock], "arcs": [dock]}),
+            json!({"locations": [{"id": "dock", "name": "Docks"}]}),
+            json!({"locations": [{"id": id, "name": "Docks", "notes": "Secret"}]}),
+            json!({"arcs": [{"id": id, "name": "Docks "}]}),
+            json!({"arcs": [{"id": id, "name": "Docks", "description": "é".repeat(241)}]}),
+            json!({"announcement": {"title": "Soon", "body": " "}}),
+            json!({"announcement": {"title": "Now", "body": "Hi", "private": true}}),
+        ] {
+            assert!(!config(value).valid());
+        }
+    }
+
+    // Counting unescaped text would publish a record the public projection cannot display.
+    #[test]
+    fn a_full_directory_must_fit_the_public_record_after_json_escaping() {
+        let directory = |range: std::ops::Range<u8>, description: &str| {
+            range
+                .map(|i| {
+                    let id = format!("3aaaaaaaaaa{}{}", char::from(b'a' + i / 26), char::from(b'a' + i % 26));
+                    json!({"id": id, "name": format!("Wharf {i}"), "description": description})
+                })
+                .collect::<Vec<_>>()
+        };
+        let save = |description: &str| -> ManageWorldInput {
+            serde_json::from_value(json!({
+                "world": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "action": "save", "revision": "first", "op": "settings",
+                "details": {"displayName": "Harbour", "joinPolicy": "invite", "config": {
+                    "locations": directory(0..48, description), "arcs": directory(48..96, description),
+                    "announcement": {"title": "Sailing", "body": "a".repeat(3000)}
+                }}
+            }))
+            .unwrap()
+        };
+        assert!(save(&"a".repeat(480)).valid());
+        assert!(!save(&"\"".repeat(480)).valid());
+        assert!(!config(json!({"locations": directory(0..49, "Pier")})).valid());
+        assert!(!config(json!({"arcs": directory(0..49, "Pier")})).valid());
     }
 }

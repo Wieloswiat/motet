@@ -4,7 +4,18 @@
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import { facts, contentLines } from './about.js';
 
-	let { world, children }: { world: defs.World; children?: Snippet } = $props();
+	let {
+		world,
+		children,
+		rail,
+		scenesFirst = false
+	}: {
+		world: defs.World;
+		children?: Snippet;
+		rail?: Snippet;
+		scenesFirst?: boolean;
+	} = $props();
+
 	const prefs = localPreferences();
 	const config = $derived(world.config);
 
@@ -19,7 +30,7 @@
 			recruiting?.seats !== undefined
 	);
 
-	const sidebar = $derived(hasNotice || config?.tags?.length);
+	const sidebar = $derived(rail || hasNotice || config?.tags?.length);
 </script>
 
 {#snippet chips(tags: string[], icon = '')}
@@ -34,6 +45,7 @@
 
 <div class:m-world__layout={!!sidebar}>
 	<div class="stream">
+		{#if scenesFirst}{@render children?.()}{/if}
 		{#if world.description}
 			<section>
 				<h2 class="m-flanked">About</h2>
@@ -72,15 +84,22 @@
 			</section>
 		{/if}
 		{#if config?.rules}
-			<section>
-				<h2>Table rules</h2>
-				<p class="m-prose" dir="auto">{config.rules}</p>
-			</section>
+			<details id="table-rules" class="m-accordion__item m-accordion__item--variant_framed" open>
+				<summary class="m-accordion__trigger m-accordion__trigger--variant_framed">
+					<span class="m-icon" aria-hidden="true">gavel</span>
+					<span class="m-accordion__title">Table rules</span>
+					<span class="m-icon m-accordion__indicator" aria-hidden="true">expand_more</span>
+				</summary>
+				<p class="m-accordion__content m-accordion__content--variant_framed" dir="auto">
+					{config.rules}
+				</p>
+			</details>
 		{/if}
-		{@render children?.()}
+		{#if !scenesFirst}{@render children?.()}{/if}
 	</div>
 	{#if sidebar}
-		<aside class="m-world__rail" aria-label="Joining">
+		<aside class="m-world__rail" aria-label="World information">
+			{@render rail?.()}
 			{#if recruiting && hasNotice}
 				<section class="m-ornamented m-pad listing">
 					<h2 dir="auto">{recruiting.title || 'Recruiting'}</h2>
@@ -91,7 +110,8 @@
 					{#if recruiting.closesAt}
 						<span class="m-meta"
 							><span class="m-icon" aria-hidden="true">event</span><time
-								datetime={recruiting.closesAt}>Closes {prefs.dateLabel(recruiting.closesAt)}</time
+								datetime={recruiting.closesAt}
+								>Deadline: {prefs.dateLabel(recruiting.closesAt)}</time
 							></span
 						>
 					{/if}
@@ -123,7 +143,13 @@
 		max-width: 820px;
 	}
 	aside {
-		gap: 16px;
+		gap: 24px;
+	}
+	details {
+		scroll-margin-top: calc(var(--chrome-offset) + 12px);
+	}
+	details p {
+		font: var(--text-read-small);
 	}
 	.listing {
 		background-color: var(--surface-raised);
@@ -134,14 +160,15 @@
 	.m-world__layout {
 		row-gap: 24px;
 	}
-	h2 {
+	.stream :global(h2) {
 		margin: 0;
 		text-transform: var(--display-case);
 		letter-spacing: var(--display-tracking);
 		text-wrap: balance;
 		font: var(--display-weight) calc(26px * var(--display-adjust, 1))/1.15 var(--font-display);
 	}
-	aside h2 {
+	aside :global(h2) {
+		margin: 0;
 		font: var(--text-ui-label);
 		color: var(--ink-muted);
 		text-transform: none;

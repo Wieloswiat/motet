@@ -52,7 +52,6 @@ it('protects only unsaved changes to an existing character', async () => {
 	await expect.element(name).toHaveValue('Sparrow');
 	await name.fill(card.name);
 	expect(switchAccount()).toBe(true);
-	await view.getByText('Character details').click();
 	await view.getByRole('textbox', { name: 'Traits' }).fill('Seafaring');
 	expect(switchAccount()).toBe(false);
 });
@@ -94,7 +93,6 @@ it('clearing one public fact preserves the author’s other facts on the reviewe
 	});
 
 	await view.getByRole('button', { name: 'Edit card' }).click();
-	await view.getByText('Character details').click();
 	await view.getByRole('textbox', { name: 'Traits' }).fill('');
 	await view.getByRole('button', { name: 'Publish changes' }).click();
 	await expect.element(view.getByRole('alert')).toBeVisible();
@@ -109,3 +107,42 @@ it('clearing one public fact preserves the author’s other facts on the reviewe
 		}
 	]);
 });
+
+// Treating an empty file input as removal would erase a portrait during a text-only edit.
+it.each([true, false])(
+	'keeps a portrait (displayable: %s) unless removal is explicit, even after undo',
+	async (hasPortrait) => {
+		const sent: string[] = [];
+		vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+			if (init.method === 'POST') sent.push(String(init.body));
+
+			return Promise.reject(new TypeError('not sent'));
+		});
+		const view = await render(CardActions, { player, card: { ...card, hasPortrait } });
+		await view.getByRole('button', { name: 'Edit card' }).click();
+
+		if (!hasPortrait) {
+			await expect.element(view.getByText(/can’t display this portrait/)).toBeVisible();
+		}
+
+		const remove = view.getByRole('button', { name: 'Remove portrait' });
+		await remove.click();
+		await view.getByRole('button', { name: 'Restore portrait' }).click();
+		await view.getByRole('textbox', { name: 'Name' }).fill('Swallow');
+		const publish = view.getByRole('button', { name: 'Publish changes' });
+		await publish.click();
+		await expect.element(view.getByRole('alert')).toBeVisible();
+		await remove.click();
+		await publish.click();
+
+		const edit = {
+			author: player.did,
+			rkey: card.rkey,
+			cid: card.cid,
+			name: 'Swallow',
+			summary: card.summary
+		};
+
+		expect(sent.map((body) => JSON.parse(body))).toEqual([edit, { ...edit, removePortrait: true }]);
+	}
+);

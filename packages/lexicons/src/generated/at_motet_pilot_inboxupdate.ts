@@ -5,6 +5,8 @@ export const InboxUpdateNsid = 'at.motet.pilot.inboxUpdate' as const;
 
 export interface InboxUpdateInput {
   actor: string;
+  /** Clear all currently unavailable watches and overrides only if their count matches. Send with actor alone. */
+  clearUnavailable?: number;
   email?: string;
   following?: boolean;
   level?: string;

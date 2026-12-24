@@ -515,6 +515,13 @@ async fn members_scene_stays_out_of_public_repo_and_firehose_across_retry() {
         .await
         .expect("public firehose scan");
     assert!(!f.post(OPEN, request.clone(), GM).await.0.is_success());
+    // The members-only writer cannot silently accept an unverified public placement.
+    let mut placed = request.clone();
+    placed["location"] = "3jzfcijpj2z2a".into();
+    assert!(matches!(
+        f.open_members(placed, &f.token(GM, WORLD, OPEN_MEMBERS)).await,
+        Err(motet_xrpc::XrpcError::InvalidRequest(_))
+    ));
     assert!(
         f.open_members(request.clone(), &f.token(MEMBER, WORLD, OPEN_MEMBERS))
             .await

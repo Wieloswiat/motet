@@ -1,36 +1,56 @@
-<script lang="ts">
+<script lang="ts" generics="Item">
 	import type { Snippet } from 'svelte';
 	import { clearOnLeave, filters, type Filters } from './api.js';
-	import { setReaderFilters } from './reading.js';
+	import { safetyUpdates, setReaderFilters } from './reading.js';
 
-	let { actor, children }: { actor?: string; children: Snippet } = $props();
-	let saved = $state.raw<{ actor: string; filters: Filters }>();
+	let {
+		actor,
+		page,
+		items,
+		children
+	}: {
+		actor?: string;
+		page?: object | null;
+		items?: Item[];
+		children: Snippet<[Item[] | undefined]>;
+	} = $props();
+
 	let failed = $state(false);
 	let refresh = $state(0);
-	const query = $derived({ actor, refresh });
+	const scope = $derived({ actor, refresh, page });
+	const query = $derived({ scope, items });
+	let saved = $state.raw<{ query: typeof query; filters: Filters }>();
+
+	// Keep the checked list on screen while loading more. A new page, account or
+	// safety change invalidates even those rows, before any effects run.
+	const current = $derived(saved?.query.scope === scope ? saved : undefined);
 
 	const signal = clearOnLeave(() => {
 		saved = undefined;
 		failed = true;
 	});
 
-	setReaderFilters(() => (!actor ? null : saved?.actor === actor ? saved.filters : undefined));
+	setReaderFilters(() => (!actor ? null : current?.filters));
 
 	$effect(() => {
-		const viewer = query.actor;
-		saved = undefined;
-		failed = false;
+		const check = query;
+		const viewer = check.scope.actor;
 
 		if (!viewer || signal.aborted) return;
+		failed = false;
 		const controller = new AbortController();
 		const request = AbortSignal.any([controller.signal, signal]);
-		window.addEventListener('motet:safety-changed', () => refresh++, { signal: request });
+		const invalidate = () => refresh++;
+		window.addEventListener('motet:safety-changed', invalidate, { signal: request });
+		safetyUpdates().addEventListener('message', invalidate, { signal: request });
 		void filters({ actor: viewer, action: 'get' }, request)
 			.then((result) => {
-				if (!request.aborted) saved = { actor: viewer, filters: result };
+				if (!request.aborted && check === query) saved = { query: check, filters: result };
 			})
 			.catch(() => {
-				if (!request.aborted) failed = true;
+				if (request.aborted || check !== query) return;
+				saved = undefined;
+				failed = true;
 			});
 
 		return () => controller.abort();
@@ -50,7 +70,7 @@
 			>
 		{/if}
 	</p>
-{:else if actor && !saved}
+{:else if actor && !current}
 	<p aria-live="polite">Checking safety settings…</p>
 {/if}
-{@render children()}
+{@render children(actor ? current?.query.items : items)}

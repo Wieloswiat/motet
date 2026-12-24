@@ -10,6 +10,7 @@
 		"./fonts.css": "./src/fonts.css",
 		"./tokens.css": "./src/tokens.css",
 		"./raw.css": "./src/panda/raw.css",
+		"./world-path": "./src/world-path.ts",
 		"./engine": {
 			"types": "./src/engine/motet.d.ts",
 			"default": "./src/engine/motet.js"

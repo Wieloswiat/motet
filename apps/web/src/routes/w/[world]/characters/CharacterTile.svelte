@@ -2,6 +2,7 @@
 	import { onDestroy } from 'svelte';
 	import { resolve } from '$app/paths';
 	import type { at_motet_pilot_listworldcharacters as directory } from '@motet/lexicons';
+	import { portraitUrl } from '../../../characters/portrait.js';
 	import CharacterMark from '../../../characters/CharacterMark.svelte';
 
 	let {
@@ -12,6 +13,7 @@
 	}: { entry: directory.Entry; world: string; mine: boolean; list: boolean } = $props();
 
 	const card = $derived(entry.card);
+	const src = $derived(portraitUrl(entry.author, card));
 
 	const player = $derived(
 		mine ? 'You' : entry.handle ? `@${entry.handle}` : (entry.displayName ?? entry.author)
@@ -63,11 +65,11 @@
 >
 	{#if list}
 		<span class="m-avatar m-avatar--kind_character m-avatar--size_md" aria-hidden="true"
-			>{Array.from(card.name.trim())[0]?.toUpperCase()}</span
+			><CharacterMark name={card.name} {src} /></span
 		>
 	{:else}
 		<span class="portrait">
-			<CharacterMark name={card.name} />
+			<CharacterMark name={card.name} {src} />
 			<span class="info">
 				{#if card.sheet?.traits}<span dir="auto">{card.sheet.traits}</span>{/if}
 				<span>{scenes}</span>
@@ -97,6 +99,10 @@
 		flex-direction: column;
 		-webkit-touch-callout: none;
 		user-select: none;
+	}
+	.m-avatar {
+		position: relative;
+		overflow: hidden;
 	}
 	.portrait {
 		position: relative;

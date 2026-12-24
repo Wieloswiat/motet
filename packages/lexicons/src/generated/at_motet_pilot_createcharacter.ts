@@ -2,7 +2,7 @@
 import type * as at_motet_pilot_character from './at_motet_pilot_character.js';
 import type * as at_motet_pilot_listcharacters from './at_motet_pilot_listcharacters.js';
 
-/** Create a public character in the signed-in player's repository. Retry the same operation with the same text. Never replaces an existing record. */
+/** Create a public character in the signed-in player's repository. Retry the same operation with the same text and portrait. Never replaces an existing record. */
 export const CreateCharacterNsid = 'at.motet.pilot.createCharacter' as const;
 
 export interface CreateCharacterInput {
@@ -11,6 +11,8 @@ export interface CreateCharacterInput {
   name: string;
   /** Record key. Its timestamp supplies createdAt so retries produce the same record. */
   op: string;
+  /** Public JPEG in standard padded base64, at most 240000 bytes and 1024 pixels on each side. Requires a browser session pinned to the author. Motet re-encodes the pixels before upload. */
+  portraitJpeg?: string;
   sheet?: at_motet_pilot_character.Sheet;
   /** Typst source. */
   summary?: string;

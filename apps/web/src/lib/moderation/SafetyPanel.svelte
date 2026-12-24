@@ -5,6 +5,7 @@
 	import LocalChoice from '#lib/components/LocalChoice.svelte';
 	import { byteLength } from '#lib/text.js';
 	import { clearOnLeave, filters, type Filters } from './api.js';
+	import { safetyUpdates } from './reading.js';
 
 	let {
 		actor,
@@ -70,12 +71,7 @@
 			if (signal.aborted) return;
 			saved = next;
 
-			if (edit.action !== 'get') {
-				changed = true;
-				status = 'Safety settings updated.';
-
-				if (!deferRefresh) refreshReaders();
-			}
+			if (edit.action !== 'get') status = 'Safety settings updated.';
 		} catch (error) {
 			if (signal.aborted) return;
 			saved = undefined;
@@ -87,6 +83,14 @@
 			else issue = 'Couldn’t confirm the change. Reload your settings to check.';
 		} finally {
 			busy = false;
+
+			// A lost response doesn't mean the change failed.
+			if (edit.action !== 'get') {
+				changed = true;
+				safetyUpdates().postMessage('changed');
+
+				if (!deferRefresh || signal.aborted) refreshReaders();
+			}
 		}
 	}
 

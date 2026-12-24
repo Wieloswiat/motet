@@ -8,6 +8,11 @@
     SELECT record->>'world' AS world FROM projection.posts
     WHERE author = $1 AND jsonb_typeof(record->'world') = 'string'
     UNION SELECT world FROM subscriptions WHERE following
+), safety AS MATERIALIZED (
+    -- Match the reader's normalize().toLowerCase(), independent of the database locale.
+    SELECT blocked, muted, ARRAY(
+        SELECT lower(normalize(word, NFC) COLLATE pg_unicode_fast) FROM unnest(words) word
+    ) AS words FROM service.moderation_safety WHERE actor = $1
 ), pins AS MATERIALIZED (
     -- Check both sides of a reply against the same visible placements. Keep
     -- excerpts here rather than copying entire posts into the work table.
@@ -21,7 +26,13 @@
     JOIN LATERAL (
         SELECT * FROM visible_posts WHERE world_did = c.world OFFSET 0
     ) p ON true
-    LEFT JOIN service.moderation_safety safety ON safety.actor = $1
+    LEFT JOIN safety ON true
+    -- Keep full text out of pins. OFFSET 0 prevents repeating normalization for each muted word.
+    LEFT JOIN LATERAL (
+        SELECT lower(normalize(p.record->>'body', NFC) COLLATE pg_unicode_fast) AS body,
+               lower(normalize(p.title, NFC) COLLATE pg_unicode_fast) AS title
+        WHERE p.author <> $1 AND cardinality(safety.words) > 0 OFFSET 0
+    ) folded ON true
     WHERE NOT EXISTS (
         SELECT FROM service.public_post_cutoff WHERE world = c.world AND reads_restricted
     ) AND (p.author = $1 OR (
@@ -29,7 +40,7 @@
         AND (p.author = ANY(safety.blocked) OR p.author = ANY(safety.muted)) IS NOT TRUE
         AND NOT EXISTS (
             SELECT FROM unnest(safety.words) word
-            WHERE strpos(lower(p.record->>'body'), lower(word)) > 0 OR strpos(lower(p.title), lower(word)) > 0
+            WHERE strpos(folded.body, word) > 0 OR strpos(folded.title, word) > 0
         )
     ))
 ), own AS (

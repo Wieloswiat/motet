@@ -320,7 +320,8 @@ impl Server {
             .route("/oauth/accounts", get(accounts::list))
             .route("/oauth/switch", post(accounts::switch))
             .route("/oauth/sign-out", post(accounts::sign_out))
-            .route("/oauth/sign-out-all", post(accounts::sign_out_all));
+            .route("/oauth/sign-out-all", post(accounts::sign_out_all))
+            .route("/oauth/sign-out-everywhere", post(accounts::sign_out_everywhere));
         let router = if self.private_consent_enabled() {
             router.route(private_consent::CALLBACK, get(private_consent::callback))
         } else {
@@ -358,6 +359,7 @@ enum Error {
     Limit,
     Duplicate,
     Replace,
+    Resume,
     Internal,
 }
 
@@ -370,6 +372,9 @@ impl IntoResponse for Error {
             Self::Limit => return account_conflict("limit", "Five accounts are already signed in."),
             Self::Duplicate => return account_conflict("duplicate", "This account is already signed in."),
             Self::Replace => return account_conflict("replace", "Signing in will sign out the saved accounts."),
+            Self::Resume => {
+                return account_conflict("resume", "Sign back in with the same account to keep saved accounts.");
+            }
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "The sign-in service is unavailable."),
         };
         no_store((status, Json(json!({"error": message}))).into_response())
@@ -425,6 +430,10 @@ async fn jwks(State(server): State<Arc<Server>>) -> Json<Value> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The browser sends separate flags; start rejects combinations."
+)]
 struct StartForm {
     identifier: Option<String>,
     return_to: Option<String>,
@@ -434,6 +443,8 @@ struct StartForm {
     replace: bool,
     #[serde(default)]
     renew: bool,
+    #[serde(default)]
+    resume: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -472,7 +483,7 @@ async fn sign_up(
     if !trusted_origin(&headers, &server.origin) {
         return Err(Error::Forbidden);
     }
-    if query.identifier.is_some() || query.renew {
+    if query.identifier.is_some() || query.renew || query.resume {
         return Err(Error::Invalid);
     }
     start(&server, &headers, login::Start::SignUp(&server.default_pds), &query).await
@@ -485,13 +496,14 @@ async fn start(
     form: &StartForm,
 ) -> Result<Response, Error> {
     let return_to = safe_return_path(&server.origin, form.return_to.as_deref().unwrap_or("/"))?;
-    let mode = match (form.add, form.replace, form.renew) {
-        (true, false, false) => accounts::Mode::Add,
-        (false, true, false) => accounts::Mode::ReplaceExpired,
-        (false, false, true) if !return_to.contains(['?', '#']) => {
+    let mode = match (form.add, form.replace, form.renew, form.resume) {
+        (true, false, false, false) => accounts::Mode::Add,
+        (false, true, false, false) => accounts::Mode::ReplaceExpired,
+        (false, false, false, true) => accounts::Mode::Resume,
+        (false, false, true, false) if !return_to.contains(['?', '#']) => {
             accounts::Mode::Renew(form.identifier.as_deref().ok_or(Error::Invalid)?)
         }
-        (false, false, false) => accounts::Mode::SignIn,
+        (false, false, false, false) => accounts::Mode::SignIn,
         _ => return Err(Error::Invalid),
     };
     let (browser, slot) = accounts::Login::start(server, headers, mode).await?;

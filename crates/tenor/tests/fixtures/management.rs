@@ -161,6 +161,9 @@ async fn private_settings_stay_in_private_spaces_even_after_replay() {
         let mut open = save("open", &current);
         open["details"]["joinPolicy"] = "open".into();
         assert_eq!(f.post(METHOD, open, OWNER).await.0, StatusCode::FORBIDDEN);
+        let mut catalog = save("catalog", &current);
+        catalog["details"]["config"]["locations"] = json!([{"id":"3jzfcijpj2z2a","name":"The loft"}]);
+        assert_eq!(f.post(METHOD, catalog, OWNER).await.0, StatusCode::CONFLICT);
         let request = save("private", &current);
         let saved = owner(&f, request.clone()).await;
         f.reopen().await;
@@ -323,4 +326,47 @@ async fn legacy_overlong_profile_name_is_readable_but_not_resaved() {
     shortened["details"]["displayName"] = "The Long Watch".into();
     let saved = owner(&f, shortened).await;
     assert_eq!(saved["details"]["displayName"], "The Long Watch");
+}
+
+/// Archiving cannot invalidate a previously opened scene or its retry. Checking
+/// the catalog before the receipt would strand an opener after a lost response.
+#[tokio::test]
+async fn archived_places_keep_old_scenes_but_refuse_new_assignments() {
+    let mut f = Fixture::public().await;
+    let mut edit = save("catalog", &owner(&f, get()).await);
+    let location = "3jzfcijpj2z2a";
+    let arc = "3jzfcijpj2z2b";
+    edit["details"]["config"]["locations"] = json!([{"id":location,"name":"The Gate"}]);
+    edit["details"]["config"]["arcs"] = json!([{"id":arc,"name":"Night watch"}]);
+    let configured = owner(&f, edit.clone()).await;
+    for (field, id) in [("arc", location), ("location", arc)] {
+        let mut swapped = json!({"world":WORLD,"op":format!("wrong-{field}"),"title":"Swapped"});
+        swapped[field] = id.into();
+        assert_eq!(f.post(super::OPEN, swapped, OWNER).await.0, StatusCode::BAD_REQUEST);
+    }
+    let create = json!({"world":WORLD, "op":"open", "title":"Dawn", "location":location, "arc":arc});
+    let (status, opened) = f.post(super::OPEN, create.clone(), OWNER).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    edit["revision"] = configured["revision"].clone();
+    edit["op"] = "archive".into();
+    for key in ["locations", "arcs"] {
+        edit["details"]["config"][key][0]["archived"] = true.into();
+    }
+    let archived = owner(&f, edit).await;
+    f.reopen().await;
+    assert_eq!(
+        f.post(super::OPEN, create, OWNER).await,
+        (StatusCode::OK, opened.clone())
+    );
+    let record = f.get_scene(opened["scene"].as_str().expect("opened scene key")).await;
+    assert_eq!(record["value"]["location"], location);
+    assert_eq!(record["value"]["arc"], arc);
+    for (field, id) in [("location", location), ("arc", arc)] {
+        let mut fresh = json!({"world":WORLD,"op":field,"title":"Dusk"});
+        fresh[field] = id.into();
+        assert_eq!(f.post(super::OPEN, fresh, OWNER).await.0, StatusCode::BAD_REQUEST);
+    }
+    let drop_places = save("forget", &archived);
+    assert_eq!(f.post(METHOD, drop_places, OWNER).await.0, StatusCode::CONFLICT);
+    assert_eq!(owner(&f, get()).await, archived);
 }

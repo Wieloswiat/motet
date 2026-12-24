@@ -27,16 +27,28 @@ accounts on the same device unless noted. They do not update a public profile.
 
 | Section                | Working controls                                                                                                                                                                                                                | Not provided                                                                                        |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Account                | Host, current sign-in time, copy handle or DID, add and switch accounts, sign out one or all in this browser.                                                                                                                   | Sign out on other devices or verify a notification address.                                         |
+| Account                | Host, sign-in time, copy handle or DID, add and switch accounts. Sign out one or all accounts in this browser, or one account everywhere.                                                                                       | No sign-out at the account host or notification address verification.                               |
 | Manage invites         | Operators only, `/settings#invites` (also from `/admin`). List, refresh, issue, reveal and revoke hosted signup codes. Each permits 1–100 signups, default one.                                                                 | No World membership or general PDS administration. Revocation cancels unused places, not accounts.  |
 | Profile                | Publish display name, pronouns, bio and languages from the active account.                                                                                                                                                      | No automatic listing of Worlds played or watched.                                                   |
 | Language and time      | Date language, time zone, date format and clock.                                                                                                                                                                                | No translation or ordered language preferences for ranking search.                                  |
 | Reading and appearance | Preview mode, face, 85–150% text size, paragraph style, density, contrast, decoration, focus and reduced effects.                                                                                                               | No account sync.                                                                                    |
 | Writing                | Editor face, writing language, word count, public spellcheck and manual public drafts.                                                                                                                                          | No synced drafts or device storage for private drafts.                                              |
-| Notifications          | Account defaults, World and scene overrides, watches and quiet hours with time zone.                                                                                                                                            | No email or push delivery. Saving quiet hours does not send anything.                               |
+| Notifications          | Account defaults, World and scene overrides, watches and quiet hours with time zone. Confirm **Clear unavailable** to remove unavailable watches and overrides without listing their names.                                     | No email or push delivery. Saving quiet hours does not send anything.                               |
 | Privacy                | Pause or clear this browser’s recent public Worlds independently of saved places.                                                                                                                                               | No mention permissions.                                                                             |
 | Moderation and safety  | Account-only mutes, blocks, muted words, content warnings, spoilers, report history and a separate operator queue. Mutes, blocks and words also hide or fold private scene posts; unavailable safety settings keep them closed. | No private-post reports or subscription to other moderation services. Filters do not revoke access. |
-| Your data              | Review and export this account’s local public drafts and places as JSON. Delete reviewed drafts or clear places.                                                                                                                | Not a repository backup, forum import or bulk deletion of published records.                        |
+| Your data              | Review and export public posts, cards and profile by page. Delete individual records. Separately export local public drafts and places as JSON, delete drafts or clear places.                                                  | Not a repository backup, forum import or bulk deletion of published records.                        |
+
+**Sign out everywhere** ends only the selected account’s Motet sessions.
+If that player was active in another browser, sign back in there as the same
+player to keep the other saved accounts. Posts in progress can still go
+through. A new session cannot retry an unfinished private post.
+
+**Your data** reads up to ten public records at a time from the account host,
+including posts that never appeared in a scene. Download that page as JSON
+for complete records or Markdown for text. Neither includes image files,
+account settings or private play. Review and confirm the exact version before
+deleting it. Quotes and copies can remain. Deleting a browser draft never
+deletes a published post.
 
 ## Worlds
 
@@ -46,11 +58,11 @@ and links explicitly marked as site routes. Private play uses
 saved link confer no membership.
 
 **Renewing access.** An older session may lack a permission for membership,
-World management, applications, lore, setup or private entry. The affected
-control offers **Update permissions** and renews only the active account,
-keeping other browser accounts and returning to the page without completing a
-pending action. Interrupted renewals explain the reason and leave the session
-unchanged; switching accounts abandons the attempt. A World refusal is not a
+World management, applications, lore, portrait uploads, setup or private entry.
+**Update permissions** renews only the active account. It keeps other browser
+accounts and returns to the page without completing a pending action.
+Interrupted renewals explain the reason and leave the session unchanged.
+Switching accounts abandons the attempt. A World refusal is not a
 request for consent, and renewal does not replace the separate approval needed
 to read or post in a private scene.
 
@@ -58,42 +70,83 @@ to read or post in a private scene.
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | CreateWorld                 | `/new-world`: name, handle and encrypted owner key. Public setup can preview table details, theme and recruiting, then save them separately after creation. Members-only setup requires separate approval. | No co-GM invitations or full World backup. A settings failure need not mean creation failed.                  |
 | WorldHeader                 | Full and slim headers, World identity, language, join policy, watch, join or apply, navigation and settings.                                                                                               | No GM directory. Seeing Manage is not authorization.                                                          |
-| WorldOverview, WorldHome    | Overview shows description, rules, table facts, content lines, tags, recruiting and public scenes.                                                                                                         | Shared public overview, not a member dashboard with announcements, assignments and deadlines.                 |
+| WorldOverview, WorldHome    | Overview shows description, rules, table facts, content lines, tags, recruiting, scenes and a public owner announcement. Sign in for **Your scenes** (by cast) and your characters from public play.       | First scene page only. No turn assignments, deadlines, announcement history or replies.                       |
 | JoinForm                    | `/apply`: acknowledge rules, join an open World or review and submit answers. Copy a public character’s name and optional summary by choice. Check status, edit, resubmit or withdraw.                     | No portraits, persistent drafts, lock on first read or automatic public character or opening post.            |
-| Manage                      | `/manage`: owner checks applications and invitations, edits details, rules, language, tags, theme and recruitment. Eligible members-only owners edit details and theme from `/play/continue`.              | No delegated review, GM moderation, role editor, archive, transfer, deletion or conversion between audiences. |
-| Members                     | `/members`: check status, accept or decline, leave. Owner can verify a player, invite, cancel or remove.                                                                                                   | No public roster, absence calendar or watcher counts.                                                         |
+| Manage                      | `/manage`: owner reviews applications, manages invitations and edits details, rules, language, tags, theme and recruiting. Public Worlds also have locations, arcs and an announcement.                    | No GM moderation, role editor, World archiving, ownership transfer, deletion or conversion between audiences. |
+| Members                     | `/members`: check status, accept or decline, leave. Owner can verify a player, invite, cancel or remove. In public Worlds the owner can appoint application reviewers or revoke their access.              | No public roster, absence calendar or watcher counts.                                                         |
 | WorldSettings               | `/settings` within the World: browser appearance overrides, notification choices, card stats, membership and leave confirmation.                                                                           | No away period, GM movement rights, skipped turns or card retirement.                                         |
-| Characters, PhoneCharacters | `/characters` within the World: search, Everyone or Yours, list or cards grouped by affiliation. Based on visible public play.                                                                             | Not a roster of approved, pending or retired characters.                                                      |
-| CharacterSheet, PhoneSheet  | Public facts, biography, relationships, player and record. World sheets include scenes and post counts. Players edit and delete their own cards from the site’s `/characters`.                             | No portrait upload, GM-only secrets or card approvals.                                                        |
+| Characters, PhoneCharacters | `/characters`: search, Everyone or Yours, list or cards grouped by affiliation. Recent personal cards and `/characters/new` are separate from the World directory.                                         | Not a roster of approved, pending or retired characters.                                                      |
+| CharacterSheet, PhoneSheet  | Public portrait, facts, biography, relationships, player and record. World sheets include scenes and post counts. Players edit and delete their own cards from the site’s `/characters`.                   | No GM-only secrets, card approvals or private portraits.                                                      |
 | Lore                        | `/lore`: searchable tree, stubs, facts, tables, links, spoilers, history and permission-checked publishing, restore and delete.                                                                            | Public pages only. Suggestions are copied to share, not delivered to a review queue.                          |
+
+**Characters.** Start a card from Characters or **Create a character** in a
+public scene. The browser previews a centred 3:4 crop of a JPEG, PNG or WebP
+(up to 10 MiB). Publishing makes the card and cropped JPEG public, even
+before the character appears in a scene. The player can change or remove
+the portrait. If it cannot load, readers see initials.
+
+If you started in a scene, **Write as** returns there. It can select the card
+in an empty composer. It never replaces a saved draft’s speaker or sends a
+post. Only visible, admitted public play puts a card in the World directory.
+
+**World themes.** The advanced editor uses a labelled sample to preview
+colours, typography, surfaces, layout and custom ornaments. **Apply** only
+updates the local draft in Manage → Theme. Use **Save changes** there to
+publish it with the other settings. The embedded editor does not share the
+standalone editor’s saved draft. It accepts limited vector paths, not
+arbitrary SVG, CSS or background images. Export omits the World title.
+
+In a public World, the owner can preview **Earlier versions** and choose
+**Restore theme** before saving. Only the theme changes, not rules or other
+settings. The list covers recent, distinct themes for the same profile,
+not every save or a members-only history.
 
 **Recruiting and decisions.** Public Worlds can require invitations, allow open
 joining or accept applications. Owners set a notice, seats and deadline. Forms
 require **character name and posting pace**. Owners can edit labels, add and
-reorder questions, limit long answers and offer numeric or choice fields. Only
-the applicant and current owner can read active answers. The owner can request
-changes, decline or accept. The deadline stops open joins, new applications and
-unrequested edits, but the owner can still review existing applications,
-applicants can withdraw, and an owner can reopen one by asking for changes.
-Approval requires the current terms and exact submission; a theme change alone
-does not invalidate it. Approval adds a member, not a cast entry. Outstanding
-invitations count against seats; pending applications do not. Members-only
-Worlds are invitation only.
+reorder questions, limit long answers and offer numeric or choice fields.
+
+Applicants can read their own answers. By default, only the owner reviews
+them. On the final step, applicants can share this submission with the current
+reviewers. The form does not list their identities. Appointing someone later
+never shares earlier answers. Each resubmission starts with sharing off.
+
+Owners use **Members → Manage reviewers** to appoint ordinary members.
+Reviewers use **Members → Applications → Review applications** to see only
+submissions shared with them. Like the owner, they can ask for changes,
+decline or approve. They gain no other permissions. Revoking review access
+does not remove the player from the World.
+
+The deadline stops open joins, new applications and unrequested edits.
+Review, withdrawal and requested changes can continue. Approval requires the
+current terms and exact submission; a theme change alone does not invalidate
+it. Approval adds a member, not a cast entry. Outstanding invitations count
+against seats; pending applications do not. Members-only Worlds are invitation
+only. Eligible owners edit their details and theme from `/play/continue`.
 
 ## Scenes
 
 | Design views                                       | Working path                                                                                                                                      | Missing or narrower than designed                                                                        |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Play, PhonePlay                                    | `/play`: paged public scene list, state and saved places. Private directory labels are optional and separate from access.                         | No locations, arcs or filters for turns and joinable scenes.                                             |
-| NewScene                                           | `/play/new`: title and player cast including opener. Private opening uses the member flow.                                                        | No ordered turns, deadlines, character invitations, per-scene audience picker or combined opening post.  |
+| Play, PhonePlay                                    | `/play`: public scenes grouped by location. Filter by location, arc or Closed. Signed in, use Yours (cast) or Saved (this device).                | Counts and filters cover the loaded page. No filters for turns or joinable scenes.                       |
+| NewScene                                           | `/play/new`: title, optional location and arc, player cast including opener. Draft an optional opening post, then review and send separately.     | No ordered turns, deadlines, character invitations or per-scene audience picker.                         |
 | Scene, SceneReading, PhoneScene                    | `/play/[scene]`: lanes, focus, cast, bylines, paging, reply links, record details, save place, copy link and download visible posts on this page. | Mark unread moves the local bookmark. No automatic last-visit history, turn rail, pass or private notes. |
-| SceneWriting, PhoneWriting                         | Public composer: expand or fold, speaker, lane, reply or quote, formatting, word count, Typst preview, saved drafts and a roll request.           | No images, editing sent posts or GM roll requests. Private drafts stay in the tab; bylines name players. |
+| SceneWriting, PhoneWriting                         | Public composer: expand or fold, speaker, lane, reply or quote, formatting, word count, Typst preview, saved drafts and a roll request.           | No post images, edits or GM roll requests. Private drafts stay in the tab; bylines name players.         |
 | PostStates                                         | Sending, pending, refused and admitted status, safety folds and exact author deletion.                                                            | No GM removal or full event timeline. A refused public submission can still exist on the author’s PDS.   |
-| SceneHollow, SceneKepler, SceneLedger, PhoneHollow | The same reader uses the World’s saved preset, colours and typography subject to reader preferences.                                              | No uploaded art or theme history. Example Worlds are not working routes.                                 |
+| SceneHollow, SceneKepler, SceneLedger, PhoneHollow | The same reader uses the World’s saved preset, colours and typography subject to reader preferences.                                              | No uploaded World backgrounds. Example Worlds are not working routes.                                    |
 
-Members-only scenes open at `/play/continue`. Their reader applies account
-mutes, blocks and muted words, and keeps posts closed until safety settings
-load; if they fail, posts stay closed.
+**Public scenes.** Archived locations and arcs still work as filters.
+Only active selections carry over from Play to **Open scene**. Choosing a
+character adds the player to the cast, not the character. Opening the scene
+publishes its details and cast, not the opening text. The author can choose a
+speaker and post separately. A failed post does not cancel the scene.
+
+**Members-only scenes** open at `/play/continue`. An optional directory
+label does not grant access. Owners confirm before leaving a draft or its
+review. While Motet prepares or opens the scene, **Manage World**, **Find
+scenes** and **Back to member access** are disabled. The reader applies
+account mutes, blocks and muted words, and keeps posts closed until safety
+settings load; if they fail, posts stay closed.
 
 See the [architecture](architecture/overview.md#joining-a-world-and-playing) for
 storage and authorization and the [acceptance table](testing.md#acceptance-tests)

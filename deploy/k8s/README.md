@@ -92,20 +92,34 @@ shared public listeners during the router restart. Provision the independent
 invitation password once, then roll out `player-invited`. Confirm the private
 invitation endpoint rejects an unauthenticated request.
 
-Upgrade the invitation sidecar before enabling shared signup codes. It must
-honor the requested number of signups. Stop the web adapter and AppView and
-take a local PostgreSQL snapshot before migrating. Roll out the new tenor,
-then AppView and finally the web adapter.
-A tenor with protected Worlds refuses ordinary startup without invited play.
-Do not substitute the loopback test switches. AppView runs SQLx migrations
-through 0016 and rebuilds projection v10 from the archive when needed.
-Once those migrations have run, older binaries can reject the database.
-If startup fails, keep writes stopped and fix forward with a compatible
-build. Do not delete migration entries, drop service state or restore only
-one of the archives. Do not mix AppView versions with different browser
-session formats. Restart interrupted logins after the upgrade. Do not roll
-back tenor with pending admissions that have rolls: older publishers do not
-include the results.
+## Upgrade invited play
+
+Render `ovh` and `player-invited` first. Use the same AppView digest for
+AppView and the invitation sidecar. Update the player PDS and sidecar together;
+the PDS image includes the lexicons. Check that the private invitation endpoint
+still refuses anonymous requests. Do not apply every workload at once.
+
+1. Check pending logins, refreshes and queued writes. Stop the web adapter,
+   then AppView. Wait for the old Pod and its database connections to exit.
+   Keep the protected store mounted by at most one AppView. Take a private
+   PostgreSQL dump and check it with `pg_restore`. A readable local dump is
+   not a recovery test or an off-node backup.
+2. Roll out tenor. A tenor with protected Worlds requires invited play. Do
+   not substitute the loopback test switches. Old AppViews can reject the
+   new reviewer fields, even when the reviewer list is empty.
+3. Start only the new AppView. Allow room for the previous projection and
+   its replacement. Check SQLx migrations through 0017, the sign-out table
+   `service.oauth_sign_outs` and projection v11. Its archive sequence must
+   reach at least the previous value. Check that the new index
+   `projection.observed_versions_by_revision` exists and no rebuild is still
+   running. Then start the web adapter. Restart interrupted logins.
+
+After migration, fix forward with compatible binaries. An older AppView does
+not honor sign-out across browsers. Older versions can reject World settings
+or hide them after an owner saves places, an announcement or an advanced
+theme. Do not roll back tenor with pending admissions that have rolls: older
+publishers omit the results. Never delete migration entries, drop service
+state or restore just one archive. If startup fails, keep writes stopped.
 
 ## Verify and roll back
 

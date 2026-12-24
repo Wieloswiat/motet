@@ -7,10 +7,12 @@
 	} from '@motet/lexicons';
 	import AccountSafety from '#lib/moderation/AccountSafety.svelte';
 	import ReportDialog from '#lib/moderation/ReportDialog.svelte';
+	import { portraitUrl } from './portrait.js';
 	import CharacterMark from './CharacterMark.svelte';
 
 	let {
 		card,
+		portrait,
 		player,
 		author,
 		actor,
@@ -19,7 +21,8 @@
 		scenes,
 		showScenes = false
 	}: {
-		card: list.Card;
+		card: list.Card | Pick<list.Card, 'name' | 'summary' | 'sheet'>;
+		portrait?: string;
 		player: string;
 		author: string;
 		actor?: string;
@@ -30,6 +33,7 @@
 	} = $props();
 
 	const sheet = $derived(card.sheet);
+	const record = $derived('cid' in card ? card : undefined);
 
 	const tabs = [
 		['Biography', 'history_edu'],
@@ -42,7 +46,9 @@
 	let details = $state(false);
 </script>
 
-<svelte:head><title>{card.name} · Characters · Motet</title></svelte:head>
+<svelte:head
+	>{#if record}<title>{card.name} · Characters · Motet</title>{/if}</svelte:head
+>
 
 {#snippet fact(label: string, value?: string)}
 	{#if value}
@@ -57,45 +63,49 @@
 	<article>
 		<header>
 			<div class="portrait m-ornamented">
-				<div><CharacterMark name={card.name} /></div>
+				<div><CharacterMark name={card.name} src={portrait ?? portraitUrl(author, record)} /></div>
 			</div>
 			<div class="headline">
-				<h1 dir="auto">{card.name}</h1>
-				{#if sheet?.epithet}<p dir="auto">{sheet.epithet}</p>{/if}
-				<div class="buttons">
-					{#if sheet?.affiliation}
+				<div class="identity">
+					<svelte:element this={record ? 'h1' : 'h4'} dir="auto" class="title"
+						>{card.name}</svelte:element
+					>
+					{#if sheet?.epithet}<p dir="auto">{sheet.epithet}</p>{/if}
+					<div class="buttons">
+						{#if sheet?.affiliation}
+							<span class="m-chip m-chip--kind_fact"
+								><span class="m-icon" aria-hidden="true">flag</span><bdi>{sheet.affiliation}</bdi
+								></span
+							>
+						{/if}
 						<span class="m-chip m-chip--kind_fact"
-							><span class="m-icon" aria-hidden="true">flag</span><bdi>{sheet.affiliation}</bdi
-							></span
+							><span class="m-icon" aria-hidden="true">public</span>Public</span
 						>
-					{/if}
-					<span class="m-chip m-chip--kind_fact"
-						><span class="m-icon" aria-hidden="true">public</span>Public</span
-					>
+					</div>
 				</div>
-				<div class="buttons">
-					{@render children?.()}
-					<button
-						class="m-button m-button--variant_text"
-						type="button"
-						aria-expanded={details}
-						aria-controls="character-pin"
-						onclick={() => (details = !details)}
-					>
-						<span aria-hidden="true" class="m-icon">data_object</span>{details
-							? 'Hide record'
-							: 'View record'}
-					</button>
-				</div>
+				{#if record}<div class="buttons tools">
+						{@render children?.()}
+						<button
+							class="m-button m-button--variant_text"
+							type="button"
+							aria-expanded={details}
+							aria-controls="character-pin"
+							onclick={() => (details = !details)}
+						>
+							<span aria-hidden="true" class="m-icon">data_object</span>{details
+								? 'Hide record'
+								: 'View record'}
+						</button>
+					</div>{/if}
 			</div>
 		</header>
-		<div hidden={!details} id="character-pin">
-			<dl class="m-datalist__root m-datalist__root--variant_stacked">
-				{@render fact('Address', card.uri)}
-				{@render fact('Version', card.cid)}
-				{@render fact('Created', card.createdAt)}
-			</dl>
-		</div>
+		{#if record}<div hidden={!details} id="character-pin">
+				<dl class="m-datalist__root m-datalist__root--variant_stacked">
+					{@render fact('Address', record.uri)}
+					{@render fact('Version', record.cid)}
+					{@render fact('Created', record.createdAt)}
+				</dl>
+			</div>{/if}
 		<nav class="m-tabs__root" aria-label="Character">
 			{#each tabs as [label, icon] (label)}
 				{#if label !== 'Scenes' || scenes}
@@ -136,8 +146,8 @@
 			{#if entry}
 				{@render fact('In play since', entry.firstAt.slice(0, 10))}
 				{@render fact('Posts', `${entry.posts}, last ${entry.lastAt.slice(0, 10)}`)}
-			{:else}
-				{@render fact('Created', card.createdAt.slice(0, 10))}
+			{:else if record}
+				{@render fact('Created', record.createdAt.slice(0, 10))}
 			{/if}
 		</dl>
 		<div class="credit">
@@ -149,12 +159,12 @@
 					)[0]?.toUpperCase()}</span
 				>
 				<div>
-					{#if entry?.displayName}
+					{#if record}
 						<a href={resolve('/profile/[author]', { author: encodeURIComponent(author) })}
-							><bdi>{entry.displayName}</bdi></a
+							><bdi>{entry?.displayName || player}</bdi></a
 						>
-					{/if}
-					<bdi>{player}</bdi>
+						{#if entry?.displayName}<bdi>{player}</bdi>{/if}
+					{:else}<bdi>{player}</bdi>{/if}
 				</div>
 			</div>
 			{#if actor && actor !== author}
@@ -175,6 +185,7 @@
 	article,
 	aside.m-world__rail,
 	.headline,
+	.identity,
 	.credit {
 		display: flex;
 		flex-direction: column;
@@ -209,9 +220,12 @@
 	}
 	.headline {
 		flex: 1 1 300px;
+		gap: 12px;
+	}
+	.identity {
 		gap: 10px;
 	}
-	h1 {
+	.title {
 		margin: 0;
 		font: var(--display-weight, 600) calc(40px * var(--display-adjust, 1))/1.05
 			var(--font-name, var(--font-display));
@@ -291,9 +305,37 @@
 		font-size: 12.5px;
 		color: var(--ink-muted);
 	}
-	@media (max-width: 480px) {
+	@container (max-width: 820px) {
+		.m-world__layout {
+			grid-template-columns: minmax(0, 1fr);
+		}
+	}
+	@container (max-width: 540px) {
+		header {
+			align-items: center;
+			gap: 16px;
+		}
+		.headline {
+			display: contents;
+		}
+		.identity {
+			flex: 1 1 150px;
+		}
+		.tools {
+			flex-basis: 100%;
+		}
+		.title {
+			font-size: calc(28px * var(--name-adjust, 1));
+		}
+		nav {
+			overflow-x: auto;
+			margin-inline: 0;
+		}
+		.buttons {
+			gap: 4px;
+		}
 		.portrait {
-			flex-basis: 132px;
+			flex-basis: min(32%, 132px);
 		}
 		nav button {
 			padding-inline: 8px;

@@ -2,7 +2,7 @@
 import type * as at_motet_pilot_play_applications from './at_motet_pilot_play_applications.js';
 import type * as at_motet_pilot_worlddefs from './at_motet_pilot_worlddefs.js';
 
-/** Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version. */
+/** Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version. The owner may appoint or revoke a reviewer by membership revision. Revocation also requires the appointment version. */
 export const ApplicationsNsid = 'at.motet.pilot.applications' as const;
 
 export interface ApplicationsInput {
@@ -13,6 +13,8 @@ export interface ApplicationsInput {
   member?: string;
   note?: string;
   op?: string;
+  /** Submit only. Share this submission with the exact current reviewers. Omit for owner-only review. */
+  reviewRevision?: string;
   revision?: string;
   version?: string;
   world: string;

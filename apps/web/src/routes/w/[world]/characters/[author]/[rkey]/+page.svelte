@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import WorldNav from '../../../WorldNav.svelte';
+	import { ownerSheet } from '../../../../../characters/context.js';
 	import SheetBody from '../../../../../characters/SheetBody.svelte';
 	import type { PageProps } from './$types';
 
@@ -36,7 +37,7 @@
 				{#if data.session?.did === entry.author}
 					<a
 						class="m-button m-button--variant_tonal"
-						href={resolve('/characters/[rkey]', { rkey: entry.card.rkey })}
+						href={ownerSheet(entry.author, entry.card.rkey, { world: data.world.did })}
 					>
 						<span class="m-icon" aria-hidden="true">edit</span>Manage card
 					</a>
@@ -44,6 +45,9 @@
 				{#snippet scenes()}
 					<div class="scenes">
 						{#each data.scenes as scene (scene.scene)}
+							{@const location = data.world.config?.locations?.find(
+								(item) => item.id === scene.location
+							)}
 							<a
 								class="m-scene-row__root m-scene-row__root--unread_false scene"
 								href={resolve(
@@ -54,11 +58,11 @@
 								<span class="m-scene-row__marker" aria-hidden="true"></span>
 								<span class="m-scene-row__main">
 									<span class="m-scene-row__title" dir="auto">{scene.title}</span>
-									{#if scene.location}
+									{#if location}
 										<span class="m-scene-row__where"
 											><span class="m-meta"
 												><span class="m-icon m-icon--sm" aria-hidden="true">location_on</span><bdi
-													>{scene.location}</bdi
+													>{location.name}</bdi
 												></span
 											></span
 										>

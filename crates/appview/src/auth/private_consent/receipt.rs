@@ -108,7 +108,7 @@ impl Server {
             return Ok(None);
         };
         let (config, current) = self.bound_owner_grant(headers, intent).await?;
-        if !exact_grant(&current.grant.scope, &intent.target.scope(config))
+        if !exact_grant(&current.grant.scope, &intent.target.scope(config, &current.grant.scope))
             || current.grant.expires_at <= Utc::now().timestamp()
         {
             return Ok(None);

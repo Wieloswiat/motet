@@ -8,6 +8,7 @@ import AccountGuard from '#lib/components/AccountGuard.svelte';
 import { nextTid } from '#lib/tid.js';
 import { changeDraft, draftKey, readDraft, UnreadableDraft } from './public-draft.js';
 import ScenePage from './+page.svelte';
+import PublicComposer from './PublicComposer.svelte';
 import type { PageProps } from './$types';
 
 afterEach(() => {
@@ -359,16 +360,87 @@ it('admission clears only the submitted version, not a later saved copy', async 
 	expect(readDraft(destination)?.draft.body).toBe('Another chapter.');
 });
 
+function speakerCard(name: string) {
+	const rkey = nextTid();
+
+	return { name, rkey, uri: `at://${member.did}/at.motet.pilot.character/${rkey}`, cid: 'card' };
+}
+
+// A fresh card may not yet appear in the World directory. The link can select
+// it but must not publish the post before the writer reviews and sends it.
+it('returns to an empty editor as the exact new character and posts only on request', async () => {
+	const card = speakerCard('Maren');
+	const sent: at_motet_pilot_createpost.CreatePostInput[] = [];
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
+		Response.json(String(input).endsWith(`getCharacter?rkey=${card.rkey}`) ? card : member)
+	);
+
+	const screen = await render(PublicComposer, {
+		...destination,
+		requestedCharacter: card.uri,
+		blocked: false,
+		closed: false,
+		onpost: async (post: at_motet_pilot_createpost.CreatePostInput) => {
+			sent.push(post);
+		}
+	});
+
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	await expect
+		.element(screen.getByRole('combobox', { name: 'Character', exact: true }))
+		.toHaveValue(card.uri);
+	await expect.element(editor).toHaveValue('');
+	await editor.fill(savedText);
+	expect(sent).toEqual([]);
+	await screen.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect
+		.poll(() => sent)
+		.toMatchObject([{ ...destination, character: card.uri, body: savedText }]);
+});
+
+// A stale tab can receive a different account's card for the same record key.
+// Falling back to an uncredited post would publish the wrong version too.
+it.each(['a different owner', 'a switch during lookup'])(
+	'requires a speaker choice after %s instead of silently dropping the character',
+	async (cause) => {
+		const card = speakerCard('Maren');
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+			if (!String(input).includes('getCharacter')) return Response.json(member);
+
+			if (cause === 'a different owner')
+				return Response.json({ ...card, uri: card.uri.replace(member.did, 'did:plc:other') });
+			window.dispatchEvent(new Event('motet:stale-account'));
+
+			return Response.json(card);
+		});
+		const linked = props(null);
+		linked.data.requestedCharacter = card.uri;
+		const screen = await render(ScenePage, linked);
+		await expect.element(screen.getByText(/Could not load this character/)).toBeVisible();
+		await screen.getByRole('textbox', { name: 'Write a post' }).fill(savedText);
+		const post = screen.getByRole('button', { name: 'Post', exact: true });
+		await expect.element(post).toBeDisabled();
+		await screen.getByRole('combobox', { name: 'Character', exact: true }).selectOptions('');
+		await expect.element(post).toBeEnabled();
+	}
+);
+
 // On reload a fresh TID would duplicate a post with a lost response. Reusing the
 // original after switching to OOC would instead publish under a stale character.
 it('resumes the same operation and character after a lost response, but not after changing lane', async () => {
-	const uri = `at://${member.did}/at.motet.pilot.character/${nextTid()}`;
+	const card = speakerCard('Maren');
+	const { uri } = card;
+	const alternate = speakerCard('Bea');
 	const attempts: at_motet_pilot_createpost.CreatePostInput[] = [];
 	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
 		if (String(input).includes('auth.getSession')) return Response.json(member);
 
-		if (String(input).includes('listCharacters'))
-			return Response.json({ characters: [{ name: 'Maren', uri }] });
+		if (String(input).includes('listCharacters')) return Response.json({ characters: [card] });
+
+		if (String(input).endsWith(`getCharacter?rkey=${alternate.rkey}`))
+			return Response.json(alternate);
+
+		if (String(input).includes('getCharacter')) return new Response(null, { status: 404 });
 
 		attempts.push(JSON.parse(String(init?.body)));
 		throw new Error('Lost response');
@@ -383,8 +455,15 @@ it('resumes the same operation and character after a lost response, but not afte
 	await expect.element(first.getByText(/Lost response/)).toBeVisible();
 	first.unmount();
 
-	const second = await render(ScenePage, props(null));
-	await second.getByRole('button', { name: 'Resume draft' }).click();
+	// A new link must not override a draft, even if its old card no longer exists.
+	const linked = props(null);
+	linked.data.requestedCharacter = alternate.uri;
+	const second = await render(ScenePage, linked);
+	const resume = second.getByRole('button', { name: 'Resume draft' });
+	await expect.element(resume).toBeEnabled();
+	await expect.element(second.getByRole('textbox', { name: 'Write a post' })).toHaveValue('');
+	await expect.element(second.getByRole('button', { name: 'Post', exact: true })).toBeDisabled();
+	await resume.click();
 	await second.getByRole('button', { name: 'Post', exact: true }).click();
 	await expect.element(second.getByText(/Lost response/)).toBeVisible();
 	expect(attempts[0]).toMatchObject({ ...destination, body: savedText, character: uri });

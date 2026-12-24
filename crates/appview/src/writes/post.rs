@@ -8,7 +8,7 @@ use atproto_identity::resolve::{InputType, parse_input};
 use atproto_record::datetime::Datetime;
 use atproto_record::tid::Tid;
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use motet_lexicons::at_motet_pilot_dicedefs::Request as RollRequest;
 use motet_lexicons::com_atproto_repo_strongref::StrongRef;
@@ -283,7 +283,7 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
     {
         Some((id, true)) => id,
         Some((_, false)) => return Err(operation_reused()),
-        None => enqueue_public(&state, &did, &session, &request, &identity).await?,
+        None => enqueue_public(&state, &caller, &input.headers, &did, &session, &request, &identity).await?,
     };
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
@@ -359,6 +359,8 @@ async fn reply_available(pool: &PgPool, world: &str, scene: &str, record: &Value
 
 async fn enqueue_public(
     state: &State,
+    caller: &Caller,
+    headers: &HeaderMap,
     author: &str,
     session: &SessionRef,
     request: &CreatePost,
@@ -396,17 +398,10 @@ async fn enqueue_public(
         .ok_or(XrpcError::Internal)?;
     record.insert("$type".into(), json!(POST));
     record.insert("createdAt".into(), json!(Datetime::now().to_string()));
-    match outbox::enqueue_public_post(
-        &state.pool,
-        author,
-        &request.op,
-        &payload,
-        identity,
-        session,
-        &request.world,
-    )
-    .await
-    .map_err(internal)?
+    let tx = state.auth.lock_post_session(caller, headers, *session).await?;
+    match outbox::enqueue_public_post(tx, author, &request.op, &payload, identity, session, &request.world)
+        .await
+        .map_err(internal)?
     {
         EnqueuePost::Ready(id) => Ok(id),
         EnqueuePost::Conflict => Err(operation_reused()),

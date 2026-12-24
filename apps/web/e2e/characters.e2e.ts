@@ -1,6 +1,18 @@
 import { expect, test } from '@playwright/test';
-import { at_motet_pilot_getpubliccharacter as get } from '@motet/lexicons';
-import { app, interactionTimeout, projectionTimeout, signUp } from './journey-support.js';
+import {
+	at_motet_pilot_createcharacter as create,
+	at_motet_pilot_getpubliccharacter as get
+} from '@motet/lexicons';
+import {
+	app,
+	createWorld,
+	interactionTimeout,
+	openPublicScene,
+	post,
+	projectionTimeout,
+	sceneProjection,
+	signUp
+} from './journey-support.js';
 
 // A stale tab must not delete a newer edit. Reading an archived version instead of
 // the current record would leave the public card visible after a confirmed deletion.
@@ -76,6 +88,109 @@ test('only the current character can be deleted and public readers see its lates
 			.poll(async () => (await current()).status(), { timeout: projectionTimeout })
 			.toBe(404);
 		expect((await visitor.reload())?.status()).toBe(404);
+	} finally {
+		await reader.close();
+	}
+});
+
+// Losing the scene on the way back from publication could silently post as the player.
+// A local preview could also hide a missing portrait from everyone except the author.
+test('a speaker chosen on a new card survives reload and links readers to the public portrait', async ({
+	page,
+	browser
+}) => {
+	test.setTimeout(420_000);
+	const owner = await signUp(page);
+	const world = await createWorld(page);
+	const scene = await openPublicScene(page, world, owner);
+	const sceneUrl = page.url();
+	const title = await page.getByRole('heading', { level: 1 }).innerText();
+	const viewport = { width: 390, height: 844 };
+	await page.setViewportSize(viewport);
+	await page.getByRole('link', { name: 'Create a character' }).click();
+	const name = 'Rowan';
+	await page.getByLabel('Name', { exact: true }).fill(name);
+
+	const png = await page.evaluate(() => {
+		const canvas = document.createElement('canvas');
+		canvas.width = 48;
+		canvas.height = 64;
+		const pen = canvas.getContext('2d');
+
+		if (!pen) throw new Error('Canvas unavailable');
+		pen.fillStyle = 'teal';
+		pen.fillRect(0, 0, canvas.width, canvas.height);
+
+		return canvas.toDataURL().split(',')[1];
+	});
+
+	await page.getByLabel('Portrait', { exact: true }).setInputFiles({
+		name: 'portrait.png',
+		mimeType: 'image/png',
+		buffer: Buffer.from(png, 'base64')
+	});
+	await page.getByRole('button', { name: 'Review character' }).click();
+	await expect(page.getByRole('article').locator('img')).toBeVisible();
+
+	const [published] = await Promise.all([
+		page.waitForResponse(`${app}/xrpc/${create.CreateCharacterNsid}`, {
+			timeout: interactionTimeout
+		}),
+		page.getByRole('button', { name: 'Publish character' }).click()
+	]);
+
+	expect(published.status()).toBe(200);
+	const card: create.CreateCharacterOutput = await published.json();
+	expect(card.uri).toBe(`at://${owner.did}/at.motet.pilot.character/${card.rkey}`);
+	await page.getByRole('link', { name: `Write as ${name}` }).click({ timeout: interactionTimeout });
+	const speaker = page.getByRole('combobox', { name: 'Character', exact: true });
+	await expect(speaker).toHaveValue(card.uri);
+	await page.reload();
+	await expect(speaker).toHaveValue(card.uri);
+
+	const body = 'I take the long road.';
+	const composer = page.getByRole('dialog', { name: 'Public composer' });
+	await composer.getByRole('textbox', { name: 'Write a post' }).fill(body);
+	await composer.getByRole('button', { name: 'Preview Typst' }).click();
+	await expect(composer.getByRole('region', { name: 'Typst preview' })).toContainText(body, {
+		timeout: interactionTimeout
+	});
+	const result = await post(page, body);
+	expect(['admitted', 'pending']).toContain(result.status);
+	await expect
+		.poll(async () => (await sceneProjection(page, world, scene)).posts, {
+			timeout: projectionTimeout
+		})
+		.toMatchObject([
+			{
+				uri: result.uri,
+				cid: result.cid,
+				author: owner.did,
+				characterName: name,
+				value: { character: card.uri, body, register: 'in-character' }
+			}
+		]);
+
+	const reader = await browser.newContext({ baseURL: app, viewport });
+
+	try {
+		const visitor = await reader.newPage();
+		await visitor.goto(sceneUrl);
+		const article = visitor.getByRole('region', { name: 'Admitted posts' }).getByRole('article');
+		await expect(article.getByText(body, { exact: true })).toBeVisible();
+		const header = article.locator('header');
+		await header.locator('summary').click();
+		await expect(header.getByText(owner.did, { exact: true })).toBeVisible();
+		await header.getByRole('link', { name, exact: true }).click();
+		await expect(visitor.getByRole('heading', { name, exact: true })).toBeVisible();
+		const portrait = visitor.getByRole('article').locator('img');
+		await expect(portrait).toBeVisible();
+		await expect(portrait).toHaveJSProperty('naturalWidth', 48);
+		await visitor.getByRole('button', { name: 'View record' }).click();
+		await expect(visitor.getByText(card.uri, { exact: true })).toBeVisible();
+		await expect(visitor.getByText(card.cid, { exact: true })).toBeVisible();
+		await visitor.getByRole('button', { name: 'Scenes', exact: true }).click();
+		await expect(visitor.getByRole('link', { name: title })).toBeVisible();
 	} finally {
 		await reader.close();
 	}

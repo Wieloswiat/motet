@@ -10,9 +10,13 @@ pub const NSID: &str = "at.motet.pilot.openScene";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenSceneInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc: Option<String>,
     /// Members' handles or DIDs. The opener is added automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     /// A caller-chosen operation ID, unique to this World and actor. Reuse it when retrying the same request.
     pub op: String,
     pub title: String,

@@ -22,7 +22,7 @@ export const globalCss = {
     scrollPaddingTop: 'calc(var(--chrome-offset, 72px) + 8px)', scrollPaddingBottom: '24px',
   },
   body: { margin: '0', fontSize: '14px', lineHeight: '20px' },
-  '::selection': { backgroundColor: 'var(--selection)', color: 'var(--ink)' },
+  '::selection': { backgroundColor: 'var(--selection)', color: 'var(--on-accent-soft)' },
 
   /* Focus: a solid ring with a 2px gap of whatever surface is behind it. Themes recolour
      it only through the generated --focus, which is held at 3:1 on every surface. */

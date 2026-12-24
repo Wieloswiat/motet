@@ -4,7 +4,10 @@
 //! write obtains a short-lived service token for one audience and method; it
 //! never hands the member's OAuth token to the tenor.
 
+mod portraits;
 mod records;
+
+pub(crate) use portraits::{MAX_PORTRAIT_BYTES, supports_portrait};
 
 use std::fmt;
 use std::time::Duration;
@@ -448,6 +451,16 @@ impl PdsClient {
             return Err(PdsError::InvalidRequest);
         }
         let grant = self.fresh_grant(session).await?;
+        self.list_records_with_grant(&grant, collection, limit, cursor).await
+    }
+
+    async fn list_records_with_grant(
+        &self,
+        grant: &Grant,
+        collection: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value, PdsError> {
         let mut url = method_url(&self.fetcher, &grant.pds, LIST_RECORDS)?;
         url.query_pairs_mut()
             .append_pair("repo", &grant.did)
@@ -456,7 +469,7 @@ impl PdsClient {
         if let Some(cursor) = cursor {
             url.query_pairs_mut().append_pair("cursor", cursor);
         }
-        successful_body(resource_call(&self.fetcher, &grant, Method::GET, &url, None).await?)
+        successful_body(resource_call(&self.fetcher, grant, Method::GET, &url, None).await?)
     }
 
     /// Read a record from the authorized member's repo after an uncertain write.
@@ -1030,6 +1043,17 @@ async fn resource_call(
     url: &Url,
     body: Option<&Value>,
 ) -> Result<XrpcResponse, PdsError> {
+    resource_body(fetcher, grant, method, url, body.map(DpopBody::Json), limits(fetcher)).await
+}
+
+async fn resource_body(
+    fetcher: &Fetcher,
+    grant: &Grant,
+    method: Method,
+    url: &Url,
+    body: Option<DpopBody<'_>>,
+    bounds: CallLimits,
+) -> Result<XrpcResponse, PdsError> {
     fetcher.check_destination(url).map_err(|_| PdsError::Endpoint)?;
     let key = dpop_key(grant);
     let response = dpop_call_as(
@@ -1038,9 +1062,9 @@ async fn resource_call(
         DpopPresentation::Bound(&grant.access_token),
         method,
         url.as_str(),
-        body.map(DpopBody::Json),
+        body,
         &HeaderMap::new(),
-        limits(fetcher),
+        bounds,
     )
     .await
     .map_err(|_| PdsError::Transport)?;

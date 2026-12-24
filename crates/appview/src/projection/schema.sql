@@ -36,7 +36,9 @@ CREATE TABLE observed_versions (
     PRIMARY KEY (uri, cid)
 );
 
--- A deleted post or Lore page must not regain its history when the key is reused.
+CREATE INDEX observed_versions_by_revision ON observed_versions (uri, rev DESC, cid);
+
+-- Reusing a deleted post, page or settings key must not restore its old history.
 CREATE TABLE version_deletions (
     uri text PRIMARY KEY,
     rev text COLLATE "C" NOT NULL

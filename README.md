@@ -86,8 +86,9 @@ runs on the PDS.
   to a scene before reading or posting.
 - When starting a World, save and verify the encrypted owner key in your
   browser. It protects the World's identity, not its posts or player accounts.
-- `/design` contains sample screens. The Theme Creator runs separately with
-  `theme-creator` and does not save to a World.
+- `/design` contains sample screens. In **Manage → Theme**, open the Theme
+  Creator, apply edits to the preview and save the World. The standalone
+  `theme-creator` command keeps a browser draft instead.
 
 See [joining a World and playing](docs/architecture/overview.md#joining-a-world-and-playing)
 for permissions and limits. The [OVH Kubernetes runbook](deploy/k8s/README.md)

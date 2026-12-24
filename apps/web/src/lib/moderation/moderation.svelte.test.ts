@@ -4,6 +4,7 @@ import { render } from 'vitest-browser-svelte';
 import { replies } from '../../../test/member-requests.js';
 import '../../app.css';
 import Moderation from '../../routes/settings/Moderation.svelte';
+import MemberSceneThread from '../member-play/MemberSceneThread.svelte';
 import ReportDialog from './ReportDialog.svelte';
 import Reports from './Reports.svelte';
 import SafetyPanel from './SafetyPanel.svelte';
@@ -150,6 +151,118 @@ it('changes only the selected account and reloads a conflicting word edit withou
 		},
 		{ action: 'get', actor }
 	]);
+});
+
+function privatePage(body: string, seq: number) {
+	return {
+		title: 'Private scene',
+		places: [
+			{
+				kind: 'post' as const,
+				author: subject,
+				register: 'in-character' as const,
+				place: { epoch: 1, seq },
+				body
+			}
+		]
+	};
+}
+
+const thread = {
+	actor,
+	scene: privatePage('First passage', 0),
+	laterPage: false,
+	busy: false,
+	onback: vi.fn(),
+	onpage: vi.fn(async () => {})
+};
+
+// A report can keep its own dialog open, but must notify other tabs without sharing
+// the reader, muted words or blocked account. Their readers must check independently.
+it('sends only an invalidation and closes a previously visible post on a remote block', async () => {
+	const remote = new BroadcastChannel('motet:safety');
+	const messages: unknown[] = [];
+	remote.onmessage = ({ data }) => messages.push(data);
+	const pending = Promise.withResolvers<Response>();
+	const allowed = { ...safety, muted: [] };
+	const blocked = { ...allowed, revision: 'second', blocked: [subject] };
+	let changed = false;
+	let available = false;
+
+	vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+		if (input === '/oauth/players') return Response.json([]);
+		const request = JSON.parse(String(init.body));
+
+		if (request.action === 'block') {
+			changed = true;
+
+			return Response.json(blocked);
+		}
+
+		if (!changed) return Response.json(allowed);
+
+		return available ? Response.json(blocked) : pending.promise;
+	});
+
+	try {
+		const reader = await render(MemberSceneThread, thread);
+		const first = reader.getByText('First passage');
+		await expect.element(first).toBeVisible();
+		const panel = await render(SafetyPanel, { actor, subject, deferRefresh: true });
+		await panel.getByRole('button', { name: 'Block', exact: true }).click();
+		await expect.poll(() => messages).toEqual(['changed']);
+		await expect.element(first).toBeVisible();
+		remote.postMessage(messages[0]);
+		await expect.element(reader.getByText('Checking safety settings…')).toBeVisible();
+		await expect.element(first).not.toBeInTheDocument();
+		pending.resolve(Response.json({ ...allowed, revision: {} }));
+		await expect.element(reader.getByRole('alert')).toBeVisible();
+		await expect.element(first).not.toBeInTheDocument();
+		available = true;
+		await reader.getByRole('button', { name: 'Try again' }).click();
+		await expect.element(reader.getByText('Hidden by safety settings')).toBeVisible();
+		await expect.element(first).not.toBeInTheDocument();
+	} finally {
+		remote.close();
+	}
+});
+
+// Another device can change a block without delivering a tab event. Reusing the
+// previous page's settings would expose the next passage before the check finished.
+it('never renders a new private page under the last page’s filters or a late response', async () => {
+	const pageCheck = Promise.withResolvers<Response>();
+	const stale = Promise.withResolvers<Response>();
+	const requests: object[] = [];
+	const allowed = { ...safety, muted: [] };
+	vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+		if (input === '/oauth/players') return Response.json([]);
+		requests.push(JSON.parse(String(init.body)));
+
+		if (requests.length === 1) return Response.json(allowed);
+
+		if (requests.length === 3)
+			return Response.json({ ...allowed, revision: 'second', blocked: [subject] });
+
+		return requests.length === 2 ? pageCheck.promise : stale.promise;
+	});
+	const reader = await render(MemberSceneThread, thread);
+	await expect.element(reader.getByText('First passage')).toBeVisible();
+	await reader.rerender({ scene: privatePage('Later passage', 1), laterPage: true });
+	await expect.element(reader.getByText('Checking safety settings…')).toBeVisible();
+	expect(document.body.textContent).not.toContain('Later passage');
+	window.dispatchEvent(new Event('motet:safety-changed'));
+	const hidden = reader.getByText('Hidden by safety settings');
+	await expect.element(hidden).toBeVisible();
+	pageCheck.resolve(Response.json(allowed));
+	await reader.getByRole('button', { name: 'In character' }).click();
+	await expect.element(hidden).toBeVisible();
+	window.dispatchEvent(new Event('motet:safety-changed'));
+	await expect.poll(() => requests.length).toBe(4);
+	window.dispatchEvent(new Event('motet:stale-account'));
+	stale.resolve(Response.json(allowed));
+	await expect.element(reader.getByRole('alert')).toHaveTextContent('Reload');
+	await expect.element(reader.getByRole('article')).not.toBeInTheDocument();
+	expect(requests).toEqual(Array(4).fill({ actor, action: 'get' }));
 });
 
 // A reviewer may inspect a public version, not a substitute edit or the report after account change.

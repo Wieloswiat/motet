@@ -115,6 +115,30 @@ describe('public scene record boundaries', () => {
 		}
 	});
 
+	// A stale or malformed location must not erase the arc or strand a reader.
+	it('preserves independent assignment keys without accepting paths or non-string values', () => {
+		const location = '3k6kycarnmw2x';
+		const arc = '3k6kycarnmw2y';
+
+		const value = {
+			$type: 'at.motet.pilot.scene',
+			title: 'The harbour',
+			state: 'open',
+			cast: [],
+			openedBy: 'did:plc:opener',
+			location,
+			arc
+		};
+
+		expect(decodeScene({ ...scene, value }, world)).toMatchObject({ location, arc });
+		const bad = decodeScene({ ...scene, value: { ...value, location: '../port' } }, world);
+		expect(bad?.arc).toBe(arc);
+		expect(bad?.location).toBeUndefined();
+		const other = decodeScene({ ...scene, value: { ...value, arc: [arc] } }, world);
+		expect(other?.location).toBe(location);
+		expect(other?.arc).toBeUndefined();
+	});
+
 	// An admitted post whose value is missing or has non-string fields must be
 	// rejected rather than coercing untrusted objects into rendered post text.
 	it('decodes valid admitted posts and rejects every malformed post value', () => {

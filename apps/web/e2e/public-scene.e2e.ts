@@ -156,7 +156,7 @@ async function publicSceneFixture(page: Page, browserErrors: BrowserErrors): Pro
 	const body = await page
 		.getByRole('region', { name: 'Admitted posts' })
 		.getByRole('article')
-		.locator('pre')
+		.locator('.m-post__body')
 		.innerText();
 
 	const path = new URL(page.url()).pathname;
@@ -200,7 +200,7 @@ async function expectScene(
 		await account.click();
 		await expect(article.getByText(fixture.owner.did, { exact: true })).toBeVisible();
 		await account.click();
-		await expect(article.locator('pre')).toHaveText(entry.body);
+		await expect(article.locator('.m-post__body')).toHaveText(entry.body);
 		await expect(article.getByText(`Place ${entry.seq + 1}`, { exact: true })).toBeVisible();
 		await expect(article.locator('img')).toHaveCount(0);
 	}

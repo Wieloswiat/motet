@@ -1,0 +1,30 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.removeAccountRecord",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Remove only the selected version of one public post, character or profile from the signed-in player's repository. Returns the requested reference once the host confirms absence. Does not remove copies or the account.",
+			"input": {
+				"encoding": "application/json",
+				"schema": { "type": "ref", "ref": "com.atproto.repo.strongRef" }
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": { "type": "ref", "ref": "com.atproto.repo.strongRef" }
+			},
+			"errors": [
+				{
+					"name": "OAuthSessionRequired",
+					"description": "Sign in again with your current account host."
+				},
+				{ "name": "RecordConflict", "description": "Another version is current at this address." },
+				{ "name": "RecordPending", "description": "A queued write could republish this post." },
+				{
+					"name": "UpstreamFailure",
+					"description": "Could not confirm removal with the player's host."
+				}
+			]
+		}
+	}
+}

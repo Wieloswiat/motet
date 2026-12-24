@@ -38,6 +38,27 @@ async fn status(f: &Fixture, actor: &str) -> Value {
     succeed(f, json!({"world":WORLD,"action":"status"}), actor).await
 }
 
+/// Inviting before counting pending offers can promise the same last place
+/// twice. The second player would get an invitation they could not accept.
+#[tokio::test]
+async fn outstanding_invitations_reserve_the_last_place_even_without_a_seat_limit() {
+    let f = Fixture::public().await;
+    succeed(&f, invite("last"), OWNER).await;
+    let members = (0..99)
+        .map(|n| {
+            let did = format!("did:web:member{n}.test");
+            write(WRITE_MEMBERSHIP, &did, &membership(&did, &[spaces::WORLD_MEMBER_ROLE]))
+        })
+        .collect();
+    f.admin(members).await;
+    let offer = status(&f, OWNER).await;
+    let extra = json!({"world":WORLD, "action":"invite", "member":super::LATE_APPLICANT, "op":"extra"});
+    assert_eq!(f.post(METHOD, extra, OWNER).await.0, StatusCode::CONFLICT);
+    assert_eq!(status(&f, OWNER).await, offer);
+    let accepted = succeed(&f, respond(&offer["invitations"][0]["revision"], "accept"), STRANGER).await;
+    assert_eq!(accepted["status"], "member");
+}
+
 /// Even an owner status token cannot be replayed as a mutation. A missing
 /// audience, recipient, or role check could admit a different account.
 #[tokio::test]

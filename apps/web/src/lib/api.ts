@@ -1,4 +1,15 @@
 import { page } from '$app/state';
+import {
+	at_motet_pilot_getlore as lore,
+	at_motet_pilot_getpubliccharacter as character,
+	at_motet_pilot_getpublicprofile as profile,
+	at_motet_pilot_getscene as scene,
+	at_motet_pilot_getworld as world,
+	at_motet_pilot_listscenes as scenes,
+	at_motet_pilot_listworldcharacters as characters,
+	at_motet_pilot_search as find,
+	at_motet_pilot_searchworlds as worlds
+} from '@motet/lexicons';
 
 export class XrpcError extends Error {
 	constructor(
@@ -34,6 +45,20 @@ async function responseBody<Output>(response: Response): Promise<Output> {
 	return body;
 }
 
+// Sign out everywhere can leave a revoked cookie for saved-account recovery.
+// These projections ignore the caller. Never retry a refused query as a guest.
+const publicQueries = new Set<string>([
+	lore.GetLoreNsid,
+	character.GetPublicCharacterNsid,
+	profile.GetPublicProfileNsid,
+	scene.GetSceneNsid,
+	world.GetWorldNsid,
+	scenes.ListScenesNsid,
+	characters.ListWorldCharactersNsid,
+	find.SearchNsid,
+	worlds.SearchWorldsNsid
+]);
+
 export async function query<Output>(
 	fetcher: typeof fetch,
 	method: string,
@@ -48,7 +73,12 @@ export async function query<Output>(
 	const suffix = search.size === 0 ? '' : `?${search}`;
 
 	const response = await fetcher(`/xrpc/${method}${suffix}`, {
-		headers: { accept: 'application/json' }
+		headers: { accept: 'application/json' },
+		...(publicQueries.has(method) && {
+			credentials: 'omit',
+			cache: 'no-store',
+			redirect: 'error'
+		})
 	});
 
 	return responseBody<Output>(response);

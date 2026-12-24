@@ -10,6 +10,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use motet_lexicons::at_motet_pilot_worlddefs::Place;
 use motet_rules::world::{Command, Outcome};
 use motet_rules::{Did, OperationId, SceneId};
 use motet_xrpc::server::{Input, Service};
@@ -470,6 +471,33 @@ fn require_open(record: &Value) -> Result<(), XrpcError> {
     }
 }
 
+fn active_place(places: Option<&[Place]>, id: Option<&str>) -> bool {
+    id.is_none_or(|id| {
+        places.is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.id == id && entry.archived != Some(true))
+        })
+    })
+}
+
+// Check new assignments inside the World transaction, after replay. Archiving
+// a place must not invalidate receipts, cast edits or closure of an old scene.
+async fn check_places(txn: &Txn<'_>, world: &Did, location: Option<&str>, arc: Option<&str>) -> Result<(), XrpcError> {
+    if location.is_none() && arc.is_none() {
+        return Ok(());
+    }
+    let settings = crate::management::current(txn, world).await.map_err(space_error)?;
+    if settings.public
+        && settings.details.config.is_some_and(|config| {
+            active_place(config.locations.as_deref(), location) && active_place(config.arcs.as_deref(), arc)
+        })
+    {
+        return Ok(());
+    }
+    Err(invalid("choose an active location and story arc from this World"))
+}
+
 async fn prepare(
     change: Change,
     actor: &Actor,
@@ -483,6 +511,7 @@ async fn prepare(
             arc,
             mut cast,
         } => {
+            check_places(txn, world, location.as_deref(), arc.as_deref()).await?;
             cast.insert(actor.member.clone());
             if cast.len() > MAX_CAST {
                 return Err(invalid("cast including the opener exceeds 100 members"));

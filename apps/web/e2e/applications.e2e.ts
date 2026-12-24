@@ -20,10 +20,10 @@ import {
 
 const tenor = 'https://tenor.motet.test';
 
-// An invite-only PDS needs its disposable operator. An open one lets both people sign up.
+// An invite-only PDS needs its disposable operator. An open one lets all three people sign up.
 const inviteOnly = process.env.MOTET_E2E_ADMIN === 'enabled';
 
-const question = 'What should only the owner know';
+const question = 'What happened to the ferry?';
 
 // Artifacts could keep the operator's password, an invite code or an applicant's answers.
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
@@ -51,13 +51,15 @@ async function signInOperator(page: Page): Promise<Account> {
 	return account;
 }
 
-async function redeemInvite(owner: Page, operator: Account, player: Page): Promise<Account> {
+async function signUpGuest(owner: Page, host: Account, player: Page): Promise<Account> {
+	if (!inviteOnly) return signUp(player);
+
 	const label = uniqueLabel('u');
 	const handle = `${label}.pds.motet.test`;
 	const password = `Motet-password-${randomBytes(12).toString('hex')}`;
 
 	const invite = await owner.request.post(`/xrpc/${createInvite.CreateInviteNsid}`, {
-		headers: { origin: app, 'sec-fetch-site': 'same-origin', 'X-Motet-Account': operator.did },
+		headers: { origin: app, 'sec-fetch-site': 'same-origin', 'X-Motet-Account': host.did },
 		data: { useCount: 1 }
 	});
 
@@ -73,7 +75,7 @@ async function redeemInvite(owner: Page, operator: Account, player: Page): Promi
 	const { did }: { did: string } = await created.json();
 	const account = { handle, did, password };
 	await player.goto('/sign-in');
-	await withoutDetails('Applicant sign-in', () => signIn(player, account));
+	await withoutDetails('Invited player sign-in', () => signIn(player, account));
 
 	return account;
 }
@@ -101,12 +103,100 @@ async function saveWorld(page: Page): Promise<void> {
 	).toBeVisible({ timeout: interactionTimeout });
 }
 
-async function sendApplication(page: Page): Promise<void> {
+async function appointReviewer(
+	owner: Page,
+	reviewer: Page,
+	did: string,
+	membersPath: string
+): Promise<void> {
+	await openSection(owner, 'Members and invitations');
+	await owner.getByLabel('Player handle or DID', { exact: true }).fill(did);
+	await owner.getByRole('button', { name: 'Invite player' }).click();
+	await expect(owner.getByRole('button', { name: 'Cancel invitation' })).toBeVisible({
+		timeout: interactionTimeout
+	});
+	await reviewer.goto(membersPath);
+	await reviewer.getByRole('button', { name: 'Accept invitation' }).click();
+	await expect(reviewer.getByText('You’re a member of this World.', { exact: true })).toBeVisible({
+		timeout: interactionTimeout
+	});
+
+	await owner.getByRole('button', { name: 'Refresh membership' }).click();
+	await owner.getByRole('button', { name: 'Manage reviewers' }).click();
+	await owner.getByRole('combobox', { name: 'Appoint a reviewer' }).selectOption(did);
+	await owner.getByRole('button', { name: 'Confirm appointment' }).click();
+	await expect(owner.getByRole('button', { name: 'Revoke review access' })).toBeVisible({
+		timeout: interactionTimeout
+	});
+
+	// Review access doesn't make this player an owner. They enter through Members.
+	const nav = reviewer.getByRole('navigation', { name: 'World', exact: true });
+	await nav.getByRole('link', { name: 'Manage', exact: true }).click();
+	await expect(reviewer.getByRole('alert')).toContainText('Only the owner can manage this World.', {
+		timeout: interactionTimeout
+	});
+	await nav.getByRole('link', { name: 'Members', exact: true }).click();
+	await reviewer.getByRole('link', { name: 'Applications', exact: true }).click();
+	await expect(reviewer.getByRole('button', { name: 'Review applications' })).toBeVisible({
+		timeout: interactionTimeout
+	});
+}
+
+async function sendApplication(page: Page, audience: 'owner' | 'reviewers'): Promise<void> {
 	await page.getByRole('button', { name: 'Review', exact: true }).click();
+	const consent = page.getByRole('checkbox', { name: /current reviewers/ });
+	await expect(consent).toBeChecked({ checked: false });
+
+	if (audience === 'reviewers') await consent.check();
 	await page.getByRole('button', { name: 'Send application' }).click();
 	await expect(page.getByRole('heading', { name: 'Awaiting review' })).toBeVisible({
 		timeout: interactionTimeout
 	});
+}
+
+// Hiding a row in the UI is not enough if the browser receives the answers.
+async function reviewerAction(
+	page: Page,
+	name: string,
+	status: number,
+	withheld: string[]
+): Promise<void> {
+	const [reply] = await Promise.all([
+		page.waitForResponse(`${app}/xrpc/${applications.ApplicationsNsid}`, {
+			timeout: interactionTimeout
+		}),
+		page.getByRole('button', { name, exact: true }).click()
+	]);
+
+	expect(reply.status(), name).toBe(status);
+	const body = await reply.body();
+
+	for (const secret of withheld)
+		expect(body.includes(secret), `private text in reviewer response to ${name}`).toBe(false);
+}
+
+async function revokeDuringApproval(owner: Page, reviewer: Page, answer: string): Promise<void> {
+	await reviewer.getByRole('button', { name: 'Approve', exact: true }).click();
+	await expect(reviewer.getByRole('button', { name: 'Confirm approval' })).toBeVisible();
+
+	await openSection(owner, 'Members and invitations');
+	await owner.getByRole('button', { name: 'Manage reviewers' }).click();
+	await owner.getByRole('button', { name: 'Revoke review access' }).click();
+	await owner.getByRole('button', { name: 'Confirm revocation' }).click();
+	await expect(owner.getByRole('heading', { name: 'Application reviewers · 0' })).toBeVisible({
+		timeout: interactionTimeout
+	});
+
+	await reviewerAction(reviewer, 'Confirm approval', 403, [answer]);
+	await expect(reviewer.getByRole('alert')).toContainText('can’t access these applications');
+	await expect(reviewer.getByText(answer, { exact: true })).toHaveCount(0);
+	await reviewer.getByRole('button', { name: 'Refresh applications' }).click();
+	await expect(
+		reviewer.getByRole('heading', { name: 'You’re a member of this World.' })
+	).toBeVisible({
+		timeout: interactionTimeout
+	});
+	await expect(reviewer.getByRole('button', { name: 'Review applications' })).toHaveCount(0);
 }
 
 // Report where an answer appeared, never the page or repository that contained it.
@@ -151,8 +241,9 @@ async function expectPrivate(
 
 // Saving one panel could erase another, a theme change could strand an application under
 // review, or approval could record a decision without adding the member. Storing answers
-// in either repository would publish them permanently.
-test('an applicant finds a World, revises a private application and becomes a member', async ({
+// in either repository would publish them permanently. An appointment alone must neither
+// reveal private answers nor authorize a stale decision after revocation.
+test('an applicant shares only a revision with a reviewer and joins after owner approval', async ({
 	page: owner,
 	browser,
 	request
@@ -164,11 +255,19 @@ test('an applicant finds a World, revises a private application and becomes a me
 		viewport: { width: 390, height: 844 }
 	});
 
+	const reviewerContext = await browser.newContext({ baseURL: app });
+
 	try {
-		const player = await playerContext.newPage();
+		const [player, reviewer] = await Promise.all([
+			playerContext.newPage(),
+			reviewerContext.newPage()
+		]);
+
 		const host = inviteOnly ? await signInOperator(owner) : await signUp(owner);
-		const applicant = inviteOnly ? await redeemInvite(owner, host, player) : await signUp(player);
+		const applicant = await signUpGuest(owner, host, player);
+		const reviewerAccount = await signUpGuest(owner, host, reviewer);
 		const world = await createWorld(owner);
+		const membersPath = `/w/${encodeURIComponent(world.did)}/members`;
 		const description = `A harbour town at first thaw. ${uniqueLabel('d')}`;
 		const rules = `Write only your own character. ${uniqueLabel('r')}`;
 		const title = `Looking for sailors ${uniqueLabel('t')}`;
@@ -187,7 +286,7 @@ test('an applicant finds a World, revises a private application and becomes a me
 		await openSection(owner, 'Recruiting');
 		await owner.getByRole('radio', { name: /^Applications/ }).check();
 		await owner.getByRole('textbox', { name: 'Recruiting title' }).fill(title);
-		await owner.getByRole('spinbutton', { name: 'Player seats' }).fill('1');
+		await owner.getByRole('spinbutton', { name: 'Player seats' }).fill('2');
 		await owner.getByRole('button', { name: 'Add a field' }).click();
 		await owner.getByRole('textbox', { name: 'Question', exact: true }).fill(question);
 		await owner.getByRole('button', { name: 'Long text', exact: true }).click();
@@ -218,7 +317,7 @@ test('an applicant finds a World, revises a private application and becomes a me
 					theme: { preset: 'vellum' },
 					recruiting: {
 						title,
-						seats: 1,
+						seats: 2,
 						fields: expect.arrayContaining([
 							expect.objectContaining({ label: question, kind: 'long', required: true })
 						])
@@ -226,6 +325,7 @@ test('an applicant finds a World, revises a private application and becomes a me
 				}
 			});
 
+		await appointReviewer(owner, reviewer, reviewerAccount.did, membersPath);
 		await player.goto('/');
 		const search = player.getByRole('searchbox', { name: 'Search Worlds' });
 		await search.click();
@@ -266,7 +366,15 @@ test('an applicant finds a World, revises a private application and becomes a me
 		await next('Story');
 		await player.getByRole('textbox', { name: /^Character pitch/ }).fill(pitch);
 		await answer.fill(firstAnswer);
-		await sendApplication(player);
+		await sendApplication(player, 'owner');
+
+		await reviewerAction(reviewer, 'Review applications', 200, [
+			applicant.did,
+			character,
+			pitch,
+			firstAnswer
+		]);
+		await expect(reviewer.getByText('No applications to review.')).toBeVisible();
 
 		await openSection(owner, 'Applications');
 		await expect(owner.getByText(firstAnswer, { exact: true })).toBeVisible({
@@ -292,7 +400,13 @@ test('an applicant finds a World, revises a private application and becomes a me
 		await next('Story');
 		await expect(answer).toHaveValue(firstAnswer);
 		await answer.fill(revisedAnswer);
-		await sendApplication(player);
+		await sendApplication(player, 'reviewers');
+		await reviewerAction(reviewer, 'Refresh applications', 200, [firstAnswer, feedback]);
+		await expect(reviewer.getByText(revisedAnswer, { exact: true })).toBeVisible({
+			timeout: interactionTimeout
+		});
+		await expect(reviewer.getByText(applicant.did, { exact: true })).toBeVisible();
+		await revokeDuringApproval(owner, reviewer, revisedAnswer);
 		await expectPrivate(request, world, applicant, secrets);
 
 		// The applicant agreed to the rules and questions, not to the World's appearance.
@@ -311,7 +425,7 @@ test('an applicant finds a World, revises a private application and becomes a me
 		});
 
 		await openSection(owner, 'Members and invitations');
-		await expect(owner.getByRole('heading', { name: 'Players · 1', exact: true })).toBeVisible({
+		await expect(owner.getByRole('heading', { name: 'Players · 2', exact: true })).toBeVisible({
 			timeout: interactionTimeout
 		});
 		await expect(owner.getByText(applicant.did, { exact: true })).toBeVisible();
@@ -319,12 +433,12 @@ test('an applicant finds a World, revises a private application and becomes a me
 		await expect(
 			player.getByRole('heading', { name: 'You’re a member of this World.' })
 		).toBeVisible({ timeout: interactionTimeout });
-		await player.goto(`/w/${encodeURIComponent(world.did)}/members`);
+		await player.goto(membersPath);
 		await expect(player.getByText('You’re a member of this World.', { exact: true })).toBeVisible({
 			timeout: interactionTimeout
 		});
 		await expectPrivate(request, world, applicant, secrets);
 	} finally {
-		await playerContext.close();
+		await Promise.all([playerContext.close(), reviewerContext.close()]);
 	}
 });

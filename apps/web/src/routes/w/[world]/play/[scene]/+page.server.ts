@@ -41,37 +41,29 @@ export const load: PageServerLoad = async ({ request, params, url, parent }) => 
 	}
 
 	const from = parsePlace(url.searchParams.get('from'));
+	const requestedCharacter = url.searchParams.get('character');
+	let scenePage: at_motet_pilot_getscene.GetSceneOutput | null = null;
 
 	try {
-		const scenePage = await serverQuery<at_motet_pilot_getscene.GetSceneOutput>(
+		scenePage = await serverQuery<at_motet_pilot_getscene.GetSceneOutput>(
 			request,
 			at_motet_pilot_getscene.GetSceneNsid,
 			{ actor: world.did, scene: params.scene, limit: 100, cursor: cursorBefore(from) }
 		);
-
-		return {
-			world,
-			...(from && { from }),
-			scenePage,
-			sceneControls,
-			sceneControlsUnavailable,
-			sceneKey: params.scene,
-			returnTo: url.pathname + url.search
-		};
 	} catch (cause) {
-		if (cause instanceof XrpcError && cause.status === 404) {
-			// A just-opened scene can reach the tenor before its public projection.
-			return {
-				world,
-				...(from && { from }),
-				scenePage: null,
-				sceneControls,
-				sceneControlsUnavailable,
-				sceneKey: params.scene,
-				returnTo: url.pathname + url.search
-			};
-		}
-
-		error(502, 'Could not load this scene from the AppView');
+		// A just-opened scene can reach the tenor before its public projection.
+		if (!(cause instanceof XrpcError && cause.status === 404))
+			error(502, 'Could not load this scene from the AppView');
 	}
+
+	return {
+		world,
+		...(from && { from }),
+		...(requestedCharacter && { requestedCharacter }),
+		scenePage,
+		sceneControls,
+		sceneControlsUnavailable,
+		sceneKey: params.scene,
+		returnTo: url.pathname + url.search
+	};
 };

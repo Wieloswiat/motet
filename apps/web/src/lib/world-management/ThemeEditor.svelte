@@ -1,8 +1,13 @@
 <script lang="ts">
-	import { audit, compileWorld } from '@motet/design/engine';
-	import type { at_motet_pilot_worlddefs as defs } from '@motet/lexicons';
+	import { audit, compileWorld, type Compiled } from '@motet/design/engine';
+	import type {
+		at_motet_pilot_themehistory as versions,
+		at_motet_pilot_worlddefs as defs
+	} from '@motet/lexicons';
 	import { onMount } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
+	import ThemeCreator from './ThemeCreator.svelte';
+	import ThemeHistory from './ThemeHistory.svelte';
 	import LocalChoice from '#lib/components/LocalChoice.svelte';
 	import {
 		DEFAULT_PREFERENCES,
@@ -10,13 +15,27 @@
 		subscribePreferences,
 		toCompileOptions
 	} from '#lib/motet/preferences.js';
-	import { choices, declarations, themeLabels, themeRecord } from '#lib/motet/theme.js';
+	import {
+		choices,
+		chooseTheme,
+		declarations,
+		themeLabels,
+		themeRecord
+	} from '#lib/motet/theme.js';
 
 	let {
 		theme = $bindable(),
+		creatorDirty = $bindable(false),
 		name,
-		description
-	}: { theme: defs.Theme | undefined; name?: string; description?: string } = $props();
+		description,
+		history
+	}: {
+		theme: defs.Theme | undefined;
+		creatorDirty?: boolean;
+		name?: string;
+		description?: string;
+		history?: versions.ThemeHistoryInput;
+	} = $props();
 
 	const id = $props.id();
 
@@ -51,12 +70,14 @@
 
 	let mode = $state<'world' | 'light' | 'dark'>('world');
 	let reader = $state.raw(import.meta.env.SSR ? DEFAULT_PREFERENCES : getPreferences());
+	let editing = $state(false);
+	const dark = new MediaQuery('(prefers-color-scheme: dark)');
 	const more = new MediaQuery('(prefers-contrast: more)');
 	const preset = $derived(theme?.preset ?? 'motet');
 	const record = $derived(themeRecord(theme));
 
 	const resolved = $derived({
-		mode: record.palette.mode ?? 'light',
+		mode: record.palette.mode ?? '',
 		display: record.type?.display,
 		reading: record.type?.reading,
 		paragraphs: record.type?.paragraphs ?? 'spaced',
@@ -69,7 +90,10 @@
 	function compile(draft: ReturnType<typeof themeRecord>, previewMode: typeof mode) {
 		return compileWorld(draft, {
 			...toCompileOptions(reader),
-			mode: previewMode === 'world' ? (draft.palette.mode ?? 'light') : previewMode,
+			mode:
+				previewMode === 'world'
+					? (draft.palette.mode ?? (dark.current ? 'dark' : 'light'))
+					: previewMode,
 			contrast: reader.highContrast || more.current ? 'high' : 'standard'
 		});
 	}
@@ -85,11 +109,24 @@
 		}))
 	);
 
-	const checks = $derived(audit(preview.palette));
 	const prose = $derived(description?.trim().split(/\n+/, 2).filter(Boolean) ?? []);
+	let showHistory = $state(false);
+	let toggle = $state<HTMLButtonElement>();
+
+	function restore(saved: defs.Theme) {
+		theme = saved;
+		showHistory = false;
+		toggle?.focus();
+	}
 
 	function choose(key: string, value: string) {
-		theme = { ...theme, preset, [key]: value };
+		theme = chooseTheme(theme, key, value);
+	}
+
+	function finish(edited?: defs.Theme) {
+		if (edited) theme = edited;
+		editing = false;
+		creatorDirty = false;
 	}
 
 	onMount(() => {
@@ -99,7 +136,52 @@
 	});
 </script>
 
+{#snippet card(label: string, preview: Compiled, face?: string)}
+	{@const checks = audit(preview.palette)}
+	<figure aria-label={label} class="m-marked" {...preview.attrs} style={declarations(preview.vars)}>
+		<h3 class="m-world__sceneTitle m-flanked" dir="auto">{name?.trim() || 'World title'}</h3>
+		<div class="m-divider__root" aria-hidden="true">
+			<span class="m-divider__line"></span><span class="m-divider__motif"></span><span
+				class="m-divider__line"
+			></span>
+		</div>
+		<div class="m-prose" dir="auto">
+			{#each prose as paragraph, index (index)}<p>{paragraph}</p>{:else}<p>
+					Add a description to preview the reading face.
+				</p>{/each}
+		</div>
+		<div class="palette" aria-hidden="true">
+			<span style:background="var(--accent)"></span>
+			<span style:background="var(--ornament)"></span>
+			<span style:background="var(--surface)"></span>
+			<span style:background="var(--ink)"></span>
+		</div>
+		{#if !reader.plain && face}<p class="face">
+				{titles.get(face)} titles
+			</p>{/if}
+		<figcaption>
+			<span
+				>{preview.mode === 'dark' ? 'Dark' : 'Light'}{preview.palette.contrast === 'high'
+					? ' · High contrast'
+					: ''}</span
+			>
+			<span>Text {checks.find((check) => check.role === 'ink')?.ratio}:1</span>
+			<span class="accent"
+				>Accent text {checks.find((check) => check.role === 'on-accent')?.ratio}:1</span
+			>
+		</figcaption>
+	</figure>
+{/snippet}
+
 <div class="editor">
+	<div class="advanced">
+		<button type="button" class="m-button m-button--variant_tonal" onclick={() => (editing = true)}>
+			<span class="m-icon" aria-hidden="true">palette</span>Open Theme Creator
+		</button>
+	</div>
+	{#if editing}
+		<ThemeCreator {theme} title={name} bind:dirty={creatorDirty} {finish} />
+	{/if}
 	<fieldset>
 		<legend class="m-field__label">Starting theme</legend>
 		<div class="starts">
@@ -139,46 +221,31 @@
 			onclick={() => (theme = undefined)}>Reset to Motet</button
 		>
 	</div>
-	<figure
-		aria-label="Theme preview"
-		class="m-marked"
-		{...preview.attrs}
-		style={declarations(preview.vars)}
-	>
-		<h3 class="m-world__sceneTitle m-flanked" dir="auto">{name?.trim() || 'World title'}</h3>
-		<div class="m-divider__root" aria-hidden="true">
-			<span class="m-divider__line"></span><span class="m-divider__motif"></span><span
-				class="m-divider__line"
-			></span>
-		</div>
-		<div class="m-prose" dir="auto">
-			{#each prose as paragraph, index (index)}<p>{paragraph}</p>{:else}<p>
-					Add a description to preview the reading face.
-				</p>{/each}
-		</div>
-		<div class="palette" aria-hidden="true">
-			<span style:background="var(--accent)"></span>
-			<span style:background="var(--ornament)"></span>
-			<span style:background="var(--surface)"></span>
-			<span style:background="var(--ink)"></span>
-		</div>
-		{#if !reader.plain && resolved.display}<p class="face">
-				{titles.get(resolved.display)} titles
-			</p>{/if}
-		<figcaption>
-			<span
-				>{preview.mode === 'dark' ? 'Dark' : 'Light'}{preview.palette.contrast === 'high'
-					? ' · High contrast'
-					: ''}</span
-			>
-			<span>Text {checks.find((check) => check.role === 'ink')?.ratio}:1</span>
-			<span class="accent"
-				>Accent text {checks.find((check) => check.role === 'on-accent')?.ratio}:1</span
-			>
-		</figcaption>
-	</figure>
+	{@render card('Theme preview', preview, resolved.display)}
 	{#if reader.plain}
 		<p class="m-field__help">Your reading settings hide World themes, including this preview.</p>
+	{/if}
+
+	{#if history}
+		<button
+			class="m-button m-button--variant_text history"
+			type="button"
+			bind:this={toggle}
+			aria-expanded={showHistory}
+			onclick={() => (showHistory = !showHistory)}
+		>
+			<span class="m-icon" aria-hidden="true">history</span>Earlier versions
+		</button>
+		{#if showHistory}
+			{#key JSON.stringify([history.actor, history.world, history.revision])}
+				<ThemeHistory request={history} {restore}>
+					{#snippet children(saved)}
+						{@const earlier = themeRecord(saved)}
+						{@render card('Earlier theme preview', compile(earlier, mode), earlier.type?.display)}
+					{/snippet}
+				</ThemeHistory>
+			{/key}
+		{/if}
 	{/if}
 
 	<div class="controls">
@@ -211,6 +278,7 @@
 			<label class="m-field__root"
 				><span class="m-field__label">{label}</span>
 				<select value={resolved[key]} onchange={(event) => choose(key, event.currentTarget.value)}>
+					{#if key === 'mode' && !resolved.mode}<option value="" disabled>System</option>{/if}
 					{#each choices[key] as option (option)}
 						<option value={option}
 							>{titles.get(option) ?? option.charAt(0).toUpperCase() + option.slice(1)}</option
@@ -233,6 +301,9 @@
 		margin: 0;
 		padding: 0;
 		min-width: 0;
+	}
+	.history {
+		justify-self: start;
 	}
 	.starts,
 	.controls {
@@ -348,7 +419,7 @@
 	.swatch {
 		font-family: var(--font-mono);
 	}
-	select {
+	.editor :global(select) {
 		width: 100%;
 		min-width: 0;
 		font: inherit;

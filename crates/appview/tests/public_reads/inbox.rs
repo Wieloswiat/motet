@@ -172,6 +172,70 @@ async fn read_marks_follow_the_reader_and_placement_across_rebuilds() {
         .await;
 }
 
+async fn seed_unavailable_watches(pool: &PgPool, count: i32) {
+    sqlx::query(
+        "INSERT INTO service.inbox_subscriptions(actor, world, scene, following) \
+         SELECT $1, $2, 'old-' || i, true FROM generate_series(1, $3) i",
+    )
+    .bind(READER)
+    .bind(WORLD)
+    .bind(count)
+    .execute(pool)
+    .await
+    .expect("seed watches for scenes no longer available");
+}
+
+/// The settings page cannot name vanished scenes. Reusing an old count or deleting
+/// by World alone would discard another choice when one scene comes back.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL"]
+async fn clearing_unavailable_watches_requires_the_current_count_and_preserves_live_choices() {
+    let (pool, _, mut indexer, _) = setup_with(Archive::new(Arc::new(InMemory::new()), "archive")).await;
+    indexer.ingest(&[scene(SCENE), scene("other")]).await.unwrap();
+    let reader = Browser::new(&pool, READER);
+    let other = Browser::new(&pool, OTHER);
+    reader.save("Update", json!({"watching":"mute"})).await;
+    seed_unavailable_watches(&pool, 100).await;
+    let full = reader.get("Settings").await;
+    assert_eq!(full["unavailable"], 100);
+    assert_eq!(full["subscriptions"], json!([]));
+    let response = full.to_string();
+    assert!(!response.contains(WORLD));
+    assert!(!response.contains("old-"));
+    reader.save("Update", json!({"clearUnavailable":100})).await;
+    reader.save("Update", json!({"world":WORLD,"following":true})).await;
+    let live = reader.get("Settings").await;
+    assert_eq!(live["watching"], "mute");
+    assert!(live.get("unavailable").is_none());
+
+    for browser in [&reader, &other] {
+        browser
+            .save("Update", json!({"world":WORLD,"scene":SCENE,"level":"mute"}))
+            .await;
+    }
+    seed_unavailable_watches(&pool, 1).await;
+    indexer.ingest(&[delete(WORLD, SCENES, SCENE, 3)]).await.unwrap();
+    assert_eq!(reader.get("Settings").await["unavailable"], 2);
+    indexer
+        .ingest(&[record(WORLD, SCENES, SCENE, 4, "restored", scene_value(SCENE))])
+        .await
+        .unwrap();
+    for patch in [
+        json!({"actor":READER,"clearUnavailable":2}),
+        json!({"actor":READER,"clearUnavailable":1,"watching":"all"}),
+        json!({"actor":READER,"clearUnavailable":1,"world":WORLD,"following":false}),
+    ] {
+        reader
+            .call("Update", READER, Some(patch), StatusCode::BAD_REQUEST)
+            .await;
+    }
+    assert_eq!(reader.get("Settings").await["unavailable"], 1);
+    indexer.ingest(&[delete(WORLD, SCENES, SCENE, 5)]).await.unwrap();
+    reader.save("Update", json!({"clearUnavailable":2})).await;
+    assert_eq!(reader.get("Settings").await, live);
+    assert_eq!(other.get("Settings").await["unavailable"], 1);
+}
+
 /// A vanished scene must not permanently consume a slot. Reclaiming it
 /// automatically would also discard another reader's watch during a temporary outage.
 #[tokio::test]
@@ -189,15 +253,7 @@ async fn only_an_explicit_reset_releases_an_unavailable_subscription() {
             )
             .await;
     }
-    sqlx::query(
-        "INSERT INTO service.inbox_subscriptions(actor, world, scene, following) \
-         SELECT $1, $2, 'old-' || i, true FROM generate_series(1, 99) i",
-    )
-    .bind(READER)
-    .bind(WORLD)
-    .execute(&pool)
-    .await
-    .unwrap();
+    seed_unavailable_watches(&pool, 99).await;
     indexer.ingest(&[delete(WORLD, SCENES, SCENE, 3)]).await.unwrap();
     assert_eq!(reader.get("Settings").await["subscriptions"], json!([]));
     reader
@@ -420,6 +476,52 @@ async fn inbox_counts_require_a_browser_session() {
     }
 }
 
+async fn mute_words(pool: &PgPool, words: &[&str]) {
+    sqlx::query("INSERT INTO service.moderation_safety VALUES ($1, gen_random_uuid(), '{}', '{}', $2, 'warn', 'warn')")
+        .bind(READER)
+        .bind(words)
+        .execute(pool)
+        .await
+        .expect("set the reader’s muted words");
+}
+
+/// Lowercasing alone misses equivalent accents. Matching only the excerpt would
+/// count a muted post and let mark-all silently consume it.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL"]
+async fn word_mutes_match_canonical_equivalents_in_titles_and_full_bodies_before_counting_or_marking() {
+    let (pool, _, mut indexer, _) = setup_with(Archive::new(Arc::new(InMemory::new()), "archive")).await;
+    let body = format!("{} CAFÉ", "a".repeat(250));
+    indexer
+        .ingest(&[
+            scene(SCENE),
+            record(WORLD, SCENES, "other", 2, "title", scene_value("E\u{301}CLAT")),
+            post("p", 1, "first", post_value(WORLD, SCENE, &body)),
+            admission("a", "p", "first", AUTHOR, SCENE, 0, 1),
+            post("q", 2, "second", post_value(WORLD, "other", "Plain")),
+            admission("b", "q", "second", AUTHOR, "other", 0, 1),
+            post("r", 3, "third", post_value(WORLD, SCENE, "Cafe")),
+            admission("c", "r", "third", AUTHOR, SCENE, 0, 2),
+            post("s", 4, "fourth", post_value(WORLD, SCENE, "E\u{301}clat")),
+            admission("d", "s", "fourth", AUTHOR, SCENE, 0, 3),
+        ])
+        .await
+        .unwrap();
+    let reader = Browser::new(&pool, READER);
+    reader.save("Update", json!({"world":WORLD,"following":true})).await;
+    mute_words(&pool, &["éclat", "cafe\u{301}"]).await;
+    let page = reader.get("").await;
+    assert_eq!(page["counts"]["unread"], 1);
+    assert_eq!(page["items"][0]["excerpt"], "Cafe");
+    reader.save("Read", json!({"all":true,"read":true})).await;
+    sqlx::query("DELETE FROM service.moderation_safety WHERE actor = $1")
+        .bind(READER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reader.get("?filter=unread").await["counts"]["unread"], 3);
+}
+
 /// An override changes delivery, not who is followed. A bad quiet-hours
 /// update cannot silently enable mail, and safety filters still win.
 #[tokio::test]
@@ -456,13 +558,7 @@ async fn explicit_follows_respect_scene_precedence_and_safety_filters() {
     reader
         .save("Update", json!({"world":WORLD,"scene":SCENE,"level":"inherit"}))
         .await;
-    sqlx::query(
-        "INSERT INTO service.moderation_safety VALUES ($1, gen_random_uuid(), '{}', '{}', '{SECOND}', 'warn', 'warn')",
-    )
-    .bind(READER)
-    .execute(&pool)
-    .await
-    .unwrap();
+    mute_words(&pool, &["SECOND"]).await;
     assert_eq!(reader.get("").await["counts"]["watching"], 2);
     sqlx::query("UPDATE service.moderation_safety SET muted = ARRAY[$1::text] WHERE actor = $2")
         .bind(AUTHOR)

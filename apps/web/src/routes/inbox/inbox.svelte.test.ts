@@ -118,10 +118,11 @@ it('rejects another reader’s notifications before revealing titles or controls
 	await expect.element(screen.getByRole('button', { name: 'Mark all as read' })).toBeDisabled();
 });
 
-function captureChanges() {
+function captureChanges(unavailable?: number) {
 	const writes: string[] = [];
 	vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-		if (init.method !== 'POST') return Response.json(settings);
+		if (init.method !== 'POST')
+			return Response.json({ ...settings, unavailable: writes.length ? undefined : unavailable });
 		writes.push(String(init.body));
 
 		return Response.json({ actor: did, ok: true });
@@ -146,6 +147,41 @@ it('keeps following independent of notification levels on both World and scene c
 		{ actor: did, world, scene, level: 'inherit' },
 		{ actor: did, world, scene, following: false }
 	]);
+});
+
+// Unavailable choices use up the quota too. Existing exceptions must still be editable at the limit.
+it('offers a way to free space instead of a new watch when all 100 slots are in use', async () => {
+	const writes = captureChanges(99);
+	const form = await render(WorldNotifications, { did, world });
+	await expect
+		.element(form.getByRole('link', { name: 'Notification settings' }))
+		.toHaveAttribute('href', '/settings#notifications');
+	await expect
+		.element(form.getByRole('switch', { name: 'Watch this World' }))
+		.not.toBeInTheDocument();
+	await form.getByRole('button', { name: 'Use World setting' }).click();
+	await expect.element(form.getByText('Saved.')).toBeVisible();
+	expect(writes.map((body) => JSON.parse(body))).toEqual([
+		{ actor: did, world, scene, level: 'inherit' }
+	]);
+});
+
+// A temporary outage must not cost a watch if the reader cancels, or reset visible watches.
+it('confirms clearing only unavailable subscriptions and checks the result', async () => {
+	await page.viewport(390, 844);
+	const writes = captureChanges(99);
+	vi.stubGlobal('confirm', () => false);
+	const form = await render(Notifications, { did });
+	const clear = form.getByRole('button', { name: 'Clear unavailable' });
+	await expect.element(form.getByText(/99 of your 100/)).toBeVisible();
+	await clear.click();
+	expect(writes).toHaveLength(0);
+	vi.stubGlobal('confirm', () => true);
+	await clear.click();
+	await expect.element(form.getByText('Saved.')).toBeVisible();
+	await expect.element(clear).not.toBeInTheDocument();
+	await expect.element(form.getByRole('link', { name: 'Arrival' })).toBeVisible();
+	expect(writes.map((body) => JSON.parse(body))).toEqual([{ actor: did, clearUnavailable: 99 }]);
 });
 
 // Updating the digest schedule must not opt in to email or push, even for an overnight range.

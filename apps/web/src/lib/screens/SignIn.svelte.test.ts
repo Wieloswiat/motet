@@ -131,3 +131,32 @@ it('requires consent to replace expired sessions on either OAuth start', async (
 		{ returnTo: '/', replace: 'true' }
 	]);
 });
+
+// A remote sign-out must not force a browser to discard its other accounts,
+// or let signup silently opt in to restoring them.
+it('offers fresh sign-in to keep saved accounts and separates consent to remove them', async () => {
+	const requests: object[] = [];
+	vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+		if (!(init.body instanceof URLSearchParams)) throw new Error('Expected a sign-in form');
+		requests.push({ path, ...Object.fromEntries(init.body) });
+
+		return Response.json({ reason: 'resume' }, { status: 409 });
+	});
+	const screen = await render(SignIn, { account: null, returnTo: '/', signupHost: 'pds.test' });
+	const signup = screen.getByRole('button', { name: /Create an account/ });
+	await screen.getByRole('textbox').fill('river.example');
+	await screen.getByRole('button', { name: 'Continue' }).click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/same account/);
+	await expect.element(signup).toBeDisabled();
+	await screen.getByRole('button', { name: 'Sign in and keep accounts' }).click();
+	await screen.getByRole('checkbox').click();
+	await signup.click();
+	await expect.element(signup).toBeDisabled();
+	await expect.element(screen.getByRole('checkbox')).not.toBeChecked();
+	const signIn = { path: '/oauth/sign-in', returnTo: '/', identifier: 'river.example' };
+	expect(requests).toEqual([
+		signIn,
+		{ ...signIn, resume: 'true' },
+		{ path: '/oauth/sign-up', returnTo: '/', replace: 'true' }
+	]);
+});

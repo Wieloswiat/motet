@@ -20,6 +20,9 @@ pub struct InboxSettingsOutput {
     pub quiet_start: Option<String>,
     pub subscriptions: Vec<Subscription>,
     pub time_zone: String,
+    /// Number of saved watches and overrides whose World or scene is no longer public. Omitted if none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<i64>,
     pub watching: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

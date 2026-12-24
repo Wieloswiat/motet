@@ -168,6 +168,8 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
             .context("tenor client")?,
     );
     let space_client = public_space::Client::new(fetcher.clone(), Arc::clone(&resolver));
+    // A cached PDS can still serve the old repository after an account move.
+    let accounts = DidResolver::new(fetcher.clone(), args.config.plc_directory.clone()).without_cache();
     let oauth = auth::Server::new(
         pool.clone(),
         args.public_origin.clone(),
@@ -175,7 +177,7 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
         &args.oauth_signing_key_file,
         &args.session_key_file,
         fetcher,
-        Arc::clone(&resolver),
+        Arc::new(accounts),
     )
     .context("AppView OAuth")?;
     let oauth = match args.invited_player_pds.as_ref().or(args.private_consent_pds.as_ref()) {

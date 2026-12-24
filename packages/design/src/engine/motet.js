@@ -171,17 +171,19 @@ const motet = (function () {
     var dL = depth * S.step;
     var dominant = (rec.imagery && rec.imagery.dominant) || p.dominant;
     var tint = clamp((mat.tint || 0) / 100, 0, 0.12);
+    var groundAnchor = dark ? '#ffffff' : '#000000';
+    var groundDir = dark ? -1 : 1;
     var surf = function (L, cMul) {
       var base = { l: clamp(L + dL, 0, 1), c: nc * (cMul == null ? 1 : cMul), h: nh };
       if (tint) base = mix(base, { l: base.l, c: Math.max(ac, 0.05), h: prim.h }, tint * 2.2, true);
       if (dominant && mat.mica) base = mix(base, fromHex(dominant), 0.07, true);
+      /* At high depth even white ink can fall short on a dark overlay. */
+      if (high) return solveL(base.h, base.c, [groundAnchor], ROLE_CHECKS.ink.high, groundDir, base.l);
       return gamut(base);
     };
     var lc = dark ? 1 : 0.55;
     var ov = (p.overrides && p.overrides[mode]) || {};
-    var groundAnchor = dark ? '#ffffff' : '#000000';
     var groundHeadroom = high ? 16 : (dark ? 12.5 : 13.5);
-    var groundDir = dark ? -1 : 1;
     var applyGroundOverride = function (role, baseCol) {
       if (!ov[role]) return baseCol;
       var want = fromHex(ov[role]);
@@ -200,7 +202,7 @@ const motet = (function () {
     var dir = dark ? 1 : -1;
     var grainBump = [0, 0.04, 0.12, 0.24, 0.36][clamp(Math.round(mat.grain || 0), 0, 4)];
 
-    var ink = solveL(nh, Math.min(nc * 1.5, 0.02), grounds, high ? 15 : 12, dir, dark ? 0.86 : 0.3);
+    var ink = solveL(nh, Math.min(nc * 1.5, 0.02), grounds, high ? ROLE_CHECKS.ink.high : 12, dir, dark ? 0.86 : 0.3);
     var inkMuted = solveL(nh, Math.min(nc * 2.2, 0.03), grounds, (high ? 7.6 : 4.95) + grainBump, dir, dark ? 0.66 : 0.55);
     var line = solveL(nh, nc * 1.6, [surface, raised], high ? 3.1 : 1.32, dir, dark ? 0.26 : 0.9);
     var lineStrong = solveL(nh, nc * 2, [surface, raised, quiet], high ? 4.6 : 3.05, dir, dark ? 0.4 : 0.72);
@@ -300,7 +302,7 @@ const motet = (function () {
     /* authored foreground overrides: accepted only when they keep their contrast target */
     var GROUND_OVERRIDES = { canvas: 1, surface: 1, 'surface-quiet': 1, 'surface-raised': 1, 'surface-overlay': 1, 'accent-soft': 1, 'ornament-soft': 1 };
     Object.keys(ov).forEach(function (role) {
-      if (!roles[role] || GROUND_OVERRIDES[role]) return;
+      if (!roles[role] || GROUND_OVERRIDES[role] || role === 'on-accent') return;
       var want = fromHex(ov[role]);
       var check = ROLE_CHECKS[role];
       if (!check) { roles[role] = want; return; }
@@ -328,10 +330,12 @@ const motet = (function () {
         adjust(role, 'override', want, roles[role], t, 'Your ' + (ROLE_WORDS[role] || role) + ' colour was ' + way(want, roles[role]) + ' to keep ' + t + ':1 on ' + (GROUND_WORDS[check.on[0]] || check.on[0]) + '.');
       }
     });
-    if (ov.accent && ov['on-accent']) {
+    /* The final fill, not the page mode or override order, determines which way to move its label. */
+    if (ov['on-accent']) {
       var wantOn = fromHex(ov['on-accent']);
-      if (contrast(wantOn, roles.accent) < labelTarget) {
-        var onDir = lum(roles.accent) > 0.25 ? -1 : 1;
+      if (hexContrast(wantOn, roles.accent) >= labelTarget) roles['on-accent'] = wantOn;
+      else {
+        var onDir = pickOn(roles.accent) === onLight ? 1 : -1;
         roles['on-accent'] = solveL(wantOn.h, wantOn.c, [roles.accent], labelTarget, onDir, wantOn.l);
         adjust('on-accent', 'override', wantOn, roles['on-accent'], labelTarget, 'Your text-on-accent colour was ' + way(wantOn, roles['on-accent']) + ' to keep ' + labelTarget + ':1 on the accent.');
       }
@@ -2628,7 +2632,7 @@ export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLa
       var actions = [];
       if (p.clearable) {
         var clr = IconButton({ icon: 'close', label: L.clear + (label ? ': ' + label : ''), size: 'sm', tip: false });
-        clr.addEventListener('click', function () { empty = true; hexInput.value = ''; render(); emit(root, 'change', { value: null }); });
+        clr.addEventListener('click', function () { empty = true; render(); emit(root, 'change', { value: null }); });
         actions.push(clr);
       }
       control = InputBox({ leading: trigger, leadingText: true, actions: actions }, hexInput);
@@ -2642,6 +2646,12 @@ export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLa
 
     /* state -> view */
     var drawnHue = null, drawnAgainst = null, raf = 0;
+    var hexField = hexInput || fX.input;
+    function clearHexError() {
+      if (!hexField.hasAttribute('aria-invalid')) return;
+      hexField.removeAttribute('aria-invalid');
+      root.setHelp(p.help);
+    }
     function shown() { return C.gamut(want); }
     function render(skip) {
       var s = shown(), hex = C.toHex(s);
@@ -2651,8 +2661,10 @@ export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLa
         trigger.setAttribute('aria-label', L.choose + (label ? ', ' + label : '') + (empty ? '' : ', ' + hex));
         trigger.toggleAttribute('data-empty', empty);
       }
-      if (hexInput && skip !== hexInput) hexInput.value = empty ? '' : hex;
-      if (fX && skip !== fX.input) fX.input.value = hex;
+      if (skip !== hexField) {
+        hexField.value = empty && hexInput ? '' : hex;
+        clearHexError();
+      }
       if (skip !== fL.input) fL.input.value = nf(s.l * 100, 1);
       if (skip !== fC.input) fC.input.value = nf(s.c, 3);
       if (skip !== fH.input) fH.input.value = nf(want.h, 0);
@@ -2791,21 +2803,18 @@ export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLa
       });
       f.input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); f.input.dispatchEvent(new Event('change')); } });
     });
-    [hexInput, fX && fX.input].forEach(function (inp) {
-      if (!inp) return;
-      inp.addEventListener('input', function () {
-        var hx = normHex(inp.value);
-        inp.removeAttribute('aria-invalid');
-        if (hx && inp.value.replace('#', '').length === 6) { setHex(hx, true); render(inp); emit(root, 'input', { value: root.value, lch: shown() }); }
-      });
-      inp.addEventListener('change', function () {
-        if (!inp.value.trim() && p.clearable) { empty = true; render(); emit(root, 'change', { value: null }); return; }
-        var hx = normHex(inp.value);
-        if (hx) { inp.removeAttribute('aria-invalid'); setHex(hx, true); emitChange(); root.setHelp(p.help); }
-        else { inp.setAttribute('aria-invalid', 'true'); root.setHelp(L.invalid, 'danger'); }
-      });
-      inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); inp.dispatchEvent(new Event('change')); } });
+    hexField.addEventListener('input', function () {
+      var hx = normHex(hexField.value);
+      clearHexError();
+      if (hx && hexField.value.replace('#', '').length === 6) { setHex(hx, true); render(hexField); emit(root, 'input', { value: root.value, lch: shown() }); }
     });
+    hexField.addEventListener('change', function () {
+      if (!hexField.value.trim() && p.clearable) { empty = true; render(); emit(root, 'change', { value: null }); return; }
+      var hx = normHex(hexField.value);
+      if (hx) { setHex(hx, true); emitChange(); }
+      else { hexField.setAttribute('aria-invalid', 'true'); root.setHelp(L.invalid, 'danger'); }
+    });
+    hexField.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); hexField.dispatchEvent(new Event('change')); } });
 
     /* popup behaviour */
     var unOut = null;
@@ -2813,7 +2822,7 @@ export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLa
       if (!trigger) return;
       trigger.setAttribute('aria-expanded', 'true');
       openPopup(panel, control, { align: 'start' });
-      drawnHue = null; render();
+      drawnHue = null; render(hexField);
       thumb.focus();
       unOut = outside([panel, control], function () { close(false); });
     }
@@ -2836,8 +2845,14 @@ export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLa
     });
     root.open = open; root.close = close;
     root.setValue = function (hex) { var hx = normHex(hex); if (!hx) { empty = true; render(); return; } setHex(hx, true); render(); };
-    root.setAgainst = function (list) { against = list || []; render(); };
-    root.setHelp = function (text, tone) { if (!help) return; help.hidden = !text; help.lastChild.textContent = text || ''; if (tone) help.setAttribute('data-tone', tone); else help.removeAttribute('data-tone'); };
+    // A contrast refresh is not a colour choice. Keep the text the user is still editing.
+    root.setAgainst = function (list) { against = list || []; render(hexField); };
+    root.setHelp = function (text, tone) {
+      if (!help) return;
+      if (hexField.hasAttribute('aria-invalid')) { text = L.invalid; tone = 'danger'; }
+      help.hidden = !text; help.lastChild.textContent = text || '';
+      if (tone) help.setAttribute('data-tone', tone); else help.removeAttribute('data-tone');
+    };
     render();
     return root;
   }

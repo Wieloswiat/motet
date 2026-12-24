@@ -1,20 +1,22 @@
-//! Applications belong to the applicant and World owner. Never copy answers
-//! or notes into a repo, Space, audit subject or operation receipt.
+//! Only the applicant, the owner and explicitly approved reviewers see active
+//! answers. Keep answers and notes out of repos, Spaces, audits and receipts.
+
+mod reviewers;
 
 use atproto_lexicon::validation::syntax::validate_record_key;
 use atproto_record::{datetime::Datetime, tid::Tid};
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use motet_lexicons::at_motet_pilot_play_applications::{ApplicationsInput, ApplicationsOutput, NSID};
+use motet_lexicons::at_motet_pilot_play_applications::{ApplicationsInput, ApplicationsOutput, NSID, Reviewer};
 use motet_lexicons::at_motet_pilot_worlddefs::{Application, Config, Details, Recruiting, Settings};
 use motet_rules::Did;
 use motet_xrpc::server::Service;
 use motet_xrpc::{Access, Kind, Method, XrpcError};
 use sha2::{Digest as _, Sha256};
 
+use self::reviewers::Reviewers;
 use crate::authorization::{Actor, require_active_world};
 use crate::membership::Roster;
 use crate::shard::{Handle, Op, Txn};
@@ -84,7 +86,7 @@ struct Manage {
 
 struct Recruitment {
     settings: Settings,
-    /// See [`terms`]. Every revision in this method's contract is this one.
+    /// The terms revision does not depend on reviewer appointments.
     revision: String,
     roster: Roster,
     available: i64,
@@ -118,6 +120,9 @@ fn terms(settings: &Settings) -> Result<String, SpaceError> {
             off_screen,
             never,
             recruiting,
+            announcement: _,
+            locations: _,
+            arcs: _,
             genre: _,
             language: _,
             system: _,
@@ -209,34 +214,45 @@ impl Op for Manage {
         // authorize another request with a different body.
         actor.consume(txn).await?;
         let info = require_active_world(txn, &actor.world).await?;
-        let review = request.action == "list" || request.member.is_some();
-        if review && actor.member != info.owner {
+        let owner = info.owner == actor.member;
+        let manage = matches!(request.action.as_str(), "appoint" | "revoke");
+        if manage && !owner {
             return Err(SpaceError::NotAuthorized);
         }
         let roster = Roster::public(txn, info).await?;
-        if review || matches!(request.action.as_str(), "join" | "submit") {
+        let reviewers = Reviewers::current(txn, &actor.world).await?;
+        let appointment = reviewers.appointment(txn, &actor).await?;
+        let review = request.action == "list" || request.member.is_some();
+        let delegated = if review && !owner {
+            Some(appointment.ok_or(SpaceError::NotAuthorized)?)
+        } else {
+            None
+        };
+        if owner || appointment.is_some() || matches!(request.action.as_str(), "join" | "submit") {
             roster.authorize(txn, NSID).await?;
         }
         let settings = crate::management::current(txn, &actor.world).await?;
         let mut recruitment = Recruitment::current(txn, settings, roster).await?;
         let target_did = request.member.take();
         let target = target_did.as_deref().unwrap_or(actor.member.as_str());
-        if let Some(op) = &request.op {
-            let key = keys::application_operation(&actor.world, &actor.member, op);
-            let digest = Sha256::digest(spaces::encode(&(target, &request))?);
-            if let Some(previous) = txn.get(&key).await? {
-                if txn.open_application(&key, &previous)? != digest.as_slice() {
-                    return Err(SpaceError::Conflict);
-                }
-            } else {
-                recruitment.change(txn, &actor, &mut request, target).await?;
-                let receipt = txn.seal_application(&key, &digest)?;
-                txn.put(key, receipt.into());
-            }
-        }
+        let visible = if let Some(reviewer) = delegated
+            && request.action != "list"
+        {
+            let index = keys::pending_application(&actor.world, target);
+            let grants = txn.get(&index).await?.unwrap_or_default();
+            reviewers::shared(txn, &index, &grants, reviewer)?
+        } else {
+            true
+        };
+        recruitment
+            .change_once(txn, &actor, &mut request, target, &reviewers, visible)
+            .await?;
         // Retries return current state, never withdrawn answers or revoked access.
         let (applications, cursor) = if request.action == "list" {
-            list(txn, &actor.world, request.cursor.as_deref()).await?
+            list(txn, &actor.world, request.cursor.as_deref(), delegated).await?
+        } else if manage || !visible || (delegated.is_some() && request.action != "revise") {
+            // A retry after another decision must not reveal a terminal note.
+            (Vec::new(), None)
         } else {
             (load(txn, &actor.world, target).await?.into_iter().collect(), None)
         };
@@ -251,7 +267,17 @@ impl Op for Manage {
         let remaining = form(&recruitment.settings)
             .and_then(|r| r.seats)
             .map(|_| recruitment.available);
+        let reviewer = appointment.is_some().then_some(true);
+        let reviewers = if manage {
+            Reviewers::current(txn, &actor.world).await?
+        } else {
+            reviewers
+        };
         Ok(ApplicationsOutput {
+            reviewer,
+            review_revision: reviewers.revision,
+            reviewers: (owner && (manage || matches!(request.action.as_str(), "status" | "list")))
+                .then_some(reviewers.entries),
             closed: recruitment.closed(&request.action, applications.first()),
             member,
             invited: invited.then_some(true),
@@ -268,12 +294,44 @@ impl Op for Manage {
 }
 
 impl Recruitment {
+    async fn change_once(
+        &mut self,
+        txn: &mut Txn<'_>,
+        actor: &Actor,
+        request: &mut ApplicationsInput,
+        target: &str,
+        reviewers: &Reviewers,
+        visible: bool,
+    ) -> Result<(), SpaceError> {
+        let Some(op) = &request.op else { return Ok(()) };
+        let key = keys::application_operation(&actor.world, &actor.member, op);
+        let digest = Sha256::digest(spaces::encode(&(target, &request))?);
+        if let Some(previous) = txn.get(&key).await? {
+            if txn.open_application(&key, &previous)? != digest.as_slice() {
+                return Err(SpaceError::Conflict);
+            }
+            return Ok(());
+        }
+        if !visible {
+            return Err(SpaceError::NotAuthorized);
+        }
+        if matches!(request.action.as_str(), "appoint" | "revoke") {
+            reviewers.change(txn, actor, request, target).await?;
+        } else {
+            self.change(txn, actor, request, target, reviewers).await?;
+        }
+        let receipt = txn.seal_application(&key, &digest)?;
+        txn.put(key, receipt.into());
+        Ok(())
+    }
+
     async fn change(
         &mut self,
         txn: &mut Txn<'_>,
         actor: &Actor,
         request: &mut ApplicationsInput,
         target: &str,
+        reviewers: &Reviewers,
     ) -> Result<(), SpaceError> {
         let action = request.action.as_str();
         if action == "join" {
@@ -295,6 +353,11 @@ impl Recruitment {
             let fields = form(&self.settings)
                 .and_then(|r| r.fields.as_ref())
                 .ok_or(SpaceError::Conflict)?;
+            // Only a submission replaces the audience. Asking for changes
+            // preserves it, even if the owner has since added reviewers.
+            let index = keys::pending_application(&actor.world, target);
+            let consent = reviewers.consent(txn, &index, request.review_revision.as_deref())?;
+            txn.put(index, consent);
             Application {
                 member: target.into(),
                 revision: self.revision.clone(),
@@ -348,6 +411,7 @@ fn active(application: &Application) -> bool {
 // A grant or removal (including a generic Space write) supersedes pending
 // requests. Reviewing a stale request must never undo a later removal.
 pub(crate) fn supersede(txn: &mut Txn<'_>, world: &Did, target: &str) {
+    txn.delete(keys::application_reviewer(world, target));
     txn.delete(keys::application(world, target));
     txn.delete(keys::pending_application(world, target));
 }
@@ -371,15 +435,13 @@ async fn store(txn: &mut Txn<'_>, world: &Did, application: &Application) -> Res
     let key = keys::application(world, &application.member);
     let sealed = txn.seal_application(&key, &spaces::encode(application)?)?;
     txn.put(key, sealed.into());
-    let index = keys::pending_application(world, &application.member);
     if active(application) {
-        txn.put(index, Bytes::new());
         let pending = txn.scan(&keys::pending_application(world, ""), MAX_PENDING + 1).await?;
         if pending.len() > MAX_PENDING {
             return Err(SpaceError::Conflict);
         }
     } else {
-        txn.delete(index);
+        txn.delete(keys::pending_application(world, &application.member));
     }
     Ok(())
 }
@@ -388,17 +450,23 @@ async fn list(
     txn: &Txn<'_>,
     world: &Did,
     cursor: Option<&str>,
+    delegated: Option<&Reviewer>,
 ) -> Result<(Vec<Application>, Option<String>), SpaceError> {
     // Scan only the bounded active DID index. Historical decisions and
     // private answers for other pages never enter this request.
     let prefix = keys::pending_application(world, "");
     let mut applications = Vec::with_capacity(PAGE_SIZE);
-    for (key, _) in txn.scan(&prefix, MAX_PENDING).await? {
+    for (key, grants) in txn.scan(&prefix, MAX_PENDING).await? {
         let target = key
             .strip_prefix(prefix.as_slice())
             .and_then(|raw| std::str::from_utf8(raw).ok())
             .ok_or(SpaceError::Conflict)?;
         if cursor.is_some_and(|after| target <= after) {
+            continue;
+        }
+        if let Some(reviewer) = delegated
+            && !reviewers::shared(txn, &key, &grants, reviewer)?
+        {
             continue;
         }
         if applications.len() == PAGE_SIZE {

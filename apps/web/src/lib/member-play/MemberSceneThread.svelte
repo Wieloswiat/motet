@@ -58,7 +58,7 @@
 		{#if scene.places.length === 0}
 			<p>{laterPage ? 'No posts on this page.' : 'No posts have been admitted yet.'}</p>
 		{:else}
-			<SafetyReader {actor}>
+			<SafetyReader {actor} page={scene}>
 				{#each scene.places as entry (`${entry.place.epoch}:${entry.place.seq}`)}
 					{#if entry.kind === 'post'}
 						{@const ooc = entry.register === 'out-of-character'}

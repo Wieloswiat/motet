@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Create a public character in the signed-in player's repository. Retry the same operation with the same text. Never replaces an existing record.",
+			"description": "Create a public character in the signed-in player's repository. Retry the same operation with the same text and portrait. Never replaces an existing record.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
@@ -34,6 +34,11 @@
 						"sheet": {
 							"type": "ref",
 							"ref": "at.motet.pilot.character#sheet"
+						},
+						"portraitJpeg": {
+							"type": "string",
+							"maxLength": 320000,
+							"description": "Public JPEG in standard padded base64, at most 240000 bytes and 1024 pixels on each side. Requires a browser session pinned to the author. Motet re-encodes the pixels before upload."
 						}
 					}
 				}

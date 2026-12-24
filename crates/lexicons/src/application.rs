@@ -1,9 +1,11 @@
 //! The same privacy and form checks apply on both sides of the World RPC.
 
 use atproto_lexicon::validation::ValidateFlags;
-use atproto_lexicon::validation::syntax::{validate_datetime, validate_did, validate_record_key, validate_tid};
+use atproto_lexicon::validation::syntax::{
+    validate_cid, validate_datetime, validate_did, validate_record_key, validate_tid,
+};
 
-use crate::at_motet_pilot_play_applications::ApplicationsInput;
+use crate::at_motet_pilot_play_applications::{ApplicationsInput, ApplicationsOutput};
 use crate::at_motet_pilot_worlddefs::{Answer, Application, Field};
 
 fn member(did: &str) -> bool {
@@ -25,12 +27,13 @@ impl ApplicationsInput {
     pub fn valid(&self) -> bool {
         let action = self.action.as_str();
         let review = matches!(action, "accept" | "decline" | "revise");
-        if !review && !matches!(action, "status" | "list" | "join" | "submit" | "withdraw") {
+        let appointment = matches!(action, "appoint" | "revoke");
+        if !review && !appointment && !matches!(action, "status" | "list" | "join" | "submit" | "withdraw") {
             return false;
         }
         self.extra.is_empty()
             && validate_did(&self.world).is_ok()
-            && self.member.is_some() == review
+            && self.member.is_some() == (review || appointment)
             && self.member.as_ref().is_none_or(|did| did != &self.world && member(did))
             && self.cursor.as_deref().is_none_or(|did| action == "list" && member(did))
             && self.op.is_none() == matches!(action, "status" | "list")
@@ -38,9 +41,16 @@ impl ApplicationsInput {
                 .op
                 .as_deref()
                 .is_none_or(|op| op.len() <= 128 && validate_record_key(op).is_ok())
-            && self.revision.is_some() == matches!(action, "join" | "submit" | "accept")
-            && self.revision.as_deref().is_none_or(|rev| text(rev, 512, false))
-            && (action == "submit" || self.version.is_some() == (review || action == "withdraw"))
+            && self.revision.is_some() == (appointment || matches!(action, "join" | "submit" | "accept"))
+            && self
+                .revision
+                .as_deref()
+                .is_none_or(|rev| text(rev, 512, false) && (!appointment || validate_cid(rev).is_ok()))
+            && self
+                .review_revision
+                .as_deref()
+                .is_none_or(|rev| action == "submit" && audience(rev))
+            && (action == "submit" || self.version.is_some() == (review || matches!(action, "withdraw" | "revoke")))
             && self
                 .version
                 .as_deref()
@@ -49,6 +59,56 @@ impl ApplicationsInput {
             && self.answers.as_deref().is_none_or(valid_answers)
             && (action == "decline" || self.note.is_some() == (action == "revise"))
             && self.note.as_deref().is_none_or(|note| text(note, 1000, true))
+    }
+}
+
+fn audience(revision: &str) -> bool {
+    revision.len() == 43
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+impl ApplicationsOutput {
+    /// A reviewer must never receive the owner's roster, a terminal note,
+    /// or the personal answers of someone whose case they just closed.
+    #[must_use]
+    pub fn valid_review(&self, action: &str, actor: &str) -> bool {
+        if self.review_revision.as_deref().is_some_and(|rev| !audience(rev)) {
+            return false;
+        }
+        if matches!(action, "appoint" | "revoke") && (self.reviewers.is_none() || !self.applications.is_empty()) {
+            return false;
+        }
+        if self.reviewer == Some(true) {
+            return self.member
+                && self.reviewers.is_none()
+                && self.review_revision.is_some()
+                && match action {
+                    "accept" | "decline" => self.applications.is_empty(),
+                    "revise" => self
+                        .applications
+                        .iter()
+                        .all(|entry| matches!(entry.status.as_str(), "pending" | "revise")),
+                    _ => true,
+                };
+        }
+        let Some(entries) = &self.reviewers else { return true };
+        self.member
+            && matches!(action, "status" | "list" | "appoint" | "revoke")
+            && entries.len() <= 100
+            && (self.review_revision.is_none() || !entries.is_empty())
+            && entries.iter().all(|entry| {
+                entry.extra.is_empty()
+                    && entry.member != actor
+                    && entry.member != self.world
+                    && member(&entry.member)
+                    && validate_cid(&entry.revision).is_ok()
+                    && validate_tid(&entry.version).is_ok()
+            })
+            && entries
+                .windows(2)
+                .all(|pair| matches!(pair, [left, right] if left.member < right.member))
     }
 }
 

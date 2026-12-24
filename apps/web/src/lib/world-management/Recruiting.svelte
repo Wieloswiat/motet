@@ -106,7 +106,7 @@
 	const fields = $derived(call.fields ?? []);
 	const inviteOnly = $derived(details.joinPolicy === 'invite');
 
-	const savedAnnouncement = $derived(
+	const hasAnnouncement = $derived(
 		[call.title, call.notice, call.closesAt].some((value) => value?.trim())
 	);
 
@@ -241,7 +241,7 @@
 		<details class="announcement">
 			<summary
 				>Recruiting announcement
-				<span class="m-field__help">{savedAnnouncement ? 'Saved' : 'Not set'}</span></summary
+				<span class="m-field__help">{hasAnnouncement ? 'Set' : 'Not set'}</span></summary
 			>
 			<div class="announcement-fields">
 				{@render titleField()}
@@ -273,7 +273,8 @@
 			>
 		</div>
 		<p class="m-field__help">
-			Questions are public. Answers are private to the player and World owner.
+			Questions are public. The World owner can read answers. Other reviewers need the player’s
+			permission.
 		</p>
 		{#if preview}
 			<fieldset class="preview" disabled>

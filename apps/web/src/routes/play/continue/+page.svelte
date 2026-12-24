@@ -38,12 +38,14 @@
 	let worldInput = $state('');
 	let invitationActor = $state('');
 	let membership = $state('');
+	let roster = $state<Membership>();
 	let membersOnly = $state<boolean>();
 	const privatePlay = $derived(data.memberPlayEnabled && data.memberPlay === 'available');
 	let selectedWorld = $state.raw<HostedWorld>();
 	let canOpen = $state(false);
 	let manage = $state(false);
 	let manager = $state<WorldManager>();
+	let sceneSetup = $state<MemberSceneOpen>();
 	let openingAttempt = $state<string | null>(null);
 	let labels = $state.raw<DirectoryEntry[]>([]);
 	let rosterApproval = $state('');
@@ -53,6 +55,7 @@
 	let laterPage = $state(false);
 	let pausedSelection = $state<string>();
 	let busy = $state(false);
+	const worldBusy = $derived(busy || !!sceneSetup?.isBusy());
 	let issue = $state('');
 	let hidden = $state(false);
 	let keepDraft = $state(false);
@@ -75,6 +78,10 @@
 		scene = null;
 		laterPage = false;
 		sceneApproval = false;
+	}
+
+	function canLeaveWorld(): boolean {
+		return !worldBusy && (!sceneSetup || sceneSetup.canLeave());
 	}
 
 	function forgetWorld(): void {
@@ -186,7 +193,7 @@
 	async function checkOpeningAccess(): Promise<void> {
 		const did = worldInput;
 
-		if (membership !== 'owner' || !membersOnly || !privatePlay) return;
+		if (roster?.isBusy() || membership !== 'owner' || !membersOnly || !privatePlay) return;
 		const actor = data.session?.did;
 		const result = await reenterMembersWorld(did, 'play');
 
@@ -425,7 +432,7 @@
 		id="main-content"
 		tabindex="-1"
 		bind:this={main}
-		aria-busy={busy}
+		aria-busy={worldBusy}
 	>
 		{#if hidden}
 			<h1 class="m-world__sceneTitle">Member access</h1>
@@ -617,30 +624,45 @@
 					<button
 						class="m-button m-button--variant_filled"
 						type="button"
-						disabled={busy}
-						onclick={() => run(() => checkWorld(worldInput))}>Find scenes</button
+						disabled={worldBusy}
+						onclick={() => {
+							if (canLeaveWorld()) void run(() => checkWorld(worldInput));
+						}}>Find scenes</button
 					>
 					{#if membership === 'owner'}
 						<button
 							class="m-button m-button--variant_outline"
 							type="button"
-							disabled={busy}
+							disabled={worldBusy}
 							onclick={() => {
+								if (!canLeaveWorld()) return;
+								canOpen = false;
 								manage = true;
 								focusHeading();
 							}}><span class="m-icon" aria-hidden="true">tune</span>Manage World</button
 						>
 						{#if canOpen}
 							<MemberSceneOpen
+								bind:this={sceneSetup}
 								actor={data.session.did}
 								world={worldInput}
 								onrecheck={() => run(checkOpeningAccess)}
 							/>
+							<button
+								type="button"
+								class="m-button m-button--variant_text"
+								disabled={worldBusy}
+								onclick={() => {
+									if (!canLeaveWorld()) return;
+									canOpen = false;
+									focusHeading();
+								}}>Close scene setup</button
+							>
 						{:else}
 							<button
 								type="button"
 								class="m-button m-button--variant_outline"
-								disabled={busy}
+								disabled={busy || roster?.isBusy()}
 								onclick={() => run(checkOpeningAccess)}>Check access to open scenes</button
 							>
 						{/if}
@@ -654,6 +676,8 @@
 				{/if}
 				{#key `${target}/${invitationActor}`}
 					<Membership
+						bind:this={roster}
+						disabled={canOpen || (membership === 'owner' && busy)}
 						world={target}
 						actor={data.session.did}
 						onstatus={(status, policy) => {
@@ -665,8 +689,9 @@
 				<button
 					class="m-button m-button--variant_text"
 					type="button"
-					disabled={busy}
+					disabled={worldBusy}
 					onclick={() => {
+						if (!canLeaveWorld()) return;
 						forgetWorld();
 						focusHeading();
 					}}>Back to member access</button

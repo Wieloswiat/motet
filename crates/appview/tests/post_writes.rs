@@ -687,6 +687,26 @@ impl Fixture {
         }
     }
 
+    async fn fresh_author_session(&self) -> String {
+        let existing = Grant {
+            did: AUTHOR.into(),
+            handle: "alice.example".into(),
+            pds: self.pds_url.clone(),
+            issuer: self.pds_url.clone(),
+            token_endpoint: format!("{}/oauth/token", self.pds_url),
+            revocation_endpoint: None,
+            access_token: "fresh".into(),
+            refresh_token: "fresh-refresh".into(),
+            expires_at: Utc::now().timestamp() + 600,
+            scope: "atproto".into(),
+            dpop_private_key: vec![3; 32],
+        };
+        self.store
+            .create_session(&existing, Utc::now() + ChronoDuration::hours(1))
+            .await
+            .expect("new session")
+    }
+
     async fn expire_access_token(&mut self) {
         let mut grant = self
             .store
@@ -1901,6 +1921,56 @@ async fn fault_pending_then_lost_response_survives_takeover_and_admits_once() {
     );
 }
 
+/// A delayed request can miss the fresh login's queue scan and leave a revoked
+/// session at the head of the queue. Only the fresh browser may send the draft.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn sign_out_everywhere_fences_a_delayed_post_without_blocking_the_next_login() {
+    let mut fixture = Fixture::new(false).await;
+    let other_browser = fixture.fresh_author_session().await;
+    let op = atproto_record::tid::Tid::new().to_string();
+    let (checking, release) = pause_at(&fixture.network.scene_check_pause);
+    let request = fixture.post_request_with(&op, "Hello");
+    let router = fixture.router.clone();
+    let delayed = tokio::spawn(async move { router.oneshot(request).await.expect("AppView response") });
+    reached(checking).await;
+
+    let logout = Request::post("/oauth/sign-out-everywhere")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, format!("__Host-motet_session={other_browser}"))
+        .header("x-motet-account", AUTHOR)
+        .body(Body::empty())
+        .unwrap();
+    let response = fixture.auth.router().oneshot(logout).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    fixture.cookie = fixture.fresh_author_session().await;
+    let fresh = SessionRef::from_cookie(&fixture.cookie).unwrap();
+    outbox::resume_account(&fixture.pool, AUTHOR, &fresh).await.unwrap();
+    fixture.network.visible.store(true, Ordering::SeqCst);
+    release.send(()).expect("scene response");
+    assert_eq!(delayed.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let queued: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM service.outbox WHERE account = $1)")
+        .bind(AUTHOR)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(!queued, "a later sign-in must not publish the stale draft");
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
+
+    // Older rows have no account lookup hint. The sealed grant still identifies the author.
+    sqlx::query("UPDATE service.oauth_sessions SET account = NULL WHERE id = $1")
+        .bind(fresh.as_bytes())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (status, post) = fixture.post_with(&op, "Hello").await;
+    assert_eq!(status, StatusCode::OK, "{post}");
+    assert_eq!(post["uri"], format!("at://{AUTHOR}/at.motet.pilot.post/{op}"));
+    assert_eq!(post["status"], "admitted");
+    assert_eq!(fixture.post().await.1["status"], "admitted");
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 2);
+}
+
 /// Sign-out must stop service-token use without losing an uncertain admission;
 /// only a fresh session for the same DID can resume the queued operation.
 #[tokio::test]
@@ -1944,24 +2014,7 @@ async fn revoked_session_pauses_until_same_account_signs_in_again() {
         .await
         .expect("paused");
     assert!(paused);
-    let existing = Grant {
-        did: AUTHOR.into(),
-        handle: "alice.example".into(),
-        pds: fixture.pds_url.clone(),
-        issuer: fixture.pds_url.clone(),
-        token_endpoint: format!("{}/oauth/token", fixture.pds_url),
-        revocation_endpoint: None,
-        access_token: "fresh".into(),
-        refresh_token: "fresh-refresh".into(),
-        expires_at: Utc::now().timestamp() + 600,
-        scope: "atproto".into(),
-        dpop_private_key: vec![3; 32],
-    };
-    let fresh_cookie = fixture
-        .store
-        .create_session(&existing, Utc::now() + ChronoDuration::hours(1))
-        .await
-        .expect("new session");
+    let fresh_cookie = fixture.fresh_author_session().await;
     let fresh = SessionRef::from_cookie(&fresh_cookie).expect("reference");
     fixture.network.visible.store(true, Ordering::SeqCst);
     outbox::resume_account(&fixture.pool, AUTHOR, &fresh)

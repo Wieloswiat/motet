@@ -15,6 +15,12 @@ pub struct UpdateCharacterInput {
     /// The exact version the player chose to change.
     pub cid: String,
     pub name: String,
+    /// Public JPEG in standard padded base64, at most 240000 bytes and 1024 pixels on each side. Requires a browser session pinned to the author. Motet re-encodes the pixels before upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_jpeg: Option<String>,
+    /// Set true to remove the portrait instead of sending portraitJpeg. Omit both to preserve it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_portrait: Option<bool>,
     pub rkey: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<super::at_motet_pilot_character::Sheet>,

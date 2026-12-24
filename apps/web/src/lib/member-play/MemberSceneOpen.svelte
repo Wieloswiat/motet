@@ -9,6 +9,7 @@
 		validDirectoryLabel
 	} from './api.js';
 	import { opening } from './attempt.js';
+	import { guardProse } from './leave.js';
 	import CastPicker from './CastPicker.svelte';
 
 	let {
@@ -24,11 +25,21 @@
 	let picker = $state<CastPicker>();
 	let attempt = $state('');
 	let busy = $state(false);
+	let edited = $state(false);
 	let recheck = $state(false);
 	let canView = $state(false);
 	let message = $state('');
 	let heading = $state<HTMLHeadingElement | null>(null);
 	let active = true;
+
+	// The cast picker can still hold a player who isn't in the cast array yet.
+	export const canLeave = guardProse(
+		() => busy || phase === 'review' || (phase === 'draft' && edited)
+	);
+
+	export function isBusy(): boolean {
+		return busy;
+	}
 
 	onDestroy(() => {
 		active = false;
@@ -160,7 +171,7 @@
 					: 'Scene opened'}
 		</h3>
 		{#if phase === 'draft'}
-			<form method="post" onsubmit={review}>
+			<form method="post" onsubmit={review} oninput={() => (edited = true)}>
 				<div class="m-field__root">
 					<label class="m-field__label" for="member-scene-title">Scene title</label>
 					<div class="m-input__root">

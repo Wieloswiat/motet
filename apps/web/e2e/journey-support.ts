@@ -246,7 +246,11 @@ export async function signOut(page: Page): Promise<void> {
 	expect(anonymous.status(), 'sign-out must revoke the AppView session').toBe(401);
 }
 
-export async function signIn(page: Page, account: Account): Promise<void> {
+export async function signIn(
+	page: Page,
+	account: Account,
+	action: 'Continue' | 'Sign in and keep accounts' = 'Continue'
+): Promise<void> {
 	await page.getByLabel('Your handle').fill(account.handle);
 
 	const start = page.waitForResponse(
@@ -257,7 +261,7 @@ export async function signIn(page: Page, account: Account): Promise<void> {
 
 	const [started] = await Promise.all([
 		start,
-		page.getByRole('button', { name: 'Continue', exact: true }).click()
+		page.getByRole('button', { name: action, exact: true }).click()
 	]);
 
 	expect(started.status(), 'the AppView must issue the PDS authorization URL').toBe(200);

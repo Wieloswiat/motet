@@ -6,7 +6,7 @@
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
-	let membership = $state<{ key: string; status: string }>();
+	let membership = $state<{ key: string; status: string; membersOnly?: boolean }>();
 	const name = $derived(worldLabel(data.world));
 </script>
 
@@ -30,7 +30,7 @@
 				<Membership
 					world={data.world.did}
 					actor={data.session.did}
-					onstatus={(status) => (membership = { key: current, status })}
+					onstatus={(status, membersOnly) => (membership = { key: current, status, membersOnly })}
 				/>
 				{#if membership?.key === current && (membership.status === 'owner' || membership.status === 'member')}
 					<a
@@ -38,6 +38,13 @@
 						href={resolve('/w/[world]/play', { world: encodeURIComponent(data.world.did) })}
 						>Go to scenes</a
 					>
+					{#if membership.status === 'member' && membership.membersOnly === false}
+						<a
+							class="m-button m-button--variant_text"
+							href={resolve('/w/[world]/apply', { world: encodeURIComponent(data.world.did) })}
+							>Applications</a
+						>
+					{/if}
 				{:else if membership?.key === current && membership.status === 'outside'}
 					<a
 						class="m-button m-button--variant_text"

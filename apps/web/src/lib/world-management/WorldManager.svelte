@@ -14,6 +14,9 @@
 	import Recruiting, { buildRecruiting, recruitingIssue } from './Recruiting.svelte';
 	import ThemeEditor from './ThemeEditor.svelte';
 	import Applications from './Applications.svelte';
+	import Places from './Places.svelte';
+	import PlacesAnnouncement from './PlacesAnnouncement.svelte';
+	import { buildPlaces, placesIssue } from './places.js';
 
 	let { world, actor }: { world: string; actor: string } = $props();
 	const controller = new AbortController();
@@ -23,17 +26,18 @@
 	const review = { label: 'Applications', icon: 'how_to_reg', key: 'applications' } as const;
 	const members = { label: 'Members and invitations', icon: 'groups', key: 'members' } as const;
 
-	const common = [
-		{ label: 'About and rules', icon: 'gavel', key: 'about' },
-		{ label: 'Theme', icon: 'palette', key: 'theme' }
-	] as const;
+	const about = { label: 'About and rules', icon: 'gavel', key: 'about' } as const;
 
 	const sections = [
 		overview,
 		review,
 		{ label: 'Recruiting', icon: 'person_add', key: 'recruiting' },
 		members,
-		...common
+		{ label: 'Locations', icon: 'location_on', key: 'locations' },
+		{ label: 'Story arcs', icon: 'auto_stories', key: 'arcs' },
+		{ label: 'Announcement', icon: 'campaign', key: 'announcement' },
+		about,
+		{ label: 'Theme', icon: 'palette', key: 'theme' }
 	] as const;
 
 	type Section = (typeof sections)[number];
@@ -53,11 +57,12 @@
 	let conflict = $state(false);
 	let stale = $state(false);
 	const isPublic = $derived(settings?.public && !settings.membersOnly);
-	const visible = $derived(isPublic ? sections : common);
-	const section = $derived(selected ?? visible[0]);
+	const visible = $derived(isPublic ? sections : [about]);
+	const section = $derived(isPublic ? (selected ?? overview) : about);
 	const dirty = $derived(!!details && JSON.stringify(details) !== original);
 	const locked = $derived(busy || conflict || !!retry || renew);
-	const confirmLeave = guardProse(() => dirty);
+	let creatorDirty = $state(false);
+	const confirmLeave = guardProse(() => dirty || creatorDirty);
 
 	export function canLeave(): boolean {
 		return confirmLeave();
@@ -99,8 +104,29 @@
 		issue = aboutIssue(details) || recruitingIssue(details);
 
 		if (issue) return;
-		const draft = buildDetails(details);
-		draft.config.recruiting = buildRecruiting(details);
+		// A theme restore must not normalize an untouched join form or alter its terms.
+
+		const unchanged = {
+			...details,
+			config: { ...details.config, theme: settings.details.config?.theme }
+		};
+
+		let draft = details;
+
+		if (JSON.stringify(unchanged) !== original) {
+			const edited = buildDetails(details);
+			edited.config.recruiting = buildRecruiting(details);
+
+			if (isPublic) edited.config = { ...edited.config, ...buildPlaces(edited.config) };
+			draft = edited;
+		}
+
+		if (isPublic && draft.config) {
+			issue = placesIssue(draft.config);
+
+			if (issue) return;
+		}
+
 		void send({
 			world,
 			actor,
@@ -269,14 +295,24 @@
 					>
 						<fieldset disabled={locked}>
 							{#key settings}
-								{#if section.key === 'theme' && details.config}
+								{#if section.key === 'theme' && isPublic && details.config}
 									<ThemeEditor
+										history={{ world, actor, revision: settings.revision }}
+										bind:creatorDirty
 										bind:theme={details.config.theme}
 										name={details.displayName}
 										description={details.description}
 									/>
 								{:else if section.key === 'recruiting' && isPublic}
 									<Recruiting bind:details />
+								{:else if section.key === 'announcement' && isPublic && details.config}
+									<PlacesAnnouncement bind:announcement={details.config.announcement} />
+								{:else if (section.key === 'locations' || section.key === 'arcs') && isPublic && details.config}
+									<Places
+										kind={section.key}
+										bind:config={details.config}
+										saved={settings.details.config}
+									/>
 								{:else}
 									<About bind:details />
 								{/if}

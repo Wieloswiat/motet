@@ -54,14 +54,34 @@
 			loadFailed = false;
 		});
 
+		// A delayed initial list must not repopulate Settings after sign-out.
+		const clear = () => {
+			request.abort();
+			accounts = undefined;
+		};
+
+		window.addEventListener('motet:stale-account', clear);
+
 		return () => {
+			window.removeEventListener('motet:stale-account', clear);
 			unsubscribe();
 			request.abort();
 		};
 	});
 
-	async function change(action: 'switch' | 'sign-out' | 'sign-out-all', target?: Account) {
+	async function change(
+		action: 'switch' | 'sign-out' | 'sign-out-all' | 'sign-out-everywhere',
+		target?: Account
+	) {
 		if (busy) return;
+
+		if (
+			action === 'sign-out-everywhere' &&
+			!window.confirm(
+				`Sign ${identity} out of Motet in every browser? Other accounts stay saved. This won’t sign you out at your account host.\n\nPosts in progress may still go through. You won’t be able to retry unfinished private posts.`
+			)
+		)
+			return;
 
 		// Navigation guards alone run too late: the session will already have changed.
 		if (!window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))) return;
@@ -87,12 +107,13 @@
 			}
 
 			// A failed upstream revocation can still remove the local session.
-			const uncertain = response.status === 502 && action !== 'switch';
+			const uncertain =
+				response.status === 502 && (action === 'sign-out' || action === 'sign-out-all');
 
 			if (response.status !== 204 && !uncertain) throw new Error('Account request failed.');
 
 			const signedOut =
-				action === 'sign-out-all' || (action === 'sign-out' && accounts?.length === 1);
+				action === 'sign-out-all' || (action !== 'switch' && accounts?.length === 1);
 
 			window.dispatchEvent(new Event('motet:leaving-account'));
 
@@ -173,6 +194,14 @@
 		<span class="m-icon" aria-hidden="true">logout</span>
 		{signOutLabel}
 	</button>
+	{#if details}
+		<button
+			type="button"
+			class="m-button m-button--variant_text"
+			onclick={() => change('sign-out-everywhere')}
+			disabled={busy}>Sign out everywhere</button
+		>
+	{/if}
 	{#if loadFailed || (accounts && accounts.length > 1)}
 		<button
 			type="button"

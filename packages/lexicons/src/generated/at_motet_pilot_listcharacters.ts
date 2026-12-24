@@ -5,6 +5,8 @@ import type * as at_motet_pilot_character from './at_motet_pilot_character.js';
 export interface Card {
   cid: string;
   createdAt: string;
+  /** Omitted for a card without a portrait. False means a portrait is present but Motet cannot display its format or size. When true, request the public JPEG from at.motet.pilot.getCharacterPortrait with author, rkey and this card’s cid. */
+  hasPortrait?: boolean;
   name: string;
   rkey: string;
   sheet?: at_motet_pilot_character.Sheet;

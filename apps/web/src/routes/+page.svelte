@@ -1,10 +1,11 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { flushSync, onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { readRecentWorlds, watchHistory, type RecentWorld } from '#lib/motet/recent-worlds.js';
 	import { world } from '#lib/motet/world.js';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
-	import { clearOnLeave } from '#lib/moderation/api.js';
+	import { subscribeAccounts } from '#lib/components/accounts.js';
+	import { setCardReaders } from './HomeCard.svelte';
 	import HomeDiscover from './HomeDiscover.svelte';
 	import HomeYours from './HomeYours.svelte';
 	import Continue from './Continue.svelte';
@@ -19,7 +20,7 @@
 			PageProps['data'],
 			'session' | 'memberPlayEnabled' | 'offerSignup' | 'yours' | 'discover'
 		> &
-			Partial<Pick<PageProps['data'], 'reader' | 'now'>>;
+			Partial<Pick<PageProps['data'], 'reader' | 'worldReaders' | 'now'>>;
 	} = $props();
 
 	let recentWorlds = $state<RecentWorld[]>([]);
@@ -27,8 +28,31 @@
 
 	let left = $state(false);
 
-	clearOnLeave(() => {
-		left = true;
+	setCardReaders(() => data.worldReaders ?? []);
+
+	// Home can leave and return repeatedly, including from the back/forward cache.
+	onMount(() => {
+		const controller = new AbortController();
+
+		const leave = () =>
+			flushSync(() => {
+				left = true;
+			});
+
+		for (const event of ['motet:stale-account', 'motet:leaving-account', 'pagehide']) {
+			window.addEventListener(event, leave, { signal: controller.signal });
+		}
+
+		const unsubscribe = subscribeAccounts((accounts) => {
+			if (!left || accounts[0]?.did !== data.session?.did) return;
+			recentWorlds = readRecentWorlds();
+			left = false;
+		});
+
+		return () => {
+			controller.abort();
+			unsubscribe();
+		};
 	});
 
 	const account = $derived(left ? undefined : data.session?.did);
@@ -119,12 +143,14 @@
 							Browse all Worlds<span class="m-icon" aria-hidden="true">arrow_forward</span>
 						</a>
 					</div>
-					{#if !data.discover}
+					{#if left}
+						<a href={resolve('/')} data-sveltekit-reload>Reload Home</a>
+					{:else if !data.discover}
 						<p role="alert">
 							Couldn’t load public Worlds. <a href={resolve('/')} data-sveltekit-reload>Try again</a
 							>
 						</p>
-					{:else if !left}
+					{:else}
 						{#key data.discover}<HomeDiscover
 								initial={data.discover}
 								reader={data.reader}

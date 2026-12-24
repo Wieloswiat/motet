@@ -3,7 +3,7 @@
 
 	export type Action = Pick<
 		api.ApplicationsInput,
-		'action' | 'version' | 'revision' | 'member' | 'answers' | 'note' | 'cursor'
+		'action' | 'version' | 'revision' | 'member' | 'answers' | 'note' | 'cursor' | 'reviewRevision'
 	>;
 </script>
 
@@ -24,6 +24,8 @@
 	let conflict = $state(false);
 	let renew = $state(false);
 	let stale = $state(false);
+	let reviewing = $state(false);
+	const queue = $derived(player === undefined || reviewing);
 	let pending: AbortController;
 	let review = $state<{ canLeave: () => boolean }>();
 
@@ -33,6 +35,7 @@
 
 	function clear() {
 		pending.abort();
+		reviewing = false;
 		result = undefined;
 		retry = undefined;
 		busy = false;
@@ -67,13 +70,29 @@
 		void request({ ...input, actor, world, op }, pending.signal);
 	}
 
+	function matchesView(reply: api.ApplicationsOutput) {
+		if (player === undefined) return !reply.reviewer;
+
+		if (!reviewing) return reply.applications.every((app) => app.member === actor);
+
+		return (
+			reply.member &&
+			reply.reviewer === true &&
+			reply.reviewers === undefined &&
+			reply.applications.every((app) => app.status === 'pending' || app.status === 'revise')
+		);
+	}
+
 	async function request(input: api.ApplicationsInput, signal: AbortSignal) {
+		if (input.action === 'list') reviewing = true;
+
+		// A withdrawn application may no longer be shared, even when a decision times out.
+		if (!input.op || input.member) result = undefined;
 		busy = true;
 		issue = '';
 		decision = '';
 		conflict = false;
 		renew = false;
-		retry = undefined;
 
 		try {
 			const reply = await procedure<api.ApplicationsInput, api.ApplicationsOutput>(
@@ -84,10 +103,9 @@
 
 			if (signal.aborted) return;
 
-			if (
-				reply.world !== input.world ||
-				(player !== undefined && reply.applications.some((app) => app.member !== input.actor))
-			) {
+			retry = undefined;
+
+			if (reply.world !== input.world || !matchesView(reply)) {
 				result = undefined;
 				issue = 'We couldn’t verify these applications.';
 
@@ -95,11 +113,13 @@
 			}
 
 			if (input.member) {
-				result = undefined;
 				// A retried decision can return a newer application or no application at all.
 				const current = reply.applications.find((app) => app.member === input.member);
 
-				if (input.action === 'accept' && current?.status === 'accepted')
+				// A reviewer loses access to terminal decisions, including on retry.
+				if (reply.reviewer && !current)
+					decision = 'Decision recorded. Refresh to see the current queue.';
+				else if (input.action === 'accept' && current?.status === 'accepted')
 					decision = 'Player admitted.';
 				else if (input.action === 'decline' && current?.status === 'declined')
 					decision = 'Application declined.';
@@ -112,12 +132,20 @@
 			const code = error instanceof XrpcError ? error.error : '';
 
 			if (code === 'Conflict') {
+				retry = undefined;
 				conflict = true;
-				issue = 'The World, invitation or application changed. Refresh before trying again.';
+				issue = input.reviewRevision
+					? 'The application or reviewers changed. Refresh and review who can see your answers.'
+					: 'The World, invitation or application changed. Refresh before trying again.';
 			} else if (code === 'InvalidRequest') {
-				issue = 'Check your answers and try again.';
+				retry = undefined;
+				issue = queue
+					? 'Refresh applications and check your decision.'
+					: 'Check your answers and try again.';
 			} else if (error instanceof XrpcError && [401, 403, 404].includes(error.status)) {
 				result = undefined;
+				retry = undefined;
+				reviewing = false;
 				renew = code === 'OAuthSessionRequired';
 
 				if (!renew)
@@ -143,15 +171,15 @@
 	}}
 />
 
-<section aria-label={player === undefined ? 'Applications' : 'Your application'} aria-busy={busy}>
-	{#if player === undefined}<h2>Applications</h2>{/if}
+<section aria-label={queue ? 'Applications' : 'Your application'} aria-busy={busy}>
+	{#if queue}<h2>Applications</h2>{/if}
 	{#if result}
 		{#key result}
 			<fieldset disabled={busy || !!retry || conflict}>
-				{#if player === undefined}
+				{#if player === undefined || reviewing}
 					<ApplicationReview bind:this={review} {result} {send} />
 				{:else}
-					<Application {result} {player} {actor} {send} />
+					<Application {result} {player} {actor} {send} {conflict} />
 				{/if}
 			</fieldset>
 		{/key}
@@ -181,7 +209,7 @@
 					onclick={() => request(input, pending.signal)}>Retry change</button
 				>
 			{/if}
-			{#if conflict && player !== undefined}<a
+			{#if conflict && !queue}<a
 					class="m-button m-button--variant_text"
 					href={resolve('/w/[world]/members', { world: encodeURIComponent(world) })}
 					>Check invitations</a
@@ -191,8 +219,8 @@
 				type="button"
 				disabled={busy}
 				onclick={() => {
-					if (!result || window.confirm('Refresh and discard any unsent changes?'))
-						send({ action: player === undefined ? 'list' : 'status' });
+					if ((!result && !retry) || window.confirm('Refresh and discard any unsent changes?'))
+						send({ action: queue ? 'list' : 'status' });
 				}}><span class="m-icon" aria-hidden="true">refresh</span>Refresh applications</button
 			>
 		</div>

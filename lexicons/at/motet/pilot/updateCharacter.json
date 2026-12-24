@@ -38,6 +38,15 @@
 						"sheet": {
 							"type": "ref",
 							"ref": "at.motet.pilot.character#sheet"
+						},
+						"portraitJpeg": {
+							"type": "string",
+							"maxLength": 320000,
+							"description": "Public JPEG in standard padded base64, at most 240000 bytes and 1024 pixels on each side. Requires a browser session pinned to the author. Motet re-encodes the pixels before upload."
+						},
+						"removePortrait": {
+							"type": "boolean",
+							"description": "Set true to remove the portrait instead of sending portraitJpeg. Omit both to preserve it."
 						}
 					}
 				}

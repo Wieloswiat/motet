@@ -1,34 +1,101 @@
 <script lang="ts">
-	import { worldLabel } from '#lib/motet/world-name.js';
-	import WorldNav from './WorldNav.svelte';
-	import WorldAbout from '#lib/world-management/WorldAbout.svelte';
-	import PendingBackup from '#lib/world-creation/PendingBackup.svelte';
-	import SceneRows from './play/SceneRows.svelte';
 	import { resolve } from '$app/paths';
 	import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
+	import { worldLabel } from '#lib/motet/world-name.js';
+	import WorldAbout from '#lib/world-management/WorldAbout.svelte';
+	import PendingBackup from '#lib/world-creation/PendingBackup.svelte';
+	import WorldNav from './WorldNav.svelte';
+	import SceneRows from './play/SceneRows.svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
-	let worldPath = $derived(encodeURIComponent(data.world.did));
+	const world = $derived(data.world);
+	const worldPath = $derived(encodeURIComponent(world.did));
+	const actor = $derived(data.session?.did);
+	const played = $derived(data.played?.author === actor ? data.played : null);
+	const announcement = $derived(world.config?.announcement);
+
+	const groups = $derived(
+		Object.groupBy(data.scenes, (scene) =>
+			actor && scene.cast.includes(actor) ? 'mine' : 'others'
+		)
+	);
 
 	$effect(() => {
-		recordRecentWorld(data.world);
+		recordRecentWorld(world);
 	});
 </script>
 
 <svelte:head>
-	<title>{worldLabel(data.world)} · Motet</title>
+	<title>{worldLabel(world)} · Motet</title>
 </svelte:head>
+
+{#snippet rail()}
+	{#if actor}
+		<section class="cards" aria-labelledby="your-characters">
+			<h2 id="your-characters">Your characters</h2>
+			{#if played}
+				{#each played.cards as card (card.rkey)}
+					<a
+						class="character"
+						href={resolve('/w/[world]/characters/[author]/[rkey]', {
+							world: worldPath,
+							author: encodeURIComponent(actor),
+							rkey: card.rkey
+						})}
+					>
+						<span class="m-avatar m-avatar--kind_character m-avatar--size_md" aria-hidden="true"
+							>{Array.from(card.name.trim())[0]?.toUpperCase()}</span
+						>
+						<strong dir="auto">{card.name}</strong>
+						<span class="m-meta"
+							>{card.sceneCount} public {card.sceneCount === 1 ? 'scene' : 'scenes'}</span
+						>
+					</a>
+				{:else}
+					<p>None of your characters appear in public scenes here yet.</p>
+					<a href={resolve('/characters')}>Manage your cards</a>
+				{/each}
+			{:else}
+				<p>Couldn’t load your characters.</p>
+			{/if}
+			{#if !played || played.more}
+				<a href={resolve('/w/[world]/characters?show=mine', { world: worldPath })}
+					>All your characters here</a
+				>
+			{/if}
+		</section>
+	{/if}
+	<nav aria-label="Explore this World">
+		{#if world.config?.rules}
+			<a href="#table-rules"><span class="m-icon" aria-hidden="true">gavel</span>Table rules</a>
+		{/if}
+		<a href={resolve('/w/[world]/lore', { world: worldPath })}
+			><span class="m-icon" aria-hidden="true">menu_book</span>Browse lore</a
+		>
+		<a href={resolve('/w/[world]/play?status=closed', { world: worldPath })}
+			><span class="m-icon" aria-hidden="true">inventory_2</span>Closed scenes</a
+		>
+	</nav>
+{/snippet}
 
 <div class="m-world__root">
 	<main class="m-world__page overview" id="main-content" tabindex="-1">
-		<WorldNav world={data.world} current="Overview" />
-		<WorldAbout world={data.world}>
-			<section aria-labelledby="scenes-heading" class="scenes">
+		<WorldNav {world} current="Overview" />
+		<WorldAbout {world} scenesFirst={!!groups.mine} {rail}>
+			<section aria-labelledby="scenes-heading">
 				<div class="section-heading">
-					<h2 id="scenes-heading">Scenes</h2>
+					<h2 id="scenes-heading" class:m-flanked={!!groups.mine}>
+						{groups.mine ? 'Your scenes' : 'Scenes'}
+					</h2>
 					<div class="section-actions">
-						{#if data.session}
+						<a
+							class="m-button m-button--variant_text m-button--size_sm"
+							href={resolve('/w/[world]/play', { world: worldPath })}
+						>
+							<span class="m-icon" aria-hidden="true">forum</span>All scenes
+						</a>
+						{#if actor}
 							<a
 								class="m-button m-button--variant_filled m-button--size_sm"
 								href={resolve('/w/[world]/play/new', { world: worldPath })}>Open scene</a
@@ -37,82 +104,132 @@
 					</div>
 				</div>
 				{#if data.scenesUnavailable}
-					<div
-						class="m-alert__root m-alert__root--tone_danger m-alert__root--variant_inline"
-						role="alert"
-					>
-						<span class="m-icon m-alert__icon" aria-hidden="true">error</span>
-						<div class="m-alert__content">
-							<div class="m-alert__description">Scenes couldn’t be loaded. Please try again.</div>
-						</div>
-					</div>
+					<p role="alert">Scenes couldn’t be loaded. Please try again.</p>
 				{:else}
 					{#if data.invalidScenes}
-						<div
-							class="m-alert__root m-alert__root--tone_caution m-alert__root--variant_inline"
-							role="alert"
-						>
-							<span class="m-icon m-alert__icon" aria-hidden="true">warning</span>
-							<div class="m-alert__content">
-								<div class="m-alert__description">Some scene records are invalid.</div>
-							</div>
-						</div>
+						<p role="alert">Some scenes couldn’t be shown.</p>
 					{/if}
-					{#if data.scenes.length > 0}
-						<SceneRows scenes={data.scenes} world={data.world.did} actor={data.session?.did} />
+					{#if data.hasMoreScenes}
+						<p>Showing the first page only. See All scenes for more.</p>
+					{/if}
+					{#if data.scenes.length}
+						<SceneRows
+							scenes={groups.mine ?? data.scenes}
+							world={world.did}
+							config={world.config}
+							{actor}
+						/>
 					{:else if !data.invalidScenes}
-						<p class="empty">This World has no public scenes yet.</p>
+						<p>This World has no public scenes yet.</p>
 					{/if}
-					{#if data.hasMoreScenes}<p class="empty">
-							More scenes are available in <a
-								href={resolve('/w/[world]/play', { world: worldPath })}>all scenes</a
-							>.
-						</p>{/if}
 				{/if}
 			</section>
+			{#if announcement}
+				<section aria-labelledby="owner-heading">
+					<h2 id="owner-heading">From the owner</h2>
+					<article aria-labelledby="announcement-title">
+						<h3 id="announcement-title">
+							<span class="m-icon" aria-hidden="true">campaign</span><bdi>{announcement.title}</bdi>
+						</h3>
+						<p dir="auto">{announcement.body}</p>
+					</article>
+				</section>
+			{/if}
+			{#if groups.mine && groups.others}
+				<section aria-labelledby="other-heading">
+					<h2 id="other-heading">Elsewhere in this World</h2>
+					<SceneRows scenes={groups.others} world={world.did} config={world.config} {actor} />
+				</section>
+			{/if}
 		</WorldAbout>
-		{#if data.session}
-			<PendingBackup actor={data.session.did} world={data.world.did} />
+		{#if actor}
+			<PendingBackup {actor} world={world.did} />
 		{/if}
 	</main>
 </div>
 
 <style>
-	.overview {
-		display: flex;
-		flex-direction: column;
-		gap: 24px;
-		padding-top: 8px;
-	}
-	.scenes {
+	.overview,
+	section,
+	article,
+	nav {
 		display: flex;
 		flex-direction: column;
 		gap: 12px;
-		max-width: 820px;
+		min-width: 0;
 	}
-	.section-heading {
+	.overview {
+		gap: 28px;
+		padding-top: 8px;
+	}
+	.section-heading,
+	.section-actions {
 		display: flex;
 		gap: 12px;
 		align-items: baseline;
 		justify-content: space-between;
 		flex-wrap: wrap;
 	}
-	.section-heading h2 {
-		margin: 0;
-		font-family: var(--font-display);
-		font-weight: var(--display-weight);
-		font-size: calc(26px * var(--display-adjust, 1));
-		line-height: 1.15;
-	}
 	.section-actions {
-		display: flex;
 		gap: 8px;
-		flex-wrap: wrap;
+		align-items: center;
 	}
-	.empty {
+	article {
+		padding: 16px 18px;
+		background-color: var(--surface-quiet);
+		border: 1px solid var(--line);
+		border-radius: var(--radius-md);
+		corner-shape: var(--corner-shape);
+	}
+	h3 {
+		margin: 0;
+		display: flex;
+		gap: 10px;
+		align-items: center;
+		font: var(--text-ui-title);
+	}
+	p {
 		margin: 0;
 		color: var(--ink-muted);
-		font-size: 14px;
+		font: var(--text-ui-body);
+	}
+	article p {
+		color: var(--ink);
+		white-space: pre-wrap;
+		font-size: 15px;
 		line-height: 1.5;
+	}
+	nav,
+	.cards {
+		gap: 4px;
+		font-size: 14px;
+	}
+	nav a,
+	.character {
+		display: flex;
+		gap: 10px;
+		align-items: center;
+		min-height: 40px;
+		padding: 8px;
+		margin-inline: -8px;
+		border-radius: var(--radius-md);
+		text-decoration: none;
+		color: var(--ink);
+	}
+	nav a:hover,
+	.character:hover {
+		background-color: var(--surface-quiet);
+	}
+	.character {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr);
+		gap: 2px 12px;
+	}
+	.m-avatar {
+		grid-row: span 2;
+	}
+	.m-meta,
+	nav .m-icon {
+		color: var(--ink-muted);
 	}
 </style>

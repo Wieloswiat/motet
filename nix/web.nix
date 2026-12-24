@@ -3,12 +3,16 @@ let
   inherit (pkgs) lib;
   node = pkgs.nodejs-slim_24;
   pnpm = pkgs.pnpm_10;
-  pnpmWorkspaces = [ "@motet/web..." ];
+  pnpmWorkspaces = [
+    "@motet/web..."
+    "@motet/theme-creator..."
+  ];
   manifests = [
     (src + "/package.json")
     (src + "/pnpm-lock.yaml")
     (src + "/pnpm-workspace.yaml")
     (src + "/apps/web/package.json")
+    (src + "/apps/theme-creator/package.json")
     (src + "/packages/design/package.json")
     (src + "/packages/lexicons/package.json")
   ];
@@ -26,6 +30,7 @@ let
       ++ [
         (src + "/tsconfig.base.json")
         (src + "/apps/web")
+        (src + "/apps/theme-creator")
         (src + "/packages/design")
         (src + "/packages/lexicons")
       ]

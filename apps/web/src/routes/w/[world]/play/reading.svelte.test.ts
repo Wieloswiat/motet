@@ -7,6 +7,7 @@ import Home from '../../../+page.svelte';
 import Index from './+page.svelte';
 import Reader from './[scene]/+page.svelte';
 import { readPlaces, setPlace } from './reading.js';
+import { changeDraft, readDraft } from './[scene]/public-draft.js';
 
 const world = { did: 'did:plc:world', displayName: 'The Marches' };
 const alice = { did: 'did:plc:alice', handle: 'alice.example.net' };
@@ -85,6 +86,66 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 	localStorage.clear();
+});
+
+// Layout applies to the actual opening post, not the top of every page. The file
+// download uses the visible body's text and must keep the original whitespace.
+it('lays out IC paragraphs without styling OOC, interpreting markup or altering post text', async () => {
+	const body = 'Out on the quay,  waves rose.\nA bell.\n\n<em>Nothing</em> stirred.';
+	const entries = [post(0), post(1), post(2)];
+
+	for (const entry of entries) entry.value.body = body;
+	entries[2].value.register = 'out-of-character';
+
+	const reader = await render(Reader, {
+		...props,
+		data: { ...props.data, session: null, scenePage: { world, scene, posts: entries } }
+	});
+
+	const stream = reader.getByRole('region', { name: 'Admitted posts' }).element();
+	stream.setAttribute('data-paragraphs', 'indented');
+	stream.setAttribute('data-dropcap', 'on');
+	const posts = Array.from(stream.querySelectorAll('.m-post__body'));
+	expect(posts.map((item) => item.textContent)).toEqual([body, body, body]);
+	expect(stream.querySelector('em')).toBeNull();
+	const [opening, following, aside] = posts;
+	const [first, second] = opening.querySelectorAll('p');
+	expect(first.textContent).toBe('Out on the quay,  waves rose.\nA bell.');
+	expect(second.textContent).toBe('<em>Nothing</em> stirred.');
+	expect(getComputedStyle(first, '::first-letter').float).toBe('left');
+	expect(getComputedStyle(following.querySelectorAll('p')[0], '::first-letter').float).toBe('none');
+	expect(parseFloat(getComputedStyle(second).textIndent)).toBeGreaterThan(0);
+	expect(aside.querySelector('p')).toBeNull();
+	stream.setAttribute('data-paragraphs', 'spaced');
+	stream.setAttribute('data-dropcap', 'off');
+	expect(getComputedStyle(first, '::first-letter').float).toBe('none');
+	expect(parseFloat(getComputedStyle(second).textIndent)).toBe(0);
+});
+
+// A missed tab notification must not let newly loaded posts use an old block list.
+// Fetching settings for every post would also keep interrupting the reader.
+it('checks each public batch before showing new prose and reapplies blocks to earlier posts', async () => {
+	const pending = Promise.withResolvers<Response>();
+	let checks = 0;
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+		if (String(input).includes('moderationSafety')) {
+			checks++;
+
+			return checks === 1 ? Response.json(safety) : pending.promise;
+		}
+
+		return Response.json({ world, scene, posts: [post(100), post(101)] });
+	});
+	const reader = await render(Reader, props);
+	const first = reader.getByText('The tide rises 99');
+	await expect.element(first).toBeVisible();
+	await reader.getByRole('button', { name: 'Load more posts' }).click();
+	await expect.poll(() => checks).toBe(2);
+	await expect.element(first).toBeVisible();
+	await expect.element(reader.getByText('The tide rises 100')).not.toBeInTheDocument();
+	pending.resolve(Response.json({ ...safety, revision: 'v2', blocked: [bob.did] }));
+	await expect.poll(() => reader.getByText('Hidden by safety settings').elements().length).toBe(3);
+	await expect.element(reader.getByRole('article')).not.toBeInTheDocument();
 });
 
 // Page indices can skip gaps, and persisting the response leaks scene and post text.
@@ -210,9 +271,11 @@ const open = {
 	}
 };
 
-// A fresh operation after resuming could double-publish. A stale target could notify the wrong player.
-it('preserves prose and the exact quoted version through expansion, saving and retry, not after unlinking', async () => {
-	await page.viewport(390, 844);
+const destination = { author: alice.did, world: world.did, scene: 'gate' };
+const quoted = '“The tide rises 7”\n\n*Ready.*';
+const reply = { uri: post(7).uri, cid: 'p7' };
+
+function losePostReplies() {
 	const attempts: string[] = [];
 	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
@@ -224,6 +287,14 @@ it('preserves prose and the exact quoted version through expansion, saving and r
 		if (url.includes('createPost')) attempts.push(String(init?.body));
 		throw new Error('Lost response');
 	});
+
+	return attempts;
+}
+
+// Expanding the editor could lose the link or save the quoted prose without consent.
+it('keeps an exact reply through expansion and saves only when asked', async () => {
+	await page.viewport(390, 844);
+	const attempts = losePostReplies();
 	const first = await render(Reader, { ...props, data: open });
 	await expect.element(first.getByText('The tide rises 7')).toBeVisible();
 	const editor = first.getByRole('textbox', { name: 'Write a post' });
@@ -236,28 +307,39 @@ it('preserves prose and the exact quoted version through expansion, saving and r
 		.getByRole('group', { name: 'Post actions' })
 		.getByRole('button', { name: 'Quote' })
 		.click();
-	const text = '“The tide rises 7”\n\n*Ready.*';
-	await expect.element(editor).toHaveValue(text);
+	await expect.element(editor).toHaveValue(quoted);
 	await first.getByRole('button', { name: 'Full editor', exact: true }).click();
 	await userEvent.keyboard('{Escape}');
-	await expect.element(editor).toHaveValue(text);
+	await expect.element(editor).toHaveValue(quoted);
 	await expect
 		.element(first.getByRole('button', { name: 'Full editor', exact: true }))
 		.toBeVisible();
 	expect(JSON.stringify(localStorage)).not.toContain('Ready');
 	await first.getByRole('button', { name: 'Save draft' }).click();
-	await first.getByRole('button', { name: 'Post', exact: true }).click();
-	await expect.element(first.getByText(/Lost response/)).toBeVisible();
-	await first.unmount();
+	await expect.poll(() => readDraft(destination)?.draft).toMatchObject({ body: quoted, reply });
+	expect(attempts).toEqual([]);
+});
+
+// Retrying a saved reply must not send a duplicate. Unlinking changes the operation.
+it('resumes the exact quoted version and only changes the operation on unlink', async () => {
+	await page.viewport(390, 844);
+	const attempts = losePostReplies();
+	const op = '3jzfcijpj2z2a';
+	await changeDraft(
+		destination,
+		null,
+		{ op, body: quoted, reply, register: 'in-character' },
+		new AbortController().signal
+	);
+
 	const second = await render(Reader, { ...props, data: open });
 	await second.getByRole('button', { name: 'Resume draft' }).click();
 	const send = second.getByRole('button', { name: 'Post', exact: true });
 	await send.click();
 	await expect.element(second.getByText(/Lost response/)).toBeVisible();
-	expect(JSON.parse(attempts[0])).toMatchObject({
-		body: text,
-		reply: { uri: post(7).uri, cid: 'p7' }
-	});
+	expect(JSON.parse(attempts[0])).toMatchObject({ op, body: quoted, reply });
+	await send.click();
+	await expect.poll(() => attempts.length).toBe(2);
 	expect(JSON.parse(attempts[1])).toEqual(JSON.parse(attempts[0]));
 	await second.getByRole('button', { name: 'Remove reply' }).click();
 	await send.click();

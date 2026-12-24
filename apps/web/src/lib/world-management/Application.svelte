@@ -17,11 +17,13 @@
 		result,
 		player,
 		actor,
+		conflict,
 		send
 	}: {
 		result: api.ApplicationsOutput;
 		player: string;
 		actor: string;
+		conflict?: boolean;
 		send: (body: Action) => void;
 	} = $props();
 
@@ -68,6 +70,7 @@
 	let editing = $state(false);
 	let withdrawing = $state(false);
 	let agreed = $state(false);
+	let sharedWith = $state<string>();
 	let step = $state(0);
 	let validate = $state(false);
 	let heading = $state<HTMLHeadingElement>();
@@ -119,6 +122,7 @@
 
 	async function show(index: number) {
 		step = index;
+		sharedWith = undefined;
 		validate = false;
 		await tick();
 		heading?.focus();
@@ -148,7 +152,13 @@
 			return;
 		}
 
-		send({ action: 'submit', revision: result.revision, version: existing?.version, answers });
+		send({
+			action: 'submit',
+			revision: result.revision,
+			version: existing?.version,
+			answers,
+			reviewRevision: sharedWith === result.reviewRevision ? sharedWith : undefined
+		});
 	}
 </script>
 
@@ -164,6 +174,15 @@
 			><span class="m-icon" aria-hidden="true">check_circle</span>Member</span
 		>
 		<h2 tabindex="-1">You’re a member of this World.</h2>
+		{#if result.reviewer}
+			<button
+				class="m-button m-button--variant_tonal"
+				type="button"
+				onclick={() => send({ action: 'list' })}
+			>
+				<span class="m-icon" aria-hidden="true">how_to_reg</span>Review applications
+			</button>
+		{/if}
 		<a class="m-button m-button--variant_filled" href={resolve('/w/[world]/play', params)}
 			>Go to scenes</a
 		>
@@ -178,22 +197,20 @@
 				>{/if}
 			<h2>{previous}</h2>
 			{#if existing.note}<div>
-					<h3>From the World owner</h3>
+					<h3>Application feedback</h3>
 					<p dir="auto">{existing.note}</p>
 				</div>{/if}
 			{#if pending}
 				{#if existing.revision !== result.revision}<p>
 						The form or rules changed.
 						{#if intakeClosed}
-							The owner must request changes before you can resubmit.
+							You can resubmit if changes are requested.
 						{:else if !result.closed}
-							Review the current form and rules and resubmit before the owner can approve you.
+							Review the current form and rules and resubmit for approval.
 						{/if}
 					</p>{:else if existing.status === 'pending'}{#if intakeClosed}<p>
-							The owner must request changes before you can resubmit.
-						</p>{:else}<p>
-							The World owner has your application. Return here for their answer.
-						</p>{/if}{/if}
+							You can resubmit if changes are requested.
+						</p>{:else}<p>Return here to check the decision.</p>{/if}{/if}
 				<details>
 					<summary>What you sent</summary><ApplicationAnswers
 						{player}
@@ -223,7 +240,7 @@
 			>{/if}
 		<div class="actions">
 			{#if withdrawing}
-				<p>Withdraw this application? The owner will no longer see your answers.</p>
+				<p>Withdraw this application? Your answers will no longer be available for review.</p>
 				<button
 					class="m-button m-button--variant_outline m-button--tone_danger"
 					type="button"
@@ -355,11 +372,28 @@
 			{/each}
 			{#if last}
 				<ApplicationAnswers {fields} {answers} {player} />
-				<div class="privacy m-field__help">
-					<span class="m-icon" aria-hidden="true">lock</span><span
-						>Only the World owner can review your application.</span
-					>
-				</div>
+				{#if result.reviewRevision && !conflict}
+					<label class="m-checkbox__root">
+						<input
+							class="m-checkbox__control"
+							type="checkbox"
+							checked={sharedWith === result.reviewRevision}
+							onchange={(event) =>
+								(sharedWith = event.currentTarget.checked ? result.reviewRevision : undefined)}
+						/>
+						<span class="m-checkbox__text">
+							<span class="m-checkbox__label"
+								>Let the World’s current reviewers also read and decide on this application.</span
+							>
+							<span class="m-field__help">Leave unchecked for the World owner only.</span>
+						</span>
+					</label>
+				{:else if !conflict}
+					<div class="privacy m-field__help">
+						<span class="m-icon" aria-hidden="true">lock</span>
+						<span>Only the World owner can review your application.</span>
+					</div>
+				{/if}
 			{/if}
 			{#if size > 8192}<p role="alert">
 					Shorten your answers. Together they use {size} of 8,192 bytes.
@@ -408,6 +442,7 @@
 		border-radius: var(--frame-radius, var(--radius-lg));
 		box-shadow: var(--elevation-1), var(--edge-light);
 	}
+	.pane > button,
 	.pane > a,
 	.pane > .m-flag {
 		justify-self: start;

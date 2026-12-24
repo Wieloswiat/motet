@@ -26,26 +26,33 @@
 			{@const inherited = scene ? entries.find((item) => !item.scene)?.level : undefined}
 			{@const defaultLevel = entries[0]?.role === 'player' ? settings.player : settings.watching}
 			{@const parentLevel = levels.find(([id]) => id === (inherited ?? defaultLevel))}
-			<LocalSwitch
-				{label}
-				checked={entry?.following ?? false}
-				help={scene
-					? 'Follow public posts here even if you haven’t played.'
-					: 'Follow public scenes without joining.'}
-				change={(following) => save({ world, scene, following })}
-			/>
-			<LocalChoice
-				label={scene ? 'Scene notifications' : 'World notifications'}
-				value={entry?.level ?? 'inherit'}
-				options={[['inherit', scene ? 'Use World setting' : 'Use defaults'], ...levels]}
-				choose={(level) => save({ world, scene, level })}
-			/>
-			<p class="m-field__help">
-				{#if entries.length && parentLevel}
-					{inherited ? 'World setting' : 'Your default'}: {parentLevel[1]}.
-				{/if}
-				Applies when you watch or have public posts in this World. Scene settings take priority.
-			</p>
+			{#if !entry && settings.subscriptions.length + (settings.unavailable ?? 0) >= 100}
+				<p>
+					You’ve reached the limit of 100 watches and exceptions. Remove one in notification
+					settings before adding another.
+				</p>
+			{:else}
+				<LocalSwitch
+					{label}
+					checked={entry?.following ?? false}
+					help={scene
+						? 'Follow public posts here even if you haven’t played.'
+						: 'Follow public scenes without joining.'}
+					change={(following) => save({ world, scene, following })}
+				/>
+				<LocalChoice
+					label={scene ? 'Scene notifications' : 'World notifications'}
+					value={entry?.level ?? 'inherit'}
+					options={[['inherit', scene ? 'Use World setting' : 'Use defaults'], ...levels]}
+					choose={(level) => save({ world, scene, level })}
+				/>
+				<p class="m-field__help">
+					{#if entries.length && parentLevel}
+						{inherited ? 'World setting' : 'Your default'}: {parentLevel[1]}.
+					{/if}
+					Applies when you watch or have public posts in this World. Scene settings take priority.
+				</p>
+			{/if}
 			{#if !compact}
 				<h3>Scene settings</h3>
 				{#if scenes.length}
@@ -57,7 +64,7 @@
 			<a
 				href={resolve('/settings#notifications')}
 				class="m-button m-button--variant_text m-button--size_sm"
-				><span class="m-icon" aria-hidden="true">tune</span> Notification defaults</a
+				><span class="m-icon" aria-hidden="true">tune</span> Notification settings</a
 			>
 		{/snippet}
 	</SettingsForm>

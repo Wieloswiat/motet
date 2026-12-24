@@ -79,7 +79,7 @@ fn a_completed_consent_has_exactly_the_requested_target_and_base() {
         generation: Some(OTHER_KEY.into()),
         write: false,
     };
-    let requested = read.scope(&config);
+    let requested = read.scope(&config, SCOPE);
     let exact = format!("space:{SCENE}?authority={WORLD}&skey={SCENE_KEY}&action=read");
     assert!(exact_grant(&requested, &format!("{SCOPE} {exact}")));
     let Target::Scene { space, generation, .. } = read else {
@@ -90,7 +90,7 @@ fn a_completed_consent_has_exactly_the_requested_target_and_base() {
         generation,
         write: true,
     }
-    .scope(&config);
+    .scope(&config, SCOPE);
     assert!(exact_grant(
         &write,
         &format!("{requested} space:{SCENE}?authority={WORLD}&skey={SCENE_KEY}&action=create&collection={POST}")
@@ -106,6 +106,37 @@ fn a_completed_consent_has_exactly_the_requested_target_and_base() {
     ] {
         assert!(!exact_grant(&returned, &requested));
     }
+}
+
+/// Private approval must neither upgrade an old login nor drop a portrait
+/// permission the player already uses. Copying the old grant wholesale would
+/// also carry an unrelated scene or a previous Post into a Read request.
+#[test]
+fn private_approval_preserves_optional_login_permissions_and_replaces_the_private_target() {
+    let target = Target::Scene {
+        space: format!("at:space/{WORLD}/{SCENE}/{SCENE_KEY}").parse().unwrap(),
+        generation: None,
+        write: false,
+    };
+    let read = format!("space:{SCENE}?authority={WORLD}&skey={SCENE_KEY}&action=read");
+    let other = format!("space:{SCENE}?authority={WORLD}&skey={OTHER_KEY}&action=create&collection={POST}");
+    let legacy = SCOPE.replace("blob:image/jpeg ", "");
+    let older = legacy.replace("rpc:at.motet.pilot.play.membership?aud=* ", "");
+    for base in [SCOPE, &legacy, &older] {
+        let current = format!("{other} {base} rpc:{OPEN_SCENE}?aud=* blob:image/jpeg2000");
+        let requested = target.scope(&config(), &current);
+        assert_eq!(
+            requested,
+            format!("{base} {read}"),
+            "pending requests survive an upgrade"
+        );
+        assert!(login::has_required_scope(&requested));
+        assert!(!exact_grant(&format!("{requested} {other}"), &requested));
+    }
+    let with_portrait = target.scope(&config(), SCOPE);
+    let without_portrait = target.scope(&config(), &legacy);
+    assert!(!exact_grant(&with_portrait, &without_portrait));
+    assert!(!exact_grant(&without_portrait, &with_portrait));
 }
 
 /// Even with independent real consent codes, two AppView replicas must not
@@ -283,7 +314,7 @@ impl CreationFixture {
             .with_private_consent(CAP_PROVIDER, client.default_target().audience())
             .unwrap();
         let config = server.private_consent.as_ref().unwrap();
-        let owner = Self::session(&server, WORLD, CAP_PROVIDER, &Target::Prepare.scope(config)).await;
+        let owner = Self::session(&server, WORLD, CAP_PROVIDER, &Target::Prepare.scope(config, SCOPE)).await;
         let unsupported = Self::session(
             &server,
             "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
@@ -537,7 +568,7 @@ async fn member_directory_is_controlled_same_origin_and_requires_exact_read_cons
         .await
         .unwrap()
         .expect("live reader");
-    existing.grant.scope = Target::Roster(members(WORLD).expect("known roster")).scope(&config());
+    existing.grant.scope = Target::Roster(members(WORLD).expect("known roster")).scope(&config(), SCOPE);
     assert!(
         fixture
             .store
@@ -604,7 +635,7 @@ async fn member_directory_session_database_outage_is_unavailable() {
 #[test]
 fn roster_consent_does_not_inherit_owner_or_scene_privileges() {
     let target = Target::Roster(members(WORLD).expect("World roster"));
-    let requested = target.scope(&config());
+    let requested = target.scope(&config(), SCOPE);
     assert!(
         requested
             .split_whitespace()

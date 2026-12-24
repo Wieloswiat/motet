@@ -44,8 +44,8 @@ pub async fn enqueue(pool: &PgPool, account: &str, op_id: &str, kind: &str, payl
 }
 
 /// Look up a retry without inserting its body or depending on the scene host.
-pub(crate) async fn existing_post(
-    pool: &PgPool,
+pub(crate) async fn existing_post<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
     account: &str,
     op_id: &str,
     request: &Value,
@@ -54,7 +54,7 @@ pub(crate) async fn existing_post(
         sqlx::query_as("SELECT id, kind, request FROM service.outbox WHERE account = $1 AND op_id = $2")
             .bind(account)
             .bind(op_id)
-            .fetch_optional(pool)
+            .fetch_optional(exec)
             .await?;
     Ok(row.map(|(id, kind, stored)| (id, kind == POST_KIND && stored.as_ref() == Some(request))))
 }
@@ -65,8 +65,9 @@ pub(crate) enum EnqueuePost {
     Closed,
 }
 
+/// Commit with the author session locked by `Server::lock_post_session`.
 pub(crate) async fn enqueue_public_post(
-    pool: &PgPool,
+    mut tx: Transaction<'_, Postgres>,
     account: &str,
     op_id: &str,
     payload: &Value,
@@ -74,10 +75,10 @@ pub(crate) async fn enqueue_public_post(
     session: &SessionRef,
     world: &str,
 ) -> sqlx::Result<EnqueuePost> {
-    let mut tx = pool.begin().await?;
     if !cutoff::lock_open(&mut tx, world).await? {
+        let prior = existing_post(&mut *tx, account, op_id, request).await?;
         tx.commit().await?;
-        return Ok(match existing_post(pool, account, op_id, request).await? {
+        return Ok(match prior {
             Some((id, true)) => EnqueuePost::Ready(id),
             Some((_, false)) => EnqueuePost::Conflict,
             None => EnqueuePost::Closed,

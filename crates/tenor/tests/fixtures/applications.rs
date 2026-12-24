@@ -1,3 +1,6 @@
+#[path = "reviewers.rs"]
+mod reviewers;
+
 use atproto_record::tid::Tid;
 use atproto_space::space_repo::OpAction;
 use axum::http::StatusCode;
@@ -239,7 +242,7 @@ async fn a_deadline_stops_new_applications_but_not_their_review() {
     assert_eq!(f.post(NSID, edit.clone(), STRANGER).await.0, StatusCode::CONFLICT);
     assert_eq!(call(&f, NSID, list(), OWNER).await["closed"], false);
 
-    // Only the owner can let this applicant back in. The others stay out.
+    // The request reopens only this application, not the whole form.
     let ask =
         json!({"world":WORLD,"action":"revise","op":"ask","member":STRANGER,"version":edit["version"],"note":NOTE});
     let asked = call(&f, NSID, ask, OWNER).await;

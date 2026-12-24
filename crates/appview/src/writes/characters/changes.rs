@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use atproto_dasl::{Cid, compute_cid_from_json};
+use atproto_dasl::Cid;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -14,7 +14,7 @@ use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Caller, Method, XrpcError};
 use serde_json::{Value, json};
 
-use super::{CREATE, Published, current, invalid, read, upstream, valid_character};
+use super::{CREATE, Published, current, invalid, portrait, read, record_cid, upstream};
 use crate::api::State;
 use crate::auth::store::SessionRef;
 
@@ -95,10 +95,7 @@ fn replace_text(
         }
         fields.insert("sheet".into(), json!(updated));
     }
-    if !valid_character(record)? {
-        return Err(invalid());
-    }
-    Ok(compute_cid_from_json(record).map_err(|_| invalid())?.to_string())
+    record_cid(record)
 }
 
 async fn update(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
@@ -109,14 +106,26 @@ async fn update(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
         name,
         summary,
         sheet,
+        portrait_jpeg,
+        remove_portrait,
         extra,
     } = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
     if !extra.is_empty() {
         return Err(invalid());
     }
+    let edit = portrait::Edit::parse(
+        &caller,
+        &input.headers,
+        &author,
+        portrait_jpeg,
+        remove_portrait.unwrap_or(false),
+    )?;
     let (session, mut record) = target(&state, &caller, &input, &author, &rkey, &cid).await?;
-    let expected = replace_text(&mut record, name, summary, sheet)?;
+    let mut expected = replace_text(&mut record, name, summary, sheet)?;
     let pds = state.auth.pds();
+    if let Some(edit) = edit {
+        expected = edit.apply(&state, &caller, &input.headers, &mut record).await?;
+    }
     // A timeout can follow a commit. Confirm the result instead of repeating the write.
     let _ = pds
         .put_record_by_ref(&session, &author, Character::NSID, &rkey, &cid, record)
@@ -167,7 +176,7 @@ mod tests {
         });
         Published {
             uri: format!("at://{DID}/{}/{KEY}", Character::NSID),
-            cid: compute_cid_from_json(&value).unwrap().to_string(),
+            cid: record_cid(&value).unwrap(),
             value,
         }
     }
@@ -204,11 +213,18 @@ mod tests {
     #[test]
     fn clearing_a_summary_preserves_unedited_fields_but_does_not_expose_them_on_cards() {
         let mut sheet = published();
+        let original = json!({
+            "$type": "blob", "ref": {"$link": atproto_dasl::cid::compute_raw_cid(b"elsewhere").to_string()},
+            "mimeType": "image/webp", "size": 9
+        });
+        sheet.value["portrait"] = original.clone();
         sheet.cid = replace_text(&mut sheet.value, "Tern".into(), None, None).unwrap();
         assert_eq!(sheet.value["origin"], json!({"name":"Bergen"}));
+        assert_eq!(sheet.value["portrait"], original);
         assert!(sheet.value.get("summary").is_none());
         let card = sheet.card(DID).unwrap();
         assert_eq!(card.created_at, "2026-03-01T12:15:00Z");
+        assert_eq!(card.has_portrait, Some(false));
         assert!(card.extra.is_empty());
     }
 }

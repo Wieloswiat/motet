@@ -6,8 +6,8 @@
 	"version": "0.0.0",
 	"type": "module",
 	"scripts": {
-		"dev": "vite dev",
-		"build": "vite build",
+		"dev": "pnpm --dir ../theme-creator run build:web && vite dev",
+		"build": "pnpm --dir ../theme-creator run build:web && vite build",
 		"preview": "vite preview",
 		"prepare": "svelte-kit sync && panda codegen",
 		"check": "svelte-kit sync && panda codegen && svelte-check --tsconfig ./tsconfig.json",

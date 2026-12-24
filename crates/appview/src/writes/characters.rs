@@ -2,6 +2,7 @@
 
 mod changes;
 mod directory;
+mod portrait;
 
 use std::sync::Arc;
 
@@ -22,7 +23,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::api::{self, State};
-use crate::auth::{pds::PdsClient, store::SessionRef};
+use crate::auth::pds::{PdsClient, supports_portrait};
+use crate::auth::store::SessionRef;
 
 const PAGE_SIZE: usize = 20;
 const CREATE: Method = Method {
@@ -30,7 +32,7 @@ const CREATE: Method = Method {
     kind: Kind::Procedure,
     access: Access::AppviewSession,
     // Leave room for JSON escapes, including six bytes per ASCII character.
-    max_body: 160 * 1024,
+    max_body: 160 * 1024 + portrait::MAX_ENCODED,
 };
 const LIST: Method = Method {
     nsid: list_characters::NSID,
@@ -55,6 +57,7 @@ pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
         .method(LIST, list)
         .method(GET, get)
         .method(PUBLIC, public)
+        .method(portrait::GET, portrait::get)
         .method(directory::LIST, directory::list)
 }
 
@@ -80,7 +83,14 @@ fn valid_character(value: &Value) -> Result<bool, XrpcError> {
         && validate_record(Character::NSID, value, catalog, ValidateFlags::empty()).is_ok())
 }
 
-fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value), XrpcError> {
+fn record_cid(record: &Value) -> Result<String, XrpcError> {
+    if !valid_character(record)? {
+        return Err(invalid());
+    }
+    Ok(compute_cid_from_json(record).map_err(|_| invalid())?.to_string())
+}
+
+fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value, Option<String>), XrpcError> {
     let input: CreateCharacterInput = serde_json::from_slice(body).map_err(|_| invalid())?;
     if input.author != did {
         return Err(XrpcError::AuthRequired);
@@ -102,12 +112,10 @@ fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value), XrpcError> {
     if let Some(sheet) = &input.sheet {
         fields.insert("sheet".into(), json!(sheet));
     }
-    if !valid_character(&record)? {
-        return Err(invalid());
-    }
     let card = Card {
         uri: format!("at://{did}/{}/{}", Character::NSID, input.op),
-        cid: compute_cid_from_json(&record).map_err(|_| invalid())?.to_string(),
+        cid: record_cid(&record)?,
+        has_portrait: None,
         created_at,
         rkey: input.op,
         name: input.name,
@@ -115,7 +123,7 @@ fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value), XrpcError> {
         sheet: input.sheet,
         extra: input.extra,
     };
-    Ok((card, record))
+    Ok((card, record, input.portrait_jpeg))
 }
 
 async fn create(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
@@ -123,8 +131,12 @@ async fn create(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
     if !input.params.is_empty() {
         return Err(invalid());
     }
-    let (card, record) = prepare(&did, &input.body)?;
+    let (mut card, mut record, jpeg) = prepare(&did, &input.body)?;
     let pds = state.auth.pds();
+    if let Some(edit) = portrait::Edit::parse(&caller, &input.headers, &did, jpeg, false)? {
+        card.cid = edit.apply(&state, &caller, &input.headers, &mut record).await?;
+        card.has_portrait = Some(true);
+    }
     let written = pds
         .create_record_by_ref(&session, Character::NSID, Some(&card.rkey), record)
         .await;
@@ -185,6 +197,7 @@ impl Published {
             uri,
             cid,
             created_at: record.created_at,
+            has_portrait: record.portrait.as_ref().map(supports_portrait),
             name: record.name,
             summary: record.summary,
             sheet: record.sheet.map(|mut sheet| {
@@ -225,24 +238,39 @@ async fn get(state: Arc<State>, caller: Caller, input: Input) -> Result<Response
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(card)).into_response())
 }
 
-async fn public(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    api::validate_params(&input, &["author", "rkey"])?;
-    let author = api::optional_param(&input, "author")
+fn public_key(input: &Input) -> Result<(&str, &str), XrpcError> {
+    let author = api::optional_param(input, "author")
         .filter(|did| api::valid_did(did))
         .ok_or_else(invalid)?;
-    let rkey = api::optional_param(&input, "rkey").ok_or_else(invalid)?;
+    let rkey = api::optional_param(input, "rkey").ok_or_else(invalid)?;
     Tid::decode(rkey).map_err(|_| invalid())?;
-    // Never use a reader's grant or historical versions to fill a missing public sheet.
-    let record: Published = sqlx::query_as(
+    Ok((author, rkey))
+}
+
+async fn public_record(state: &State, author: &str, rkey: &str, pin: Option<&str>) -> Result<Published, XrpcError> {
+    // Never use history to fill a missing public sheet. Before fetching a portrait,
+    // require a positive account status as well as an exact card pin.
+    sqlx::query_as(
         "SELECT r.uri, r.cid, r.record AS value FROM projection.records r \
          LEFT JOIN projection.accounts a USING (did) \
-         WHERE r.uri = $1 AND r.cid IS NOT NULL AND a.active IS DISTINCT FROM false",
+         WHERE r.uri = $1 AND r.did = $2 AND r.collection = $3 AND r.cid IS NOT NULL \
+           AND NOT (r.record ? 'labels') AND a.active IS DISTINCT FROM false \
+           AND ($4::text IS NULL OR (a.active AND r.cid = $4))",
     )
     .bind(format!("at://{author}/{}/{rkey}", Character::NSID))
+    .bind(author)
+    .bind(Character::NSID)
+    .bind(pin)
     .fetch_optional(&state.pool)
     .await
     .map_err(|error| api::database_error(&error))?
-    .ok_or(XrpcError::NotFound)?;
+    .ok_or(XrpcError::NotFound)
+}
+
+async fn public(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    api::validate_params(&input, &["author", "rkey"])?;
+    let (author, rkey) = public_key(&input)?;
+    let record = public_record(&state, author, rkey, None).await?;
     let card = record.card(author).map_err(|_| XrpcError::NotFound)?;
     Ok(api::scene_response(card))
 }
@@ -311,9 +339,9 @@ mod tests {
     #[test]
     fn retry_recovers_only_the_same_version_for_the_same_player() {
         let input = draft("Tern", "Navigator");
-        let (first, record) = prepare(DID, &input).expect("first attempt");
+        let (first, record, _) = prepare(DID, &input).expect("first attempt");
         assert_eq!(prepare(OTHER, &input), Err(XrpcError::AuthRequired));
-        let (retry, _) = prepare(DID, &input).expect("retry");
+        let (retry, _, _) = prepare(DID, &input).expect("retry");
         let published = || Published {
             uri: first.uri.clone(),
             cid: first.cid.clone(),
@@ -336,7 +364,7 @@ mod tests {
         };
         assert!(publish(json!({"secret":"notes"})).is_err());
         assert!(publish(json!({"epithet":"🌊".repeat(81)})).is_err());
-        let (card, record) = publish(json!({"epithet":"Wanderer"})).unwrap();
+        let (card, record, _) = publish(json!({"epithet":"Wanderer"})).unwrap();
         assert_eq!(record["sheet"]["epithet"], "Wanderer");
         assert_eq!(card.sheet.unwrap().epithet.as_deref(), Some("Wanderer"));
     }

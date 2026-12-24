@@ -2,6 +2,7 @@ import { render } from 'vitest-browser-svelte';
 import { page } from 'vitest/browser';
 import { expect, it } from 'vitest';
 import '../../app.css';
+import { getPreferences, updatePreferences } from '#lib/motet/preferences.js';
 import Search from './+page.svelte';
 import SavedSearches from './SavedSearches.svelte';
 import { readSearch } from './search.js';
@@ -61,6 +62,28 @@ it('opens the actual admission and carries the filters forward on a narrow scree
 	expect(fields.has('lane')).toBe(false);
 	expect(fields.get('archived')).toBe('false');
 	expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
+});
+
+// Checking only for the presence of the reader setting hides every tab count even after opting back in.
+it('shows the partial result count again after turning off hidden counts', async () => {
+	const filters = readSearch(new URLSearchParams({ kind: 'posts', q: 'gate' }));
+
+	const screen = await render(Search, {
+		data: { ...guest, filters, groups: [{ kind: 'posts', hits: [post], cursor: '24' }] }
+	});
+
+	const tabs = screen.getByRole('navigation', { name: 'Result types' });
+	const count = tabs.getByText('1+', { exact: true });
+	const previous = getPreferences();
+
+	try {
+		updatePreferences({ hideCounts: true });
+		await expect.element(count).not.toBeVisible();
+		updatePreferences({ hideCounts: false });
+		await expect.element(count).toBeVisible();
+	} finally {
+		updatePreferences(previous);
+	}
 });
 
 // A collapsed required field must not leave the mobile Search button apparently unresponsive.

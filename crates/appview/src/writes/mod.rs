@@ -6,4 +6,5 @@ pub(crate) mod delete_post;
 pub mod members_post;
 pub mod post;
 pub(crate) mod profile;
+pub(crate) mod records;
 pub mod world;

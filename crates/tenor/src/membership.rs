@@ -417,17 +417,18 @@ impl Roster {
         match action {
             Action::Invite { .. } => {
                 self.require_outside(txn, target).await?;
-                // An existing offer already reserved its place. Only consult
-                // recruiting limits for new offers in configured Worlds.
-                if crate::management::configured(txn, world).await?
-                    && let Some(seats) = crate::management::current(txn, world)
+                // Legacy Worlds have no recruiting form but still share the roster limit.
+                let seats = if crate::management::configured(txn, world).await? {
+                    crate::management::current(txn, world)
                         .await?
                         .details
                         .config
                         .and_then(|config| config.recruiting)
                         .and_then(|form| form.seats)
-                    && self.available(txn, Some(seats)).await? == 0
-                {
+                } else {
+                    None
+                };
+                if self.available(txn, seats).await? == 0 {
                     return Err(SpaceError::Conflict);
                 }
                 self.ensure_role(txn).await?;

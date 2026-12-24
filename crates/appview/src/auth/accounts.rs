@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Redirect, Response};
 use chrono::{DateTime, Duration, Utc};
 use futures::future::{JoinAll, join_all};
-use motet_xrpc::XrpcError;
+use motet_xrpc::{Caller, XrpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
@@ -74,6 +74,57 @@ impl Server {
             .map_err(|_| Error::Internal)?
             .ok_or(Error::Invalid)?;
         Ok((active(cookie), session))
+    }
+
+    /// Lock the original delegation after scene and character lookups. Otherwise
+    /// a new login could resume the queue before a revoked browser inserts its post.
+    pub(crate) async fn lock_post_session(
+        &self,
+        caller: &Caller,
+        headers: &HeaderMap,
+        reference: SessionRef,
+    ) -> Result<Transaction<'static, Postgres>, XrpcError> {
+        let did = super::account_did(caller)?;
+        let cookie = if matches!(caller, Caller::AppviewSession { .. }) {
+            let cookie = browser_cookie(headers)
+                .map_err(|_| XrpcError::AuthRequired)?
+                .ok_or(XrpcError::AuthRequired)?;
+            if SessionRef::from_cookie(active(cookie)) != Some(reference)
+                || !matches_account(headers, did, cookie.contains('.'))
+            {
+                return Err(XrpcError::AuthRequired);
+            }
+            Some(cookie)
+        } else {
+            // delegated_session already spent the service token. Do not select a new grant.
+            None
+        };
+        let mut tx = self.pool.begin().await.map_err(|_| XrpcError::Internal)?;
+        // Check expiry after any lock wait. A token refresh keeps the same DID;
+        // the worker waits for it before dispatch. Renewal rotates the binding.
+        let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+            "WITH locked AS MATERIALIZED ( \
+                 SELECT sealed, expires_at FROM service.oauth_sessions \
+                 WHERE id = $1 AND NOT revoked AND ($2 OR browser_binding IS NOT DISTINCT FROM $3) FOR SHARE \
+             ) SELECT sealed FROM locked WHERE expires_at > clock_timestamp()",
+        )
+        .bind(reference.as_bytes())
+        .bind(cookie.is_none())
+        .bind(cookie.and_then(binding).as_ref().map(<[u8; 32]>::as_slice))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| XrpcError::Internal)?;
+        let identity = sealed
+            .map(|value| self.store.session_identity::<Identity>(reference, value))
+            .transpose()
+            .map_err(|_| XrpcError::Internal)?;
+        if identity.is_some_and(|identity| identity.did == did) {
+            Ok(tx)
+        } else if cookie.is_some() {
+            Err(XrpcError::AuthRequired)
+        } else {
+            Err(super::oauth_session_required())
+        }
     }
 
     pub(super) async fn browser_account(&self, headers: &HeaderMap) -> Result<String, XrpcError> {
@@ -141,8 +192,15 @@ impl<'a> Browser<'a> {
     // Take all locks in id order. A competing callback, switch or logout must
     // see the new binding (or revocation) before it can return a cookie.
     async fn open(server: &Server, headers: &'a HeaderMap) -> Result<Self, Error> {
+        Self::load(server, headers, server.pool.begin().await?).await
+    }
+
+    async fn load(
+        server: &Server,
+        headers: &'a HeaderMap,
+        mut tx: Transaction<'static, Postgres>,
+    ) -> Result<Self, Error> {
         let cookie = browser_cookie(headers)?;
-        let mut tx = server.pool.begin().await?;
         let mut members = Vec::new();
         if let Some(value) = cookie {
             let secrets = value.rsplit_once('.').map_or(value, |(list, _)| list);
@@ -204,6 +262,87 @@ impl<'a> Browser<'a> {
         Ok(())
     }
 
+    // Only a fresh sign-in as the previously selected account can restore
+    // this browser's list. Neither the old cookie nor the lookup hint proves
+    // that identity. Never disclose it to the signed-out browser.
+    async fn signed_out_account(&mut self, store: &SessionStore) -> Result<Option<String>, Error> {
+        let Some(cookie) = self.cookie else { return Ok(None) };
+        let Some(binding) = binding(cookie) else {
+            return Ok(None);
+        };
+        let selected = SessionRef::from_cookie(active(cookie)).ok_or(Error::Changed)?;
+        let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT sealed FROM service.oauth_sessions \
+             WHERE id = $1 AND browser_binding = $2 AND revoked AND expires_at > clock_timestamp()",
+        )
+        .bind(selected.as_bytes())
+        .bind(binding.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        sealed
+            .map(|value| store.open_reentry(selected, value))
+            .transpose()
+            .map_err(|_| Error::Internal)
+    }
+
+    async fn end_account_sessions(&mut self, store: &SessionStore) -> Result<(), Error> {
+        let current = self.members.first().ok_or(Error::Changed)?;
+        let did = &current.identity.did;
+        sqlx::query(
+            "INSERT INTO service.oauth_sign_outs (account, cutoff) VALUES ($1, nextval('service.oauth_login_order')) \
+             ON CONFLICT (account) DO UPDATE SET cutoff = EXCLUDED.cutoff",
+        )
+        .bind(did)
+        .execute(&mut *self.tx)
+        .await?;
+
+        // Bound memory even for many browsers. The account index is only a
+        // hint. Verify every grant before invalidating it, including sessions
+        // that are not selected in their browsers.
+        let mut ended_current = false;
+        let mut after = Vec::<u8>::new();
+        loop {
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+                "SELECT id, sealed FROM service.oauth_sessions \
+                 WHERE (account = $1 OR account IS NULL OR id = $2) AND id > $3 \
+                   AND NOT revoked AND expires_at > clock_timestamp() ORDER BY id LIMIT 64 FOR UPDATE",
+            )
+            .bind(did)
+            .bind(current.reference.as_bytes())
+            .bind(&after)
+            .fetch_all(&mut *self.tx)
+            .await?;
+            let Some((last, _)) = rows.last() else { break };
+            after.clone_from(last);
+            let mut ids = Vec::with_capacity(rows.len());
+            let mut reentries = Vec::with_capacity(rows.len());
+            for (id, sealed) in rows {
+                let reference = SessionRef::from_db(&id).ok_or(Error::Internal)?;
+                let identity: Identity = store.session_identity(reference, sealed).map_err(|_| Error::Internal)?;
+                if identity.did == *did {
+                    ended_current |= reference == current.reference;
+                    ids.push(id);
+                    reentries.push(store.seal_reentry(reference, did).map_err(|_| Error::Internal)?);
+                }
+            }
+            // A refresh already at the provider must not reinstall credentials
+            // when its response arrives. Leave expiry and browser binding intact.
+            sqlx::query(
+                "UPDATE service.oauth_sessions s SET revoked = true, refreshing = false, \
+                    generation = generation + 1, sealed = r.sealed \
+                 FROM unnest($1::bytea[], $2::bytea[]) AS r(id, sealed) WHERE s.id = r.id",
+            )
+            .bind(ids)
+            .bind(reentries)
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        if !ended_current {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
     // Rotate even when only one account remains. Never fall back to an old
     // single-account credential. Do not extend any grant's absolute expiry.
     async fn commit(mut self, secrets: &[&str], revoke: &[&str]) -> Result<String, Error> {
@@ -250,6 +389,7 @@ pub(super) enum Mode<'a> {
     SignIn,
     Add,
     ReplaceExpired,
+    Resume,
     Renew(&'a str),
 }
 
@@ -260,6 +400,10 @@ pub(super) struct Login {
     add: bool,
     #[serde(default)]
     renew: bool,
+    #[serde(default)]
+    resume: Option<String>,
+    #[serde(default)]
+    order: i64,
 }
 
 impl Login {
@@ -270,19 +414,33 @@ impl Login {
     ) -> Result<(Self, store::LoginSlot), Error> {
         let mut browser = Browser::open(server, headers).await?;
         let signed_in = browser.current().is_some();
+        let mut resume = None;
         if signed_in || matches!(mode, Mode::Add | Mode::Renew(_)) || headers.contains_key(ACCOUNT) {
             browser.require(headers, true)?;
             match mode {
-                Mode::ReplaceExpired => return Err(Error::Changed),
+                Mode::ReplaceExpired | Mode::Resume => return Err(Error::Changed),
                 Mode::SignIn if browser.cookie.is_some_and(|c| c.contains('.')) => return Err(Error::Changed),
                 Mode::Renew(did) if !matches_account(headers, did, true) => return Err(Error::Changed),
                 Mode::Add if browser.members.len() >= LIMIT => return Err(Error::Limit),
                 _ => {}
             }
+        } else if matches!(mode, Mode::Resume) {
+            resume = browser.signed_out_account(&server.store).await?;
+            if resume.is_none() || browser.members.is_empty() {
+                return Err(Error::Changed);
+            }
         } else if !matches!(mode, Mode::ReplaceExpired) && !browser.members.is_empty() {
-            return Err(Error::Replace);
+            return Err(if browser.signed_out_account(&server.store).await?.is_some() {
+                Error::Resume
+            } else {
+                Error::Replace
+            });
         }
         let login = Self {
+            order: sqlx::query_scalar("SELECT nextval('service.oauth_login_order')")
+                .fetch_one(&mut *browser.tx)
+                .await?,
+            resume,
             previous: browser.cookie.map(fingerprint),
             signed_in,
             add: matches!(mode, Mode::Add),
@@ -322,8 +480,22 @@ impl Login {
         grant: &Grant,
         state: &str,
     ) -> Result<String, Error> {
-        let mut browser = Browser::open(server, headers).await?;
+        // The DID is known only after exchange. Serialize the final install
+        // against sign-out before taking any session locks, never across I/O
+        // to the provider. Other callbacks can proceed together.
+        let mut tx = server.pool.begin().await?;
+        sqlx::query("LOCK TABLE service.oauth_sign_outs IN SHARE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let mut browser = Browser::load(server, headers, tx).await?;
         if self.previous != browser.cookie.map(fingerprint) || self.signed_in != browser.current().is_some() {
+            return Err(Error::Changed);
+        }
+        if let Some(expected) = &self.resume
+            && (browser.members.is_empty()
+                || expected != &grant.did
+                || browser.signed_out_account(&server.store).await?.as_ref() != Some(expected))
+        {
             return Err(Error::Changed);
         }
         let renewed = if self.renew {
@@ -339,16 +511,20 @@ impl Login {
         if self.add && (!self.signed_in || previous.len() >= LIMIT) {
             return Err(Error::Changed);
         }
-        if self.add && browser.members.iter().any(|m| m.identity.did == grant.did) {
+        let keep_saved = self.add || self.resume.is_some();
+        if keep_saved && browser.members.iter().any(|m| m.identity.did == grant.did) {
             return Err(Error::Duplicate);
         }
         // A signed-out browser has no session to lock. The provider may
         // have answered after another tab started or completed a login.
         let current = sqlx::query(
             "DELETE FROM service.oauth_pending_logins \
-             WHERE id = $1 AND exchanging AND expires_at > clock_timestamp()",
+             WHERE id = $1 AND exchanging AND expires_at > clock_timestamp() \
+               AND NOT EXISTS (SELECT 1 FROM service.oauth_sign_outs WHERE account = $2 AND cutoff >= $3)",
         )
         .bind(fingerprint(state).as_slice())
+        .bind(&grant.did)
+        .bind(self.order)
         .execute(&mut *browser.tx)
         .await?;
         if current.rows_affected() != 1 {
@@ -376,7 +552,7 @@ impl Login {
             .map_err(|_| Error::Internal)?;
         let reference = SessionRef::from_cookie(&secret).ok_or(Error::Internal)?;
         crate::outbox::resume_account(&mut *browser.tx, &grant.did, &reference).await?;
-        if self.add {
+        if keep_saved {
             let accounts: Vec<_> = std::iter::once(secret.as_str()).chain(previous).collect();
             return browser.commit(&accounts, &[]).await;
         }
@@ -442,17 +618,34 @@ pub(super) async fn sign_out_all(State(server): State<Arc<Server>>, headers: Hea
     change(&server, &headers, Change::SignOutAll).await
 }
 
+pub(super) async fn sign_out_everywhere(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    change(&server, &headers, Change::SignOutEverywhere).await
+}
+
 enum Change<'a> {
     Switch(&'a str),
     SignOut,
     SignOutAll,
+    SignOutEverywhere,
 }
 
 async fn change(server: &Server, headers: &HeaderMap, change: Change<'_>) -> Result<Response, Error> {
     if !trusted_origin(headers, &server.origin) {
         return Err(Error::Forbidden);
     }
-    let mut browser = Browser::open(server, headers).await?;
+    let mut tx = server.pool.begin().await?;
+    let everywhere = matches!(change, Change::SignOutEverywhere);
+    if everywhere {
+        // Two browsers can have the same pair of accounts in opposite orders.
+        // Serialize cross-browser removals before either locks its own rows.
+        sqlx::query("LOCK TABLE service.oauth_sign_outs IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut browser = Browser::load(server, headers, tx).await?;
     browser.require(headers, !matches!(change, Change::SignOut))?;
     if let Some(binding) = unique_cookie(headers, LOGIN_COOKIE).map_err(|()| Error::Invalid)? {
         sqlx::query("DELETE FROM service.oauth_pending_logins WHERE browser_binding = $1 AND exchanging IS NOT NULL")
@@ -471,12 +664,18 @@ async fn change(server: &Server, headers: &HeaderMap, change: Change<'_>) -> Res
                 .ok_or(Error::Changed)?;
             (Vec::new(), Some(index))
         }
-        Change::SignOut => {
-            let removed = keep.remove(0);
+        Change::SignOut | Change::SignOutEverywhere => {
+            let selected = keep.remove(0);
+            let removed = if everywhere {
+                browser.end_account_sessions(&server.store).await?;
+                Vec::new()
+            } else {
+                vec![selected]
+            };
             // A saved account may have an interrupted background refresh.
             // Prefer a usable session without dropping any other accounts.
             let ready = browser.members.iter().skip(1).position(|m| !m.refreshing);
-            (vec![removed], ready)
+            (removed, ready)
         }
         Change::SignOutAll => (std::mem::take(&mut keep), None),
     };
@@ -485,7 +684,7 @@ async fn change(server: &Server, headers: &HeaderMap, change: Change<'_>) -> Res
         keep.insert(0, selected);
     }
     let cookie = browser.commit(&keep, &removed).await?;
-    let status = if revoke_remote(server, &removed).await {
+    let status = if removed.is_empty() || revoke_remote(server, &removed).await {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::BAD_GATEWAY

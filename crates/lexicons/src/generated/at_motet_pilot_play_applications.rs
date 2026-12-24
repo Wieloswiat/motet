@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version.
+/// Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version. The owner may appoint or revoke a reviewer by membership revision. Revocation also requires the appointment version.
 pub const NSID: &str = "at.motet.pilot.play.applications";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +21,9 @@ pub struct ApplicationsInput {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
+    /// Submit only. Share this submission with the exact current reviewers. Omit for owner-only review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,8 +51,30 @@ pub struct Result {
     pub member: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining: Option<i64>,
+    /// Identifies the current reviewers for a submission. Absent when none are appointed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_revision: Option<String>,
+    /// The caller is an appointed reviewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<bool>,
+    /// Only the owner can see these appointments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<Vec<Reviewer>>,
     pub revision: String,
     pub world: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reviewer {
+    pub member: String,
+    /// The membership CID at appointment.
+    pub revision: String,
+    /// This appointment only, not a future appointment of the same member.
+    pub version: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

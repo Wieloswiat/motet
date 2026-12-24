@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version.",
+			"description": "Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version. The owner may appoint or revoke a reviewer by membership revision. Revocation also requires the appointment version.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
@@ -25,7 +25,9 @@
 								"withdraw",
 								"revise",
 								"accept",
-								"decline"
+								"decline",
+								"appoint",
+								"revoke"
 							]
 						},
 						"revision": {
@@ -61,6 +63,12 @@
 						"cursor": {
 							"type": "string",
 							"format": "did"
+						},
+						"reviewRevision": {
+							"type": "string",
+							"minLength": 43,
+							"maxLength": 43,
+							"description": "Submit only. Share this submission with the exact current reviewers. Omit for owner-only review."
 						}
 					}
 				}
@@ -136,6 +144,45 @@
 				"invited": {
 					"type": "boolean",
 					"description": "The caller already has an invitation. Accept it instead of applying for another seat."
+				},
+				"reviewRevision": {
+					"type": "string",
+					"minLength": 43,
+					"maxLength": 43,
+					"description": "Identifies the current reviewers for a submission. Absent when none are appointed."
+				},
+				"reviewer": {
+					"type": "boolean",
+					"description": "The caller is an appointed reviewer."
+				},
+				"reviewers": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "#reviewer"
+					},
+					"maxLength": 100,
+					"description": "Only the owner can see these appointments."
+				}
+			}
+		},
+		"reviewer": {
+			"type": "object",
+			"required": ["member", "revision", "version"],
+			"properties": {
+				"member": {
+					"type": "string",
+					"format": "did"
+				},
+				"revision": {
+					"type": "string",
+					"format": "cid",
+					"description": "The membership CID at appointment."
+				},
+				"version": {
+					"type": "string",
+					"format": "tid",
+					"description": "This appointment only, not a future appointment of the same member."
 				}
 			}
 		}

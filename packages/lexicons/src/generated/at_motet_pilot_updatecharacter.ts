@@ -11,6 +11,10 @@ export interface UpdateCharacterInput {
   /** The exact version the player chose to change. */
   cid: string;
   name: string;
+  /** Public JPEG in standard padded base64, at most 240000 bytes and 1024 pixels on each side. Requires a browser session pinned to the author. Motet re-encodes the pixels before upload. */
+  portraitJpeg?: string;
+  /** Set true to remove the portrait instead of sending portraitJpeg. Omit both to preserve it. */
+  removePortrait?: boolean;
   rkey: string;
   sheet?: at_motet_pilot_character.Sheet;
   /** Typst source. */

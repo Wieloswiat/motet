@@ -14,7 +14,7 @@ export class AppViewConfigError extends Error {
 }
 
 /**
- * Query the configured public AppView origin, forwarding the browser session cookie.
+ * Query the configured AppView. Forward the browser session except for public projections.
  *
  * `timeoutMs` bounds the whole exchange, response body included. An expired
  * timeout reaches the caller as a rejected fetch, the same as a network fault.
@@ -91,9 +91,12 @@ function queryAppView<Output>(
 	// the browser's session cookie and must only go to the configured AppView.
 	const appviewFetch: typeof fetch = (input, init) => {
 		const headers = new Headers(init?.headers);
-		const cookie = request.headers.get('cookie');
 
-		if (cookie) headers.set('cookie', cookie);
+		if (init?.credentials !== 'omit') {
+			const cookie = request.headers.get('cookie');
+
+			if (cookie) headers.set('cookie', cookie);
+		}
 
 		if (mode === 'memberStatus') headers.set('origin', origin.origin);
 

@@ -211,6 +211,8 @@ struct OpenInput {
     world: String,
     op: String,
     title: String,
+    location: Option<String>,
+    arc: Option<String>,
     #[serde(default)]
     cast: Vec<String>,
 }
@@ -226,6 +228,9 @@ async fn open_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<R
     let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: OpenInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     atproto_record::record_key::check_record_key(&request.op).map_err(invalid)?;
+    for key in request.location.iter().chain(&request.arc) {
+        atproto_record::record_key::check_record_key(key).map_err(invalid)?;
+    }
     if request.title.len() > 1200 {
         return Err(invalid("scene title exceeds 1200 bytes"));
     }
@@ -240,15 +245,23 @@ async fn open_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<R
         .service_token_by_ref(&session, target.audience(), OPEN_SCENE)
         .await
         .map_err(pds_error)?;
-    let request = json!({
+    let mut body = json!({
         "op": request.op,
         "world": request.world,
         "title": request.title,
         "cast": cast,
     });
+    // Tenor compares the whole request on retry. Do not add nulls to older operations.
+    let fields = body.as_object_mut().ok_or(XrpcError::Internal)?;
+    if let Some(location) = request.location {
+        fields.insert("location".into(), location.into());
+    }
+    if let Some(arc) = request.arc {
+        fields.insert("arc".into(), arc.into());
+    }
     let response = state
         .client
-        .post(&target, &token, OPEN_SCENE, &request)
+        .post(&target, &token, OPEN_SCENE, &body)
         .await
         .map_err(client_error)?;
     let opened: Opened = serde_json::from_value(response).map_err(|_| upstream())?;

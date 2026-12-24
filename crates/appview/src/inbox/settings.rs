@@ -15,18 +15,25 @@ use super::{Saved, account, database_error, transaction};
 use crate::api::{State, invalid, scene_response, valid_did, valid_rkey, validate_params};
 use crate::world_details::with_worlds;
 
+macro_rules! with_choices {
+    ($query:literal) => {
+        with_worlds!(concat!(
+            include_str!("visible.sql"),
+            include_str!("choices.sql"),
+            include_str!($query)
+        ))
+    };
+}
+
 pub(super) async fn get(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     let actor = account(&caller, &input)?;
     validate_params(&input, &[])?;
     let mut tx = transaction(&state.pool).await?;
-    let Json(settings) = sqlx::query_scalar::<_, Json<InboxSettingsOutput>>(with_worlds!(concat!(
-        include_str!("visible.sql"),
-        include_str!("settings.sql")
-    )))
-    .bind(actor)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| database_error(&e))?;
+    let Json(settings) = sqlx::query_scalar::<_, Json<InboxSettingsOutput>>(with_choices!("settings.sql"))
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| database_error(&e))?;
     tx.commit().await.map_err(|e| database_error(&e))?;
     Ok(scene_response(settings))
 }
@@ -48,7 +55,13 @@ fn validate(patch: &InboxUpdateInput) -> Result<(), XrpcError> {
         || patch.quiet_end.is_some()
         || patch.time_zone.is_some();
     let scoped = patch.following.is_some() || patch.level.is_some();
-    if !patch.extra.is_empty() || defaults == scoped || scoped != patch.world.is_some() {
+    if !patch.extra.is_empty()
+        || scoped != patch.world.is_some()
+        || !matches!(
+            (defaults, scoped, patch.clear_unavailable),
+            (true, false, None) | (false, true, None) | (false, false, Some(1..=100))
+        )
+    {
         return Err(invalid("settings"));
     }
     if patch
@@ -97,7 +110,19 @@ pub(super) async fn update(state: Arc<State>, caller: Caller, input: Input) -> R
         .execute(&mut *tx)
         .await
         .map_err(|e| database_error(&e))?;
-    if let Some(world) = &patch.world {
+    if let Some(count) = patch.clear_unavailable {
+        lock_subscriptions(&mut tx, actor).await?;
+        let cleared = sqlx::query(with_choices!("clear.sql"))
+            .bind(actor)
+            .bind(count)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| database_error(&e))?;
+        if cleared.rows_affected() == 0 {
+            return Err(invalid("unavailable count"));
+        }
+    } else if let Some(world) = &patch.world {
+        lock_subscriptions(&mut tx, actor).await?;
         subscription(&mut tx, &patch, world).await?;
     } else {
         let saved = sqlx::query(
@@ -125,13 +150,17 @@ pub(super) async fn update(state: Arc<State>, caller: Caller, input: Input) -> R
     Ok(scene_response(Saved { actor, ok: true }))
 }
 
-async fn subscription(conn: &mut PgConnection, patch: &InboxUpdateInput, world: &str) -> Result<(), XrpcError> {
-    // Serialize the read-modify-write and the quota check across tabs.
+// Serialize the read-modify-write and both count checks across tabs.
+async fn lock_subscriptions(conn: &mut PgConnection, actor: &str) -> Result<(), XrpcError> {
     sqlx::query("SELECT FROM service.inbox_preferences WHERE actor = $1 FOR UPDATE")
-        .bind(&patch.actor)
-        .execute(&mut *conn)
+        .bind(actor)
+        .execute(conn)
         .await
         .map_err(|e| database_error(&e))?;
+    Ok(())
+}
+
+async fn subscription(conn: &mut PgConnection, patch: &InboxUpdateInput, world: &str) -> Result<(), XrpcError> {
     let scene = patch.scene.as_deref().unwrap_or_default();
     // An explicit reset frees the slot even if the target has disappeared.
     // Neither its visibility nor the existence of a saved choice affects the reply.

@@ -1,5 +1,10 @@
 <script module lang="ts">
+	import { createContext } from 'svelte';
+	import { browserWorldReaders, forWorld } from '#lib/motet/theme-reader.js';
 	import type { CompileOptions, Mode } from '@motet/design/engine';
+
+	export const [getCardReaders, setCardReaders, hasCardReaders] =
+		createContext<typeof browserWorldReaders>();
 
 	export function cardMode(
 		mode: CompileOptions['mode'],
@@ -32,7 +37,6 @@
 	import { languages } from '#lib/components/motet/LanguagePicker.svelte';
 	import { worldHandle, worldLabel, worldName } from '#lib/motet/world-name.js';
 	import { declarations, themeRecord } from '#lib/motet/theme.js';
-	import { browserWorldReaders, forWorld } from '#lib/motet/theme-reader.js';
 	import {
 		DEFAULT_PREFERENCES,
 		getPreferences,
@@ -58,7 +62,8 @@
 	const dark = new MediaQuery('(prefers-color-scheme: dark)');
 	const contrast = new MediaQuery('(prefers-contrast: more)');
 	let local = $state.raw<StoredPreferences>();
-	let overrides = $state.raw<ReturnType<typeof browserWorldReaders>>([]);
+	const initialReaders = hasCardReaders() ? getCardReaders() : undefined;
+	let overrides = $derived(initialReaders?.() ?? []);
 	const defaults = $derived(local ?? reader);
 
 	const prefs = $derived(forWorld(defaults, overrides.find(({ did }) => did === entry.did) ?? {}));

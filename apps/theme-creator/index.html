@@ -29,11 +29,11 @@
   .tc-bar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
   .tc-bar .m-chrome__island { min-width: 0; }
   .tc-brand { cursor: default; }
-  .tc-doc { display: grid; min-width: 0; padding-inline: 6px 14px; line-height: 18px; }
+  .tc-doc { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; padding-inline: 6px 14px; line-height: 18px; }
   .tc-doc__name { margin: 0; font-size: 14px; line-height: 18px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .tc-doc__state { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--chrome-ink-muted); white-space: nowrap; }
+  .tc-doc__state { overflow: hidden; display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--chrome-ink-muted); white-space: nowrap; }
   .tc-doc__state .m-icon { font-size: 15px; }
-  .tc-actions { gap: 4px; }
+  .tc-actions { gap: 4px; flex-wrap: wrap; flex-shrink: 0; max-width: 100%; }
   .tc-actions .m-button { white-space: nowrap; }
 
   /* panel */
@@ -118,7 +118,7 @@
   .tc-device { position: relative; overflow: hidden; border-radius: 10px; box-shadow: var(--elevation-3); background: var(--surface); flex: none; }
   .tc-device[data-device=phone] { border-radius: 28px; box-shadow: var(--elevation-3), 0 0 0 6px color-mix(in oklab, var(--ink) 85%, transparent); margin-block: 6px; }
   .tc-device iframe { display: block; border: 0; transform-origin: 0 0; background: var(--canvas); }
-  .tc-loading { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink-muted); }
+  .tc-loading { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; background: var(--canvas); color: var(--ink-muted); }
 
   /* popovers and drawers */
   .tc-pop { display: grid; gap: 12px; min-width: 280px; }
@@ -166,14 +166,20 @@
     .tc-toolbar .m-segmented__item { padding-inline: 10px; }
   }
   @media (max-width: 520px) {
-    .tc-actions .m-button span:not(.m-icon) { display: none; }
+    .tc-actions .m-button:not(.tc-decision) span:not(.m-icon) { display: none; }
+    .tc-actions .tc-decision .m-icon { display: none; }
+    .tc-actions { justify-content: center; }
     .tc-actions .m-button { padding-inline: 10px; }
+  }
+  @media (max-width: 860px) and (max-height: 580px) {
+    .tc-stage { position: static; }
   }
 </style>
 </head>
 <body>
 <a class="m-skip-link" href="#panel">Skip to theme settings</a>
-<div class="tc" id="tc">
+<p id="status" class="tc-loading" role="status">Opening Theme Creator…</p>
+<div class="tc" id="tc" hidden>
   <header class="tc-bar">
     <div class="m-chrome__island">
       <span class="m-chrome__home tc-brand">motet</span>
@@ -187,7 +193,8 @@
     <div class="tc-toolbar" id="toolbar"></div>
     <div class="tc-desk" id="desk">
       <div class="tc-device" id="device" data-device="desktop">
-        <iframe id="frame" title="Theme preview" src="frame.html"></iframe>
+        <iframe id="frame" title="Theme preview"></iframe>
+        <span class="tc-loading" id="previewStatus" role="status">Loading preview…</span>
       </div>
     </div>
   </main>

@@ -159,6 +159,8 @@ async fn service_token(
         [
             SUBMIT,
             MEMBERSHIP,
+            "at.motet.pilot.play.manageWorld",
+            "at.motet.pilot.play.openScene",
             "at.motet.pilot.play.setSceneCast",
             "at.motet.pilot.play.closeScene",
             "at.motet.pilot.play.getSceneControls"
@@ -250,7 +252,16 @@ impl Op for Initialize {
         };
         txn.put(keys::world_info(&world), serde_json::to_vec(&info)?.into());
         repo::genesis(txn, &world).await?;
-        spaces::bootstrap(txn, &world, &Did::new(OWNER), ProfileInput::default()).await?;
+        spaces::bootstrap(
+            txn,
+            &world,
+            &Did::new(OWNER),
+            ProfileInput {
+                public: true,
+                ..ProfileInput::default()
+            },
+        )
+        .await?;
         let members = spaces::world_space(&world, spaces::MEMBERS)?;
         spaces::write_as_world(
             txn,
@@ -596,6 +607,7 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
         "a repo-only close would still admit a cast member"
     );
     check_projection(&pool, &archive, &mut indexer, &app, &closed_event, &restored_event).await;
+    check_scene_places(&app, &other_cookie, &tenor_url).await;
     pds_task.abort();
     tenor_task.abort();
 }
@@ -628,7 +640,13 @@ async fn procedure(app: &axum::Router, cookie: &str, method: &str, input: &Value
     let request = Request::post(format!("/xrpc/at.motet.pilot.{method}"))
         .header(header::ORIGIN, ORIGIN)
         .header(header::COOKIE, format!("__Host-motet_session={cookie}"))
-        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_TYPE, "application/json");
+    let request = if method == "manageWorld" {
+        request.header("X-Motet-Account", OWNER)
+    } else {
+        request
+    };
+    let request = request
         .body(Body::from(input.to_string()))
         .expect("fixture procedure request is valid");
     let response = app
@@ -661,10 +679,51 @@ async fn create_post(app: &axum::Router, cookie: &str) -> Value {
     .await
 }
 
-async fn snapshot(handle: &motet_tenor::shard::Handle, tenor: &str) -> Event {
-    let record: Value = reqwest::Client::new()
+// Dropping or swapping the selected IDs would misfile the public scene. A retry
+// with different places must not silently return the first scene's receipt.
+async fn check_scene_places(app: &axum::Router, owner: &str, tenor: &str) {
+    let get = json!({"world":WORLD,"actor":OWNER,"action":"get"});
+    let current = successful_procedure(app, owner, "manageWorld", &get).await;
+    let save = json!({
+        "world": WORLD, "actor": OWNER, "action": "save", "op": "places", "revision": current.get("revision").expect("current settings revision"),
+        "details": {"displayName":"City gates", "joinPolicy":"invite", "config":{
+            "locations":[{"id":"3jzfcijpj2z2a","name":"Gatehouse"}],
+            "arcs":[{"id":"3jzfcijpj2z2b","name":"Watch duty"}]
+        }}
+    });
+    successful_procedure(app, owner, "manageWorld", &save).await;
+    let input = json!({
+        "world": WORLD, "op": "at-the-gate", "title": "At the gate",
+        "location": "3jzfcijpj2z2a", "arc": "3jzfcijpj2z2b"
+    });
+    let opened = successful_procedure(app, owner, "openScene", &input).await;
+    assert_eq!(successful_procedure(app, owner, "openScene", &input).await, opened);
+    let scene = opened.get("scene").and_then(Value::as_str).expect("scene record key");
+    let record = public_scene(tenor, scene).await;
+    assert_eq!(
+        record.get("cid").expect("published CID"),
+        opened.get("cid").expect("receipt CID")
+    );
+    let value = record.get("value").expect("published scene");
+    for key in ["location", "arc"] {
+        assert_eq!(value.get(key), input.get(key));
+        let mut changed = input.clone();
+        *changed.get_mut(key).expect("selected place") = json!("3jzfcijpj2z2c");
+        let (status, reply) = procedure(app, owner, "openScene", &changed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "changed {key}: {reply}");
+        *changed.get_mut("op").expect("operation") = json!(format!("bad-{key}"));
+        let (status, reply) = procedure(app, owner, "openScene", &changed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unknown {key}: {reply}");
+        *changed.get_mut(key).expect("selected place") = json!("bad/key");
+        let (status, reply) = procedure(app, owner, "openScene", &changed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad {key}: {reply}");
+    }
+}
+
+async fn public_scene(tenor: &str, scene: &str) -> Value {
+    reqwest::Client::new()
         .get(format!("{tenor}/xrpc/com.atproto.repo.getRecord"))
-        .query(&[("repo", WORLD), ("collection", SCENE_COLLECTION), ("rkey", SCENE)])
+        .query(&[("repo", WORLD), ("collection", SCENE_COLLECTION), ("rkey", scene)])
         .send()
         .await
         .expect("tenor serves the published scene")
@@ -672,7 +731,11 @@ async fn snapshot(handle: &motet_tenor::shard::Handle, tenor: &str) -> Event {
         .expect("published scene exists")
         .json()
         .await
-        .expect("published scene response is JSON");
+        .expect("published scene response is JSON")
+}
+
+async fn snapshot(handle: &motet_tenor::shard::Handle, tenor: &str) -> Event {
+    let record = public_scene(tenor, SCENE).await;
     let head = repo::head(handle.reader(), &Did::new(WORLD))
         .await
         .expect("repository head is readable")

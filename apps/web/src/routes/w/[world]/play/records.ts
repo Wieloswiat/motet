@@ -13,6 +13,8 @@ export interface SceneView {
 	state: string;
 	cast: string[];
 	openedBy: string;
+	location?: string;
+	arc?: string;
 }
 
 export interface PostView {
@@ -61,13 +63,21 @@ export function decodeScene(
 		return null;
 	/* oxlint-enable anti-slop/no-runtime-typeof */
 
-	return {
+	const scene: SceneView = {
 		key,
 		title: value.title,
 		state: value.state,
 		cast: value.cast,
 		openedBy: value.openedBy
 	};
+
+	// A bad or missing assignment must not make an older scene unreadable.
+	if ('location' in value && isString(value.location) && isSceneKey(value.location))
+		scene.location = value.location;
+
+	if ('arc' in value && isString(value.arc) && isSceneKey(value.arc)) scene.arc = value.arc;
+
+	return scene;
 }
 
 export function decodePost(post: at_motet_pilot_querydefs.AdmittedPost): PostView | null {

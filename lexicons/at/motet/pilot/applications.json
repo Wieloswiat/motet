@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version.",
+			"description": "Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version. The owner may appoint or revoke a reviewer by membership revision. Revocation also requires the appointment version.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
@@ -29,7 +29,9 @@
 								"withdraw",
 								"revise",
 								"accept",
-								"decline"
+								"decline",
+								"appoint",
+								"revoke"
 							]
 						},
 						"revision": {
@@ -65,6 +67,12 @@
 						"cursor": {
 							"type": "string",
 							"format": "did"
+						},
+						"reviewRevision": {
+							"type": "string",
+							"minLength": 43,
+							"maxLength": 43,
+							"description": "Submit only. Share this submission with the exact current reviewers. Omit for owner-only review."
 						}
 					}
 				}

@@ -22,7 +22,7 @@
 			Date.parse(result.details.config.recruiting.closesAt) <= Date.now()
 	);
 
-	// Pending applications cannot edit after the deadline unless the owner asks for changes.
+	// Pending applications cannot edit after the deadline unless asked for changes.
 	const intakeClosed = $derived(
 		!approvalsClosed && current?.status === 'pending' && expired && result.remaining !== 0
 	);
@@ -86,10 +86,12 @@
 				answers={current.answers}
 			/>
 			<p class="m-field__help">
-				<span class="m-icon" aria-hidden="true">lock</span>Only you and this player see the
-				application.
+				<span class="m-icon" aria-hidden="true">lock</span>
+				{result.reviewer
+					? 'This player shared their application with the World owner and reviewers.'
+					: 'Reviewers can only see applications shared with them.'}
 			</p>
-			{#if current.note}<p class="note"><strong>Your note: </strong>{current.note}</p>{/if}
+			{#if current.note}<p class="note"><strong>Feedback: </strong>{current.note}</p>{/if}
 			{#if approvalsClosed}
 				<p>Approvals are closed.</p>
 			{/if}

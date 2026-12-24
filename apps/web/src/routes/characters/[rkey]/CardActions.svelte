@@ -11,14 +11,24 @@
 	import { guardProse } from '#lib/member-play/leave.js';
 	import { accountLabel, type Account } from '#lib/components/accounts.js';
 	import { cardMatches, changed, checkText, publicSheet, type Sheet } from '../card.js';
+	import RenewSession from '#lib/components/RenewSession.svelte';
+	import SheetBody from '../SheetBody.svelte';
+	import { portraitUrl } from '../portrait.js';
+	import { ownerSheet, type CharacterContext } from '../context.js';
 	import CardFields from '../CardFields.svelte';
 
-	let { card, player }: { card: list.Card; player: Account } = $props();
+	let { card, player, context }: { card: list.Card; player: Account; context?: CharacterContext } =
+		$props();
+
 	let mode = $state<'edit' | 'delete' | null>(null);
 	let name = $state('');
 	let summary = $state('');
 	let sheet = $state<Sheet>({});
 	let busy = $state(false);
+	let preparing = $state(false);
+	let renew = $state(false);
+	let portraitJpeg = $state<string>();
+	let removePortrait = $state(false);
 	let message = $state('');
 	let confirmed = $state(false);
 	let stale = $state(false);
@@ -26,7 +36,12 @@
 	let active = $state(false);
 
 	const unsaved = $derived(
-		name !== card.name || summary !== (card.summary ?? '') || changed(sheet, card.sheet)
+		preparing ||
+			!!portraitJpeg ||
+			removePortrait ||
+			name.trim() !== card.name ||
+			summary !== (card.summary ?? '') ||
+			changed(sheet, card.sheet)
 	);
 
 	guardProse(() => mode === 'edit' && !confirmed && unsaved);
@@ -44,30 +59,29 @@
 		summary = card.summary ?? '';
 		sheet = publicSheet(card.sheet ?? {});
 		message = '';
+		renew = false;
+		portraitJpeg = undefined;
+		removePortrait = false;
 		mode = action;
 		await tick();
 		panel?.focus();
 	}
 
 	async function change() {
-		if (!mode || busy || confirmed || stale) return;
+		if (!mode || busy || confirmed || stale || preparing) return;
 		const title = name.trim();
 		message = mode === 'edit' ? checkText(title, summary, sheet) : '';
 
 		if (message) return;
 
-		if (
-			mode === 'edit' &&
-			title === card.name &&
-			summary === (card.summary ?? '') &&
-			!changed(sheet, card.sheet)
-		) {
+		if (mode === 'edit' && !unsaved) {
 			mode = null;
 
 			return;
 		}
 
 		busy = true;
+		renew = false;
 		const version = { author: player.did, rkey: card.rkey, cid: card.cid };
 
 		try {
@@ -78,6 +92,8 @@
 						...version,
 						name: title,
 						summary: summary || undefined,
+						portraitJpeg,
+						removePortrait: removePortrait || undefined,
 						sheet: changed(sheet, card.sheet) ? publicSheet(sheet) : undefined
 					},
 					AbortSignal.timeout(35_000)
@@ -86,6 +102,8 @@
 				if (
 					!cardMatches(result, version.author, version.rkey) ||
 					result.name !== title ||
+					result.hasPortrait !==
+						(portraitJpeg ? true : removePortrait ? undefined : card.hasPortrait) ||
 					(result.summary ?? '') !== summary ||
 					changed(sheet, result.sheet)
 				) {
@@ -119,7 +137,11 @@
 					mode === 'edit'
 						? 'This card changed or was deleted. Copy any unsaved text before reloading.'
 						: 'This card changed or was deleted. Check it before trying again.';
-			} else if (cause instanceof XrpcError && cause.status === 401) {
+			} else if (cause instanceof XrpcError && cause.error === 'OAuthSessionRequired') {
+				renew = true;
+				message =
+					'Update permissions to change the portrait. Copy your edits first; updating permissions reloads this page.';
+			} else if (cause instanceof XrpcError && (cause.status === 401 || cause.status === 403)) {
 				message = 'Check that you’re still signed in as the same player.';
 			} else {
 				message = 'Could not confirm the change. Check your cards before trying again.';
@@ -136,7 +158,7 @@
 		<a href={resolve('/characters')} data-sveltekit-reload>View characters</a>
 	</p>
 {:else if !mode}
-	<div class="actions">
+	<SheetBody {card} author={player.did} player={accountLabel(player)}>
 		<button
 			class="m-button m-button--variant_tonal"
 			type="button"
@@ -157,12 +179,23 @@
 			disabled={!active}
 			onclick={() => start('delete')}>Delete card</button
 		>
-	</div>
+	</SheetBody>
 {:else}
 	<section class="m-page__panel" bind:this={panel} tabindex="-1" aria-labelledby="card-change">
 		<h2 id="card-change">{mode === 'edit' ? 'Edit card' : 'Delete this public card?'}</h2>
 		{#if mode === 'edit'}
-			<CardFields bind:name bind:summary bind:sheet locked={busy} />
+			<CardFields
+				bind:name
+				bind:summary
+				bind:sheet
+				bind:preparing
+				bind:portraitJpeg
+				bind:removePortrait
+				original={portraitUrl(player.did, card)}
+				unsupportedPortrait={card.hasPortrait === false}
+				{player}
+				locked={busy}
+			/>
 			<p id="effect">
 				<strong>Changes are public.</strong> Anyone can copy them. The new name will also appear on
 				earlier posts by {accountLabel(player)} as this character.
@@ -174,18 +207,19 @@
 			</p>
 		{/if}
 		{#if message}<p role="alert">{message}</p>{/if}
+		{#if renew}<RenewSession actor={player.did} disabled={busy} />{/if}
 		<div class="actions">
 			{#if stale}
 				<a
 					class="m-button m-button--variant_tonal"
-					href={resolve('/characters/[rkey]', { rkey: card.rkey })}
+					href={ownerSheet(player.did, card.rkey, context)}
 					data-sveltekit-reload>Reload card</a
 				>
 			{:else}
 				<button
 					class="m-button m-button--variant_text"
 					type="button"
-					disabled={busy}
+					disabled={busy || preparing}
 					onclick={() => (mode = null)}>Cancel</button
 				>
 				<button
@@ -193,7 +227,7 @@
 					class:m-button--tone_danger={mode === 'delete'}
 					type="button"
 					aria-describedby="effect"
-					disabled={busy}
+					disabled={busy || preparing}
 					onclick={change}
 				>
 					{#if mode === 'delete'}{busy ? 'Deleting…' : 'Confirm deletion'}{:else}{busy
@@ -208,7 +242,10 @@
 <style>
 	section.m-page__panel {
 		gap: 16px;
-		padding: 20px;
+		padding: clamp(14px, 3vw, 28px);
+		max-width: 780px;
+		margin-inline: auto;
+		overflow-wrap: anywhere;
 	}
 	h2 {
 		margin: 0;

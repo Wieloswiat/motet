@@ -1,13 +1,15 @@
 {
 	"name": "@motet/theme-creator",
-	"description": "The Theme Creator from the design export: an editor for a World's theme record, with a live preview. Static, nothing is saved beyond the browser.",
+	"description": "The Theme Creator from the design export: an editor for a World's theme record, with a live preview. Runs standalone or returns edits to World settings.",
 	"private": true,
 	"license": "MIT",
 	"type": "module",
 	"scripts": {
 		"dev": "vite dev",
 		"build": "vite build",
-		"preview": "vite preview"
+		"build:web": "node build-web.mjs",
+		"preview": "vite preview",
+		"test": "node --test src/world.test.js"
 	},
 	"dependencies": {
 		"@motet/design": "workspace:*"

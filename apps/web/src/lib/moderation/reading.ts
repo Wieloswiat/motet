@@ -5,6 +5,14 @@ import type { Filters } from './api.js';
 // null is a visitor. undefined means the signed-in reader's filters aren't available yet.
 export const [readerFilters, setReaderFilters] = createContext<() => Filters | null | undefined>();
 
+// Use one channel per document: postMessage skips the sender. A report dialog can
+// defer its own refresh until close without keeping another tab's reader open.
+let updates: BroadcastChannel | undefined;
+
+export function safetyUpdates() {
+	return (updates ??= new BroadcastChannel('motet:safety'));
+}
+
 export function recordObject(value: unknown): value is object {
 	// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Untrusted AT record.
 	return typeof value === 'object' && value !== null && !Array.isArray(value);

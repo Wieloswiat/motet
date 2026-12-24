@@ -216,6 +216,10 @@ pub(crate) fn application(world: &Did, member: &str) -> Vec<u8> {
     format!("a/{world}/current/{member}").into_bytes()
 }
 
+pub(crate) fn application_reviewer(world: &Did, member: &str) -> Vec<u8> {
+    format!("a/{world}/reviewer/{member}").into_bytes()
+}
+
 pub(crate) fn pending_application(world: &Did, member: &str) -> Vec<u8> {
     format!("a/{world}/pending/{member}").into_bytes()
 }

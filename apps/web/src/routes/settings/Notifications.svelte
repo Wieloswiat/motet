@@ -10,6 +10,18 @@
 	let { did }: { did: string } = $props();
 	let issue = $state('');
 
+	function clearUnavailable(count: number, save: Save) {
+		if (
+			!confirm(
+				'Clear all watches and exceptions for currently unavailable Worlds and scenes? ' +
+					'This cannot be undone, even if they become public again.'
+			)
+		)
+			return;
+
+		save({ clearUnavailable: count });
+	}
+
 	function quietHours(event: SubmitEvent & { currentTarget: HTMLFormElement }, save: Save) {
 		event.preventDefault();
 		const data = new FormData(event.currentTarget);
@@ -146,9 +158,22 @@
 		</section>
 		<section>
 			<h3>Watching and exceptions</h3>
+			{#if settings.unavailable}
+				{@const count = settings.unavailable}
+				<div class="row unavailable">
+					<p>
+						Unavailable Worlds and scenes still use {count} of your 100 watches and exceptions.
+					</p>
+					<button
+						class="m-button m-button--variant_outline m-button--tone_danger m-button--size_sm"
+						type="button"
+						onclick={() => clearUnavailable(count, save)}>Clear unavailable</button
+					>
+				</div>
+			{/if}
 			{#if settings.subscriptions.length}
 				<Subscriptions entries={settings.subscriptions} {save} showWorld />
-			{:else}
+			{:else if !settings.unavailable}
 				<p>No exceptions. Use Watch in a World or Notify me in a scene.</p>
 			{/if}
 		</section>
@@ -179,6 +204,12 @@
 	}
 	.row {
 		border-bottom: 1px solid var(--line);
+	}
+	.unavailable {
+		flex-wrap: wrap;
+	}
+	.unavailable p {
+		flex: 1 1 260px;
 	}
 	.row > .m-icon,
 	summary .m-icon {
