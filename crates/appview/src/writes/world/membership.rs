@@ -40,7 +40,7 @@ fn command(input: MembershipInput, actor: &str) -> Result<tenor::MembershipInput
         "status" => (false, false),
         "invite" => (true, false),
         "cancel" | "remove" => (true, true),
-        "accept" | "decline" => (false, true),
+        "accept" | "decline" | "leave" => (false, true),
         _ => return Err(invalid("unknown membership action")),
     };
     if !input.extra.is_empty()
@@ -74,23 +74,39 @@ struct Entry {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(
+    tag = "status",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 enum Relationship {
     Owner {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        members_only: Option<bool>,
         invitations: Vec<Entry>,
         members: Vec<Entry>,
     },
     Invited {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        members_only: Option<bool>,
         revision: String,
     },
-    Member {},
+    Member {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        members_only: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
     Outside {},
 }
 
 impl Relationship {
     fn valid(&self, actor: &str) -> bool {
         match self {
-            Self::Owner { invitations, members } => {
+            Self::Owner {
+                invitations, members, ..
+            } => {
                 let mut seen = BTreeSet::new();
                 invitations.len() <= 100
                     && members.len() <= 100
@@ -101,8 +117,9 @@ impl Relationship {
                             && seen.insert(&entry.member)
                     })
             }
-            Self::Invited { revision } => valid_revision(revision),
-            Self::Member {} | Self::Outside {} => true,
+            Self::Invited { revision, .. } => valid_revision(revision),
+            Self::Member { revision, .. } => revision.as_deref().is_none_or(valid_revision),
+            Self::Outside {} => true,
         }
     }
 }
@@ -143,25 +160,27 @@ mod tests {
 
     use super::*;
 
-    /// Forwarding an old tab's acceptance after a session change could join a different player.
-    /// A target supplied for acceptance must never override the authenticated player either.
+    /// Replaying a join or departure after an account switch could change
+    /// another player's membership. A supplied target must not override it.
     #[test]
-    fn acceptance_belongs_to_the_original_account_and_invitation() {
+    fn personal_actions_require_the_displayed_actor_and_revision() {
         let player = "did:web:player.example";
         let other = "did:web:other.example";
-        let mut body = json!({"actor":player,"world":"did:web:world.example", "action":"accept",
-                             "revision":"first","op":"join"});
         let parse = |value| serde_json::from_value(value).expect("valid JSON shape");
-        assert!(command(parse(body.clone()), player).is_ok());
-        assert!(matches!(
-            command(parse(body.clone()), other),
-            Err(XrpcError::Protocol { .. })
-        ));
-        body["member"] = json!(other);
-        assert!(command(parse(body.clone()), player).is_err());
-        body["member"] = serde_json::Value::Null;
-        body["revision"] = serde_json::Value::Null;
-        assert!(command(parse(body), player).is_err());
+        for action in ["accept", "decline", "leave"] {
+            let mut body = json!({"actor":player,"world":"did:web:world.example", "action":action,
+                                 "revision":"first","op":"change"});
+            assert!(command(parse(body.clone()), player).is_ok());
+            assert!(matches!(
+                command(parse(body.clone()), other),
+                Err(XrpcError::Protocol { .. })
+            ));
+            body["member"] = json!(other);
+            assert!(command(parse(body.clone()), player).is_err());
+            body["member"] = serde_json::Value::Null;
+            body["revision"] = serde_json::Value::Null;
+            assert!(command(parse(body), player).is_err());
+        }
     }
 
     /// A mismatched authority reply must not send owner-only fields to an invitee.

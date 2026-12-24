@@ -36,6 +36,12 @@ craneLib.buildPackage (
   common
   // {
     inherit cargoArtifacts;
+    # The portal embeds this stylesheet at compile time. See ADR 0029.
+    patches = [ ../patches/player-portal.patch ];
+    postPatch = ''
+      cat ${../patches/player-portal.css} >> crates/atproto-pds/src/http/portal.css
+    '';
+
     meta = {
       description = "AT Protocol Personal Data Server with Spaces support";
       homepage = "https://tangled.org/ngerakines.me/atproto-crates";

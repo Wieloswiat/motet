@@ -47,6 +47,7 @@ use super::credentials::{self, CredentialError, VerifiedCredential};
 use super::storage::TxnStorage;
 use super::{SpaceError, SpaceWrite, notify};
 use crate::authorization::{Actor, Policy};
+use crate::invited::Players;
 use crate::shard::{Handle, Op, Txn};
 use crate::store::keys;
 
@@ -118,12 +119,29 @@ const METHODS: &[Method] = &[
 /// Adds every implemented Space method to the host's one fail-closed registry.
 /// Each handler retains a shared reference to the borrowed state.
 #[must_use]
-pub fn register<S: Clone + Send + Sync + 'static>(mut service: Service<S>, state: &Arc<State>) -> Service<S> {
+pub fn register<S: Clone + Send + Sync + 'static>(service: Service<S>, state: &Arc<State>) -> Service<S> {
+    routes(service, state, None)
+}
+
+pub(crate) fn register_invited<S: Clone + Send + Sync + 'static>(
+    service: Service<S>,
+    state: &Arc<State>,
+    players: &Arc<Players>,
+) -> Service<S> {
+    routes(service, state, Some(players))
+}
+
+fn routes<S: Clone + Send + Sync + 'static>(
+    mut service: Service<S>,
+    state: &Arc<State>,
+    players: Option<&Arc<Players>>,
+) -> Service<S> {
     for method in METHODS {
         let state = Arc::clone(state);
         let nsid = method.nsid;
+        let players = players.cloned();
         service = service.method(method.clone(), move |_, caller, input| {
-            dispatch(Arc::clone(&state), nsid, caller, input)
+            dispatch(Arc::clone(&state), nsid, caller, input, players.clone())
         });
     }
     service
@@ -192,31 +210,39 @@ pub(crate) fn apply_read_headers(nsid: &str, private: bool, headers: &mut Header
     }
 }
 
-async fn dispatch(state: Arc<State>, nsid: &str, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+async fn dispatch(
+    state: Arc<State>,
+    nsid: &str,
+    caller: Caller,
+    input: Input,
+    players: Option<Arc<Players>>,
+) -> Result<Response, XrpcError> {
+    let invited = players.is_some();
+    let players = players.as_deref();
     match nsid {
-        "com.atproto.space.authorizeSpaceSync" => authorize_sync(&state, &input).await,
-        "com.atproto.space.getDelegationToken" => delegation(&state, caller, &input).await,
-        "com.atproto.space.listWriters" => list_writers(&state, &input).await,
+        "com.atproto.space.authorizeSpaceSync" => authorize_sync(&state, &input, players).await,
+        "com.atproto.space.getDelegationToken" => delegation(&state, caller, &input, invited).await,
+        "com.atproto.space.listWriters" => list_writers(&state, &input, players).await,
         "com.atproto.space.getRepo"
         | "com.atproto.space.getLatestCommit"
         | "com.atproto.space.listRepoOps"
         | "com.atproto.space.getRecord"
         | "com.atproto.space.listRecords"
         | "com.atproto.space.getBlob"
-        | "com.atproto.space.listBlobs" => read_repo(&state, nsid, input).await,
+        | "com.atproto.space.listBlobs" => read_repo(&state, nsid, input, players).await,
         notify::NOTIFY_REPO_UPDATE_NSID | notify::NOTIFY_CREDENTIALS_REVOKED_NSID => {
             receive_notify(&state, nsid, caller, &input).await
         }
         "com.atproto.space.createRecord"
         | "com.atproto.space.putRecord"
         | "com.atproto.space.deleteRecord"
-        | "com.atproto.space.applyWrites" => write_records(&state, nsid, caller, &input).await,
-        "com.atproto.space.listSpaces" => list_spaces(&state, caller, &input).await,
-        "group.opensocial.createSpace" => create_space(&state, caller, &input).await,
-        "group.opensocial.deleteSpace" => delete_space(&state, caller, &input, DeleteMode::Group).await,
-        "com.atproto.space.deleteSpace" => delete_space(&state, caller, &input, DeleteMode::Standard).await,
-        "com.atproto.space.getSpace" => describe_space(&state, caller, &input).await,
-        "com.atproto.memberspace.listMembers" => list_members(&state, caller, &input).await,
+        | "com.atproto.space.applyWrites" => write_records(&state, nsid, caller, &input, invited).await,
+        "com.atproto.space.listSpaces" => list_spaces(&state, caller, &input, invited).await,
+        "group.opensocial.createSpace" => create_space(&state, caller, &input, invited).await,
+        "group.opensocial.deleteSpace" => delete_space(&state, caller, &input, DeleteMode::Group, invited).await,
+        "com.atproto.space.deleteSpace" => delete_space(&state, caller, &input, DeleteMode::Standard, invited).await,
+        "com.atproto.space.getSpace" => describe_space(&state, caller, &input, invited).await,
+        "com.atproto.memberspace.listMembers" => list_members(&state, caller, &input, invited).await,
         _ => Err(XrpcError::MethodNotImplemented),
     }
 }
@@ -357,15 +383,36 @@ fn oplog_cursor(input: &Input) -> Result<Option<OplogCursor>, XrpcError> {
         .max_by(|a, b| (&a.rev, a.idx).cmp(&(&b.rev, b.idx))))
 }
 
+async fn private_world(reader: &crate::store::Reader, space: &SpaceUri) -> Result<bool, XrpcError> {
+    reader
+        .get(&keys::members_only_scenes(&Did::new(&space.space_did)))
+        .await
+        .map(|policy| policy.is_some())
+        .map_err(internal)
+}
+
 async fn verify(
     state: &State,
     input: &Input,
     space: &SpaceUri,
     audience: &Did,
+    players: Option<&Players>,
 ) -> Result<VerifiedCredential, XrpcError> {
-    credentials::verify_http(state.shard.reader(), &input.headers, space, audience)
+    let reader = state.shard.reader();
+    let mut verified = credentials::verify_http(reader, &input.headers, space, audience)
         .await
-        .map_err(credential_error)
+        .map_err(credential_error)?;
+    if let Some(players) = players {
+        verified.invitation = if private_world(reader, space).await? {
+            if let Some(member) = verified.member.as_deref() {
+                players.check(member).await?;
+            }
+            credentials::Invitation::Direct
+        } else {
+            credentials::Invitation::PublicScenes
+        };
+    }
+    Ok(verified)
 }
 
 #[derive(Deserialize)]
@@ -378,14 +425,29 @@ struct AuthorizeInput {
     notify: Option<notify::NotifyRequest>,
 }
 
-async fn authorize_sync(state: &State, input: &Input) -> Result<Response, XrpcError> {
+async fn authorize_sync(state: &State, input: &Input, players: Option<&Players>) -> Result<Response, XrpcError> {
     let input: AuthorizeInput = body(input)?;
-    let prepared = credentials::prepare_mint(
-        state.shard.reader(),
-        state.resolver.as_ref(),
+    let space = parse_space(&input.space)?;
+    let reader = state.shard.reader();
+    let private = (players.is_some() || input.notify.is_some()) && private_world(reader, &space).await?;
+    // A callback keeps receiving writer identities without a fresh player check.
+    if private && input.notify.is_some() {
+        return Err(credential_error(CredentialError::SpaceNotFound));
+    }
+    // Verify the endpoint on the very document that provides the issuer's key.
+    let resolver: &dyn IdentityResolver = if let Some(players) = players
+        && private
+    {
+        players
+    } else {
+        state.resolver.as_ref()
+    };
+    let mut prepared = credentials::prepare_mint(
+        reader,
+        resolver,
         &state.fetcher,
         credentials::MintRequest {
-            space: parse_space(&input.space)?,
+            space,
             credential_key: input.credential_key,
             notify: input.notify,
             delegation_token: input.delegation_token.filter(|value| !value.is_empty()),
@@ -394,6 +456,16 @@ async fn authorize_sync(state: &State, input: &Input) -> Result<Response, XrpcEr
     )
     .await
     .map_err(credential_error)?;
+    if let Some(players) = players {
+        prepared.invitation = if private {
+            if let Some(issuer) = prepared.issuer() {
+                players.active(issuer).await?;
+            }
+            credentials::Invitation::Direct
+        } else {
+            credentials::Invitation::PublicScenes
+        };
+    }
     let authorized = credentials::authorize_sync(&state.shard, &state.fetcher, prepared)
         .await
         .map_err(internal)?
@@ -401,9 +473,9 @@ async fn authorize_sync(state: &State, input: &Input) -> Result<Response, XrpcEr
     Ok(Json(authorized).into_response())
 }
 
-async fn list_writers(state: &State, input: &Input) -> Result<Response, XrpcError> {
+async fn list_writers(state: &State, input: &Input, players: Option<&Players>) -> Result<Response, XrpcError> {
     let space = parse_space(required(input, "space")?)?;
-    let credential = verify(state, input, &space, &Did::new(&space.space_did)).await?;
+    let credential = verify(state, input, &space, &Did::new(&space.space_did), players).await?;
     let page = state
         .shard
         .run(ListWriters {
@@ -472,10 +544,10 @@ struct ReadRepo {
     kind: ReadKind,
 }
 
-async fn read_repo(state: &State, nsid: &str, input: Input) -> Result<Response, XrpcError> {
+async fn read_repo(state: &State, nsid: &str, input: Input, players: Option<&Players>) -> Result<Response, XrpcError> {
     let space = parse_space(required(&input, "space")?)?;
     let repo = parse_did(required(&input, "repo")?)?;
-    let credential = verify(state, &input, &space, &repo).await?;
+    let credential = verify(state, &input, &space, &repo, players).await?;
     let kind = match nsid {
         "com.atproto.space.getRepo" => ReadKind::Repo,
         "com.atproto.space.getLatestCommit" => ReadKind::Commit,
@@ -940,17 +1012,24 @@ async fn receive_notify(state: &State, nsid: &str, caller: Caller, input: &Input
 }
 
 struct Authority {
+    invited: bool,
     actor: Actor,
     world: Did,
 }
 
 impl Authority {
-    fn from_caller(caller: Caller, world: Did) -> Result<Self, XrpcError> {
+    fn from_caller(caller: Caller, world: Did, invited: bool) -> Result<Self, XrpcError> {
         let actor = Actor::from_caller(caller, world.clone()).map_err(space_error)?;
-        Ok(Self { actor, world })
+        Ok(Self { invited, actor, world })
     }
 
     async fn check(&self, txn: &Txn<'_>) -> Result<Policy, XrpcError> {
+        // Private roster and cast changes must use Motet's invitation-aware methods.
+        if self.invited {
+            super::require_public_scenes(txn, &self.world)
+                .await
+                .map_err(space_error)?;
+        }
         self.actor.check_fresh(txn).await.map_err(space_error)?;
         self.actor.policy(txn).await.map_err(space_error)
     }
@@ -986,6 +1065,7 @@ impl Authority {
 }
 
 struct Delegation {
+    invited: bool,
     actor: Actor,
     space: SpaceUri,
 }
@@ -1001,7 +1081,18 @@ impl Op for Delegation {
             .await?
             .space(&self.space, None, SpaceAction::Read)?;
         let authority = Did::new(&self.space.space_did);
-        let local = if credentials::locally_hosted(txn, &authority).await? {
+        let hosted = credentials::locally_hosted(txn, &authority).await?;
+        if self.invited {
+            // A World signature hides the individual player from a remote authority.
+            if !hosted {
+                return Err(SpaceError::NotAuthorized);
+            }
+            super::require_public_scenes(txn, &self.actor.world).await?;
+            if authority != self.actor.world {
+                super::require_public_scenes(txn, &authority).await?;
+            }
+        }
+        let local = if hosted {
             let info = super::info_txn(txn, &self.space).await?;
             super::require_live(&info)?;
             Some(info)
@@ -1029,13 +1120,13 @@ impl Op for Delegation {
     }
 }
 
-async fn delegation(state: &State, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
+async fn delegation(state: &State, caller: Caller, input: &Input, invited: bool) -> Result<Response, XrpcError> {
     let space = parse_space(required(input, "space")?)?;
     let world = Actor::world(&caller).map_err(space_error)?;
     let actor = Actor::from_caller(caller, world).map_err(space_error)?;
     let token = state
         .shard
-        .run(Delegation { actor, space })
+        .run(Delegation { invited, actor, space })
         .await
         .map_err(internal)?
         .map_err(space_error)?;
@@ -1226,7 +1317,13 @@ fn generated_rkey(collection: &str) -> Result<String, XrpcError> {
     Ok(Tid::new().to_string())
 }
 
-async fn write_records(state: &State, nsid: &str, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
+async fn write_records(
+    state: &State,
+    nsid: &str,
+    caller: Caller,
+    input: &Input,
+    invited: bool,
+) -> Result<Response, XrpcError> {
     let batch = nsid == "com.atproto.space.applyWrites";
     let (space, repo, writes) = if batch {
         let request: BatchInput = body(input)?;
@@ -1299,7 +1396,7 @@ async fn write_records(state: &State, nsid: &str, caller: Caller, input: &Input)
     if repo != space.space_did {
         return Err(XrpcError::AuthRequired);
     }
-    let authority = Authority::from_caller(caller, parse_did(&repo)?)?;
+    let authority = Authority::from_caller(caller, parse_did(&repo)?, invited)?;
     let value = state
         .shard
         .run(WriteRecords {
@@ -1377,10 +1474,10 @@ fn require_modality(space: &SpaceUri) -> Result<(), XrpcError> {
     }
 }
 
-async fn create_space(state: &State, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
+async fn create_space(state: &State, caller: Caller, input: &Input, invited: bool) -> Result<Response, XrpcError> {
     let request: CreateInput = body(input)?;
     let world = Actor::world(&caller).map_err(space_error)?;
-    let authority = Authority::from_caller(caller, world.clone())?;
+    let authority = Authority::from_caller(caller, world.clone(), invited)?;
     let skey = request.skey.unwrap_or_else(|| Tid::new().to_string());
     let space = parse_space(&format!("{SPACE_URI_PREFIX}{world}/{}/{skey}", request.space_type))?;
     require_modality(&space)?;
@@ -1431,10 +1528,16 @@ impl Op for Delete {
     }
 }
 
-async fn delete_space(state: &State, caller: Caller, input: &Input, mode: DeleteMode) -> Result<Response, XrpcError> {
+async fn delete_space(
+    state: &State,
+    caller: Caller,
+    input: &Input,
+    mode: DeleteMode,
+    invited: bool,
+) -> Result<Response, XrpcError> {
     let request: SpaceInput = body(input)?;
     let space = parse_space(&request.space)?;
-    let authority = Authority::from_caller(caller, Did::new(&space.space_did))?;
+    let authority = Authority::from_caller(caller, Did::new(&space.space_did), invited)?;
     state
         .shard
         .run(Delete { authority, space, mode })
@@ -1519,7 +1622,7 @@ impl Op for ListSpaces {
     }
 }
 
-async fn list_spaces(state: &State, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
+async fn list_spaces(state: &State, caller: Caller, input: &Input, invited: bool) -> Result<Response, XrpcError> {
     let world = Actor::world(&caller).map_err(space_error)?;
     if let Some(space_did) = parameter(input, "spaceDid")? {
         validate_did(space_did).map_err(|_| invalid("invalid spaceDid"))?;
@@ -1535,7 +1638,7 @@ async fn list_spaces(state: &State, caller: Caller, input: &Input) -> Result<Res
     if cursor.is_some_and(|value| SpaceUri::parse(value).is_err()) {
         return Err(invalid_cursor());
     }
-    let authority = Authority::from_caller(caller, world)?;
+    let authority = Authority::from_caller(caller, world, invited)?;
     let value = state
         .shard
         .run(ListSpaces {
@@ -1587,9 +1690,9 @@ impl Op for Describe {
     }
 }
 
-async fn describe_space(state: &State, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
+async fn describe_space(state: &State, caller: Caller, input: &Input, invited: bool) -> Result<Response, XrpcError> {
     let space = parse_space(required(input, "space")?)?;
-    let authority = Authority::from_caller(caller, Did::new(&space.space_did))?;
+    let authority = Authority::from_caller(caller, Did::new(&space.space_did), invited)?;
     let result = state
         .shard
         .run(Describe { authority, space })
@@ -1679,9 +1782,9 @@ impl Op for Members {
     }
 }
 
-async fn list_members(state: &State, caller: Caller, input: &Input) -> Result<Response, XrpcError> {
+async fn list_members(state: &State, caller: Caller, input: &Input, invited: bool) -> Result<Response, XrpcError> {
     let space = parse_space(required(input, "space")?)?;
-    let authority = Authority::from_caller(caller, Did::new(&space.space_did))?;
+    let authority = Authority::from_caller(caller, Did::new(&space.space_did), invited)?;
     let cursor = parameter(input, "cursor")?;
     if cursor.is_some_and(|value| validate_did(value).is_err()) {
         return Err(invalid_cursor());
@@ -1698,3 +1801,6 @@ async fn list_members(state: &State, caller: Caller, input: &Input) -> Result<Re
         .map_err(internal)??;
     Ok(Json(result).into_response())
 }
+
+#[cfg(test)]
+mod invited_tests;

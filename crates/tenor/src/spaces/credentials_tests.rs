@@ -110,6 +110,7 @@ async fn app_request(handle: &Handle, key: &KeyData, issuer: &str, jti: &str) ->
     let token = signed_app(key, issuer, jti, "ES256");
     let attestation = verify_app(&token, &app_jwks(key), &space).expect("verified app signature");
     PreparedMint {
+        invitation: Invitation::Disabled,
         generation: info(handle.reader(), &space).await.expect("Space info").generation,
         space,
         credential_key: to_public(key).expect("holder public key").to_string(),

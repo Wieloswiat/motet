@@ -1,4 +1,5 @@
 import { at_motet_pilot_previewpost as preview } from '@motet/lexicons';
+import { accountHeaders } from '#lib/api.js';
 
 const tags = [
 	'p',
@@ -95,7 +96,11 @@ export async function previewPost(
 		mode: 'same-origin',
 		redirect: 'error',
 		cache: 'no-store',
-		headers: { 'content-type': 'application/json', accept: 'application/json' },
+		headers: {
+			...accountHeaders(),
+			'content-type': 'application/json',
+			accept: 'application/json'
+		},
 		body: JSON.stringify({ source, createdAt }),
 		signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)])
 	});

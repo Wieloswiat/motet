@@ -51,9 +51,16 @@ account host.
 ## Tap discovery
 
 Use Motet's Tap image, which can track several exact `TAP_SIGNAL_COLLECTIONS`.
-The deployment discovers repos with a public World declaration, post, or scene.
-The output filters do not discover repos; keep `TAP_FULL_NETWORK=false` to
-avoid backfilling the entire relay. Monitor Tap's PostgreSQL and outbox growth.
+The deployment discovers repos with a public World declaration, post, scene,
+profile or character. The output filters do not discover repos; keep
+`TAP_FULL_NETWORK=false` to avoid backfilling the entire relay.
+
+The OVH overlay also sets `TAP_HOSTED_PDS` for the tenor and player PDS.
+Tap checks their public repo lists even when the relay has missed a commit.
+It verifies the DID, host and signed repo before using a snapshot. A missing
+list entry is not a deletion. A snapshot can miss intermediate versions and
+is not a backup. Other providers still depend on the public relay. Monitor
+Tap's PostgreSQL and outbox growth.
 
 If discovery misses a repo, an operator can enroll its verified DID using
 Tap's authenticated `POST /repos/add` through a private port-forward:

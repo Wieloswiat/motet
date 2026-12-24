@@ -11,6 +11,11 @@
 					"type": "object",
 					"required": ["world"],
 					"properties": {
+						"resume": {
+							"type": "string",
+							"enum": ["play"],
+							"description": "Resume on the member play page after consent. Omit to resume World setup."
+						},
 						"world": {
 							"type": "string",
 							"format": "did",

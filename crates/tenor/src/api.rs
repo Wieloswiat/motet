@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission::{self, Decision, Records};
 use crate::identity::{self, Hosting, IdentityError, SceneRead, receipt};
+use crate::invited::{ActivePlayer, Players};
 use crate::shard::{Handle, Rejected};
 
 /// The service fragment a World's DID document gives its tenor endpoint.
@@ -95,16 +96,31 @@ pub fn served_router<R: Records + 'static>(
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
 ) -> Result<axum::Router, RouterError> {
-    served_routes(state, authenticate, limits, false)
+    served_routes(state, authenticate, limits, false, None)
 }
 
-/// Opt in to the hosted holder verdict without changing the server's admission limits.
+/// Enable private admissions and the hosted holder verdict with the same HTTP limits.
 pub fn served_router_with_members_play<R: Records + 'static>(
     state: Arc<State<R>>,
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
 ) -> Result<axum::Router, RouterError> {
-    served_routes(state, authenticate, limits, true)
+    served_routes(state, authenticate, limits, true, None)
+}
+
+/// Require active accounts on the operator's invite-only PDS for private Worlds.
+pub fn served_router_with_invited_players<R: Records + 'static>(
+    state: Arc<State<R>>,
+    provider: url::Url,
+    limits: motet_xrpc::limits::Limits,
+) -> Result<axum::Router, RouterError> {
+    let fetcher = state.hosting.fetcher().clone();
+    // A former host can still report an account active after its DID moves.
+    let resolver =
+        Arc::new(motet_net::identity::DidResolver::new(fetcher.clone(), state.hosting.plc_directory()).without_cache());
+    let players = Arc::new(Players::new(provider, fetcher, resolver));
+    let authenticate = players.authenticate(state.shard.reader().clone(), state.hosting.audience().to_owned());
+    served_routes(state, authenticate, limits, true, Some(&players))
 }
 
 fn served_routes<R: Records + 'static>(
@@ -112,8 +128,9 @@ fn served_routes<R: Records + 'static>(
     authenticate: Authenticate,
     limits: motet_xrpc::limits::Limits,
     members_play: bool,
+    players: Option<&Arc<Players>>,
 ) -> Result<axum::Router, RouterError> {
-    Ok(routes(state, authenticate, members_play)?
+    Ok(routes(state, authenticate, members_play, players)?
         .layer(axum::middleware::from_fn_with_state(
             limits,
             motet_xrpc::limits::enforce,
@@ -125,16 +142,16 @@ pub fn router<R: Records + 'static>(
     state: Arc<State<R>>,
     authenticate: Authenticate,
 ) -> Result<axum::Router, RouterError> {
-    Ok(routes(state, authenticate, false)?.layer(axum::middleware::from_fn(response_headers)))
+    Ok(routes(state, authenticate, false, None)?.layer(axum::middleware::from_fn(response_headers)))
 }
 
-/// Register the hosted reader verdict for a controlled private-play router.
-/// The default server and the separate write opt-in do not expose it.
+/// Enable private admissions and the hosted reader verdict for controlled play.
+/// Neither the default server nor the separate World creation opt-in exposes them.
 pub fn router_with_members_scene_reader<R: Records + 'static>(
     state: Arc<State<R>>,
     authenticate: Authenticate,
 ) -> Result<axum::Router, RouterError> {
-    Ok(routes(state, authenticate, true)?.layer(axum::middleware::from_fn(response_headers)))
+    Ok(routes(state, authenticate, true, None)?.layer(axum::middleware::from_fn(response_headers)))
 }
 
 // Match the decoded NSID used by dispatch, even if admission or auth rejects it first.
@@ -143,6 +160,7 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
     if let Ok(Path(nsid)) = path {
         let private = nsid == receipt::METHOD.nsid
             || nsid == crate::membership::METHOD.nsid
+            || nsid == crate::member_worlds::METHOD.nsid
             || crate::reader_access::is_credential_method(&nsid);
         crate::spaces::http::apply_read_headers(&nsid, private, response.headers_mut());
     }
@@ -152,7 +170,8 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
 fn routes<R: Records + 'static>(
     state: Arc<State<R>>,
     authenticate: Authenticate,
-    members_scene_reader: bool,
+    members_play: bool,
+    players: Option<&Arc<Players>>,
 ) -> Result<axum::Router, RouterError> {
     let spaces = Arc::new(crate::spaces::http::State {
         shard: state.shard.clone(),
@@ -162,20 +181,28 @@ fn routes<R: Records + 'static>(
         )),
         fetcher: state.hosting.fetcher().clone(),
     });
-    let private_pds = Arc::new(crate::pds::Pds::new(
-        spaces.fetcher.clone(),
-        Arc::clone(&spaces.resolver),
-    ));
+    let private_pds = members_play.then(|| {
+        let resolver: Arc<dyn motet_xrpc::IdentityResolver> = match players {
+            Some(players) => Arc::<Players>::clone(players),
+            None => Arc::clone(&spaces.resolver),
+        };
+        Arc::new(crate::pds::Pds::new(spaces.fetcher.clone(), resolver))
+    });
     let authenticate = crate::spaces::http::authenticate(authenticate, Arc::clone(&spaces));
+    let invited = players.is_some();
     let service = Service::new(authenticate)
         .method(SUBMIT_ADMISSION, move |state, caller, input| {
-            submit_admission::<R>(state, caller, input, Arc::clone(&private_pds))
+            submit_admission::<R>(state, caller, input, private_pds.clone())
         })
         .method(RESERVE_WORLD, |state, caller, input| {
             reserve_world::<R>(state, caller, input, SceneRead::Public)
         })
         .method(CREATE_WORLD, |state, caller, input| {
             create_world::<R>(state, caller, input, SceneRead::Public)
+        })
+        .method(crate::member_worlds::METHOD, move |state, caller, input| {
+            let include_private = members_play && (!invited || input.auth.get::<ActivePlayer>().is_some());
+            crate::member_worlds::handle::<R>(state, caller, input, include_private)
         })
         .method(RESOLVE_HANDLE, resolve_handle::<R>)
         .method(DESCRIBE_SERVER, describe_server::<R>);
@@ -184,17 +211,21 @@ fn routes<R: Records + 'static>(
         .route("/.well-known/atproto-did", axum::routing::get(handle_did::<R>))
         .route("/.well-known/did.json", axum::routing::get(service_document::<R>))
         .with_state(Arc::clone(&state));
-    let service = crate::spaces::http::register(crate::sync::methods(service), &spaces);
+    let service = crate::sync::methods(service);
+    let service = match players {
+        Some(players) => crate::spaces::http::register_invited(service, &spaces, players),
+        None => crate::spaces::http::register(service, &spaces),
+    };
     let service = crate::repo_writes::register(service, &state.shard);
     let service = crate::scenes::register(service, &state.shard);
-    let service = crate::membership::register(service, &state.shard, members_scene_reader);
+    let service = crate::membership::register(service, &state.shard, members_play, players.cloned());
     let service = crate::reader_access::register(service, &state.shard);
-    let service = if members_scene_reader {
-        crate::reader_access::register_credential(service, &state.shard)
+    let service = if members_play {
+        crate::reader_access::register_credential(service, &state.shard, players.cloned())
     } else {
         service
     };
-    let service = if state.hosting.members_world_writes() {
+    let service = if players.is_some() || state.hosting.members_world_writes() {
         let service = service
             .method(RESERVE_MEMBERS_WORLD, |state, caller, input| {
                 reserve_world::<R>(state, caller, input, SceneRead::MembersOnly)
@@ -253,7 +284,7 @@ async fn submit_admission<R: Records>(
     state: Arc<State<R>>,
     caller: Caller,
     input: Input,
-    private_pds: Arc<crate::pds::Pds>,
+    private_pds: Option<Arc<crate::pds::Pds>>,
 ) -> Result<Response, XrpcError> {
     let Caller::Service { did, .. } = &caller else {
         return Err(XrpcError::AuthRequired);
@@ -277,7 +308,12 @@ async fn submit_admission<R: Records>(
     let actor =
         crate::authorization::Actor::from_caller(caller, request.world.clone()).map_err(|_| XrpcError::AuthRequired)?;
     let (decision, published) = if private {
-        admission::admit_private(&state.shard, &private_pds, request, actor).await
+        let pds = private_pds.as_deref().ok_or_else(|| XrpcError::Protocol {
+            status: StatusCode::FORBIDDEN,
+            name: "Forbidden",
+            message: "private posting is disabled".into(),
+        })?;
+        admission::admit_private(&state.shard, pds, request, actor).await
     } else {
         admission::admit_as(&state.shard, &state.records, request, actor)
             .await
@@ -286,6 +322,9 @@ async fn submit_admission<R: Records>(
     .map_err(|error| match error {
         admission::AdmitError::ActorMismatch => XrpcError::AuthRequired,
         admission::AdmitError::InvalidPrivatePost => XrpcError::InvalidRequest("invalid private post reference".into()),
+        admission::AdmitError::Queue(crate::publication::QueueError::InvalidRoll) => {
+            XrpcError::InvalidRequest("rolls require a new post in the same audience".into())
+        }
         admission::AdmitError::Rejected(Rejected::UnknownWorld(_)) => XrpcError::NotFound,
         admission::AdmitError::Rejected(Rejected::OperationReused(_)) => {
             XrpcError::InvalidRequest("operation ID reused for a different request".into())
@@ -353,7 +392,10 @@ fn refusal_code(refusal: &Refusal) -> &'static str {
     }
 }
 
-fn creation_owner(caller: Caller, hosting: &Hosting) -> Result<crate::authorization::ServiceToken, XrpcError> {
+pub(crate) fn service_actor(
+    caller: Caller,
+    hosting: &Hosting,
+) -> Result<crate::authorization::ServiceToken, XrpcError> {
     if !matches!(&caller, Caller::Service { audience, .. } if audience == hosting.service_did()) {
         return Err(XrpcError::AuthRequired);
     }
@@ -366,7 +408,7 @@ async fn reserve_world<R: Records>(
     input: Input,
     scene_read: SceneRead,
 ) -> Result<Response, XrpcError> {
-    let owner = creation_owner(caller, &state.hosting)?;
+    let owner = service_actor(caller, &state.hosting)?;
     let request = serde_json::from_slice(&input.body).map_err(|e| XrpcError::InvalidRequest(e.to_string()))?;
     let reserved = state
         .shard
@@ -397,7 +439,7 @@ async fn create_world<R: Records>(
     input: Input,
     scene_read: SceneRead,
 ) -> Result<Response, XrpcError> {
-    let owner = creation_owner(caller, &state.hosting)?;
+    let owner = service_actor(caller, &state.hosting)?;
     let request = serde_json::from_slice(&input.body).map_err(|e| XrpcError::InvalidRequest(e.to_string()))?;
     let created = identity::create(&state.shard, &state.hosting, owner, request, scene_read)
         .await
@@ -416,7 +458,7 @@ async fn get_members_world_creation_receipt<R: Records>(
     caller: Caller,
     input: Input,
 ) -> Result<Response, XrpcError> {
-    let token = creation_owner(caller, &state.hosting)?;
+    let token = service_actor(caller, &state.hosting)?;
     if !input.params.is_empty() {
         return Err(XrpcError::NotFound);
     }

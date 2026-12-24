@@ -2,6 +2,7 @@ import { error } from '@sveltejs/kit';
 import { at_motet_pilot_listcharacters as list } from '@motet/lexicons';
 import { XrpcError } from '#lib/api.js';
 import { serverQuery } from '#lib/server/appview.js';
+import { cardMatches } from './card.js';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ request, url, parent }) => {
@@ -14,6 +15,9 @@ export const load: PageServerLoad = async ({ request, url, parent }) => {
 		const listing = await serverQuery<list.ListCharactersOutput>(request, list.ListCharactersNsid, {
 			cursor
 		});
+
+		if (!listing.characters.every((card) => cardMatches(card, session.did, card.rkey)))
+			return { listing: null };
 
 		return { listing, older: cursor !== undefined };
 	} catch (cause) {

@@ -112,7 +112,7 @@ impl SceneRuntime {
         selection: SceneSelection,
         after: Option<Place>,
     ) -> Result<Vec<u8>, SceneReadError> {
-        self.read_format(client, session, selection, after, PageFormat::Play)
+        self.read_format(client, session, selection, after, PageFormat::Play(BTreeMap::new()))
             .await
     }
 
@@ -132,7 +132,7 @@ impl SceneRuntime {
         };
         tokio::time::timeout(
             REQUEST_TIMEOUT,
-            self.read_page(client, session, selection, after, turn, format),
+            Box::pin(self.read_page(client, session, selection, after, turn, format)),
         )
         .await
         .map_err(|_| SceneReadError::Budget)?
@@ -145,7 +145,7 @@ impl SceneRuntime {
         selection: SceneSelection,
         after: Option<Place>,
         turn: WriteTurn,
-        format: PageFormat,
+        mut format: PageFormat,
     ) -> Result<Vec<u8>, SceneReadError> {
         let reader = client.begin_selected_reader(session, &selection).await?;
         let world = reader.world_snapshot().await?;
@@ -153,8 +153,12 @@ impl SceneRuntime {
         let head = SnapshotHead::verified(&world).map_err(|_| SceneReadError::Unavailable)?;
         reader.recheck_world_snapshot(&commit).await?;
         let audience = reader.audience();
-        let (seq, turn) = self.append_world(world, audience.clone(), turn).await?;
+        let (seq, turn, world) = self.append_world(world, audience.clone(), turn).await?;
         let (plan, initial) = private_scene::plan_refresh(&self.pool, audience, seq, &head, after).await?;
+        if let PageFormat::Play(rolls) = &mut format {
+            *rolls = plan.rolls(&world)?;
+        }
+        drop(world);
         let plan = Arc::new(plan);
         let (_turn, authors) = self.refresh_authors(&reader, &commit, &plan, &initial, turn).await?;
         self.release_page(reader, &commit, &plan, &authors, format).await
@@ -249,7 +253,7 @@ impl SceneRuntime {
         snapshot: VerifiedSceneRepo,
         mut audience: SpaceGeneration,
         turn: WriteTurn,
-    ) -> Result<(u64, WriteTurn), SceneReadError> {
+    ) -> Result<(u64, WriteTurn, VerifiedSceneRepo), SceneReadError> {
         let mut writer = self.writer().await?;
         let world = audience.space.authority.clone();
         // The local guard fences competing appends, not changes at any remote.
@@ -259,7 +263,7 @@ impl SceneRuntime {
                 .ingest_private(PrivateIngestScope::new(&mut audience, &world), &snapshot)
                 .await
                 .map_err(|error| index_error(&error))?;
-            Ok((seq, turn))
+            Ok((seq, turn, snapshot))
         })
         .await
         .map_err(|_| SceneReadError::Unavailable)?

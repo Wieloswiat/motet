@@ -150,10 +150,7 @@ export const lore = {
 		mentions: [
 			{
 				title: 'The Feast of Lanterns',
-				href: resolve('/w/[world]/play/[scene]', {
-					world: 'gilded-reach',
-					scene: 'feast-of-lanterns'
-				})
+				href: resolve('/design/w/gilded-reach/visitor#h-read')
 			},
 			{
 				title: 'Whispers in the Archive',

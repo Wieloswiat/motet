@@ -410,6 +410,7 @@ impl Records for PausedReadback {
         self.started.notify_one();
         self.resume.notified().await;
         Ok(Some(Fetched {
+            roll: None,
             cid: post.cid.clone(),
             author: Did::new(PLAYER),
             world: Did::new(WORLD),

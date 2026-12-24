@@ -14,6 +14,13 @@ table inet tap_egress {
         }
     }
 
+    # Wildcard handles resolve to the node. Preserve SNI and certificate checks
+    # while sending these connections to the Motet-only frontend instead.
+    chain hosted {
+        type nat hook output priority dstnat; policy accept;
+        ip daddr $tap_node tcp dport 443 dnat ip to 10.96.0.17
+    }
+
     chain output {
         type filter hook output priority filter; policy drop;
 
@@ -25,6 +32,7 @@ table inet tap_egress {
         ip daddr 10.96.0.10 tcp dport 53 counter accept
         ip daddr 10.96.0.15 tcp dport 5432 counter accept
         ip daddr 10.96.0.16 tcp dport 443 counter accept
+        ip daddr 10.96.0.17 tcp dport 443 counter accept
 
         # Kubernetes labels this node's public address InternalIP.
         ip daddr $tap_node counter drop

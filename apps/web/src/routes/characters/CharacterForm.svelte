@@ -3,12 +3,15 @@
 	import { resolve } from '$app/paths';
 	import { onMount } from 'svelte';
 	import {
-		at_motet_pilot_character as character,
 		at_motet_pilot_createcharacter as create,
 		type at_motet_pilot_auth_getsession as auth
 	} from '@motet/lexicons';
 	import { procedure, XrpcError } from '#lib/api.js';
+	import { guardProse } from '#lib/member-play/leave.js';
 	import { nextTid } from '#lib/tid.js';
+	import { accountLabel } from '#lib/components/accounts.js';
+	import CardFields from './CardFields.svelte';
+	import { cardMatches, checkText } from './card.js';
 
 	let { player }: { player: auth.GetSessionOutput } = $props();
 	let name = $state('');
@@ -22,11 +25,10 @@
 	const unconfirmed =
 		'Publication was not confirmed. Check your cards or retry the same character.';
 
-	const encoder = new TextEncoder();
-	const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-	let summaryBytes = $derived(encoder.encode(summary).length);
-	let locked = $derived(sending || !!pending || !!published);
-	let active = false;
+	let active = $state(false);
+	let locked = $derived(!active || sending || !!pending || !!published);
+
+	guardProse(() => !published && !!(name || summary));
 
 	// Only keep explicitly submitted public text. Reloading never sends it.
 	onMount(() => {
@@ -80,20 +82,11 @@
 		if (sending || published) return;
 		const title = name.trim();
 
-		if (!title || [...segments.segment(title)].length > 64 || encoder.encode(title).length > 640) {
-			message = 'Enter a name of up to 64 characters (640 bytes).';
+		message = checkText(title, summary);
 
-			return;
-		}
-
-		if (summaryBytes > 8192) {
-			message = 'Shorten the summary to 8,192 bytes or fewer.';
-
-			return;
-		}
+		if (message) return;
 
 		sending = true;
-		message = '';
 		pending ||= nextTid();
 
 		const draft: create.CreateCharacterInput = {
@@ -117,11 +110,7 @@
 
 			if (!active) return;
 
-			if (
-				result.rkey !== draft.op ||
-				result.uri !== `at://${draft.author}/${character.CharacterNsid}/${draft.op}` ||
-				!result.cid
-			) {
+			if (!cardMatches(result, draft.author, draft.op)) {
 				throw new Error('Unconfirmed character');
 			}
 
@@ -153,44 +142,10 @@
 
 <form class="m-page__panel" onsubmit={publish} method="post">
 	<h2>New character</h2>
-	<div class="m-field__root">
-		<label class="m-field__label" for="character-name">Name</label>
-		<div class="m-input__root">
-			<input
-				id="character-name"
-				class="m-input__control"
-				bind:value={name}
-				disabled={locked}
-				maxlength="640"
-				required
-				aria-describedby="name-help"
-			/>
-		</div>
-		<span class="m-field__help" id="name-help">Up to 64 characters.</span>
-	</div>
-	<div class="m-field__root">
-		<label class="m-field__label" for="character-summary">Summary (optional)</label>
-		<div class="m-textarea__root">
-			<textarea
-				id="character-summary"
-				class="m-textarea__control m-textarea__control--face_reading"
-				rows="5"
-				bind:value={summary}
-				disabled={locked}
-				aria-describedby="summary-count"
-				aria-invalid={summaryBytes > 8192}></textarea>
-			<div class="m-textarea__footer">
-				<span
-					class="m-textarea__counter"
-					id="summary-count"
-					data-state={summaryBytes > 8192 ? 'over' : 'ok'}>{summaryBytes} / 8192 bytes</span
-				>
-			</div>
-		</div>
-	</div>
+	<CardFields bind:name bind:summary {locked} />
 	<p id="public-warning">
 		<strong>This card is public.</strong> Anyone can read and copy it, even outside Motet. It will
-		be linked to {player.handle}.
+		be linked to {accountLabel(player)}.
 	</p>
 	{#if message}<p role="alert">{message}</p>{/if}
 	{#if published}
@@ -202,7 +157,7 @@
 		<button
 			type="submit"
 			class="m-button m-button--variant_filled"
-			disabled={sending}
+			disabled={!active || sending}
 			aria-describedby="public-warning"
 			>{sending ? 'Publishing…' : pending ? 'Retry publication' : 'Publish character'}</button
 		>

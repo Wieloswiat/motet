@@ -26,8 +26,8 @@ use uuid::Uuid;
 use super::login::{self, SCOPE};
 use super::pds::{Grant, exact_space_post_scope, exact_space_read_scope, space_delegation, validate_endpoint};
 use super::{
-    CallbackQuery, Error, Server, SessionRef, login_cookie_name, no_store, session_cookie, set_cookie, stage_login,
-    trusted_origin, unique_cookie,
+    CallbackQuery, Error, Server, SessionRef, login_cookie_name, no_store, set_cookie, stage_login, trusted_origin,
+    unique_cookie,
 };
 use crate::private_spaces::credential::SceneSelection;
 
@@ -94,6 +94,12 @@ impl Config {
     }
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OwnerResume {
+    Play,
+}
+
 #[derive(Serialize, Deserialize)]
 enum Target {
     Prepare,
@@ -102,6 +108,7 @@ enum Target {
         reservation: String,
     },
     OwnerReentry(SpaceUri),
+    PlayReentry(SpaceUri),
     Receipt(ReceiptBinding),
     Roster(SpaceUri),
     Scene {
@@ -157,12 +164,18 @@ impl Intent {
     /// Re-enter an already created World identified by a trusted receipt.
     /// A receipt does not establish a current World role or read grant.
     #[must_use]
-    pub fn from_created_world(owner: SessionRef, attempt: Uuid, world: &str) -> Option<Self> {
-        Some(Self {
-            owner,
-            attempt,
-            target: Target::OwnerReentry(members(world)?),
-        })
+    pub(crate) fn from_created_world(
+        owner: SessionRef,
+        attempt: Uuid,
+        world: &str,
+        resume: Option<OwnerResume>,
+    ) -> Option<Self> {
+        let space = members(world)?;
+        let target = match resume {
+            None => Target::OwnerReentry(space),
+            Some(OwnerResume::Play) => Target::PlayReentry(space),
+        };
+        Some(Self { owner, attempt, target })
     }
 
     /// Select a known World for roster-only consent. The DID is not membership.
@@ -214,7 +227,7 @@ impl Target {
         match self {
             Self::Prepare => format!("{SCOPE} {}", config.reserve),
             Self::Manage { space, .. } => format!("{} {}", management_scope(&space.space_did), config.create),
-            Self::OwnerReentry(space) => management_scope(&space.space_did),
+            Self::OwnerReentry(space) | Self::PlayReentry(space) => management_scope(&space.space_did),
             Self::Receipt(_) => format!("{SCOPE} {}", config.receipt),
             // Installing consent replaces the session grant. Preserve ordinary
             // login permissions, but add only this roster read. Any scene grant
@@ -236,6 +249,7 @@ impl Target {
             Self::Prepare | Self::Receipt(_) => None,
             Self::Manage { space, .. }
             | Self::OwnerReentry(space)
+            | Self::PlayReentry(space)
             | Self::Roster(space)
             | Self::Scene { space, .. } => Some(space),
         }
@@ -248,11 +262,22 @@ impl Target {
         }
     }
 
-    fn resume(&self) -> &'static str {
-        match self {
+    fn resume(&self, origin: &str, attempt: Uuid, status: &str) -> Result<Url, Error> {
+        let path = match self {
             Self::Prepare | Self::Manage { .. } | Self::OwnerReentry(_) | Self::Receipt(_) => "/new-world",
-            Self::Scene { .. } | Self::Roster(_) => "/play/continue",
+            Self::Scene { .. } | Self::Roster(_) | Self::PlayReentry(_) => "/play/continue",
+        };
+        let mut resume = Url::parse(origin)
+            .and_then(|url| url.join(path))
+            .map_err(|_| Error::Internal)?;
+        // Play rechecks the owner receipt. Never put its creation ID in a play URL.
+        if !matches!(self, Self::Receipt(_) | Self::Scene { .. } | Self::PlayReentry(_)) {
+            resume
+                .query_pairs_mut()
+                .append_pair("consentAttempt", &attempt.to_string());
         }
+        resume.query_pairs_mut().append_pair("consent", status);
+        Ok(resume)
     }
 }
 
@@ -433,7 +458,11 @@ impl Server {
         let method = match intent.target {
             Target::Prepare => RESERVE_WORLD,
             Target::Manage { .. } => CREATE_WORLD,
-            Target::OwnerReentry(_) | Target::Roster(_) | Target::Scene { .. } | Target::Receipt(_) => return Ok(None),
+            Target::OwnerReentry(_)
+            | Target::PlayReentry(_)
+            | Target::Roster(_)
+            | Target::Scene { .. }
+            | Target::Receipt(_) => return Ok(None),
         };
         let Some((config, checked)) = self.checked_owner_grant(headers, intent).await? else {
             return Ok(None);
@@ -574,22 +603,14 @@ impl Server {
         headers: &HeaderMap,
         expected: Option<SessionRef>,
     ) -> Result<(SessionRef, super::store::Session<Grant>), ConsentError> {
-        if headers.contains_key(header::AUTHORIZATION) {
-            return Err(ConsentError::Session);
-        }
-        let owner = session_cookie(headers)
-            .ok()
-            .and_then(SessionRef::from_cookie)
-            .ok_or(ConsentError::Session)?;
+        let (secret, current) = self.browser_session(headers).await.map_err(|error| match error {
+            Error::Internal => ConsentError::Unavailable,
+            _ => ConsentError::Session,
+        })?;
+        let owner = SessionRef::from_cookie(secret).ok_or(ConsentError::Session)?;
         if expected.is_some_and(|expected| expected != owner) {
             return Err(ConsentError::Session);
         }
-        let current = self
-            .store
-            .stable_session::<Grant>(&owner)
-            .await
-            .map_err(|_| ConsentError::Unavailable)?
-            .ok_or(ConsentError::Session)?;
         Ok((owner, current))
     }
 
@@ -618,17 +639,7 @@ impl Server {
             false
         };
         let status = if installed { "granted" } else { status };
-        let mut resume = Url::parse(&self.origin)
-            .map_err(|_| Error::Internal)?
-            .join(consent.target.resume())
-            .map_err(|_| Error::Internal)?;
-        {
-            let mut query_pairs = resume.query_pairs_mut();
-            if !matches!(consent.target, Target::Receipt(_) | Target::Scene { .. }) {
-                query_pairs.append_pair("consentAttempt", &consent.attempt.to_string());
-            }
-            query_pairs.append_pair("consent", status);
-        }
+        let resume = consent.target.resume(&self.origin, consent.attempt, status)?;
         let mut response = Redirect::to(&resume[url::Position::BeforePath..]).into_response();
         set_cookie(&mut response, binding_cookie, "", 0)?;
         Ok(no_store(response))
@@ -734,7 +745,7 @@ pub(super) async fn callback(
     let binding = unique_cookie(&headers, &name)
         .map_err(|()| Error::Invalid)?
         .ok_or(Error::Invalid)?;
-    let owner = session_cookie(&headers).map_err(|_| Error::Invalid)?;
+    let (owner, _) = server.browser_session(&headers).await?;
     let pending = server
         .store
         .consume_private_pending::<PendingPrivate>(&query.state, binding)
@@ -759,6 +770,9 @@ impl PendingConsent {
         grant.did == self.did && grant.pds == self.pds && grant.issuer == self.issuer
     }
 }
+
+#[cfg(test)]
+mod reentry_tests;
 
 #[cfg(test)]
 #[path = "private_consent_tests.rs"]

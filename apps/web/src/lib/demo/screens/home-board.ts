@@ -23,8 +23,8 @@ export const homeBoard = {
 			pace: 'Weekly',
 			system: 'Freeform, d20 checks',
 			lang: 'English',
-			apply: resolve('/w/[world]/apply', { world: 'gilded-reach' }),
-			about: resolve('/w/[world]/visitor', { world: 'gilded-reach' }),
+			apply: resolve('/design/w/gilded-reach/apply'),
+			about: resolve('/design/w/gilded-reach/visitor'),
 			ref: {
 				world: 'vellum'
 			},

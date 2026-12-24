@@ -376,6 +376,26 @@ impl Txn<'_> {
             .or_else(|| self.base.get(world))
     }
 
+    /// Bound each range before merging. A World may be in all three maps, or
+    /// it may have been created earlier in this batch and not be in the base.
+    pub(crate) fn world_ids(&self, after: Option<&Did>, limit: usize) -> impl Iterator<Item = &Did> {
+        let bounds = (after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded);
+        [self.base, &self.batch.worlds, &self.scope.worlds]
+            .into_iter()
+            .flat_map(|map| map.range(bounds).take(limit).map(|(did, _)| did))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(limit)
+    }
+
+    pub(crate) fn seal_world_cursor(&self, actor: &Did, after: &Did) -> Result<Vec<u8>, KeyError> {
+        self.master.seal_world_cursor(actor, after)
+    }
+
+    pub(crate) fn open_world_cursor(&self, actor: &Did, cursor: &[u8]) -> Result<Did, KeyError> {
+        self.master.open_world_cursor(actor, cursor)
+    }
+
     /// Operation IDs used by admission are unique to an author across Worlds.
     pub(crate) fn operation_in_other_world(&self, world: &Did, op: &OperationId) -> bool {
         self.scope
@@ -411,6 +431,18 @@ impl Txn<'_> {
         op: OperationId,
         command: Command,
     ) -> Result<Applied, crate::publication::QueueError> {
+        self.command_with_roll(world, op, command, None).await
+    }
+
+    // Only the writer sees the verified request. Replay applies the queued
+    // result as data, never as part of the deterministic rules command.
+    pub(crate) async fn command_with_roll(
+        &mut self,
+        world: Did,
+        op: OperationId,
+        command: Command,
+        roll: Option<&motet_lexicons::at_motet_pilot_dicedefs::Request>,
+    ) -> Result<Applied, crate::publication::QueueError> {
         if matches!(
             &command,
             Command::OpenScene { .. }
@@ -436,7 +468,7 @@ impl Txn<'_> {
             command,
         });
         if let Ok(outcome) = &applied {
-            crate::publication::enqueue(self, &world, &op, outcome).await?;
+            crate::publication::enqueue(self, &world, &op, outcome, roll).await?;
         }
         Ok(applied)
     }

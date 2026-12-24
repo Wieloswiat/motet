@@ -12,6 +12,7 @@ use atproto_space::storage::SpaceRepoStorage;
 use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_admission::Admission as AdmissionRecord;
 use motet_lexicons::at_motet_pilot_closing::Closing;
+use motet_lexicons::at_motet_pilot_dicedefs::Request as RollRequest;
 use motet_rules::world::{Admission, Command, Outcome, ReadBack, Refusal};
 use motet_rules::{Cid, Did, OperationId, RecordUri, SceneId, StrongRef};
 use motet_tenor::admission::{self, Decision, FetchError, Fetched, Records, Request};
@@ -125,11 +126,12 @@ fn post(bytes: &[u8]) -> StrongRef {
     )
 }
 
-struct AuthorRepo;
+struct AuthorRepo(Option<RollRequest>);
 
 impl Records for AuthorRepo {
     fn fetch(&self, post: &StrongRef) -> impl Future<Output = Result<Option<Fetched>, FetchError>> + Send {
         std::future::ready(Ok(Some(Fetched {
+            roll: self.0.clone(),
             cid: post.cid.clone(),
             author: Did::new(AUTHOR),
             world: Did::new(WORLD),
@@ -141,7 +143,7 @@ impl Records for AuthorRepo {
 async fn admit(handle: &Handle, op: &str, version: &StrongRef, replaces: Option<Cid>) -> Decision {
     admission::admit(
         handle,
-        &AuthorRepo,
+        &AuthorRepo(None),
         Request {
             op: OperationId::new(op),
             world: Did::new(WORLD),
@@ -243,10 +245,90 @@ async fn restart_and_repeated_publishing_create_exactly_one_admission() {
     );
     assert_eq!(values[0]["place"], json!({ "epoch": 7, "seq": 0 }));
     assert_eq!(values[0]["authorityRev"], first.authority_rev);
+    assert!(values[0].get("roll").is_none());
     drop(handle);
     let handle = open(store).await;
     assert_eq!(publication::drain(&handle).await.unwrap().published, 0);
     assert_eq!(records(&handle, AdmissionRecord::NSID).await, values);
+}
+
+/// A committed roll survives restart before publication. Catches drawing
+/// on retry or in the publisher, and signing an admission without the roll.
+#[tokio::test]
+async fn racing_requests_and_replay_publish_the_one_committed_roll() {
+    let (store, handle) = fixture(Audience::Public).await;
+    let author = AuthorRepo(Some(RollRequest {
+        count: 20,
+        sides: 1000,
+        modifier: -1000,
+        extra: serde_json::Map::new(),
+    }));
+    let version = post(b"first roll");
+    let request = Request {
+        world: Did::new(WORLD),
+        post: version.clone(),
+        op: OperationId::new("roll"),
+        replaces: None,
+    };
+    let (first, retry) = tokio::join!(
+        admission::admit(&handle, &author, request.clone()),
+        admission::admit(&handle, &author, request.clone())
+    );
+    assert_eq!(admitted(first.unwrap()), admitted(retry.unwrap()));
+    let pending = handle.reader().scan(keys::PUBLICATIONS, None, 2).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let intent: Value = serde_json::from_slice(&pending[0].1).unwrap();
+    let roll = &intent["roll"];
+    let faces = roll["faces"].as_array().expect("admission already committed its faces");
+    assert_eq!(faces.len(), 20);
+    let sum = faces.iter().map(|face| face.as_i64().unwrap()).sum::<i64>();
+    assert!(faces.iter().all(|face| (1..=1000).contains(&face.as_i64().unwrap())));
+    assert_eq!(
+        *roll,
+        json!({"count":20,"sides":1000,"modifier":-1000,"faces":faces,"total":sum-1000})
+    );
+    drop(handle);
+    let handle = open(store).await;
+    admitted(admission::admit(&handle, &author, request.clone()).await.unwrap());
+    let duplicate = Request {
+        op: OperationId::new("another"),
+        ..request.clone()
+    };
+    assert_eq!(
+        admission::admit(&handle, &author, duplicate).await.unwrap(),
+        Decision::Decided(Ok(Outcome::Refused(Refusal::AlreadyAdmitted)))
+    );
+    let edit = Request {
+        post: post(b"reroll"),
+        replaces: Some(version.cid.clone()),
+        op: OperationId::new("edit"),
+        ..request.clone()
+    };
+    assert!(matches!(
+        admission::admit(&handle, &author, edit).await,
+        Err(admission::AdmitError::Queue(publication::QueueError::InvalidRoll))
+    ));
+    assert_eq!(publication::drain(&handle).await.unwrap().published, 1);
+    let signed = records(&handle, AdmissionRecord::NSID).await;
+    assert_eq!(signed.len(), 1);
+    assert_eq!(&signed[0]["roll"], roll);
+    assert_eq!(signed[0]["post"]["cid"], version.cid.as_str());
+    assert!(matches!(
+        apply(&handle, "delete", Command::ObserveDeletion { post: version.uri }).await,
+        Outcome::Closed(_)
+    ));
+    let recreate = Request {
+        op: OperationId::new("recreate"),
+        ..request
+    };
+    assert!(matches!(
+        admission::admit(&handle, &author, recreate).await,
+        Err(admission::AdmitError::Queue(publication::QueueError::InvalidRoll))
+    ));
+    assert_eq!(publication::drain(&handle).await.unwrap().published, 1);
+    let closing = records(&handle, Closing::NSID).await;
+    let signed_cid = atproto_dasl::cid::compute_cid(&repo::record_from_json(&signed[0]).unwrap());
+    assert_eq!(closing[0]["admission"]["cid"], signed_cid.to_string());
 }
 
 /// Refusal never makes a post visible as admitted. Catches enqueueing every

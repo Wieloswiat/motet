@@ -15,6 +15,7 @@ use bytes::Bytes;
 use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_admission::{Admission as AdmissionRecord, Place};
 use motet_lexicons::at_motet_pilot_closing::Closing;
+use motet_lexicons::at_motet_pilot_dicedefs::{Request as RollRequest, Result as RollResult};
 use motet_lexicons::at_motet_pilot_scene::Scene;
 use motet_lexicons::com_atproto_repo_strongref::StrongRef;
 use motet_rules::world::{Admission, Outcome};
@@ -37,6 +38,10 @@ pub enum QueueError {
     Space(#[from] SpaceError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error("a roll requires a new post in the same audience")]
+    InvalidRoll,
+    #[error("the post roll could not be drawn")]
+    RollFailed,
     #[error("invalid publication queue state: {0}")]
     State(&'static str),
 }
@@ -75,6 +80,7 @@ impl PublicationError {
     pub(crate) const fn diagnostic(&self) -> &'static str {
         match self {
             Self::UnknownAudience => "unknown_audience",
+            Self::Queue(QueueError::InvalidRoll | QueueError::RollFailed) => "roll",
             Self::StaleAudience => "stale_audience",
             Self::PredecessorUnpublished => "predecessor_unpublished",
             Self::IntegerRange | Self::Invariant(_) | Self::Queue(QueueError::State(_)) => "invalid_state",
@@ -99,6 +105,8 @@ struct Intent {
     sequence: u64,
     world: Did,
     admission: Admission,
+    #[serde(default)]
+    roll: Option<RollResult>,
     closing: bool,
     previous: Option<u64>,
     destination: Destination,
@@ -126,6 +134,20 @@ pub(crate) async fn next_sequence(txn: &Txn<'_>) -> Result<u64, QueueError> {
         .map_or(Ok(0), |raw| sequence(&raw))
 }
 
+// Recheck before publication too: a damaged queue item must never publish
+// a Space roll in a public repo or in another scene.
+fn can_roll(admission: &Admission, destination: &Destination, previous: Option<u64>, closing: bool) -> bool {
+    if closing || previous.is_some() || admission.replaces.is_some() {
+        return false;
+    }
+    let author_post = admission.post.uri.as_str();
+    match destination {
+        Destination::Public => author_post.starts_with("at://"),
+        Destination::Space { uri, .. } => RecordUri::parse(author_post).is_ok_and(|post| post.space == *uri),
+        Destination::Unknown => false,
+    }
+}
+
 /// Capture the decision identity and audience while the command owns the writer.
 /// The operation's effects are logged, so replay never re-resolves the audience.
 pub(crate) async fn enqueue(
@@ -133,12 +155,15 @@ pub(crate) async fn enqueue(
     world: &Did,
     operation: &OperationId,
     outcome: &Outcome,
+    roll: Option<&RollRequest>,
 ) -> Result<(), QueueError> {
     #[derive(Serialize)]
     struct Pending<'a> {
         sequence: u64,
         world: &'a Did,
         admission: &'a Admission,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        roll: Option<RollResult>,
         closing: bool,
         previous: Option<u64>,
         destination: &'a Destination,
@@ -165,6 +190,16 @@ pub(crate) async fn enqueue(
     } else {
         destination(txn, world, admission.scene.as_str()).await?
     };
+    // Only the first admission of a URI can draw. A new operation ID, an
+    // edit or even a closing followed by recreation cannot grant a reroll.
+    let roll = roll
+        .map(|request| {
+            if !can_roll(admission, &destination, previous, closing) {
+                return Err(QueueError::InvalidRoll);
+            }
+            crate::dice::roll_post(request).ok_or(QueueError::RollFailed)
+        })
+        .transpose()?;
     let next = next_sequence(txn).await?;
     let following = next
         .checked_add(1)
@@ -173,6 +208,7 @@ pub(crate) async fn enqueue(
         sequence: next,
         world,
         admission,
+        roll,
         closing,
         previous,
         destination: &destination,
@@ -371,6 +407,7 @@ async fn verify_private_receipt(
     }
     let record: AdmissionRecord = serde_json::from_value(value)?;
     if record.post != post_ref(admission)
+        || record.roll.as_ref().is_some_and(|roll| !roll.is_simple())
         || record.author != admission.author.as_str()
         || record.scene != admission.scene.as_str()
         || record.place != place(admission)?
@@ -412,6 +449,11 @@ async fn publish_intent(
             return Err(PublicationError::StaleAudience);
         }
     }
+    if let Some(roll) = &intent.roll
+        && (!roll.is_simple() || !can_roll(&intent.admission, &intent.destination, intent.previous, intent.closing))
+    {
+        return Err(QueueError::State("invalid post roll").into());
+    }
     let receipt = if intent.closing {
         let closing = Closing {
             admission: previous
@@ -425,7 +467,7 @@ async fn publish_intent(
         };
         write_record(txn, &intent.world, intent.destination, &closing).await?
     } else {
-        let record = admission_record(&intent.admission)?;
+        let record = admission_record(&intent.admission, intent.roll)?;
         write_record(txn, &intent.world, intent.destination, &record).await?
     };
     txn.put(index, serde_json::to_vec(&receipt)?.into());
@@ -449,7 +491,7 @@ fn place(admission: &Admission) -> Result<Place, PublicationError> {
     })
 }
 
-fn admission_record(admission: &Admission) -> Result<AdmissionRecord, PublicationError> {
+fn admission_record(admission: &Admission, roll: Option<RollResult>) -> Result<AdmissionRecord, PublicationError> {
     Ok(AdmissionRecord {
         post: post_ref(admission),
         author: admission.author.to_string(),
@@ -457,6 +499,7 @@ fn admission_record(admission: &Admission) -> Result<AdmissionRecord, Publicatio
         place: place(admission)?,
         authority_rev: i64::try_from(admission.authority_rev).map_err(|_| PublicationError::IntegerRange)?,
         replaces: admission.replaces.as_ref().map(ToString::to_string),
+        roll,
         created_at: Datetime::now().into_string(),
         extra: serde_json::Map::new(),
     })

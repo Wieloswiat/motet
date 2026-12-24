@@ -153,15 +153,42 @@ impl std::fmt::Debug for MintRequest {
     }
 }
 
+/// A network check cannot hold the shard writer. If skipped for a public
+/// World, ensure the policy has not changed before using any grant.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Invitation {
+    Disabled,
+    PublicScenes,
+    Direct,
+}
+
+impl Invitation {
+    async fn recheck(self, txn: &Txn<'_>, space: &SpaceUri, via_world: bool) -> Result<(), CredentialError> {
+        match self {
+            Self::PublicScenes => super::require_public_scenes(txn, &Did::new(&space.space_did)).await?,
+            Self::Direct if via_world => return Err(CredentialError::AccountNotAuthorized),
+            Self::Direct | Self::Disabled => {}
+        }
+        Ok(())
+    }
+}
+
 /// Verified assertions, not a cached access decision. Only `prepare_mint` can construct one.
 #[derive(Debug)]
 pub struct PreparedMint {
+    pub(super) invitation: Invitation,
     space: SpaceUri,
     generation: String,
     credential_key: String,
     delegation: Option<DelegationToken>,
     attestation: Option<AttestationClaims>,
     notification: Option<notify::Subscription>,
+}
+
+impl PreparedMint {
+    pub(super) fn issuer(&self) -> Option<&str> {
+        self.delegation.as_ref().map(|token| token.iss.as_str())
+    }
 }
 
 /// A credential and the authority's checkpoint at the same durable boundary.
@@ -643,6 +670,8 @@ fn store_issued(txn: &mut Txn<'_>, key: Vec<u8>, issued: &IssuedCredential) -> R
 /// Mutation callers must use `recheck` inside their operation.
 #[derive(Clone, Debug)]
 pub struct VerifiedCredential {
+    pub(super) invitation: Invitation,
+    pub(super) member: Option<String>,
     space: SpaceUri,
     audience: Did,
     generation: String,
@@ -720,6 +749,7 @@ pub async fn prepare_mint(
         .map(|request| notify::validate(fetcher, request))
         .transpose()?;
     Ok(PreparedMint {
+        invitation: Invitation::Disabled,
         space: request.space,
         generation: state.generation,
         credential_key: request.credential_key,
@@ -867,6 +897,10 @@ async fn mint(txn: &mut Txn<'_>, prepared: PreparedMint, confirmed: bool) -> Res
         return Err(SpaceError::Conflict.into());
     }
     let origin = local_delegation_origin(txn, &prepared, &state.generation).await?;
+    prepared
+        .invitation
+        .recheck(txn, &prepared.space, origin.is_some())
+        .await?;
     let member = origin
         .as_ref()
         .map(|(_, origin)| {
@@ -1143,6 +1177,13 @@ fn check_issued(issued: &IssuedCredential, state: &SpaceInfo, claims: &SpaceCred
 /// Recheck a previously authenticated request against the operation's overlay.
 pub async fn recheck(txn: &Txn<'_>, verified: &VerifiedCredential) -> Result<(), CredentialError> {
     let (_, issued) = checked_issued(txn, verified).await?;
+    verified
+        .invitation
+        .recheck(txn, &verified.space, issued.origin.is_some())
+        .await?;
+    if verified.member != issued.member {
+        return Err(CredentialError::CredentialRevoked);
+    }
     if !access_txn(txn, &verified.space, issued.member.as_deref()).await?.read {
         return Err(CredentialError::CredentialRevoked);
     }
@@ -1300,6 +1341,8 @@ pub async fn verify_http(
         return Err(CredentialError::CredentialRevoked);
     }
     Ok(VerifiedCredential {
+        invitation: Invitation::Disabled,
+        member: issued.member,
         space: space.clone(),
         audience: audience.clone(),
         generation: state.generation,

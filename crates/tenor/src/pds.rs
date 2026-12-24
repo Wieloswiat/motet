@@ -9,14 +9,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use atproto_identity::key::KeyData;
+use atproto_identity::model::Document;
 use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_space::RecordUri;
 use atproto_space_client::{KemKeySource, SpaceAccess, SpaceClientError, SpaceCredentialGrant, kem_key_from_document};
-use motet_lexicons::{Record, at_motet_pilot_post::Post};
+use motet_lexicons::{Record, at_motet_pilot_dicedefs::Request as RollRequest, at_motet_pilot_post::Post};
 use motet_net::Fetcher;
 use motet_rules::{Cid, Did, SceneId, StrongRef};
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::admission::{FetchError, Fetched, Records};
 
@@ -93,6 +95,17 @@ impl From<SpaceClientError> for PrivateReadFailure {
     }
 }
 
+pub(crate) fn unique_endpoint(document: &Document) -> Option<&str> {
+    let mut services = document.service.iter().filter(|service| {
+        service.id == "#atproto_pds" || service.id.strip_prefix(&document.id) == Some("#atproto_pds")
+    });
+    let service = services.next()?;
+    if services.next().is_some() || service.r#type.as_str() != Some("AtprotoPersonalDataServer") {
+        return None;
+    }
+    service.service_endpoint.as_uri()
+}
+
 impl Pds {
     pub(crate) async fn private_target(&self, author: &str) -> Result<PrivateTarget, PrivateReadFailure> {
         let document = self
@@ -104,15 +117,7 @@ impl Pds {
         if document.id != author {
             return Err(invalid);
         }
-        let mut services = document
-            .service
-            .iter()
-            .filter(|service| service.id == "#atproto_pds" || service.id.strip_prefix(author) == Some("#atproto_pds"));
-        let service = services.next().ok_or(invalid)?;
-        if services.next().is_some() || service.r#type.as_str() != Some("AtprotoPersonalDataServer") {
-            return Err(invalid);
-        }
-        let endpoint = service.service_endpoint.as_uri().ok_or(invalid)?;
+        let endpoint = unique_endpoint(&document).ok_or(invalid)?;
         let url = url::Url::parse(endpoint).map_err(|_| invalid)?;
         if !self.fetcher.allows_private_network() {
             validate_service_endpoint(endpoint).map_err(|_| invalid)?;
@@ -143,7 +148,7 @@ impl Pds {
         cid: &atproto_dasl::Cid,
         grant: &SpaceCredentialGrant,
         remaining: Duration,
-    ) -> Result<(), PrivateReadFailure> {
+    ) -> Result<Option<RollRequest>, PrivateReadFailure> {
         if target.author != uri.author_did
             || grant.claims.sub != uri.space.to_string()
             || grant.claims.iss != uri.space.space_did
@@ -176,14 +181,60 @@ impl Pds {
                 PrivateReadFailure::Invariant
             }
             _ => PrivateReadFailure::InvalidRecord,
-        })
+        })?;
+        if record.value.get("roll").is_none() {
+            return Ok(None);
+        }
+        decode_post(record.value)
+            .map(|post| post.roll)
+            .ok_or(PrivateReadFailure::InvalidRecord)
     }
+}
+
+fn decode_post(value: Value) -> Option<Post> {
+    // Serde treats an explicit null as omission for optional fields.
+    if value.get("roll").is_some_and(Value::is_null) {
+        return None;
+    }
+    let post: Post = serde_json::from_value(value).ok()?;
+    if let Some(roll) = &post.roll
+        && (!roll.is_simple()
+            || post.body.trim().is_empty()
+            || !matches!(post.register.as_str(), "in-character" | "out-of-character"))
+    {
+        return None;
+    }
+    Some(post)
 }
 
 #[derive(Deserialize)]
 struct GetRecord {
+    uri: String,
     cid: String,
-    value: Post,
+    value: Value,
+}
+
+impl GetRecord {
+    fn public_post(self, uri: &str, author: &str, rkey: &str) -> Option<Fetched> {
+        if self.uri != uri || self.value.get("$type").and_then(Value::as_str) != Some(Post::NSID) {
+            return None;
+        }
+        // Hash the complete value even when the PDS omitted a roll. Admission
+        // compares this verified current CID with the requested version.
+        let bytes = crate::repo::record_from_json(&self.value).ok()?;
+        if atproto_dasl::cid::compute_cid(&bytes).to_string() != self.cid {
+            return None;
+        }
+        crate::repo::validate_record(Post::NSID, rkey, &bytes).ok()?;
+        let post = decode_post(self.value)?;
+        Some(Fetched {
+            cid: Cid::new(self.cid),
+            author: Did::new(author),
+            world: Did::new(post.world),
+            scene: SceneId::new(post.scene),
+            roll: post.roll,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -235,19 +286,17 @@ impl Records for Pds {
         let Some((did, collection, rkey)) = split_at_uri(post.uri.as_str()) else {
             return Ok(None);
         };
-        if collection != "at.motet.pilot.post" {
+        if collection != Post::NSID {
             return Ok(None);
         }
         let Some(body) = self.public_record(did, collection, rkey).await? else {
             return Ok(None);
         };
         let record: GetRecord = serde_json::from_slice(&body).map_err(|e| FetchError::Unavailable(e.to_string()))?;
-        Ok(Some(Fetched {
-            cid: Cid::new(record.cid),
-            author: Did::new(did),
-            world: Did::new(record.value.world),
-            scene: SceneId::new(record.value.scene),
-        }))
+        record
+            .public_post(post.uri.as_str(), did, rkey)
+            .map(Some)
+            .ok_or_else(|| FetchError::Unavailable("invalid post read-back".into()))
     }
 }
 
@@ -260,4 +309,67 @@ pub(crate) fn split_at_uri(uri: &str) -> Option<(&str, &str, &str)> {
     let collection = parts.next().filter(|c| !c.is_empty())?;
     let rkey = parts.next().filter(|r| !r.is_empty())?;
     parts.next().is_none().then_some((did, collection, rkey))
+}
+
+#[cfg(test)]
+mod tests {
+    use atproto_record::tid::Tid;
+    use serde_json::json;
+
+    use super::*;
+
+    /// A PDS can echo any requested CID. Catches trusting its claim, hashing
+    /// only known fields, or ignoring a result supplied by the author.
+    #[test]
+    fn public_roll_requires_the_entire_pinned_post_and_a_plain_request() {
+        let author = "did:web:author.example";
+        let rkey = Tid::new().to_string();
+        let uri = format!("at://{author}/{}/{rkey}", Post::NSID);
+        let post = json!({
+            "$type": Post::NSID, "world":"did:plc:ewvi7nxzyoun6zhxrhs64oiz", "scene":"scene",
+            "register":"in-character", "body":"I jump.", "createdAt":"2026-10-26T00:00:00Z",
+            "roll":{"count":1,"sides":20,"modifier":0}, "extension":"kept"
+        });
+        let verify = |original: &Value, response_uri: &str, value: Value| {
+            let cid = atproto_dasl::cid::compute_cid(&crate::repo::record_from_json(original).unwrap()).to_string();
+            let response = GetRecord {
+                uri: response_uri.to_owned(),
+                cid,
+                value,
+            };
+            response.public_post(&uri, author, &rkey)
+        };
+        let fetched = verify(&post, &uri, post.clone()).expect("valid pin");
+        assert_eq!(serde_json::to_value(fetched.roll).unwrap(), post["roll"]);
+        assert!(verify(&post, "at://other", post.clone()).is_none());
+        let mut plain = post.clone();
+        plain.as_object_mut().unwrap().remove("roll");
+        assert!(verify(&post, &uri, plain.clone()).is_none());
+        assert!(verify(&plain, "at://other", plain.clone()).is_none());
+        let fetched = verify(&plain, &uri, plain.clone()).expect("valid plain post");
+        assert!(fetched.roll.is_none());
+        for path in ["/extension", "/body", "/roll/sides"] {
+            let mut altered = post.clone();
+            *altered.pointer_mut(path).unwrap() = if path == "/roll/sides" {
+                json!(6)
+            } else {
+                json!("changed")
+            };
+            assert!(verify(&post, &uri, altered).is_none());
+        }
+        for (field, invalid) in [
+            ("body", json!(" \n")),
+            ("register", json!("unknown")),
+            ("roll", Value::Null),
+            ("roll", json!({"count":0,"sides":20,"modifier":0})),
+            (
+                "roll",
+                json!({"count":1,"sides":20,"modifier":0,"faces":[20],"total":20}),
+            ),
+        ] {
+            let mut malformed = post.clone();
+            malformed[field] = invalid;
+            assert!(verify(&malformed, &uri, malformed.clone()).is_none());
+        }
+    }
 }

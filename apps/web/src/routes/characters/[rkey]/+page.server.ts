@@ -3,6 +3,7 @@ import { resolve } from '$app/paths';
 import { at_motet_pilot_getcharacter as get } from '@motet/lexicons';
 import { XrpcError } from '#lib/api.js';
 import { serverQuery } from '#lib/server/appview.js';
+import { cardMatches } from '../card.js';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ request, params, parent }) => {
@@ -17,7 +18,9 @@ export const load: PageServerLoad = async ({ request, params, parent }) => {
 			rkey: params.rkey
 		});
 
-		return { card, player: session.handle };
+		if (!cardMatches(card, session.did, params.rkey)) throw new Error('Unexpected character');
+
+		return { card, player: session };
 	} catch (cause) {
 		if (cause instanceof XrpcError && (cause.status === 404 || cause.status === 400)) {
 			error(404, 'Character not found in your account.');

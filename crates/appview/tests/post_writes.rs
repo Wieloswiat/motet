@@ -261,6 +261,16 @@ fn nonce(mut response: Response) -> Response {
     response
 }
 
+fn fetched(author: &str, cid: String, record: &Value) -> Fetched {
+    Fetched {
+        cid: Cid::new(cid),
+        author: Did::new(author),
+        world: Did::new(record["world"].as_str().expect("World")),
+        scene: SceneId::new(record["scene"].as_str().expect("scene")),
+        roll: serde::Deserialize::deserialize(&record["roll"]).expect("roll request"),
+    }
+}
+
 async fn create_record(State(network): State<Arc<Network>>, Json(input): Json<Value>) -> Response {
     network.writes.fetch_add(1, Ordering::SeqCst);
     if pause_request(&network.nonce_pause).await {
@@ -301,15 +311,11 @@ async fn create_record(State(network): State<Arc<Network>>, Json(input): Json<Va
             .insert("body".into(), json!("Already here"));
         let cid = atproto_dasl::cid::compute_cid(&atproto_dasl::to_vec_from_json(&existing).expect("record DRISL"))
             .to_string();
-        network.records.lock().expect("records").insert(
-            uri.clone(),
-            Fetched {
-                cid: Cid::new(cid),
-                author: Did::new(author),
-                world: Did::new(world),
-                scene: SceneId::new(SCENE),
-            },
-        );
+        network
+            .records
+            .lock()
+            .expect("records")
+            .insert(uri.clone(), fetched(author, cid, &existing));
         network.values.lock().expect("record values").insert(uri, existing);
         return nonce((StatusCode::BAD_REQUEST, Json(json!({"error":"RecordAlreadyExists"}))).into_response());
     }
@@ -317,15 +323,7 @@ async fn create_record(State(network): State<Arc<Network>>, Json(input): Json<Va
     if records.contains_key(&uri) {
         return nonce((StatusCode::BAD_REQUEST, Json(json!({"error":"RecordAlreadyExists"}))).into_response());
     }
-    records.insert(
-        uri.clone(),
-        Fetched {
-            cid: Cid::new(cid.clone()),
-            author: Did::new(author),
-            world: Did::new(world),
-            scene: SceneId::new(SCENE),
-        },
-    );
+    records.insert(uri.clone(), fetched(author, cid.clone(), record));
     drop(records);
     network
         .values
@@ -691,19 +689,21 @@ impl Fixture {
     }
 
     fn scene_post_request(cookie: &str, op: &str, body: &str, scene: &str) -> Request {
-        Self::world_post_request(cookie, op, body, WORLD, scene)
+        Self::create_request(cookie, &Self::post_input(op, body, WORLD, scene))
     }
 
-    fn world_post_request(cookie: &str, op: &str, body: &str, world: &str, scene: &str) -> Request {
+    fn post_input(op: &str, body: &str, world: &str, scene: &str) -> Value {
+        json!({"op":op,"world":world,"scene":scene,"body":body,"register":"in-character"})
+    }
+
+    fn create_request(cookie: &str, input: &Value) -> Request {
         Request::builder()
             .method("POST")
             .uri("/xrpc/at.motet.pilot.createPost")
             .header(header::ORIGIN, ORIGIN)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, format!("__Host-motet_session={cookie}"))
-            .body(Body::from(
-                json!({"op":op,"world":world,"scene":scene,"body":body, "register":"in-character"}).to_string(),
-            ))
+            .body(Body::from(input.to_string()))
             .expect("request")
     }
 
@@ -720,10 +720,14 @@ impl Fixture {
     }
 
     async fn post_in_world(&self, world: &str, op: &str, body: &str) -> (StatusCode, Value) {
+        self.create_post(&Self::post_input(op, body, world, SCENE)).await
+    }
+
+    async fn create_post(&self, input: &Value) -> (StatusCode, Value) {
         let response = self
             .router
             .clone()
-            .oneshot(Self::world_post_request(&self.cookie, op, body, world, SCENE))
+            .oneshot(Self::create_request(&self.cookie, input))
             .await
             .expect("AppView response");
         let status = response.status();
@@ -803,24 +807,23 @@ async fn invalid_post_operations_are_rejected_before_publication() {
     let fixture = Fixture::new(false).await;
     let op = atproto_record::tid::Tid::new().to_string();
     let foreign = format!("at://{OTHER_AUTHOR}/at.motet.pilot.character/{op}");
+    let roll = json!({"count":1,"sides":20,"modifier":0});
     for input in [
+        json!({"op":op,"world":WORLD,"scene":SCENE,"body":"é".repeat(32_768) + "!","register":"in-character","roll":roll}),
+        json!({"op":op,"world":WORLD,"scene":SCENE,"body":" ","register":"in-character","roll":roll}),
+        json!({"op":op,"world":WORLD,"scene":SCENE,"body":"","register":"out-of-character","roll":roll}),
+        json!({"op":op,"world":WORLD,"scene":SCENE,"body":"Hello","register":"dice","roll":roll}),
+        json!({"op":op,"world":WORLD,"scene":SCENE,"body":"Hello","register":{"in-character":null},"roll":roll}),
+        json!({"op":op,"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character","roll":null}),
+        json!({"op":op,"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character","rolls":[roll]}),
+        json!({"op":op,"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character",
+               "roll":{"count":1,"sides":20,"modifier":0,"faces":[20],"total":20}}),
         json!({"op":op,"author":OTHER_AUTHOR,"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character"}),
         json!({"op":op,"character":foreign,"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character"}),
         json!({"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character"}),
         json!({"op":uuid::Uuid::now_v7().to_string(),"world":WORLD,"scene":SCENE,"body":"Hello","register":"in-character"}),
     ] {
-        let request = Request::builder()
-            .method("POST")
-            .uri("/xrpc/at.motet.pilot.createPost")
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::COOKIE, format!("__Host-motet_session={}", fixture.cookie))
-            .body(Body::from(input.to_string()))
-            .expect("request");
-        let response = fixture.router.clone().oneshot(request).await.expect("AppView response");
-        let status = response.status();
-        let body = to_bytes(response.into_body(), 64 * 1024).await.expect("response body");
-        let answer: Value = serde_json::from_slice(&body).expect("response JSON");
+        let (status, answer) = fixture.create_post(&input).await;
         if input.get("author").is_some() {
             assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
         } else {
@@ -1153,15 +1156,12 @@ async fn cutoff_reconciles_old_send_without_blocking_an_open_world() {
     let cid = atproto_dasl::compute_cid_from_json(&record)
         .expect("record digest")
         .to_string();
-    fixture.network.records.lock().expect("records").insert(
-        uri.clone(),
-        Fetched {
-            cid: Cid::new(cid.clone()),
-            author: Did::new(AUTHOR),
-            world: Did::new(WORLD),
-            scene: SceneId::new(SCENE),
-        },
-    );
+    fixture
+        .network
+        .records
+        .lock()
+        .expect("records")
+        .insert(uri.clone(), fetched(AUTHOR, cid.clone(), &record));
     fixture
         .network
         .values
@@ -1368,7 +1368,8 @@ async fn fault_existing_pds_key_with_different_content_is_never_admitted() {
 }
 
 /// A PDS may commit before dropping its response. Without deterministic
-/// read-back, a retry can lose the post or publish a second record.
+/// read-back, a retry can lose the post or publish a second record. Ignoring
+/// dice in the outbox identity would let changed rolls claim this same receipt.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
 async fn fault_lost_pds_response_recovers_committed_record_by_key() {
@@ -1376,7 +1377,9 @@ async fn fault_lost_pds_response_recovers_committed_record_by_key() {
     fixture.network.visible.store(true, Ordering::SeqCst);
     fixture.network.lose_pds_response.store(true, Ordering::SeqCst);
     let op = atproto_record::tid::Tid::new().to_string();
-    let (status, answer) = fixture.post_with(&op, "Hello").await;
+    let mut input = Fixture::post_input(&op, "Hello", WORLD, SCENE);
+    input["roll"] = json!({"count":2,"sides":6,"modifier":-3});
+    let (status, answer) = fixture.create_post(&input).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["status"], "admitted");
     let uri = answer["uri"].as_str().expect("post URI");
@@ -1384,9 +1387,18 @@ async fn fault_lost_pds_response_recovers_committed_record_by_key() {
     assert!(fixture.network.records.lock().expect("records").contains_key(uri));
     assert!(fixture.network.reads.load(Ordering::SeqCst) >= 1);
     assert_eq!(fixture.network.records.lock().expect("records").len(), 1);
-    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 1);
-    let (_, retried) = fixture.post_with(&op, "Hello").await;
+    assert_eq!(
+        fixture.network.values.lock().expect("post values")[uri]["roll"],
+        input["roll"]
+    );
+    assert!(answer.get("roll").is_none());
+    let (_, retried) = fixture.create_post(&input).await;
     assert_eq!(retried, answer);
+    input["roll"]["modifier"] = json!(3);
+    assert_eq!(fixture.create_post(&input).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(fixture.post_with(&op, "Hello").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.network.submissions.lock().expect("submissions").len(), 1);
     assert_eq!(
         publication::drain(&fixture.tenor).await.expect("publication").published,
         1

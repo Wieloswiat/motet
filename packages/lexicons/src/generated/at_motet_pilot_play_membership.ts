@@ -7,7 +7,7 @@ export interface Entry {
   [extra: string]: unknown;
 }
 
-/** Use a World service token bound to this method and issued by the acting account. Only owners may invite, cancel or remove ordinary members. Only the intended player may accept or decline. Returns the current relationship; only owners see pending invitations and ordinary memberships. */
+/** Use a World service token bound to this method and issued by the acting account. Only owners may invite, cancel or remove ordinary members. Only the intended player may accept or decline. Ordinary members may leave. Returns the current relationship; only owners see pending invitations and ordinary memberships. */
 export const MembershipNsid = 'at.motet.pilot.play.membership' as const;
 
 export interface MembershipInput {
@@ -16,7 +16,7 @@ export interface MembershipInput {
   member?: string;
   /** Unique operation key. Required except for status. Keep it unchanged on retry. */
   op?: string;
-  /** Exact invitation for accept, decline or cancel; current membership CID for remove. */
+  /** Exact invitation for accept, decline or cancel; current membership CID for remove or leave. */
   revision?: string;
   world: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
@@ -26,7 +26,9 @@ export interface MembershipInput {
 export interface MembershipOutput {
   invitations?: Entry[];
   members?: Entry[];
-  /** Present only for an invited player. */
+  /** Whether scenes are members-only. Omitted for outsiders. This describes the World, not permission to read a scene. */
+  membersOnly?: boolean;
+  /** Invitation revision for an invited player or membership CID for an ordinary member who can leave. */
   revision?: string;
   status: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */

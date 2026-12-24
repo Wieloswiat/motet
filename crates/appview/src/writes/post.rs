@@ -9,10 +9,11 @@ use atproto_record::tid::Tid;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use motet_lexicons::at_motet_pilot_dicedefs::Request as RollRequest;
 use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -39,7 +40,28 @@ pub const CREATE_POST: Method = Method {
     max_body: 512 * 1024,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case", try_from = "String")]
+pub(super) enum Register {
+    InCharacter,
+    OutOfCharacter,
+}
+
+// Serde's enum decoder also accepts objects such as {"in-character":null}.
+impl TryFrom<String> for Register {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        match raw.as_str() {
+            "in-character" => Ok(Self::InCharacter),
+            "out-of-character" => Ok(Self::OutOfCharacter),
+            _ => Err("invalid register"),
+        }
+    }
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreatePost {
     author: Option<String>,
     character: Option<String>,
@@ -47,7 +69,49 @@ struct CreatePost {
     world: String,
     scene: String,
     body: String,
-    register: String,
+    register: Register,
+    #[serde(default, deserialize_with = "decode_roll")]
+    roll: Option<RollRequest>,
+}
+
+pub(super) fn decode_input<T: serde::de::DeserializeOwned>(
+    input: &Input,
+    message: &'static str,
+) -> Result<T, XrpcError> {
+    let invalid = || XrpcError::InvalidRequest(message.into());
+    // Serde also accepts positional arrays for structs. Require named fields.
+    if !input.params.is_empty() || !input.body.trim_ascii_start().starts_with(b"{") {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&input.body).map_err(|_| invalid())
+}
+
+// Only omission means no roll. A null or malformed request must not publish plain prose.
+pub(super) fn decode_roll<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<RollRequest>, D::Error> {
+    let roll = RollRequest::deserialize(deserializer)?;
+    if !roll.is_simple() {
+        return Err(serde::de::Error::custom("invalid roll request"));
+    }
+    Ok(Some(roll))
+}
+
+pub(super) fn content(
+    world: &str,
+    scene: &str,
+    body: &str,
+    register: Register,
+    roll: Option<&RollRequest>,
+) -> Map<String, Value> {
+    let mut fields = Map::from_iter([
+        ("world".into(), json!(world)),
+        ("scene".into(), json!(scene)),
+        ("body".into(), json!(body)),
+        ("register".into(), json!(register)),
+    ]);
+    if let Some(roll) = roll {
+        fields.insert("roll".into(), json!(roll));
+    }
+    fields
 }
 
 #[derive(Deserialize)]
@@ -151,8 +215,7 @@ fn internal(error: sqlx::Error) -> XrpcError {
 /// wait for the tenor. A published post returns its exact URI and CID.
 pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     let (did, session) = state.auth.delegated_session(&caller, &input.headers).await?;
-    let request: CreatePost =
-        serde_json::from_slice(&input.body).map_err(|_| XrpcError::InvalidRequest("invalid post request".into()))?;
+    let request: CreatePost = decode_input(&input, "invalid post request")?;
     if request.author.as_deref().is_some_and(|expected| expected != did) {
         return Err(forbidden());
     }
@@ -166,26 +229,28 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
     if !atproto_record::record_key::is_valid_record_key(&request.scene) {
         return Err(XrpcError::InvalidRequest("invalid scene record key".into()));
     }
-    if request.body.chars().count() > 65_536 {
+    if request.body.len() > 65_536 {
         return Err(XrpcError::InvalidRequest("post body is too long".into()));
     }
-    let mut identity = json!({
-        "world": request.world,
-        "scene": request.scene,
-        "body": request.body,
-        "register": request.register,
-    });
+    if request.body.trim().is_empty() {
+        return Err(XrpcError::InvalidRequest("post body cannot be blank".into()));
+    }
+    let mut identity = content(
+        &request.world,
+        &request.scene,
+        &request.body,
+        request.register,
+        request.roll.as_ref(),
+    );
     if let Some(character) = &request.character {
-        if request.register != "in-character" {
+        if request.register != Register::InCharacter {
             return Err(XrpcError::InvalidRequest(
                 "only in-character posts may name a character".into(),
             ));
         }
-        identity
-            .as_object_mut()
-            .ok_or(XrpcError::Internal)?
-            .insert("character".into(), json!(character));
+        identity.insert("character".into(), json!(character));
     }
+    let identity = Value::Object(identity);
     let id = match outbox::existing_post(&state.pool, &did, &request.op, &identity)
         .await
         .map_err(internal)?

@@ -19,8 +19,9 @@ decisions live in [the ADRs](../adr/README.md).
   storage, and applies them to the PostgreSQL **projections** pages read from.
   Its API serves Motet's XRPC methods to the SvelteKit web app and to
   independent `atproto-proxy` service-auth clients alike. Its outbox worker
-  drives create-only writes to authors' PDSes and `play.submitAdmission` calls
-  to tenors until each reaches a terminal outcome.
+  drives public post creation and `play.submitAdmission` calls to tenors.
+  Members-only play uses a separate, request-driven path through private
+  Spaces, not Tap or the public outbox.
 - **The tenor** (`crates/tenor`), which anyone can run. It hosts each World as
   a group account ([ADR 0013](../adr/0013-tenor-hosts-worlds.md)): the World's
   `did:plc` (with the owner's rotation key first), its signed public repo and
@@ -35,31 +36,30 @@ decisions live in [the ADRs](../adr/README.md).
   [ADR 0026](../adr/0026-request-driven-tenor.md)). Every World mutation runs
   on its shard's single writer, commits to a fenced log in the bucket, and
   lands in SlateDB.
-- **HTTP bounds**: the AppView and the tenor admit at most 128 ordinary
-  requests at once (503 when saturated) with a 30-second deadline (504). Tenor
-  firehose subscriptions bypass that deadline under a separate cap of 64
-  connections. A timed-out shard call may already be queued: the shard writer
+- **HTTP bounds**: by default the AppView and the tenor admit 128 ordinary
+  requests at once (503 when saturated) with a 30-second deadline (504).
+  Members-only play requires an AppView deadline of at least 45 seconds.
+  Tenor firehose subscriptions have no request deadline and a separate cap of
+  64 connections. A timed-out shard call may already be queued: the shard writer
   still finishes it and records its receipt, so a retry with the same operation
   ID and a fresh service token returns that original outcome.
 - **Workers**: `motet-render-worker` (`crates/render`) compiles untrusted Typst
   in a separate, restricted process, applying hard-ceiling OS `rlimit`s and a
   bounded `stdin` cap before reading or parsing the job
   ([ADR 0008](../adr/0008-rendering.md),
-  [ADR 0027](../adr/0027-typst-rendering.md)). Image proxying, email and World
-  exports come later. Signed-in players can request a prose preview of a public
+  [ADR 0027](../adr/0027-typst-rendering.md)). Image proxying and World exports
+  come later. Signed-in players can request a prose preview of a public
   post or draft. The worker and browser accept only text and a short list of
   semantic elements, without attributes. An unsupported post stays readable as
   source. The AppView runs one preview at a time; it does not cache drafts.
-- **The web app** (`apps/web`) talks only to the AppView. Home uses the shelves
-  design: recent Worlds visited in this browser, a link to create a World,
-  and a lookup by handle or DID. Recents are not a list of memberships. The
-  Continue shelf rechecks up to six public scenes saved by this account on this
-  browser. It stores places, not titles or posts. Players can explicitly save
-  public drafts on the same device. These copies are not encrypted and survive
-  sign-out. Neither feature stores private scenes. Your Worlds and Discover
-  still need account and discovery data. `/design` lists the sample-data screens;
-  it is not a player directory. Real screens use Motet's default appearance
-  until World theme records are projected ([ADR 0020](../adr/0020-appview-backed-web-screens.md)).
+- **The web app** (`apps/web`) gets play data from the AppView. Home and
+  `/search` use `appview::directory` to find public Worlds by name, handle or
+  DID. Signed-in players can also find Worlds with their own visible, admitted
+  public posts. Neither that history nor this browser's recent visits show
+  membership. `/settings` manages accounts and reading preferences. `/design`
+  uses sample data for studies including the inbox, profiles, applications,
+  lore and GM dashboard. Real screens use Motet's default appearance until
+  World themes are projected ([ADR 0020](../adr/0020-appview-backed-web-screens.md)).
 - **The Theme Creator** (`apps/theme-creator`) edits a theme record. It remains
   the standalone exported tool, not yet wired to World storage.
 
@@ -92,8 +92,9 @@ Each implementation contract has one home in the workspace:
   setting an opaque `__Host-motet_session` (`HttpOnly`, `Secure`, `SameSite=Lax`)
   cookie and sealing grants, DPoP keys and PKCE state in PostgreSQL with
   serialized cross-instance refresh. Sign-in and signup start with a
-  same-origin form POST returning `authorizeUrl` JSON. Methods declared with
-  `Access::AppviewSession` accept **either**:
+  same-origin form POST returning `authorizeUrl` JSON. The PDS handles
+  passwords, mail and OAuth approval ([ADR 0029](../adr/0029-player-portal.md)).
+  The `Access::AppviewSession` rule permits **either**:
   1. a browser `Caller::AppviewSession` cookie — requiring `Origin == MOTET_APPVIEW_PUBLIC_ORIGIN`
      on unsafe HTTP methods, emitting `Cache-Control: private, no-store` and
      `Vary: Cookie, Authorization`, and suppressing CORS headers so wildcard
@@ -104,9 +105,16 @@ Each implementation contract has one home in the workspace:
      `at.motet.pilot.auth.getSession` and `at.motet.pilot.getPostStatus` serve
      both caller kinds directly (`getSession` resolves a verified handle or
      returns `handle.invalid`).
-- **AppView write grants and delegation**: OAuth requests `atproto`, repo
-  access for Motet posts, profiles and characters, and `rpc:` permissions with
-  `aud=*` for each tenor method. AppView methods that delegate to a member's
+- **Browser accounts**: `appview::auth::accounts` keeps up to five sessions in
+  one browser. Switching selects one account across tabs. Signing out of one
+  leaves the others signed in. For multi-account writes, `X-Motet-Account`
+  must match the active DID; a stale tab cannot select the writer by header.
+  The hosted World directory, private scene reader and composer, and signup
+  invitation controls require a browser session, not a service token.
+- **AppView write grants and delegation**: ordinary OAuth sign-in requests
+  `atproto`, repo access for Motet posts, profiles and characters, and `rpc:`
+  permissions with `aud=*` for specific tenor methods. It does not grant
+  access to private scene content. AppView methods that delegate to a member's
   PDS or a World's tenor (`beginWorld`, `finishWorld`, `openScene`,
   `setSceneCast`, `closeScene`, `getSceneControls`, `createPost`) call
   `auth::Server::delegated_session`: when invoked with `Caller::Service`, the
@@ -119,7 +127,7 @@ Each implementation contract has one home in the workspace:
   `MOTET_APPVIEW_TENOR_DID` select the default tenor for World creation, with
   the owner's sole PLC rotation key kept in the browser. Later World-scoped
   calls resolve the World's `#motet_tenor` endpoint through `motet-net`.
-  Posting allocates an author-scoped TID in `service.outbox`, persists the
+  Public posting allocates an author-scoped TID in `service.outbox`, persists the
   `publishing` stage before calling `createRecord`, reconciles lost PDS
   responses by read-back, and retries `at.motet.pilot.play.submitAdmission`
   with fresh service tokens up to six attempts before failing that head item so
@@ -138,13 +146,14 @@ Each implementation contract has one home in the workspace:
   member-attributed audit record in the GM Space atomically. Background
   maintenance sweeps expired World reservations, service-token `jti`s, issued
   Space credentials and delegation/attestation replay entries in bounded
-  batches.
-- **Serialized World commands and seeded dice**: `rules::world::World::apply`
-  deduplicates retries by `OperationId` and refuses payload reuse.
-  `crates/dice` (`SeededSource`, `SEED_ALGORITHM_VERSION = "motet-dice-chacha20/1"`)
-  and `rules::dice::Dice` implement deterministic sealed-seed roll reservations
-  (`Phase::{Accepted, Recorded, Published}`) and older-export slot freezing
-  ([ADR 0024](../adr/0024-durable-dice.md)).
+  batches. `rules::world::World::apply` deduplicates retries by `OperationId`
+  and rejects reuse for a different command.
+- **Post rolls**: a public or members-only post can request one simple roll
+  such as `2d6+3`. The tenor reads the request from the exact author record.
+  `tenor::dice::roll_post` draws the faces only on the first admission of a
+  post URI. `tenor::publication` saves the result, not the seed, in that
+  transaction and publishes it with the admission to the same audience.
+  Retries cannot reroll. This is not a separately signed dice result.
 - **Outbound HTTP**: `net::Fetcher` enforces HTTPS, refuses redirects and
   non-public addresses after DNS resolution, and bounds time and response size
   (opting into private addresses only in local development). To use HTTP for
@@ -162,61 +171,98 @@ Each implementation contract has one home in the workspace:
   profiles, caching verified anonymous Space credentials until near expiry and
   skipping `getRecord` whenever the Space commit `rev` has not advanced past
   the projected revision.
-
-- **Private snapshot archive, internal only** ([ADR 0022](../adr/0022-private-space-ingestion.md)):
-  AppView can append a verified members-scene repository snapshot using the
-  public indexer's archive order. Public segments stay V1; a private V2
-  segment contains only an opaque locator for separately stored, encrypted
-  evidence. Each revision records changed pins and removals, not the full
-  manifest. An unchanged version needs no new payload or key; the index
-  checks a historical version's payload only if that version reappears. Both
-  replay and planning check the scoped keys against the authenticated
-  repository digest. A snapshot contains at most 4,096 records, and a
-  private evidence object is capped at 8 MiB before encryption. Replay does
-  not read bodies or body keys. It stops if the evidence store, its master
+- **Private snapshots** ([private Spaces plan](private-spaces-plan.md)):
+  on a private read, the AppView verifies snapshots and uses the public
+  indexer's archive order. Public segments stay V1. Private segments point
+  to encrypted evidence in a separate bucket. World snapshots use V2. V3
+  tracks author versions and removals without storing pending prose. Keeping
+  a body requires an exact, current admission in the same scene generation.
+  A snapshot contains at most 4,096 records, and a private evidence object
+  is capped at 8 MiB before encryption. Replay does not read bodies or body
+  keys. It stops if the evidence store, its master
   key, or a required evidence object is missing. Run rebuilds with ingestion
   stopped. The projection retains each author's last observed removal even if
   that address returns with the same CID. This is not a timeline across author
-  and World repositories, or proof of erasure. No production settings, job, or
-  reader route uses this path.
+  and World repositories, or proof of erasure.
 
 ## Joining a World and playing
 
-The owner can invite a specific DID. The invitee accepts or declines from
-that account. The tenor checks the invitation revision, the signed World
-permissions and the caller again before changing membership. The owner can
-remove ordinary members, not edit privileged roles through this interface.
-Invitation, membership, scene cast and OAuth consent are distinct. There is
-no public roster or application inbox.
+**Signup and World invitations are separate.** At `/admin`, only configured
+operator DIDs can list, issue or revoke player signup codes. The AppView
+checks the active browser account on every request. A proxy beside the PDS
+exposes just those operations, not general PDS administration.
 
-Players can publish character cards and use their own characters on public
-in-character posts. A post names a character URI. The scene shows its
-current public name, when available, alongside the author's DID. The name
-can change and is not a historical snapshot or a World endorsement.
+**Starting a World.** The browser generates the owner's PLC rotation key.
+For public Worlds, the owner downloads the encrypted file and confirms saving
+it before publication. The World can be visible while setup is incomplete:
+the owner must re-import the file and verify the passphrase locally to finish
+setup. For members-only Worlds, verification precedes World-specific approval
+and creation. The private key and passphrase stay in the browser. The backup
+protects the World's identity, not its data.
 
-Public post deletion hides earlier versions on Motet without waiting for a
+**Joining.** The owner can check a handle or enter a DID. Invitations target
+the DID. The invitee accepts or declines from that account. The tenor checks
+the invitation revision, signed permissions and caller before changing
+membership. Ordinary members can leave; the owner can remove them. There is
+no public roster or role editor.
+
+**Posting.** In both kinds of World, posting requires membership, a place in
+the cast and an open scene. Publishing to the author's PDS does not guarantee
+admission. Both scene readers let players filter in-character and
+out-of-character posts. Bylines show the author's handle when available and
+let readers inspect the DID.
+
+**Public play.** Anyone can read public scenes. Players with permission can
+open scenes, change casts and close scenes. Authors can publish, edit and
+delete public character cards. A public in-character post can name one of the
+author's cards by URI. The byline links to the current card when available;
+changing it doesn't rewrite old posts. Players can save public drafts and
+reading places per account in this browser. These unencrypted copies survive
+sign-out. Neither feature stores private scenes.
+
+Authors can delete their own admitted public post at its exact version. Once
+Tap delivers the deletion, Motet hides earlier versions without waiting for a
 World closing. Recreating identical bytes at the same URI has the same CID;
 without a closing the old admission cannot be distinguished by CID alone.
 Neither deletion nor a World visibility change recalls public copies.
 
+**Members-only play** is off by default. In [invited mode](private-spaces-plan.md#private-play-for-invited-players),
+private actions require active accounts on the configured invite-only PDS.
+Players on other providers can still join public Worlds. At `/play/continue`,
+players can enter a World DID or ask the configured tenor for Worlds they own,
+have joined or are invited to. This list includes public and eligible private
+Worlds, not rosters or scenes. It grants no access.
+
+Owners can open members-only scenes and choose the cast. All current World
+members can read, not just the cast. An optional directory label is visible to
+all members and never inferred from the title. Motet requests separate consent
+for the roster, the selected scene and posting. The AppView rechecks the
+reader's access before releasing prose. Private bylines identify the player,
+not a character. Posts and their admissions go to Space repos, not the
+public firehose.
+
 ## Still to come
 
-- **Private Spaces in the AppView** ([ADR 0022](../adr/0022-private-space-ingestion.md)):
-  guarded local play uses per-session consent, current membership, reader leases
-  and protected storage. General ingestion, missed notification recovery,
-  production restore and payload-key erasure are not complete. An independent
-  read cutoff can hide public scenes and exact versions after a rebuild. No
-  live switch sets it; converting an existing World still needs a drain,
-  owner disclosure and authorized access to its formerly public history.
+- **Private Spaces in the AppView** (proposed [ADR 0022](../adr/0022-private-space-ingestion.md)):
+  general ingestion, missed notification recovery and payload-key erasure
+  are not complete. A read cutoff can hide public scenes and exact versions
+  after a rebuild. No live switch sets it. Conversion still needs to drain
+  pending writes, preserve members' access to history and warn owners that
+  public records may remain downloadable outside the AppView.
 - **Typst output formats** ([ADR 0027](../adr/0027-typst-rendering.md)):
   adding allowlist-filtered semantic HTML + inline SVG (`shiroa` / Typst 0.15
   `typst-html`) for immediate SSR prose and universal fallback alongside
   `typst.ts` (`reflexo-typst`) preprocessed vector artifacts. Explicit prose
   preview and static SVG output do not implement those automatic layouts.
-- **Live tenor dice and World exports** ([ADR 0024](../adr/0024-durable-dice.md)):
-  wiring tenor dice XRPC procedures, `atproto-attestation` inline signatures,
-  publication intents, World themes, and encrypted owner export/recovery onto a
-  fresh tenor.
+- **Signed dice** (proposed [ADR 0024](../adr/0024-durable-dice.md)):
+  `rules::dice` and `tenor::dice` support sealed seeds and restricted roll
+  slots internally. Separate XRPC issuance, inline attestations and recovery
+  across World migrations remain future work.
+- **Recovery**: a projection rebuild needs the original archives and keys.
+  It is not a backup or a portable World export. The [OVH configuration](../../deploy/k8s/README.md#player-accounts)
+  puts player accounts, World state and protected storage on one node.
+  Invited mode alone does not establish mail delivery, off-node recovery or
+  the other [release gates](private-spaces-plan.md#release-gates).
 - **Reference TypeScript Spaces PDS** ([ADR 0017](../adr/0017-rust-pds-local-network.md)):
   the [local network](../local-network.md) currently runs PLC, relay, Tap, the
   atproto-crates Rust PDS, the tenor and the AppView under `devenv up`;

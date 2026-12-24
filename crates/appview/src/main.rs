@@ -9,7 +9,7 @@ use motet_appview::archive::{Archive, private::PrivateStore};
 use motet_appview::config::{Config, Serve};
 use motet_appview::indexer::Indexer;
 use motet_appview::private_spaces::credential::SceneRuntime;
-use motet_appview::{MIGRATOR, api, auth, outbox, projection, public_space, tap, writes};
+use motet_appview::{MIGRATOR, admin, api, auth, outbox, projection, public_space, tap, writes};
 use motet_net::identity::DidResolver;
 use motet_net::{Fetcher, Policy};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
@@ -31,6 +31,8 @@ struct Cli {
 enum Command {
     /// Migrate, catch up projections, ingest from Tap and serve the API.
     Serve(Serve),
+    /// Serve only the private invitation endpoint next to the player PDS.
+    InviteProxy,
     /// Rebuild every projection from the archive, with no network access
     /// beyond the database and the bucket, and swap it in.
     Rebuild(Config),
@@ -50,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Serve(serve_args) => serve(serve_args).await,
+        Command::InviteProxy => admin::serve_proxy().await,
         Command::Rebuild(config) => {
             let protected = config.protected_store().await?;
             let (pool, archive) = connect(&config, protected.as_ref()).await?;
@@ -139,7 +142,13 @@ async fn ingest_tap(
     reason = "Service startup and graceful task joins share a lifecycle and must not abandon in-flight batches."
 )]
 async fn serve(args: Serve) -> anyhow::Result<()> {
-    args.validate_members_play()?;
+    let members_play = args.validate_members_play()?;
+    let invitations = if args.admin_dids.trim().is_empty() {
+        None
+    } else {
+        let password = args.invite_password.context("missing invitation proxy password")?;
+        Some(Arc::new(admin::Invitations::new(&args.admin_dids, password)?))
+    };
     let protected = args.config.protected_store().await?;
     let (pool, archive) = connect(&args.config, protected.as_ref()).await?;
     let indexer = Arc::new(Mutex::new(
@@ -168,11 +177,11 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
         Arc::clone(&resolver),
     )
     .context("AppView OAuth")?;
-    let oauth = match &args.private_consent_pds {
+    let oauth = match args.invited_player_pds.as_ref().or(args.private_consent_pds.as_ref()) {
         Some(provider) => oauth.with_private_consent(provider, client.default_target().audience())?,
         None => oauth,
     };
-    let oauth = if args.members_play {
+    let oauth = if members_play {
         oauth.with_member_scene_continuation()?
     } else {
         oauth
@@ -192,13 +201,13 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
         Duration::from_secs(args.request_timeout_secs),
         None,
     );
-    let app = if args.members_play {
+    let runtime = if members_play {
         let store = protected.context("members play requires the protected archive")?;
-        let runtime = Arc::new(SceneRuntime::new(pool.clone(), store, Arc::clone(&indexer)));
-        api::served_router_with_members_play(state, authenticate, limits, runtime, args.render_worker)?
+        Some(Arc::new(SceneRuntime::new(pool.clone(), store, Arc::clone(&indexer))))
     } else {
-        api::served_router(state, authenticate, limits, args.render_worker)?
+        None
     };
+    let app = api::served_router(state, authenticate, limits, runtime, args.render_worker, invitations)?;
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(listen = %args.listen, "appview serving");
@@ -267,7 +276,7 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
     } else {
         outbox.await.context("outbox task")
     };
-    if args.members_play {
+    if members_play {
         // A request timeout may have detached an append. No new request can
         // start now; take the same guard before dropping the runtime.
         drop(indexer.lock().await);

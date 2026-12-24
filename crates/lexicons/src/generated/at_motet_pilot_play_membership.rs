@@ -14,7 +14,7 @@ pub struct Entry {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Use a World service token bound to this method and issued by the acting account. Only owners may invite, cancel or remove ordinary members. Only the intended player may accept or decline. Returns the current relationship; only owners see pending invitations and ordinary memberships.
+/// Use a World service token bound to this method and issued by the acting account. Only owners may invite, cancel or remove ordinary members. Only the intended player may accept or decline. Ordinary members may leave. Returns the current relationship; only owners see pending invitations and ordinary memberships.
 pub const NSID: &str = "at.motet.pilot.play.membership";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +27,7 @@ pub struct MembershipInput {
     /// Unique operation key. Required except for status. Keep it unchanged on retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
-    /// Exact invitation for accept, decline or cancel; current membership CID for remove.
+    /// Exact invitation for accept, decline or cancel; current membership CID for remove or leave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     pub world: String,
@@ -43,7 +43,10 @@ pub struct MembershipOutput {
     pub invitations: Option<Vec<Entry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub members: Option<Vec<Entry>>,
-    /// Present only for an invited player.
+    /// Whether scenes are members-only. Omitted for outsiders. This describes the World, not permission to read a scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members_only: Option<bool>,
+    /// Invitation revision for an invited player or membership CID for an ordinary member who can leave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     pub status: String,

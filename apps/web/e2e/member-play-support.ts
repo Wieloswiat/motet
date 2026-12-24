@@ -1,3 +1,4 @@
+import type { at_motet_pilot_listmemberworlds as listing } from '@motet/lexicons';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { expect, type Page, type TestInfo } from '@playwright/test';
@@ -32,22 +33,67 @@ export async function createMembersWorld(page: Page, account: Account): Promise<
 	return worldDid;
 }
 
+const listPath = '/xrpc/at.motet.pilot.listMemberWorlds';
+
+// A fresh test account has exactly one private World. Exercise the visible
+// selection without leaking its DID into a locator, URL or debug annotation.
+export async function selectListedWorld(
+	page: Page,
+	actor: Account,
+	world: string,
+	role: 'owner' | 'member' | 'invited'
+): Promise<void> {
+	const [listingResponse] = await Promise.all([
+		page.waitForResponse((response) => response.url() === `${app}${listPath}`, {
+			timeout: interactionTimeout
+		}),
+		page.getByRole('button', { name: 'Show my Worlds and invitations' }).click()
+	]);
+
+	expect(listingResponse.status()).toBe(200);
+	expect(listingResponse.headers()['cache-control']).toBe('private, no-store');
+	const request = listingResponse.request();
+	expect(request.method()).toBe('POST');
+	expect((await request.headerValue('X-Motet-Account')) === actor.did).toBe(true);
+	expect(request.postDataJSON()).toEqual({});
+	const body: listing.ListMemberWorldsOutput = await listingResponse.json();
+	expect(body.worlds.length).toBe(1);
+	const [item] = body.worlds;
+	expect(item.did === world && item.membersOnly && item.status === role).toBe(true);
+
+	const labels = {
+		owner: /Members only · Owner$/,
+		member: /Members only · Member$/,
+		invited: /Members only · Invitation$/
+	};
+
+	const row = page.getByRole('button', { name: labels[role] });
+	await expect(row).toBeVisible();
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+		true
+	);
+	await row.click();
+	await expect(page).toHaveURL(`${app}/play/continue`);
+}
+
 export async function joinByInvitation(
 	owner: Page,
 	player: Page,
 	world: string,
-	member: string
+	member: Account
 ): Promise<void> {
 	await owner.getByRole('button', { name: 'Open World', exact: true }).click();
 	await owner.getByRole('button', { name: 'Manage invitations' }).click();
-	await owner.getByLabel('Player DID', { exact: true }).fill(member);
+	await owner.getByLabel('Player handle or DID', { exact: true }).fill(`@${member.handle}`);
+	await owner.getByRole('button', { name: 'Check account' }).click();
 	await owner.getByRole('button', { name: 'Invite player', exact: true }).click();
 	await expect(owner.getByRole('button', { name: 'Cancel invitation' })).toBeVisible({
 		timeout: interactionTimeout
 	});
-	await player.goto('/play/continue');
-	await player.getByLabel('World DID', { exact: true }).fill(world);
-	await player.getByRole('button', { name: 'Check invitations' }).click();
+	await player.goto('/');
+	await player.getByRole('link', { name: 'Your Worlds and invitations' }).click();
+	await selectListedWorld(player, member, world, 'invited');
+	await expect(player.getByRole('button', { name: 'Find scenes' })).toHaveCount(0);
 	await player.getByRole('button', { name: 'Accept invitation' }).click();
 	await expect(player.getByText('You’re a member of this World.', { exact: true })).toBeVisible({
 		timeout: interactionTimeout
@@ -76,9 +122,11 @@ export async function reviewScene(
 export async function checkKnownWorld(
 	page: Page,
 	world: string,
-	expected: 'consent-required' | 'authorized'
+	expected: 'consent-required' | 'authorized',
+	listed?: Account
 ): Promise<void> {
-	await page.getByLabel('World DID', { exact: true }).fill(world);
+	if (listed) await selectListedWorld(page, listed, world, 'member');
+	else await page.getByLabel('World DID', { exact: true }).fill(world);
 
 	const [directory] = await Promise.all([
 		page.waitForResponse(
@@ -88,7 +136,9 @@ export async function checkKnownWorld(
 				response.request().postDataJSON().action === 'selectRoster',
 			{ timeout: interactionTimeout }
 		),
-		page.getByRole('button', { name: 'Check member access', exact: true }).click()
+		page
+			.getByRole('button', { name: listed ? 'Find scenes' : 'Check member access', exact: true })
+			.click()
 	]);
 
 	expect(directory.status(), 'the roster check must reflect the current consent').toBe(
@@ -111,6 +161,8 @@ export async function approveSceneRead(page: Page, account: Account): Promise<vo
 const statusPath = '/xrpc/at.motet.pilot.getMemberSceneContinuation';
 
 const memberMethods = new Set([
+	'at.motet.pilot.listMemberWorlds',
+	'at.motet.pilot.reenterMembersWorld',
 	'at.motet.pilot.membership',
 	'at.motet.pilot.memberSceneContinuation',
 	'at.motet.pilot.openAndSelectMemberScene',

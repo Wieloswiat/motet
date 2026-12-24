@@ -79,7 +79,7 @@
 							<span style="display: flex; gap: 6px; align-items: center"
 								><a
 									class="plink"
-									href={resolve('/profile/[handle]', { handle: 'aurelia.bsky.social' })}
+									href={resolve('/design/profile/[handle]', { handle: 'aurelia.bsky.social' })}
 									style="font-weight: 600; color: var(--ink); text-decoration: none">{m.display}</a
 								>{#if m.you}<span style="font-size: 12.5px; color: var(--ink-muted)">you</span
 									>{/if}</span
@@ -102,10 +102,7 @@
 					>
 						{#each m.chars as c (c.name)}
 							<a
-								href={resolve('/w/[world]/characters/[character]', {
-									world: 'gilded-reach',
-									character: 'lady-maren'
-								})}
+								href={resolve('/design/w/gilded-reach/characters/lady-maren')}
 								style="display: inline-flex; gap: 8px; align-items: center; text-decoration: none; color: var(--ink); min-width: 0"
 								><span
 									class="m-avatar m-avatar--kind_character m-avatar--size_xs"

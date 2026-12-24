@@ -1,0 +1,77 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { userEvent } from 'vitest/browser';
+import { render } from 'vitest-browser-svelte';
+import '../../../app.css';
+import CardActions from './CardActions.svelte';
+
+const player = { did: 'did:plc:abcdefghijklmnopqrstuvwx', handle: 'player.test' };
+
+const card = {
+	uri: `at://${player.did}/at.motet.pilot.character/3jzfcijpj2z2a`,
+	rkey: '3jzfcijpj2z2a',
+	cid: 'bafy-first',
+	createdAt: '2026-03-01T12:15:00Z',
+	name: 'Tern',
+	summary: 'First mate'
+};
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+});
+
+// A dismiss button that submits, or a single-click delete, would silently change a public record.
+it('cancelling an edit or deletion never publishes and the next edit starts from the saved text', async () => {
+	const request = vi.fn();
+	vi.stubGlobal('fetch', request);
+	const view = await render(CardActions, { player, card });
+	const edit = view.getByRole('button', { name: 'Edit card' });
+	const cancel = view.getByRole('button', { name: 'Cancel' });
+	const name = view.getByRole('textbox', { name: 'Name' });
+	await edit.click();
+	await userEvent.fill(name, 'Private notes');
+	await cancel.click();
+	await view.getByRole('button', { name: 'Delete card' }).click();
+	await cancel.click();
+	await edit.click();
+	await expect.element(name).toHaveValue(card.name);
+	expect(request).not.toHaveBeenCalled();
+});
+
+// Do not lose edits to an account switch, or block the switch after reverting them.
+it('protects only unsaved changes to an existing character', async () => {
+	vi.stubGlobal('confirm', () => false);
+	const view = await render(CardActions, { player, card });
+	await view.getByRole('button', { name: 'Edit card' }).click();
+	const name = view.getByRole('textbox', { name: 'Name' });
+
+	const switchAccount = () =>
+		window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }));
+
+	await name.fill('Sparrow');
+	expect(switchAccount()).toBe(false);
+	await expect.element(name).toHaveValue('Sparrow');
+	await name.fill(card.name);
+	expect(switchAccount()).toBe(true);
+});
+
+// Retrying against the latest CID would replace the other tab's text without showing it first.
+it('publishes only the reviewed version and keeps unsaved text after a conflict', async () => {
+	const sent: string[] = [];
+	vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+		sent.push(String(init.body));
+
+		return Promise.resolve(Response.json({ error: 'CharacterConflict' }, { status: 409 }));
+	});
+	const view = await render(CardActions, { player, card });
+	await view.getByRole('button', { name: 'Edit card' }).click();
+	const summary = view.getByRole('textbox', { name: 'Summary (optional)' });
+	await userEvent.fill(summary, 'Navigator');
+	const publish = view.getByRole('button', { name: 'Publish changes' });
+	await publish.click();
+	await expect.element(view.getByRole('alert')).toBeVisible();
+	await expect.element(summary).toHaveValue('Navigator');
+	await expect.element(publish).not.toBeInTheDocument();
+	expect(sent.map((body) => JSON.parse(body))).toEqual([
+		{ author: player.did, rkey: card.rkey, cid: card.cid, name: card.name, summary: 'Navigator' }
+	]);
+});

@@ -4,6 +4,8 @@
 export const ReenterMembersWorldNsid = 'at.motet.pilot.reenterMembersWorld' as const;
 
 export interface ReenterMembersWorldInput {
+  /** Resume on the member play page after consent. Omit to resume World setup. */
+  resume?: string;
   /** World DID from the owner’s creation receipt. */
   world: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */

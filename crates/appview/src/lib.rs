@@ -25,10 +25,12 @@
 //! server-sent events per reader (`LISTEN/NOTIFY` only as a wake-up),
 //! search with ParadeDB, and the image worker.
 
+pub mod admin;
 pub mod api;
 pub mod archive;
 pub mod auth;
 pub mod config;
+mod directory;
 pub mod event;
 pub mod indexer;
 pub mod outbox;

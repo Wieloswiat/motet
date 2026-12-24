@@ -208,10 +208,8 @@
 						>
 						<a
 							class="m-button m-button--variant_outline m-button--size_sm"
-							href={resolve('/w/[world]/characters/[character]', {
-								world: 'gilded-reach',
-								character: 'lady-maren'
-							})}><span class="m-icon" aria-hidden="true">edit</span><span>Edit card</span></a
+							href={resolve('/design/w/gilded-reach/characters/lady-maren')}
+							><span class="m-icon" aria-hidden="true">edit</span><span>Edit card</span></a
 						>
 						<button class="m-button m-button--variant_text m-button--size_sm" type="button"
 							><span class="m-icon" aria-hidden="true">archive</span><span>Retire</span></button
@@ -220,7 +218,7 @@
 				{/each}
 				<a
 					class="m-button m-button--variant_text"
-					href={resolve('/w/[world]/apply', { world: 'gilded-reach' })}
+					href={resolve('/design/w/gilded-reach/apply')}
 					style="align-self: flex-start; margin-inline-start: -8px"
 					><span class="m-icon" aria-hidden="true">person_add</span><span
 						>Apply with another character</span

@@ -1,0 +1,884 @@
+# Poll only the selected Motet hosts for public commits that the relay missed.
+# Apply after indigo-signal-collections.patch. Keep the public relay and Tap
+# outbox as the normal delivery path. Never inspect a Space or an authenticated API.
+--- a/cmd/tap/main.go
++++ b/cmd/tap/main.go
+@@ -133,0 +134,5 @@ func run(args []string) error {
++						Name:    "hosted-pds",
++						Usage:   "reconcile public repositories on selected Motet hosts (comma-separated HTTPS origins)",
++						Sources: cli.EnvVars("TAP_HOSTED_PDS"),
++					},
++					&cli.StringSliceFlag{
+@@ -214,0 +220,5 @@ func runTap(ctx context.Context, cmd *cli.Command) error {
++	}
++
++	hosts := cmd.StringSlice("hosted-pds")
++	if err := checkHostedPDS(hosts); err != nil {
++		return err
+@@ -246,0 +257,4 @@ func runTap(ctx context.Context, cmd *cli.Command) error {
++		tap.repos.hosted = len(hosts) > 0
++		for _, host := range hosts {
++			go tap.firehose.pollHosted(ctx, host)
++		}
+--- a/cmd/tap/repo_manager.go
++++ b/cmd/tap/repo_manager.go
+@@ -13,0 +14 @@ type RepoManager struct {
++	hosted bool
+@@ -66,0 +68,5 @@ func (rm *RepoManager) RefreshIdentity(ctx context.Context, did string) error {
++	return rm.recordIdentity(ctx, curr, id)
++}
++
++func (rm *RepoManager) recordIdentity(ctx context.Context, curr *models.Repo, id *identity.Identity) error {
++	did := curr.Did
+--- a/cmd/tap/firehose.go
++++ b/cmd/tap/firehose.go
+@@ -73,0 +74 @@ func (fp *FirehoseProcessor) ProcessCommit(ctx context.Context, evt *comatproto.SyncSubscribeRepos_Commit) error {
++	defer fp.repos.lockHosted(evt.Repo)()
+@@ -212,0 +214 @@ func (fp *FirehoseProcessor) ProcessSync(ctx context.Context, evt *comatproto.SyncSubscribeRepos_Sync) error {
++	defer fp.repos.lockHosted(evt.Did)()
+@@ -267,0 +270 @@ func (fp *FirehoseProcessor) ProcessIdentity(ctx context.Context, evt *comatproto.SyncSubscribeRepos_Identity) error {
++	defer fp.repos.lockHosted(evt.Did)()
+@@ -294,0 +298 @@ func (fp *FirehoseProcessor) ProcessAccount(ctx context.Context, evt *comatproto.SyncSubscribeRepos_Account) error {
++	defer fp.repos.lockHosted(evt.Did)()
+--- a/cmd/tap/resyncer.go
++++ b/cmd/tap/resyncer.go
+@@ -389,0 +390 @@ func (r *Resyncer) drainResyncBuffer(ctx context.Context, did string) error {
++	defer r.repos.lockHosted(did)()
+@@ -403,0 +405,3 @@ func (r *Resyncer) drainResyncBuffer(ctx context.Context, did string) error {
++	if curr == nil {
++		return nil
++	}
+@@ -411,0 +416,9 @@ func (r *Resyncer) drainResyncBuffer(ctx context.Context, did string) error {
++		// A hosted snapshot may have superseded a buffered legacy commit
++		// without PrevData. Never replay it over a newer revision.
++		if r.repos.hosted && commit.Rev <= curr.Rev {
++			if err := r.db.WithContext(ctx).Delete(&models.ResyncBuffer{}, "id = ?", evt.ID).Error; err != nil {
++				return err
++			}
++			continue
++		}
++
+@@ -423,0 +437 @@ func (r *Resyncer) drainResyncBuffer(ctx context.Context, did string) error {
++		curr.Rev = commit.Rev
+--- /dev/null
++++ b/cmd/tap/hosted.go
+@@ -0,0 +1,420 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"hash/maphash"
++	"io"
++	"net/http"
++	"net/url"
++	"regexp"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++
++	comatproto "github.com/bluesky-social/indigo/api/atproto"
++	"github.com/bluesky-social/indigo/atproto/atdata"
++	"github.com/bluesky-social/indigo/atproto/identity"
++	"github.com/bluesky-social/indigo/atproto/repo"
++	"github.com/bluesky-social/indigo/atproto/syntax"
++	"github.com/bluesky-social/indigo/cmd/tap/models"
++	"github.com/ipfs/go-cid"
++	"gorm.io/gorm"
++)
++
++func checkHostedPDS(hosts []string) error {
++	for i, host := range hosts {
++		if (host != "https://tenor.motet.at" && host != "https://pds.motet.at") || slices.Contains(hosts[:i], host) {
++			return fmt.Errorf("hosted-pds requires distinct Motet HTTPS origins")
++		}
++	}
++	return nil
++}
++
++// A relay commit can already be in flight when we finish fetching a newer
++// snapshot. Serialize the state check through the outbox commit on both paths.
++var hostedLocks [1024]sync.Mutex
++var lockSeed = maphash.MakeSeed()
++
++func (rm *RepoManager) lockHosted(did string) func() {
++	if !rm.hosted {
++		return func() {}
++	}
++	mu := &hostedLocks[maphash.String(lockSeed, did)%uint64(len(hostedLocks))]
++	mu.Lock()
++	return mu.Unlock
++}
++
++const hostedPageSize = 100
++
++var hostedDID = regexp.MustCompile(`^did:plc:[a-z2-7]{24}$`)
++
++// Only one goroutine polls each host. Retry state is disposable across restarts.
++type hostedPoller struct {
++	*FirehoseProcessor
++	host         string
++	client       *http.Client
++	now          func() time.Time
++	cursor       string
++	pageFailures hostedFailures
++	nextSweep    time.Time
++	checkHandles bool
++	retries      map[string]hostedRetry
++	// Don't keep downloading unchanged account repos without a public signal.
++	ignored map[string]string
++	// Relay resync advances Rev without deleting absent records. Only skip
++	// heads we compared against a complete, verified snapshot ourselves.
++	verified map[string]hostedHead
++}
++
++type hostedHead struct {
++	rev, head, data string
++}
++
++type hostedFailures int
++
++// Tap's backoff adds jitter. Saturate the exponent before shifting, even on
++// a long outage: retries range from eight seconds to under five minutes.
++func (f *hostedFailures) delay() time.Duration {
++	*f = min(*f+1, 6)
++	return backoff(int(*f)+2, 256)
++}
++
++type hostedRetry struct {
++	failures hostedFailures
++	after    time.Time
++}
++
++// Keep a scan of many accounts from evicting every quiet DID or every
++// failing DID at once. Eviction only costs an earlier retry.
++func rememberHosted[V any](entries map[string]V, did string, value V) {
++	if _, ok := entries[did]; !ok && len(entries) >= 1024 {
++		for key := range entries {
++			delete(entries, key)
++			break
++		}
++	}
++	entries[did] = value
++}
++
++func newHostedPoller(fp *FirehoseProcessor, host string) *hostedPoller {
++	return &hostedPoller{
++		FirehoseProcessor: fp,
++		host:              host,
++		now:               time.Now,
++		retries:           make(map[string]hostedRetry),
++		ignored:           make(map[string]string),
++		verified:          make(map[string]hostedHead),
++		client: &http.Client{
++			Timeout:       15 * time.Second,
++			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++		},
++	}
++}
++
++func (fp *FirehoseProcessor) pollHosted(ctx context.Context, host string) {
++	p := newHostedPoller(fp, host)
++	fp.events.WaitForReady(ctx)
++	for ctx.Err() == nil {
++		delay := p.poll(ctx)
++		select {
++		case <-ctx.Done():
++			return
++		case <-time.After(delay):
++		}
++	}
++}
++
++func (p *hostedPoller) poll(ctx context.Context) time.Duration {
++	next, err := p.page(ctx, p.cursor)
++	if err != nil {
++		p.logger.Warn("hosted repo page failed", "host", p.host, "error", err)
++		delay := p.pageFailures.delay()
++		// Retry transient errors in place. A permanently rejected cursor
++		// must not strand the earlier pages, even if the host stays down.
++		if p.pageFailures >= 5 {
++			p.cursor = ""
++		}
++		return delay
++	}
++	p.cursor, p.pageFailures = next, 0
++	return 5 * time.Second
++}
++
++func (p *hostedPoller) fetch(ctx context.Context, method string, params url.Values, limit int64) ([]byte, error) {
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.host+"/xrpc/com.atproto.sync."+method+"?"+params.Encode(), nil)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("User-Agent", userAgent())
++	res, err := p.client.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("%s: %s", method, res.Status)
++	}
++	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
++	if int64(len(data)) > limit {
++		return nil, fmt.Errorf("oversized %s response", method)
++	}
++	return data, err
++}
++
++// Both hosted servers page by ascending DID. Neither absence nor inactive
++// status on this unauthenticated list is an account or record deletion.
++func (p *hostedPoller) page(ctx context.Context, cursor string) (string, error) {
++	params := url.Values{"limit": {fmt.Sprint(hostedPageSize)}}
++	if cursor != "" {
++		params.Set("cursor", cursor)
++	}
++	data, err := p.fetch(ctx, "listRepos", params, 128<<10)
++	if err != nil {
++		return "", err
++	}
++	var page comatproto.SyncListRepos_Output
++	if err := json.Unmarshal(data, &page); err != nil {
++		return "", err
++	}
++	if len(page.Repos) > hostedPageSize {
++		return "", fmt.Errorf("oversized repo page")
++	}
++	next := ""
++	if page.Cursor != nil {
++		next = *page.Cursor
++		if !hostedDID.MatchString(next) || next <= cursor {
++			return "", fmt.Errorf("invalid hosted repo cursor")
++		}
++	}
++	// A handle can change without a commit. Check one complete pass per
++	// hour, not just the first page, without tracking every active DID.
++	if cursor == "" {
++		now := p.now()
++		p.checkHandles = !now.Before(p.nextSweep)
++		if p.checkHandles {
++			p.nextSweep = now.Add(time.Hour)
++		}
++	}
++	for _, row := range page.Repos {
++		if err := ctx.Err(); err != nil {
++			return "", err
++		}
++		if row == nil || row.Active == nil || !*row.Active || row.Status != nil {
++			continue
++		}
++		if !hostedDID.MatchString(row.Did) || row.Did <= cursor || (next != "" && row.Did > next) {
++			continue
++		}
++		if _, err := syntax.ParseTID(row.Rev); err != nil || p.ignored[row.Did] == row.Rev {
++			continue
++		}
++		retry := p.retries[row.Did]
++		if p.now().Before(retry.after) {
++			continue
++		}
++		if err := p.refresh(ctx, row); err != nil {
++			p.logger.Warn("hosted repo refresh failed", "did", row.Did, "error", err)
++			retry.after = p.now().Add(retry.failures.delay())
++			rememberHosted(p.retries, row.Did, retry)
++		} else {
++			delete(p.retries, row.Did)
++		}
++	}
++	return next, nil
++}
++
++func (p *hostedPoller) refresh(ctx context.Context, row *comatproto.SyncListRepos_Repo) error {
++	old, err := p.repos.GetRepoState(ctx, row.Did)
++	if err != nil {
++		return err
++	}
++	_, retry := p.retries[row.Did]
++	checkIdentity := p.checkHandles || retry
++	needSnapshot := true
++	if old != nil {
++		if old.State != models.RepoStateActive || old.Status != models.AccountStatusActive || old.Rev > row.Rev {
++			return nil
++		}
++		known := hostedHead{row.Rev, row.Head, old.PrevData}
++		needSnapshot = old.Rev != row.Rev || p.verified[row.Did] != known
++		hasHandle := old.Handle != "" && old.Handle != syntax.HandleInvalid.String()
++		if !needSnapshot && hasHandle && !checkIdentity {
++			return nil
++		}
++	}
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	// Don't trust cached signing keys or handles on a fresh check. Between
++	// sweeps the directory already retries invalid handles on a shorter TTL.
++	if needSnapshot || checkIdentity {
++		if err := p.repos.idDir.Purge(ctx, syntax.DID(row.Did).AtIdentifier()); err != nil {
++			return err
++		}
++	}
++	id, err := p.repos.idDir.LookupDID(ctx, syntax.DID(row.Did))
++	if err != nil {
++		return err
++	}
++	if id.DID.String() != row.Did || id.Services["atproto_pds"].Type != "AtprotoPersonalDataServer" ||
++		strings.TrimSuffix(id.PDSEndpoint(), "/") != p.host {
++		return fmt.Errorf("DID not hosted here")
++	}
++	var commit *repo.Commit
++	var snapshot *repo.Repo
++	if needSnapshot {
++		data, err := p.fetch(ctx, "getRepo", url.Values{"did": {row.Did}}, 8<<20)
++		if err != nil {
++			return err
++		}
++		commit, snapshot, err = hostedSnapshot(ctx, data, id, row)
++		if err != nil {
++			return err
++		}
++	}
++	p.events.WaitForReady(ctx)
++	defer p.repos.lockHosted(row.Did)()
++	curr, err := p.repos.GetRepoState(ctx, row.Did)
++	if err != nil {
++		return err
++	}
++	// Leave concurrent relay activity, moderation and resync jobs alone.
++	if (curr == nil) != (old == nil) || (curr != nil && *curr != *old) {
++		return nil
++	}
++	if commit != nil {
++		if curr != nil && curr.Rev == commit.Rev && curr.PrevData != commit.Data.String() {
++			return fmt.Errorf("hosted tree conflicts with tracked revision")
++		}
++		return p.apply(ctx, curr, id, row.Head, commit, snapshot)
++	}
++	return p.repos.recordIdentity(ctx, curr, id)
++}
++
++func (p *hostedPoller) apply(ctx context.Context, old *models.Repo, id *identity.Identity,
++	head string, commit *repo.Commit, snapshot *repo.Repo) error {
++	changes, signal, err := p.diff(ctx, commit, snapshot)
++	if err != nil {
++		return err
++	}
++	if old == nil && !signal {
++		rememberHosted(p.ignored, commit.DID, commit.Rev)
++		return nil
++	}
++	curr := &models.Repo{Did: commit.DID, State: models.RepoStateActive, Status: models.AccountStatusActive}
++	if old != nil {
++		curr.Handle = old.Handle
++	}
++	curr.Rev, curr.PrevData = commit.Rev, commit.Data.String()
++	err = p.events.AddRecordEvents(ctx, changes, false, func(tx *gorm.DB) error {
++		if old == nil {
++			return tx.Create(curr).Error
++		}
++		updated := tx.Model(&models.Repo{}).
++			Where("did = ? AND state = ? AND status = ?", old.Did, old.State, old.Status).
++			Where("rev = ? AND prev_data = ?", old.Rev, old.PrevData).
++			Updates(map[string]any{"rev": curr.Rev, "prev_data": curr.PrevData})
++		if updated.Error != nil {
++			return updated.Error
++		}
++		if updated.RowsAffected != 1 {
++			return fmt.Errorf("repo changed during hosted refresh")
++		}
++		return nil
++	})
++	if err != nil {
++		return err
++	}
++	rememberHosted(p.verified, curr.Did, hostedHead{curr.Rev, head, curr.PrevData})
++	return p.repos.recordIdentity(ctx, curr, id)
++}
++
++func hostedSnapshot(ctx context.Context, data []byte, id *identity.Identity, row *comatproto.SyncListRepos_Repo) (*repo.Commit, *repo.Repo, error) {
++	commit, head, err := repo.LoadCommitFromCAR(ctx, bytes.NewReader(data))
++	if err != nil {
++		return nil, nil, err
++	}
++	if head.String() != row.Head || commit.DID != row.Did || commit.Rev != row.Rev {
++		return nil, nil, fmt.Errorf("wrong repo or changed head")
++	}
++	key, err := id.PublicKey()
++	if err != nil {
++		return nil, nil, err
++	}
++	if err := commit.VerifySignature(key); err != nil {
++		return nil, nil, err
++	}
++	_, snapshot, err := repo.LoadRepoFromCAR(ctx, bytes.NewReader(data))
++	if err != nil {
++		return nil, nil, err
++	}
++	if snapshot.MST.IsPartial() {
++		return nil, nil, fmt.Errorf("partial hosted repo")
++	}
++	return commit, snapshot, snapshot.MST.Verify()
++}
++
++// Unlike normal Tap backfill, this advances the revision of an active repo.
++// A missed delete must be part of the same transaction, or the relay will
++// skip it as a replay. Reject the entire snapshot on any missing block.
++func (p *hostedPoller) diff(ctx context.Context, commit *repo.Commit, snapshot *repo.Repo) ([]*RecordEvt, bool, error) {
++	var records []models.RepoRecord
++	if err := p.db.WithContext(ctx).Where("did = ?", commit.DID).Find(&records).Error; err != nil {
++		return nil, false, err
++	}
++	existing := make(map[string]models.RepoRecord, len(records))
++	for _, rec := range records {
++		existing[rec.Collection+"/"+rec.Rkey] = rec
++	}
++	signal := false
++	var changes []*RecordEvt
++	err := snapshot.MST.Walk(func(path []byte, c cid.Cid) error {
++		collection, rkey, err := syntax.ParseRepoPath(string(path))
++		if err != nil {
++			return err
++		}
++		block, err := snapshot.RecordStore.Get(ctx, c)
++		if err != nil {
++			return err
++		}
++		prev, exists := existing[string(path)]
++		delete(existing, string(path))
++		if !matchesCollection(collection.String(), p.collectionFilters) {
++			return nil
++		}
++		signal = signal || slices.Contains(p.signalCollections, collection.String())
++		if exists && prev.Cid == c.String() {
++			return nil
++		}
++		record, err := atdata.UnmarshalCBOR(block.RawData())
++		if err != nil {
++			return err
++		}
++		action := "create"
++		if exists {
++			action = "update"
++		}
++		changes = append(changes, &RecordEvt{
++			Did: commit.DID, Rev: commit.Rev, Collection: collection.String(), Rkey: rkey.String(),
++			Cid: c.String(), Action: action, Record: record,
++		})
++		return nil
++	})
++	if err != nil {
++		return nil, false, err
++	}
++	for _, rec := range existing {
++		if matchesCollection(rec.Collection, p.collectionFilters) {
++			changes = append(changes, &RecordEvt{
++				Did: commit.DID, Rev: commit.Rev, Collection: rec.Collection, Rkey: rec.Rkey, Action: "delete",
++			})
++		}
++	}
++	if len(changes) > p.events.cacheSize {
++		return nil, false, fmt.Errorf("hosted changes exceed outbox capacity")
++	}
++	return changes, signal, nil
++}
+--- /dev/null
++++ b/cmd/tap/hosted_test.go
+@@ -0,0 +1,396 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	comatproto "github.com/bluesky-social/indigo/api/atproto"
++	"github.com/bluesky-social/indigo/atproto/atcrypto"
++	"github.com/bluesky-social/indigo/atproto/atdata"
++	"github.com/bluesky-social/indigo/atproto/identity"
++	"github.com/bluesky-social/indigo/atproto/repo"
++	"github.com/bluesky-social/indigo/atproto/repo/mst"
++	"github.com/bluesky-social/indigo/atproto/syntax"
++	"github.com/bluesky-social/indigo/cmd/tap/models"
++	"github.com/ipfs/go-cid"
++	"github.com/ipld/go-car"
++	"github.com/ipld/go-car/util"
++	"github.com/multiformats/go-multihash"
++	"github.com/stretchr/testify/require"
++)
++
++const hostedTestDID = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
++const hostedPost = "at.motet.pilot.post"
++
++type hostedTransport func(*http.Request) ([]byte, error)
++
++func (f hostedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	body, err := f(req)
++	if err != nil {
++		return nil, err
++	}
++	return &http.Response{StatusCode: 200, ContentLength: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body))}, nil
++}
++
++func hostedFixture(t *testing.T) (*testEnv, *hostedPoller, atcrypto.PrivateKey, identity.Identity) {
++	t.Helper()
++	db, err := SetupDatabase("sqlite://:memory:", 1)
++	require.NoError(t, err)
++	sqlDB, err := db.DB()
++	require.NoError(t, err)
++	t.Cleanup(func() { sqlDB.Close() })
++	config := &TapConfig{
++		SignalCollections: []string{hostedPost},
++		CollectionFilters: []string{"at.motet.pilot.*"},
++		EventCacheSize:    100,
++	}
++	logger := slog.New(slog.DiscardHandler)
++	te := &testEnv{ctx: t.Context(), db: db, idDir: identity.NewMockDirectory()}
++	te.events = NewEventManager(logger, db, config)
++	te.events.LoadEvents(te.ctx)
++	te.repos = NewRepoManager(logger, db, te.events, te.idDir)
++	te.repos.hosted = true
++	fp := NewFirehoseProcessor(logger, db, te.events, te.repos, config)
++	p := newHostedPoller(fp, "https://pds.motet.at")
++	priv, err := atcrypto.GeneratePrivateKeyP256()
++	require.NoError(t, err)
++	pub, err := priv.PublicKey()
++	require.NoError(t, err)
++	id := identity.Identity{
++		DID: hostedTestDID, Handle: syntax.HandleInvalid,
++		Keys:     map[string]identity.VerificationMethod{"atproto": {Type: "Multikey", PublicKeyMultibase: pub.Multibase()}},
++		Services: map[string]identity.ServiceEndpoint{"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: p.host}},
++	}
++	te.idDir.Insert(id)
++	return te, p, priv, id
++}
++
++func hostedCAR(t *testing.T, key atcrypto.PrivateKey, did, collection string, n uint64) (*comatproto.SyncListRepos_Repo, []byte) {
++	t.Helper()
++	builder := cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256)
++	record, err := atdata.MarshalCBOR(map[string]any{"$type": collection, "body": fmt.Sprint(n)})
++	require.NoError(t, err)
++	value, err := builder.Sum(record)
++	require.NoError(t, err)
++	mstNode := mst.NodeData{Entries: []mst.EntryData{{KeySuffix: []byte(collection + "/key"), Value: value}}}
++	tree, root, err := mstNode.Bytes()
++	require.NoError(t, err)
++	commit := repo.Commit{DID: did, Rev: syntax.NewTIDFromInteger(n).String(), Data: *root, Version: 3}
++	require.NoError(t, commit.Sign(key))
++	var block, buf bytes.Buffer
++	require.NoError(t, commit.MarshalCBOR(&block))
++	head, err := builder.Sum(block.Bytes())
++	require.NoError(t, err)
++	require.NoError(t, car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{head}, Version: 1}, &buf))
++	require.NoError(t, util.LdWrite(&buf, head.Bytes(), block.Bytes()))
++	require.NoError(t, util.LdWrite(&buf, root.Bytes(), tree))
++	require.NoError(t, util.LdWrite(&buf, value.Bytes(), record))
++	active := true
++	return &comatproto.SyncListRepos_Repo{Did: did, Head: head.String(), Rev: commit.Rev, Active: &active}, buf.Bytes()
++}
++
++func hostedActions(t *testing.T, te *testEnv) []string {
++	t.Helper()
++	var outbox []models.OutboxBuffer
++	require.NoError(t, te.db.Order("id").Find(&outbox).Error)
++	var actions []string
++	for _, evt := range outbox {
++		var decoded MarshallableEvt
++		require.NoError(t, json.Unmarshal([]byte(evt.Data), &decoded))
++		if rec := decoded.RecordEvt; rec != nil {
++			actions = append(actions, rec.Action+":"+rec.Collection)
++		}
++	}
++	return actions
++}
++
++// A second /repos/add would miss edits and deletes to an already active author.
++func TestHostedTracksLaterCommitsAndRepairsHandle(t *testing.T) {
++	te, p, key, id := hostedFixture(t)
++	row, data := hostedCAR(t, key, hostedTestDID, "at.motet.pilot.profile", 1)
++	p.client.Transport = hostedTransport(func(req *http.Request) ([]byte, error) {
++		switch req.URL.Path {
++		case "/xrpc/com.atproto.sync.listRepos":
++			return json.Marshal(comatproto.SyncListRepos_Output{Repos: []*comatproto.SyncListRepos_Repo{nil, row}})
++		case "/xrpc/com.atproto.sync.getRepo":
++			require.Equal(t, hostedTestDID, req.URL.Query().Get("did"))
++			return data, nil
++		default:
++			t.Fatalf("unexpected fetch %s", req.URL)
++			return nil, nil
++		}
++	})
++	poll := func() {
++		_, err := p.page(te.ctx, "")
++		require.NoError(t, err)
++	}
++	poll()
++	initial, err := te.repos.GetRepoState(te.ctx, hostedTestDID)
++	require.NoError(t, err)
++	require.Nil(t, initial, "an account without a public signal was enrolled")
++	row, data = hostedCAR(t, key, hostedTestDID, hostedPost, 2)
++	poll()
++	id.Handle = "player.player.motet.at"
++	te.idDir.Insert(id)
++	poll()
++	active, err := te.repos.GetRepoState(te.ctx, hostedTestDID)
++	require.NoError(t, err)
++	require.NotNil(t, active)
++	require.Equal(t, id.Handle.String(), active.Handle)
++	row, data = hostedCAR(t, key, hostedTestDID, hostedPost, 3)
++	poll()
++	poll()
++	row, data = hostedCAR(t, key, hostedTestDID, "app.example.other", 4)
++	poll()
++	require.Equal(t, []string{"create:" + hostedPost, "update:" + hostedPost, "delete:" + hostedPost}, hostedActions(t, te))
++}
++
++// Trusting a list response or accepting a partial, foreign or stale CAR could
++// erase a live post. A relay commit can also win during the HTTP fetch.
++func TestHostedRejectsUnverifiedOrObsoleteChanges(t *testing.T) {
++	te, p, key, _ := hostedFixture(t)
++	row, data := hostedCAR(t, key, hostedTestDID, hostedPost, 1)
++	p.client.Transport = hostedTransport(func(*http.Request) ([]byte, error) { return data, nil })
++	require.NoError(t, p.refresh(te.ctx, row))
++	badKey, err := atcrypto.GeneratePrivateKeyP256()
++	require.NoError(t, err)
++	row, data = hostedCAR(t, badKey, hostedTestDID, "app.example.other", 2)
++	require.Error(t, p.refresh(te.ctx, row))
++	row, data = hostedCAR(t, key, "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", "app.example.other", 2)
++	row.Did = hostedTestDID
++	require.Error(t, p.refresh(te.ctx, row))
++	row, data = hostedCAR(t, key, hostedTestDID, "app.example.other", 2)
++	data = data[:len(data)-1]
++	require.Error(t, p.refresh(te.ctx, row))
++	row, data = hostedCAR(t, key, hostedTestDID, "app.example.other", 2)
++	newer := syntax.NewTIDFromInteger(3).String()
++	p.client.Transport = hostedTransport(func(*http.Request) ([]byte, error) {
++		return data, te.db.Model(&models.Repo{}).Where("did = ?", hostedTestDID).Update("rev", newer).Error
++	})
++	require.NoError(t, p.refresh(te.ctx, row))
++	current, err := te.repos.GetRepoState(te.ctx, hostedTestDID)
++	require.NoError(t, err)
++	require.Equal(t, newer, current.Rev)
++	var record models.RepoRecord
++	require.NoError(t, te.db.First(&record).Error)
++	require.Equal(t, hostedPost, record.Collection)
++}
++
++// An untrusted cursor must never choose a destination or spin on the same page.
++func TestHostedBoundsHostsAndPagination(t *testing.T) {
++	te, p, _, _ := hostedFixture(t)
++	for _, host := range []string{"http://pds.motet.at", p.host + ".invalid", p.host + "@localhost", p.host + "/xrpc"} {
++		require.Error(t, checkHostedPDS([]string{host}))
++	}
++	for _, cursor := range []string{hostedTestDID, "?x=/", strings.Repeat("a", 150000)} {
++		p.client.Transport = hostedTransport(func(*http.Request) ([]byte, error) {
++			return json.Marshal(comatproto.SyncListRepos_Output{Cursor: &cursor})
++		})
++		next, err := p.page(te.ctx, hostedTestDID)
++		require.Error(t, err)
++		require.Empty(t, next)
++	}
++}
++
++// A transient error on page two must not restart the scan. A dead cursor
++// must not strand page one forever or spin after the backoff saturates.
++func TestHostedPageRetries(t *testing.T) {
++	te, p, _, _ := hostedFixture(t)
++	var cursors []string
++	failing := false
++	p.client.Transport = hostedTransport(func(req *http.Request) ([]byte, error) {
++		cursor := req.URL.Query().Get("cursor")
++		cursors = append(cursors, cursor)
++		if failing {
++			return nil, io.ErrUnexpectedEOF
++		}
++		if cursor == "" {
++			return []byte(`{"cursor":"` + hostedTestDID + `"}`), nil
++		}
++		return []byte(`{"repos":[]}`), nil
++	})
++	normal := p.poll(te.ctx)
++	failing = true
++	first := p.poll(te.ctx)
++	require.Greater(t, first, normal)
++	require.Greater(t, p.poll(te.ctx), first)
++	failing = false
++	require.Equal(t, normal, p.poll(te.ctx))
++	require.Equal(t, []string{"", hostedTestDID, hostedTestDID, hostedTestDID}, cursors)
++	p.poll(te.ctx)
++	failing = true
++	for range 100 {
++		delay := p.poll(te.ctx)
++		require.Greater(t, delay, normal)
++		require.Less(t, delay, 5*time.Minute)
++	}
++	require.Empty(t, cursors[len(cursors)-1])
++}
++
++// A persistent CAR failure must not block a healthy neighbour or hammer
++// the server on each pass. Recover without requiring a new revision.
++func TestHostedIsolatesFailingRepo(t *testing.T) {
++	te, p, key, id := hostedFixture(t)
++	now := time.Unix(0, 0)
++	p.now = func() time.Time { return now }
++	bad, data := hostedCAR(t, key, hostedTestDID, hostedPost, 1)
++	id.DID = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
++	te.idDir.Insert(id)
++	good, other := hostedCAR(t, key, id.DID.String(), hostedPost, 1)
++	attempts := 0
++	p.client.Transport = hostedTransport(func(req *http.Request) ([]byte, error) {
++		switch req.URL.Query().Get("did") {
++		case "":
++			return json.Marshal(comatproto.SyncListRepos_Output{Repos: []*comatproto.SyncListRepos_Repo{bad, good}})
++		case bad.Did:
++			attempts++
++			if attempts < 3 {
++				return nil, io.ErrUnexpectedEOF
++			}
++			return data, nil
++		default:
++			return other, nil
++		}
++	})
++	p.poll(te.ctx)
++	active, err := te.repos.GetRepoState(te.ctx, good.Did)
++	require.NoError(t, err)
++	require.NotNil(t, active)
++	for range 5 {
++		now = now.Add(5 * time.Second)
++		p.poll(te.ctx)
++	}
++	require.Equal(t, 2, attempts)
++	now = now.Add(time.Minute)
++	p.poll(te.ctx)
++	active, err = te.repos.GetRepoState(te.ctx, bad.Did)
++	require.NoError(t, err)
++	require.NotNil(t, active)
++}
++
++// A missed handle change must survive a failed identity check and the
++// directory's 24h cache, without repeatedly downloading an unchanged repo.
++func TestHostedRefreshesValidHandleOnLaterPage(t *testing.T) {
++	te, p, key, id := hostedFixture(t)
++	now := time.Unix(0, 0)
++	p.now = func() time.Time { return now }
++	te.repos.idDir = identity.NewCacheDirectory(te.idDir, 10, 24*time.Hour, time.Minute, time.Minute)
++	id.Handle = "old.player.motet.at"
++	te.idDir.Insert(id)
++	row, data := hostedCAR(t, key, hostedTestDID, hostedPost, 1)
++	gets := 0
++	p.client.Transport = hostedTransport(func(req *http.Request) ([]byte, error) {
++		if req.URL.Query().Has("did") {
++			gets++
++			return data, nil
++		}
++		if !req.URL.Query().Has("cursor") {
++			return []byte(`{"cursor":"did:plc:222222222222222222222222"}`), nil
++		}
++		return json.Marshal(comatproto.SyncListRepos_Output{Repos: []*comatproto.SyncListRepos_Repo{row}})
++	})
++	check := func(want string) {
++		p.poll(te.ctx)
++		p.poll(te.ctx)
++		curr, err := te.repos.GetRepoState(te.ctx, hostedTestDID)
++		require.NoError(t, err)
++		require.NotNil(t, curr)
++		require.Equal(t, want, curr.Handle)
++	}
++	check("old.player.motet.at")
++	id.Handle = "new.player.motet.at"
++	te.idDir.Insert(id)
++	now = now.Add(30 * time.Minute)
++	check("old.player.motet.at")
++	// The DID document temporarily points away from the trusted origin.
++	id.Services = nil
++	te.idDir.Insert(id)
++	now = now.Add(30 * time.Minute)
++	check("old.player.motet.at")
++	id.Services = map[string]identity.ServiceEndpoint{"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: p.host}}
++	te.idDir.Insert(id)
++	now = now.Add(5 * time.Second)
++	check("old.player.motet.at")
++	now = now.Add(time.Minute)
++	check("new.player.motet.at")
++	require.Equal(t, 1, gets)
++}
++
++func hostedRelayResync(t *testing.T, te *testEnv, p *hostedPoller, fetch hostedTransport) error {
++	t.Helper()
++	r := NewResyncer(p.logger, te.db, te.repos, te.events, &TapConfig{CollectionFilters: p.collectionFilters})
++	transport := http.DefaultTransport
++	http.DefaultTransport = fetch
++	defer func() { http.DefaultTransport = transport }()
++	require.NoError(t, te.repos.UpdateRepoState(te.ctx, hostedTestDID, models.RepoStateDesynchronized))
++	did, found, err := r.claimResyncJob(te.ctx)
++	require.NoError(t, err)
++	require.True(t, found)
++	return r.resyncDid(te.ctx, did)
++}
++
++// A relay resync can claim the DID during a hosted download. The older
++// snapshot must not replace its commit or emit a spurious delete.
++func TestHostedYieldsToRelayResync(t *testing.T) {
++	te, p, key, _ := hostedFixture(t)
++	row, data := hostedCAR(t, key, hostedTestDID, hostedPost, 1)
++	p.client.Transport = hostedTransport(func(*http.Request) ([]byte, error) { return data, nil })
++	require.NoError(t, p.refresh(te.ctx, row))
++	row, data = hostedCAR(t, key, hostedTestDID, "app.example.other", 2)
++	latest, relay := hostedCAR(t, key, hostedTestDID, hostedPost, 3)
++	started := false
++	p.client.Transport = hostedTransport(func(*http.Request) ([]byte, error) {
++		require.False(t, started, "hosted download raced an ordinary resync")
++		started = true
++		return data, hostedRelayResync(t, te, p, func(*http.Request) ([]byte, error) {
++			// A second poll during doResync must leave the claimed DID alone.
++			require.NoError(t, p.refresh(te.ctx, row))
++			return relay, nil
++		})
++	})
++	require.NoError(t, p.refresh(te.ctx, row))
++	curr, err := te.repos.GetRepoState(te.ctx, hostedTestDID)
++	require.NoError(t, err)
++	require.NotNil(t, curr)
++	require.Equal(t, latest.Rev, curr.Rev)
++	var rec models.RepoRecord
++	require.NoError(t, te.db.First(&rec).Error)
++	require.Equal(t, hostedPost, rec.Collection)
++}
++
++// Normal relay resync advances Rev but only upserts the records it sees.
++// A missed delete must reach readers even if this account never writes again.
++func TestHostedRepairsDeletionAfterRelayResync(t *testing.T) {
++	te, p, key, id := hostedFixture(t)
++	id.Handle = "player.player.motet.at"
++	te.idDir.Insert(id)
++	row, data := hostedCAR(t, key, hostedTestDID, hostedPost, 1)
++	gets := 0
++	p.client.Transport = hostedTransport(func(*http.Request) ([]byte, error) {
++		gets++
++		return data, nil
++	})
++	require.NoError(t, p.refresh(te.ctx, row))
++	latest, relay := hostedCAR(t, key, hostedTestDID, "app.example.other", 2)
++	require.NoError(t, hostedRelayResync(t, te, p, func(*http.Request) ([]byte, error) { return relay, nil }))
++
++	// Even a valid signature cannot resolve two different trees at one revision.
++	row, data = hostedCAR(t, key, hostedTestDID, "app.example.conflict", 2)
++	require.Error(t, p.refresh(te.ctx, row))
++	require.Equal(t, []string{"create:" + hostedPost}, hostedActions(t, te))
++
++	data = relay
++	require.NoError(t, p.refresh(te.ctx, latest))
++	require.NoError(t, p.refresh(te.ctx, latest))
++	p.checkHandles = true
++	require.NoError(t, p.refresh(te.ctx, latest))
++	require.Equal(t, 3, gets, "a verified quiet repo was downloaded again")
++	require.Equal(t, []string{"create:" + hostedPost, "delete:" + hostedPost}, hostedActions(t, te))
++}

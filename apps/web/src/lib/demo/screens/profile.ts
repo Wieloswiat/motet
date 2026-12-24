@@ -24,9 +24,7 @@ export const profiles = {
 			since: 'On Motet since September 2025',
 			host: 'bsky.social',
 			bio: 'I run slow court games where everyone is lying a little. Weekly posts, long ones welcome. Ask me about the Lantern Rite.',
-			shared: [
-				['vellum', 'The Gilded Reach', resolve('/w/[world]/play', { world: 'gilded-reach' })]
-			],
+			shared: [['vellum', 'The Gilded Reach', resolve('/design/w/gilded-reach/visitor#h-read')]],
 			characters: [
 				{
 					name: 'Mother Agathe',
@@ -59,7 +57,7 @@ export const profiles = {
 							'Recruiting',
 							'how_to_reg',
 							'Since Sep 2025',
-							resolve('/w/[world]/manage', { world: 'gilded-reach' })
+							resolve('/design/w/gilded-reach/manage')
 						],
 						[
 							'ashfall',
@@ -109,10 +107,7 @@ export const profiles = {
 					worldName: 'The Gilded Reach',
 					scene: 'The Feast of Lanterns',
 					when: '2 hours ago',
-					href: resolve('/w/[world]/play/[scene]', {
-						world: 'gilded-reach',
-						scene: 'feast-of-lanterns'
-					})
+					href: resolve('/design/w/gilded-reach/visitor#h-read')
 				},
 				{
 					speaker: 'Aurelia',
@@ -123,10 +118,7 @@ export const profiles = {
 					worldName: 'The Gilded Reach',
 					scene: 'The Feast of Lanterns',
 					when: '2 hours ago',
-					href: resolve('/w/[world]/play/[scene]', {
-						world: 'gilded-reach',
-						scene: 'feast-of-lanterns'
-					})
+					href: resolve('/design/w/gilded-reach/visitor#h-read')
 				},
 				{
 					speaker: 'Mother Agathe',
@@ -148,7 +140,7 @@ export const profiles = {
 			{
 				mark: marks.vellum,
 				name: 'The Gilded Reach',
-				href: resolve('/w/[world]/play', { world: 'gilded-reach' })
+				href: resolve('/design/w/gilded-reach/visitor#h-read')
 			}
 		],
 		hasState: false,
@@ -226,10 +218,7 @@ export const profiles = {
 						flag: 'GM',
 						flagClass: 'm-flag m-flag--kind_draft',
 						flagIcon: 'shield_person',
-						href: resolve('/w/[world]/characters/[character]', {
-							world: 'gilded-reach',
-							character: 'lady-maren'
-						})
+						href: resolve('/design/w/gilded-reach/characters/lady-maren')
 					}
 				]
 			}
@@ -246,7 +235,7 @@ export const profiles = {
 						state: 'Recruiting',
 						stateIcon: 'how_to_reg',
 						since: 'Since Sep 2025',
-						href: resolve('/w/[world]/manage', { world: 'gilded-reach' })
+						href: resolve('/design/w/gilded-reach/manage')
 					},
 					{
 						mark: marks.ashfall,
@@ -295,10 +284,7 @@ export const profiles = {
 				world: 'The Gilded Reach',
 				scene: 'The Feast of Lanterns',
 				when: '2 hours ago',
-				href: resolve('/w/[world]/play/[scene]', {
-					world: 'gilded-reach',
-					scene: 'feast-of-lanterns'
-				}),
+				href: resolve('/design/w/gilded-reach/visitor#h-read'),
 				hasPortrait: true,
 				noPortrait: false,
 				portrait: portraits['20-short'],
@@ -314,10 +300,7 @@ export const profiles = {
 				world: 'The Gilded Reach',
 				scene: 'The Feast of Lanterns',
 				when: '2 hours ago',
-				href: resolve('/w/[world]/play/[scene]', {
-					world: 'gilded-reach',
-					scene: 'feast-of-lanterns'
-				}),
+				href: resolve('/design/w/gilded-reach/visitor#h-read'),
 				hasPortrait: false,
 				noPortrait: true,
 				portrait: '',
@@ -409,7 +392,7 @@ export const profiles = {
 							'Recruiting',
 							'how_to_reg',
 							'Since Sep 2025',
-							resolve('/w/[world]/play', { world: 'gilded-reach' })
+							resolve('/design/w/gilded-reach/visitor#h-read')
 						],
 						[
 							'kepler',
@@ -449,10 +432,7 @@ export const profiles = {
 					worldName: 'The Gilded Reach',
 					scene: 'The Feast of Lanterns',
 					when: 'Mar 3',
-					href: resolve('/w/[world]/play/[scene]', {
-						world: 'gilded-reach',
-						scene: 'feast-of-lanterns'
-					})
+					href: resolve('/design/w/gilded-reach/visitor#h-read')
 				}
 			],
 			hueStyle: '--avatar-hue: 141',
@@ -501,10 +481,7 @@ export const profiles = {
 						flag: 'Approved',
 						flagClass: 'm-flag m-flag--kind_done',
 						flagIcon: 'check_circle',
-						href: resolve('/w/[world]/characters/[character]', {
-							world: 'gilded-reach',
-							character: 'lady-maren'
-						})
+						href: resolve('/design/w/gilded-reach/characters/lady-maren')
 					}
 				]
 			},
@@ -521,10 +498,7 @@ export const profiles = {
 						flag: 'Approved',
 						flagClass: 'm-flag m-flag--kind_done',
 						flagIcon: 'check_circle',
-						href: resolve('/w/[world]/characters/[character]', {
-							world: 'gilded-reach',
-							character: 'lady-maren'
-						})
+						href: resolve('/design/w/gilded-reach/characters/lady-maren')
 					}
 				]
 			},
@@ -575,7 +549,7 @@ export const profiles = {
 						state: 'Recruiting',
 						stateIcon: 'how_to_reg',
 						since: 'Since Sep 2025',
-						href: resolve('/w/[world]/play', { world: 'gilded-reach' })
+						href: resolve('/design/w/gilded-reach/visitor#h-read')
 					},
 					{
 						mark: marks.kepler,
@@ -614,10 +588,7 @@ export const profiles = {
 				world: 'The Gilded Reach',
 				scene: 'The Feast of Lanterns',
 				when: 'Mar 3',
-				href: resolve('/w/[world]/play/[scene]', {
-					world: 'gilded-reach',
-					scene: 'feast-of-lanterns'
-				}),
+				href: resolve('/design/w/gilded-reach/visitor#h-read'),
 				hasPortrait: true,
 				noPortrait: false,
 				portrait: portraits['260-long'],

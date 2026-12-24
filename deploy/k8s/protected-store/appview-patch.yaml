@@ -1,0 +1,125 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: motet
+  name: motet-appview
+spec:
+  template:
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 180
+      initContainers:
+        - name: stage-protected-keys
+          image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command: [sh, /scripts/stage.sh, /input, /state, /client]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: protected-input
+              mountPath: /input
+              readOnly: true
+            - name: protected-client
+              mountPath: /client
+            - name: protected-data
+              mountPath: /state
+              readOnly: true
+            - name: protected-scripts
+              mountPath: /scripts
+              readOnly: true
+        # Native sidecar: gate AppView on bucket readiness and stop the writer first.
+        - name: protected-store
+          restartPolicy: Always
+          image: docker.io/chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+          # The pinned image stores filer metadata under /data/filerldb2.
+          workingDir: /data/weed
+          command: [weed]
+          args:
+            - server
+            - -dir=/data/weed
+            - -ip=127.0.0.1
+            - -ip.bind=127.0.0.1
+            - -master.telemetry=false
+            - -master.volumeSizeLimitMB=512
+            - -volume.max=16
+            - -s3
+            - -s3.ip.bind=127.0.0.1
+            - -s3.port=8334
+            - -s3.port.iceberg=0
+            - -s3.port.lance=0
+            - -s3.config=/run/motet-s3.json
+            - -s3.autoCreateBucket=false
+            - -s3.allowDeleteBucketNotEmpty=false
+            - -s3.iam=false
+          env:
+            - name: HOME
+              value: /tmp
+          startupProbe:
+            exec:
+              command: [sh, /scripts/check-bucket.sh, /data, '8334', '9333']
+            timeoutSeconds: 10
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: [nc, -z, -w, '1', 127.0.0.1, '8334']
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+            - name: protected-data
+              mountPath: /data
+            - name: protected-input
+              mountPath: /run/motet-s3.json
+              subPath: s3.json
+              readOnly: true
+            - name: protected-scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: protected-tmp
+              mountPath: /tmp
+      containers:
+        - name: appview
+          env:
+            - name: MOTET_APPVIEW_PRIVATE_ARCHIVE_CONFIG
+              value: /run/motet-private/archive.json
+          volumeMounts:
+            - name: protected-client
+              mountPath: /run/motet-private
+              readOnly: true
+      volumes:
+        - name: protected-input
+          secret:
+            secretName: motet-protected-store
+            defaultMode: 0440
+        - name: protected-client
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: protected-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi
+        - name: protected-data
+          persistentVolumeClaim:
+            claimName: motet-protected-store
+        - name: protected-scripts
+          configMap:
+            name: motet-protected-store-scripts

@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: motet-tap-https
+spec:
+  clusterIP: 10.96.0.17
+  selector: { app: motet-router }
+  ports:
+    - { name: https, port: 443, targetPort: tap-https }

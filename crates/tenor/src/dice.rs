@@ -1,5 +1,8 @@
 //! Seeded dice issuance helpers for the tenor.
 //!
+//! A post's simple roll is decided in one transaction. Only the result is
+//! durable. Separate, restricted requests need a resumable reservation:
+//!
 //! `OS` entropy is drawn and sealed under [`MasterKey`] *before* a request is
 //! accepted into [`motet_rules::dice::Dice`]. If `OS` randomness fails, the
 //! request is not reserved and no restricted slot is consumed. Once accepted,
@@ -10,7 +13,8 @@ mod issuance;
 
 pub use issuance::{REQUEST_PUBLIC, RequestError, record_public};
 
-use motet_dice::{Expr, Limits, Roll, RollError, SEED_LEN, SeededSource};
+use motet_dice::{Dice, Die, Expr, Limits, Roll, RollError, SEED_LEN, SeededSource};
+use motet_lexicons::at_motet_pilot_dicedefs::{Request as RollRequest, Result as RollResult};
 use motet_rules::Did;
 use motet_rules::dice::{Failure, RequestKey};
 
@@ -25,6 +29,31 @@ fn draw_seed_with(fill: impl FnOnce(&mut [u8; SEED_LEN]) -> Result<(), ()>) -> R
     let mut seed = [0_u8; SEED_LEN];
     fill(&mut seed).map_err(|()| KeyError::Random)?;
     Ok(seed)
+}
+
+/// Only for new admissions. A failed draw aborts the transaction before
+/// any acknowledgement, so no publication worker ever needs the seed.
+pub(crate) fn roll_post(request: &RollRequest) -> Option<RollResult> {
+    if !request.is_simple() {
+        return None;
+    }
+    let dice = Expr::Dice(Dice {
+        count: u32::try_from(request.count).ok()?,
+        die: Die::Sides(u32::try_from(request.sides).ok()?),
+        explode: false,
+        keep: None,
+        success: None,
+    });
+    let roll = evaluate_seeded(draw_seed().ok()?, &dice, Limits::default()).ok()?;
+    let group = roll.groups.into_iter().next()?;
+    Some(RollResult {
+        count: request.count,
+        sides: request.sides,
+        modifier: request.modifier,
+        faces: group.values.into_iter().map(|value| value.face).collect(),
+        total: roll.total + request.modifier,
+        extra: serde_json::Map::new(),
+    })
 }
 
 /// Draws a fresh 32-byte seed and seals it for `(world, request)`.

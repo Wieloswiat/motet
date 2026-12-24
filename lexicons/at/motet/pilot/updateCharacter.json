@@ -1,0 +1,64 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.updateCharacter",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Replace the name and summary on the specified version of your public character. Omitting the summary clears it.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["author", "rkey", "cid", "name"],
+					"properties": {
+						"author": {
+							"type": "string",
+							"format": "did",
+							"description": "Must match the signed-in player."
+						},
+						"rkey": {
+							"type": "string",
+							"format": "tid"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid",
+							"description": "The exact version the player chose to change."
+						},
+						"name": {
+							"type": "string",
+							"maxGraphemes": 64,
+							"maxLength": 640
+						},
+						"summary": {
+							"type": "string",
+							"maxLength": 8192,
+							"description": "Typst source."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.listCharacters#card"
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "CharacterConflict"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

@@ -22,6 +22,7 @@ const REVOCATION: &str = "com.atproto.space.notifyCredentialsRevoked";
 
 struct PersonalPds {
     space: SpaceUri,
+    roll: Option<Value>,
     signing: KeyData,
     kem: KeyData,
     resolver: DidResolver,
@@ -42,9 +43,13 @@ fn record_cid(value: &Value) -> DaslCid {
     atproto_dasl::cid::compute_cid(&repo::record_from_json(value).expect("fixture encodes"))
 }
 
-fn record(scene: &str, rkey: &str) -> Value {
-    json!({"$type": POST_COLLECTION,"world":WORLD,"scene":scene,"body":rkey,
-           "register":"out-of-character","createdAt":"2026-10-26T00:00:00Z"})
+fn record(pds: &PersonalPds, rkey: &str) -> Value {
+    let mut value = json!({"$type": POST_COLLECTION,"world":WORLD,"scene":pds.space.space_key.as_str(),"body":rkey,
+           "register":"out-of-character","createdAt":"2026-10-26T00:00:00Z"});
+    if let Some(roll) = &pds.roll {
+        value.as_object_mut().expect("post").insert("roll".into(), roll.clone());
+    }
+    value
 }
 
 async fn read(
@@ -79,7 +84,7 @@ async fn read(
         pds.started.notify_one();
         pds.proceed.notified().await;
     }
-    let mut value = record(pds.space.space_key.as_str(), rkey);
+    let mut value = record(&pds, rkey);
     let cid = record_cid(&value);
     let uri = format!("{}/{PLAYER}/{POST_COLLECTION}/{rkey}", pds.space);
     let request = parse_mac_request(Some(header(&headers, "accept-signature")), MacProfile::Record)
@@ -129,6 +134,14 @@ async fn revoke(State(pds): State<Arc<PersonalPds>>, headers: HeaderMap, Json(in
 }
 
 async fn personal_pds(f: &Fixture, space: SpaceUri) -> (Arc<PersonalPds>, tokio::task::JoinHandle<()>) {
+    author_pds(f, space, None).await
+}
+
+async fn author_pds(
+    f: &Fixture,
+    space: SpaceUri,
+    roll: Option<Value>,
+) -> (Arc<PersonalPds>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("test PDS binds");
@@ -156,6 +169,7 @@ async fn personal_pds(f: &Fixture, space: SpaceUri) -> (Arc<PersonalPds>, tokio:
     );
     let pds = Arc::new(PersonalPds {
         space,
+        roll,
         signing,
         kem,
         resolver: DidResolver::new(f.fetcher.clone(), f.plc.origin()),
@@ -177,11 +191,17 @@ async fn personal_pds(f: &Fixture, space: SpaceUri) -> (Arc<PersonalPds>, tokio:
 
 fn submit(pds: &PersonalPds, op: &str) -> Value {
     let rkey = atproto_record::tid::Tid::new().to_string();
-    let record = record(pds.space.space_key.as_str(), &rkey);
+    let record = record(pds, &rkey);
     json!({"world":WORLD,"op":op,"post":{
         "uri":format!("{}/{PLAYER}/{POST_COLLECTION}/{rkey}", pds.space),
         "cid":record_cid(&record).to_string(),
     }})
+}
+
+async fn members_play() -> Fixture {
+    let mut f = Fixture::with_scene_policy(true).await;
+    f.members_play = true;
+    f
 }
 
 async fn open_space(f: &Fixture) -> SpaceUri {
@@ -286,11 +306,39 @@ impl Op for ReplaceRow {
     }
 }
 
+/// Removing the play opt-in must not switch existing private scenes to
+/// unrestricted author PDS reads, even for a current cast member.
+#[tokio::test]
+async fn disabling_play_blocks_private_admission_before_minting_a_credential() {
+    let mut f = members_play().await;
+    let (pds, task) = personal_pds(&f, open_space(&f).await).await;
+    let request = submit(&pds, "disabled");
+    f.members_play = false;
+    f.reopen().await;
+    assert_eq!(f.post(ADMIT, request.clone(), PLAYER).await.0, StatusCode::FORBIDDEN);
+    assert!(pds.requests.lock().expect("fixture lock").is_empty());
+    let credentials = keys::space_credentials(&Did::new(WORLD));
+    let issued = f
+        .handle()
+        .reader()
+        .scan(&credentials, None, 1)
+        .await
+        .expect("credential ledger");
+    assert_eq!(issued.len(), 0);
+
+    f.members_play = true;
+    let (status, reply) = f.post(ADMIT, request, PLAYER).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["published"], true);
+    assert_eq!(pds.requests.lock().expect("fixture lock").len(), 1);
+    task.abort();
+}
+
 /// A positive publication acknowledgement has a World-owned admission even
 /// when the periodic publisher has never run.
 #[tokio::test]
 async fn signed_private_ack_follows_its_world_publication() {
-    let mut f = Fixture::with_scene_policy(true).await;
+    let mut f = members_play().await;
     let space = open_space(&f).await;
     let (pds, task) = personal_pds(&f, space.clone()).await;
     let request = submit(&pds, "before-read");
@@ -335,7 +383,7 @@ async fn signed_private_ack_follows_its_world_publication() {
 /// receipt must not make an authenticated replay report success or publish again.
 #[tokio::test]
 async fn signed_private_replay_checks_the_workers_exact_receipt() {
-    let mut f = Fixture::with_scene_policy(true).await;
+    let mut f = members_play().await;
     let space = open_space(&f).await;
     let (pds, task) = personal_pds(&f, space.clone()).await;
     let request = submit(&pds, "worker-won");
@@ -418,7 +466,7 @@ async fn corrupt_private_publication_does_not_log_its_value() {
     use tracing::instrument::WithSubscriber as _;
 
     const PRIVATE_VALUE: &str = "fixture-private-scene-value-never-in-logs";
-    let f = Fixture::with_scene_policy(true).await;
+    let f = members_play().await;
     let (pds, task) = personal_pds(&f, open_space(&f).await).await;
     let request = submit(&pds, "bad-queue-value");
     let handle = f.handle();
@@ -479,7 +527,7 @@ async fn corrupt_private_publication_does_not_log_its_value() {
 /// both, with a replay then attesting the new admission rather than the old.
 #[tokio::test]
 async fn signed_private_decision_survives_blocked_publication() {
-    let mut f = Fixture::with_scene_policy(true).await;
+    let mut f = members_play().await;
     let space = open_space(&f).await;
     let (pds, task) = personal_pds(&f, space.clone()).await;
     let request = submit(&pds, "recreated");
@@ -563,19 +611,41 @@ async fn assert_private_place(f: &Fixture, space: &SpaceUri, request: &Value, re
     record.cid.clone()
 }
 
-/// The tenor admits a credential-authenticated remote version only into the
-/// same Space, rejects tampered content, and stops a read overtaken by removal.
+/// A valid MAC authenticates the author, not their claimed result. A lenient
+/// decoder that ignored extra fields could admit forged faces and totals.
+#[tokio::test]
+async fn even_a_mac_verified_post_cannot_supply_the_private_result() {
+    let f = members_play().await;
+    let space = open_space(&f).await;
+    let forged = json!({"count":1,"sides":20,"modifier":0,"faces":[20],"total":20});
+    let (pds, task) = author_pds(&f, space.clone(), Some(forged)).await;
+    let (status, reply) = f.post(ADMIT, submit(&pds, "forged"), PLAYER).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["status"], "pending");
+    let records = spaces::storage::ReadStorage::new(f.handle().reader(), &Did::new(WORLD))
+        .list_records(&space, ADMISSION_COLLECTION, None, 1, true)
+        .await
+        .unwrap();
+    assert_eq!(records.records.len(), 0);
+    task.abort();
+}
+
+/// The tenor admits a credential-authenticated remote version and its roll
+/// only into the same Space. RPC fields and a stale grant cannot choose dice.
 #[tokio::test]
 async fn verifies_remote_private_version_and_rechecks_role_before_publication() {
-    let f = Fixture::with_scene_policy(true).await;
+    let f = members_play().await;
     let space = open_space(&f).await;
-    let (pds, task) = personal_pds(&f, space.clone()).await;
+    let roll = json!({"count":2,"sides":6,"modifier":5});
+    let (pds, task) = author_pds(&f, space.clone(), Some(roll)).await;
     let reader = f.handle().reader();
     let public_events = reader
         .scan(keys::EVENTS, None, usize::MAX)
         .await
         .expect("public firehose scan");
-    let input = submit(&pds, "admit");
+    let mut input = submit(&pds, "admit");
+    // Extra fields in the RPC cannot choose a different roll or outcome.
+    input["roll"] = json!({"count":1,"sides":20,"modifier":0,"faces":[20],"total":20});
     for token in [
         f.token(MEMBER, WORLD, ADMIT),
         f.token(PLAYER, WORLD, OPEN),
@@ -591,6 +661,7 @@ async fn verifies_remote_private_version_and_rechecks_role_before_publication() 
     let (status, admitted) = f.post_token(ADMIT, input.clone(), &token).await;
     assert_eq!(status, StatusCode::OK, "{admitted}");
     assert_eq!(admitted["status"], "admitted");
+    assert!(admitted.get("roll").is_none());
     assert_eq!(
         f.post_token(ADMIT, input.clone(), &token).await.0,
         StatusCode::FORBIDDEN
@@ -632,11 +703,13 @@ async fn verifies_remote_private_version_and_rechecks_role_before_publication() 
         .await
         .expect("private admissions");
     assert_eq!(records.records.len(), 1);
-    assert_eq!(
-        atproto_dasl::from_slice_to_json(&records.records.first().expect("only admission").value)
-            .expect("admission DRISL")["post"],
-        input["post"]
-    );
+    let admission = atproto_dasl::from_slice_to_json(&records.records.first().expect("only admission").value)
+        .expect("admission DRISL");
+    assert_eq!(admission["post"], input["post"]);
+    let result: motet_lexicons::at_motet_pilot_dicedefs::Result =
+        serde_json::from_value(admission["roll"].clone()).expect("private roll");
+    let request = serde_json::from_value(pds.roll.clone().expect("author requested a roll")).unwrap();
+    assert!(result.matches_request(&request));
     let public = reader
         .scan(&keys::repo_records(&world, Some(ADMISSION_COLLECTION)), None, 1)
         .await
@@ -665,7 +738,7 @@ async fn verifies_remote_private_version_and_rechecks_role_before_publication() 
 /// operation or service token, and failed verification must not spend either.
 #[tokio::test]
 async fn concurrent_private_admissions_share_one_live_read() {
-    let f = Fixture::with_scene_policy(true).await;
+    let f = members_play().await;
     let (pds, task) = personal_pds(&f, open_space(&f).await).await;
     let input = submit(&pds, "overlap");
     let token = f.token(PLAYER, WORLD, ADMIT);
@@ -702,7 +775,7 @@ async fn concurrent_private_admissions_share_one_live_read() {
 /// runs. Both the cancelled and replacement grants are retired after restart.
 #[tokio::test]
 async fn cancelled_private_admission_retires_its_grant_after_restart() {
-    let mut f = Fixture::with_scene_policy(true).await;
+    let mut f = members_play().await;
     let space = open_space(&f).await;
     let (pds, task) = personal_pds(&f, space).await;
     pds.block.store(true, Ordering::SeqCst);

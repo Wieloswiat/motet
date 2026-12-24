@@ -22,7 +22,7 @@
 			<div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
 				<a
 					class="m-button m-button--variant_text m-button--size_sm"
-					href={resolve('/w/[world]/visitor', { world: 'gilded-reach' })}
+					href={resolve('/design/w/gilded-reach/visitor')}
 					style="margin-inline-start: -8px"
 					><span class="m-icon" aria-hidden="true">arrow_back</span><span>Overview</span></a
 				>
@@ -86,7 +86,7 @@
 							</ul>
 							<a
 								class="m-button m-button--variant_text m-button--size_sm"
-								href={resolve('/w/[world]/visitor', { world: 'gilded-reach' })}
+								href={resolve('/design/w/gilded-reach/visitor')}
 								style="align-self: flex-start; margin-inline-start: -8px"
 								><span>Read the full table rules</span></a
 							>
@@ -445,7 +445,7 @@
 							><span class="m-icon" aria-hidden="true">edit</span><span>Edit application</span
 							></button
 						>
-						<a class="m-button m-button--variant_text" href={resolve('/board')}
+						<a class="m-button m-button--variant_text" href={resolve('/design/board')}
 							><span>Back to Motet</span></a
 						>
 					</div>

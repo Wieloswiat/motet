@@ -66,10 +66,7 @@ export const inbox = {
 					unread: true,
 					role: 'Player',
 					level: 'all',
-					href: resolve('/w/[world]/play/[scene]', {
-						world: 'gilded-reach',
-						scene: 'feast-of-lanterns'
-					}),
+					href: resolve('/design/w/gilded-reach/visitor#h-read'),
 					vtn: 'm-i-feast',
 					mark: marks.vellum,
 					rootClass:

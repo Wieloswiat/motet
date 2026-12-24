@@ -1,8 +1,10 @@
+import type { RollRequest } from '#lib/components/dice.js';
 import { procedure } from '#lib/api.js';
-import { isOpaqueMemberId, type Place } from './api.js';
+import type { Place } from './api.js';
+import { tabAttempt } from './attempt.js';
 
 const postMethod = 'at.motet.pilot.submitMembersPost';
-const attemptKey = 'motet.membersPostAttempt.v1';
+const attempt = tabAttempt('motet.membersPostAttempt.v2');
 
 export type Register = 'in-character' | 'out-of-character';
 
@@ -20,7 +22,13 @@ export type AuthorProgress =
 	| ({ status: 'admitted'; published?: true } & Place)
 	| { status: 'refused'; reason: Refusal };
 
-export type PostDraft = { attempt: string; selection: string; body: string; register: Register };
+export type PostDraft = {
+	attempt: string;
+	selection: string;
+	body: string;
+	register: Register;
+	roll?: RollRequest;
+};
 
 export function sendMemberPost(draft: PostDraft) {
 	return procedure<PostDraft & { action: 'send' }, AuthorProgress>(postMethod, {
@@ -36,21 +44,5 @@ export function checkMemberPost(action: 'status' | 'retry', attempt: string) {
 	});
 }
 
-export function storedPostAttempt(): string | null {
-	try {
-		const attempt = sessionStorage.getItem(attemptKey);
-
-		return attempt && isOpaqueMemberId(attempt) ? attempt : null;
-	} catch {
-		return null;
-	}
-}
-
-export function storePostAttempt(attempt: string | null): void {
-	try {
-		if (attempt === null) sessionStorage.removeItem(attemptKey);
-		else sessionStorage.setItem(attemptKey, attempt);
-	} catch {
-		// The current page can still check an attempt when tab storage is unavailable.
-	}
-}
+export const storedPostAttempt = attempt.read;
+export const storePostAttempt = attempt.write;

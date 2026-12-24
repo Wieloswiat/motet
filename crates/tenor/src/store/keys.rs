@@ -38,6 +38,7 @@ pub const EVENT_SEQ: &[u8] = b"meta/event_seq";
 /// Every World's rules snapshot; `w/{did}/rules`.
 pub const WORLDS: &[u8] = b"w/";
 const RULES_SUFFIX: &[u8] = b"/rules";
+pub(crate) const SCENE_POLICY_SUFFIX: &[u8] = b"/members-only-scenes";
 
 /// Firehose events, ordered by sequence number.
 pub const EVENTS: &[u8] = b"e/";
@@ -228,7 +229,7 @@ pub fn world_info(world: &Did) -> Vec<u8> {
 
 #[must_use]
 pub fn members_only_scenes(world: &Did) -> Vec<u8> {
-    join(&[b"w/", world.as_str().as_bytes(), b"/members-only-scenes"])
+    join(&[WORLDS, world.as_str().as_bytes(), SCENE_POLICY_SUFFIX])
 }
 
 #[must_use]

@@ -239,17 +239,17 @@ pub(crate) async fn create_session(previous: Option<&OAuthSession>) -> OAuthSess
         .build()
         .expect("the HTTPS browser client can be built");
 
-    let start = with_cookie(
-        client
-            .post(app.join("/oauth/sign-up").expect("the signup URL is valid"))
-            .header(ORIGIN, app.origin().ascii_serialization())
-            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(""),
-        previous.map(|session| session.session_cookie.as_str()),
-    )
-    .send()
-    .await
-    .expect("start AppView signup");
+    let mut start = client
+        .post(app.join("/oauth/sign-up").expect("the signup URL is valid"))
+        .header(ORIGIN, app.origin().ascii_serialization())
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body("");
+    if let Some(session) = previous {
+        start = start
+            .header(COOKIE, &session.session_cookie)
+            .header("X-Motet-Account", &session.did);
+    }
+    let start = start.send().await.expect("start AppView signup");
     expect_status(&start, StatusCode::OK, "AppView starts PAR");
     let login_cookie = cookie(&start, "__Host-motet_login_", true);
     let start: Value = start.json().await.expect("the AppView returns an authorization URL");

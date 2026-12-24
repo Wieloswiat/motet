@@ -25,6 +25,8 @@ pub struct Post {
     /// The exact version this post answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<super::com_atproto_repo_strongref::StrongRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<super::at_motet_pilot_dicedefs::Request>,
     /// The scene's record key in the World.
     pub scene: String,
     /// The World, by its DID.

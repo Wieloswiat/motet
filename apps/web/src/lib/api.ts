@@ -1,3 +1,5 @@
+import { page } from '$app/state';
+
 export class XrpcError extends Error {
 	constructor(
 		public readonly status: number,
@@ -52,10 +54,28 @@ export async function query<Output>(
 	return responseBody<Output>(response);
 }
 
-export async function procedure<Input, Output>(method: string, input: Input): Promise<Output> {
+// A different tab can switch the shared cookie while this page still belongs to the old player.
+export function accountHeaders(): Record<string, string> {
+	const account = import.meta.env.SSR ? undefined : page.data.session?.did;
+
+	return account ? { 'X-Motet-Account': account } : {};
+}
+
+export async function procedure<Input, Output>(
+	method: string,
+	input: Input,
+	signal?: AbortSignal
+): Promise<Output> {
 	const response = await fetch(`/xrpc/${method}`, {
 		method: 'POST',
-		headers: { 'content-type': 'application/json', accept: 'application/json' },
+		mode: 'same-origin',
+		redirect: 'error',
+		signal,
+		headers: {
+			...accountHeaders(),
+			'content-type': 'application/json',
+			accept: 'application/json'
+		},
 		body: JSON.stringify(input)
 	});
 

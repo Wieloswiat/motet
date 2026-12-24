@@ -11,6 +11,23 @@ afterEach(() => {
 	sessionStorage.removeItem(`motet.publishCharacter.v1:${player.did}`);
 });
 
+// Switching accounts replaces the document before an unpublished card has a saved copy.
+it('keeps new character text when the player cancels an account change', async () => {
+	vi.stubGlobal('confirm', () => false);
+	const form = await render(CharacterForm, { player });
+	const summary = form.getByRole('textbox', { name: 'Summary (optional)' });
+
+	const switchAccount = () =>
+		window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }));
+
+	expect(switchAccount()).toBe(true);
+	await summary.fill('Private notes');
+	expect(switchAccount()).toBe(false);
+	await expect.element(summary).toHaveValue('Private notes');
+	await summary.fill('');
+	expect(switchAccount()).toBe(true);
+});
+
 // A lost receipt may hide a successful publication. A fresh key on retry would duplicate it.
 it('restores a pending public card only for its player and only retries on request', async () => {
 	const attempts: string[] = [];

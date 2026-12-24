@@ -7,8 +7,14 @@
 			"description": "A group or World identified by a public group declaration or a public Motet scene, with its projected handle and public meta Space display name if known. A group declaration alone does not identify a Motet World.",
 			"required": ["did"],
 			"properties": {
-				"did": { "type": "string", "format": "did" },
-				"handle": { "type": "string", "format": "handle" },
+				"did": {
+					"type": "string",
+					"format": "did"
+				},
+				"handle": {
+					"type": "string",
+					"format": "handle"
+				},
 				"displayName": {
 					"type": "string",
 					"description": "The World's name from its public meta Space."
@@ -20,17 +26,31 @@
 			"description": "A public record and the exact version returned.",
 			"required": ["uri", "cid", "value"],
 			"properties": {
-				"uri": { "type": "string", "format": "at-uri" },
-				"cid": { "type": "string", "format": "cid" },
-				"value": { "type": "unknown" }
+				"uri": {
+					"type": "string",
+					"format": "at-uri"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"value": {
+					"type": "unknown"
+				}
 			}
 		},
 		"strongRef": {
 			"type": "object",
 			"required": ["uri", "cid"],
 			"properties": {
-				"uri": { "type": "string", "format": "at-uri" },
-				"cid": { "type": "string", "format": "cid" }
+				"uri": {
+					"type": "string",
+					"format": "at-uri"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				}
 			}
 		},
 		"place": {
@@ -38,8 +58,14 @@
 			"description": "The admitted post's position in the World.",
 			"required": ["epoch", "seq"],
 			"properties": {
-				"epoch": { "type": "integer", "minimum": 0 },
-				"seq": { "type": "integer", "minimum": 0 }
+				"epoch": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"seq": {
+					"type": "integer",
+					"minimum": 0
+				}
 			}
 		},
 		"admittedPost": {
@@ -47,17 +73,47 @@
 			"description": "A public post version admitted to this scene.",
 			"required": ["admission", "uri", "cid", "author", "place", "value"],
 			"properties": {
-				"admission": { "type": "ref", "ref": "#strongRef" },
-				"uri": { "type": "string", "format": "at-uri" },
-				"cid": { "type": "string", "format": "cid" },
-				"author": { "type": "string", "format": "did" },
+				"admission": {
+					"type": "ref",
+					"ref": "#strongRef"
+				},
+				"uri": {
+					"type": "string",
+					"format": "at-uri"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"authorHandle": {
+					"type": "string",
+					"format": "handle",
+					"description": "The author's latest indexed handle, not a historical attribution."
+				},
+				"authorName": {
+					"type": "string",
+					"description": "The name on the author's current public player profile."
+				},
 				"characterName": {
 					"type": "string",
 					"maxLength": 640,
 					"description": "Current public name, only for a character record in this author’s own repository."
 				},
-				"place": { "type": "ref", "ref": "#place" },
-				"value": { "type": "unknown" }
+				"place": {
+					"type": "ref",
+					"ref": "#place"
+				},
+				"value": {
+					"type": "unknown"
+				},
+				"roll": {
+					"type": "ref",
+					"ref": "at.motet.pilot.diceDefs#result"
+				}
 			}
 		}
 	}

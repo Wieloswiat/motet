@@ -26,10 +26,27 @@
 							"format": "at-uri",
 							"description": "An in-character post may name a character from this author's public repo."
 						},
-						"world": { "type": "string", "format": "did" },
-						"scene": { "type": "string", "format": "record-key" },
-						"body": { "type": "string", "maxLength": 65536, "description": "Typst source." },
-						"register": { "type": "string", "knownValues": ["in-character", "out-of-character"] }
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 65536,
+							"description": "Typst source."
+						},
+						"register": {
+							"type": "string",
+							"knownValues": ["in-character", "out-of-character"]
+						},
+						"roll": {
+							"type": "ref",
+							"ref": "at.motet.pilot.diceDefs#request"
+						}
 					}
 				}
 			},
@@ -39,8 +56,14 @@
 					"type": "object",
 					"required": ["uri", "cid", "status"],
 					"properties": {
-						"uri": { "type": "string", "format": "at-uri" },
-						"cid": { "type": "string", "format": "cid" },
+						"uri": {
+							"type": "string",
+							"format": "at-uri"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid"
+						},
 						"status": {
 							"type": "string",
 							"knownValues": ["admitted", "refused", "pending", "failed"]
@@ -54,7 +77,11 @@
 							"minimum": 0,
 							"description": "Recovery epoch when admitted."
 						},
-						"seq": { "type": "integer", "minimum": 0, "description": "Scene place when admitted." }
+						"seq": {
+							"type": "integer",
+							"minimum": 0,
+							"description": "Scene place when admitted."
+						}
 					}
 				}
 			},

@@ -55,7 +55,6 @@ export async function toDetails(page: Page, account: Account): Promise<void> {
 	await expect(page.getByRole('radio', { name: 'World members' })).toBeChecked();
 	await page.getByRole('button', { name: 'Continue with World members' }).click();
 	await consent(page, account, true);
-	await page.getByRole('button', { name: 'Continue with your account' }).click();
 	await expect(page.getByRole('heading', { name: 'Name your World' })).toBeVisible();
 }
 

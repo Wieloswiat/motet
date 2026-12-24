@@ -100,6 +100,7 @@ struct Finish {
 #[serde(deny_unknown_fields)]
 struct Reenter {
     world: String,
+    resume: Option<auth::private_consent::OwnerResume>,
 }
 
 struct Browser<'a> {
@@ -396,7 +397,11 @@ async fn reenter(state: Arc<State>, caller: Caller, input: Input) -> Result<Resp
 }
 
 async fn reenter_world(state: &State, caller: &Caller, input: &Input) -> Result<Response, XrpcError> {
-    let Reenter { world } = serde_json::from_slice(&input.body).map_err(|_| invalid("invalid World entry request"))?;
+    let Reenter { world, resume } =
+        serde_json::from_slice(&input.body).map_err(|_| invalid("invalid World entry request"))?;
+    if resume.is_some() && !state.auth.member_scene_continuation_enabled() {
+        return Err(XrpcError::NotFound);
+    }
     let browser = Browser::new(state, caller, &input.headers)?;
     let current = browser.current().await?;
     let row = browser
@@ -407,7 +412,7 @@ async fn reenter_world(state: &State, caller: &Caller, input: &Input) -> Result<
     if !row.matches_owner(&current) {
         return Err(XrpcError::NotFound);
     }
-    let intent = Intent::from_created_world(current.session, row.id, &world).ok_or(XrpcError::NotFound)?;
+    let intent = Intent::from_created_world(current.session, row.id, &world, resume).ok_or(XrpcError::NotFound)?;
     if !state
         .auth
         .private_consent_ready(&input.headers, &intent)

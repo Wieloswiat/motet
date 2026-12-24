@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-router
+  namespace: motet-release
+spec:
+  template:
+    spec:
+      containers:
+        - name: haproxy
+          ports:
+            - { name: tap-https, containerPort: 9444 }
+          env:
+            - { name: MOTET_PLAYER_EDGE, value: '1' }
+        - name: player-caddy
+          image: docker.io/library/caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+          args: [caddy, run, --config, /etc/caddy/Caddyfile]
+          readinessProbe:
+            exec:
+              command: [wget, -q, -O, /dev/null, 'http://127.0.0.1:9081/ready']
+            timeoutSeconds: 2
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: player-config, mountPath: /etc/caddy, readOnly: true }
+            - { name: player-certificates, mountPath: /data }
+      volumes:
+        - name: player-config
+          configMap: { name: motet-player-caddy }
+        - name: player-certificates
+          hostPath: { path: /var/motet/data/player-caddy, type: Directory }

@@ -140,6 +140,17 @@ impl MasterKey {
         self.seal_secret(&dice_seed_associated_data(world, request), seed)
     }
 
+    // A continuation can point at a World the player cannot see. Bind it to
+    // the account, with a domain separate from reserved keys and dice seeds.
+    pub(crate) fn seal_world_cursor(&self, actor: &Did, after: &Did) -> Result<Vec<u8>, KeyError> {
+        self.seal_secret(world_cursor_domain(actor).as_bytes(), after.as_str().as_bytes())
+    }
+
+    pub(crate) fn open_world_cursor(&self, actor: &Did, cursor: &[u8]) -> Result<Did, KeyError> {
+        let bytes = self.unseal_secret(world_cursor_domain(actor).as_bytes(), cursor)?;
+        String::from_utf8(bytes).map(Did::new).map_err(|_| KeyError::Unseal)
+    }
+
     pub(crate) fn seal_reserved(
         &self,
         reservation: &str,
@@ -227,6 +238,10 @@ impl MasterKey {
 /// A new private key for `purpose`.
 pub fn generate(purpose: Purpose) -> Result<KeyData, KeyError> {
     generate_key(purpose.key_type()).map_err(|_| KeyError::Generate)
+}
+
+fn world_cursor_domain(actor: &Did) -> String {
+    format!("motet-member-worlds/1/{actor}")
 }
 
 fn associated_data(subject: &str, purpose: Purpose) -> Vec<u8> {

@@ -18,6 +18,7 @@ use crate::writes::client::{ClientError, Target};
 
 mod creation;
 mod creation_capability;
+mod member_worlds;
 pub(crate) mod members_scene;
 mod membership;
 
@@ -76,6 +77,7 @@ pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service
         service
     };
     creation_capability::register(service)
+        .method(member_worlds::METHOD, member_worlds::handle)
         .method(membership::METHOD, membership::handle)
         .method(BEGIN, begin_world)
         .method(FINISH, finish_world)

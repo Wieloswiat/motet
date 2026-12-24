@@ -40,6 +40,12 @@ use audit_space::MarkAuditSpaceDeleted;
 #[path = "fixtures/cutoff.rs"]
 mod cutoff;
 
+#[path = "fixtures/invited.rs"]
+mod invited;
+
+#[path = "fixtures/member_worlds.rs"]
+mod member_worlds;
+
 #[path = "fixtures/membership.rs"]
 mod memberships;
 
@@ -47,11 +53,11 @@ mod memberships;
 mod private_admission;
 
 const WORLD: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
-const OWNER: &str = "did:plc:owner";
+const OWNER: &str = "did:plc:oooooooooooooooooooooooo";
 const GM: &str = "did:plc:gm";
 const PLAYER: &str = "did:plc:player";
 const MEMBER: &str = "did:plc:member";
-const STRANGER: &str = "did:plc:stranger";
+const STRANGER: &str = "did:plc:ssssssssssssssssssssssss";
 const OPEN: &str = "at.motet.pilot.play.openScene";
 const SET_CAST: &str = "at.motet.pilot.play.setSceneCast";
 const CLOSE: &str = "at.motet.pilot.play.closeScene";
@@ -69,6 +75,7 @@ impl Records for AuthorRepos {
         let author = post.uri.as_str().split('/').nth(2).expect("post URI has an author");
         let scene = self.scene.lock().expect("fixture scene mutex is not poisoned").clone();
         std::future::ready(Ok(Some(Fetched {
+            roll: None,
             cid: post.cid.clone(),
             author: Did::new(author),
             world: Did::new(WORLD),
@@ -202,6 +209,7 @@ struct Fixture {
     signing: KeyData,
     repos: AuthorRepos,
     members_play: bool,
+    invited: Option<url::Url>,
 }
 
 impl Fixture {
@@ -265,6 +273,7 @@ impl Fixture {
             signing,
             repos: AuthorRepos::default(),
             members_play: false,
+            invited: None,
         }
     }
 
@@ -296,6 +305,11 @@ impl Fixture {
             records,
             hosting: Arc::clone(&self.hosting),
         });
+        if let Some(provider) = &self.invited {
+            let limits = motet_xrpc::limits::Limits::new(8, 1, Duration::from_secs(10), None);
+            return api::served_router_with_invited_players(state, provider.clone(), limits)
+                .expect("invited production router");
+        }
         let audience = self.hosting.audience().to_owned();
         let authenticate = motet_xrpc::service_auth::authenticate(
             resolver,
@@ -329,12 +343,16 @@ impl Fixture {
     }
 
     async fn post_token(&self, method: &str, body: Value, token: &str) -> (StatusCode, Value) {
+        Self::send(self.router(), method, body, token).await
+    }
+
+    async fn send(router: axum::Router, method: &str, body: Value, token: &str) -> (StatusCode, Value) {
         let request = Request::post(format!("/xrpc/{method}"))
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json")
             .body(Body::from(serde_json::to_vec(&body).expect("request JSON")))
             .expect("request");
-        response(self.router().oneshot(request).await.expect("router response")).await
+        response(router.oneshot(request).await.expect("router response")).await
     }
 
     async fn post(&self, method: &str, body: Value, actor: &str) -> (StatusCode, Value) {

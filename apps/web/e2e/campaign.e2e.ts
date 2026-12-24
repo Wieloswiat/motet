@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { attachRoll, expectWorldRoll } from './roll-support.js';
 import {
 	app,
 	createWorld,
@@ -33,7 +34,10 @@ test('an invited player resumes a draft and contributes one attributed post befo
 		const account = await signUp(player);
 		const name = `Arden ${uniqueLabel('c')}`;
 		await player.getByRole('button', { name: 'Account menu' }).click();
-		await player.getByRole('link', { name: 'Characters', exact: true }).click();
+		await player
+			.getByRole('dialog', { name: 'Account', exact: true })
+			.getByRole('link', { name: 'Characters', exact: true })
+			.click();
 		await player.getByLabel('Name', { exact: true }).fill(name);
 		await player.getByRole('button', { name: 'Publish character' }).click();
 		await expect(player.getByRole('heading', { name, exact: true })).toBeVisible({
@@ -43,14 +47,15 @@ test('an invited player resumes a draft and contributes one attributed post befo
 		const character = `at://${account.did}/at.motet.pilot.character/${key}`;
 
 		await owner.getByRole('button', { name: 'Edit cast', exact: true }).click();
-		await owner.getByLabel('Cast handles or DIDs').fill(`${host.did}\n${account.did}`);
+		await owner.getByLabel('Add cast member').fill(account.did);
 		await owner.getByRole('button', { name: 'Save cast', exact: true }).click();
 		await expect(owner.getByRole('status').filter({ hasText: 'Cast updated.' })).toBeVisible({
 			timeout: projectionTimeout
 		});
 		const members = `/w/${encodeURIComponent(world.did)}/members`;
 		await owner.goto(members);
-		await owner.getByLabel('Player DID', { exact: true }).fill(account.did);
+		await owner.getByLabel('Player handle or DID', { exact: true }).fill(`@${account.handle}`);
+		await owner.getByRole('button', { name: 'Check account' }).click();
 		await owner.getByRole('button', { name: 'Invite player' }).click();
 		await expect(owner.getByRole('button', { name: 'Cancel invitation' })).toBeVisible();
 		await player.goto(members);
@@ -63,6 +68,8 @@ test('an invited player resumes a draft and contributes one attributed post befo
 		const message = `I follow the *path*. ${uniqueLabel('p')}`;
 		const editor = player.getByRole('textbox', { name: 'Write a post' });
 		await editor.fill(message);
+		const request = { count: 2, sides: 6, modifier: 3 };
+		await attachRoll(player, request);
 		await player.getByRole('button', { name: 'Save draft' }).click();
 		await expect(player.getByRole('button', { name: 'Discard saved copy' })).toBeVisible();
 		await player.reload();
@@ -70,6 +77,7 @@ test('an invited player resumes a draft and contributes one attributed post befo
 		await player.getByRole('button', { name: 'Resume draft' }).click();
 		await expect(editor).toHaveValue(message);
 		await expect(speaker).toHaveValue(character);
+		await expect(player.getByText('2d6+3', { exact: true })).toBeVisible();
 		const result = await post(player, message);
 		expect(['admitted', 'pending']).toContain(result.status);
 		await expect
@@ -81,14 +89,17 @@ test('an invited player resumes a draft and contributes one attributed post befo
 					author: account.did,
 					cid: result.cid,
 					characterName: name,
-					value: { character, body: message }
+					value: { character, body: message, roll: request },
+					roll: request
 				}
 			]);
 		await expect(editor).toHaveValue('', { timeout: projectionTimeout });
 		await player.reload();
 		await expect(player.getByRole('button', { name: 'Resume draft' })).toHaveCount(0);
-		const article = player.getByRole('article', { name: `Post by ${account.did}` });
+		const article = player.getByRole('article', { name: `Post by @${account.handle}` });
 		await expect(article).toContainText(name);
+		const projection = await sceneProjection(owner, world, scene);
+		await expectWorldRoll(article, request, projection.posts[0].roll);
 		await article.getByRole('button', { name: 'Preview Typst' }).click();
 		await expect(
 			article.getByRole('region', { name: 'Typst preview' }).locator('strong')
@@ -108,7 +119,9 @@ test('an invited player resumes a draft and contributes one attributed post befo
 		await expect(player.getByRole('status').filter({ hasText: 'Refused: Forbidden' })).toBeVisible({
 			timeout: interactionTimeout
 		});
-		expect((await sceneProjection(owner, world, scene)).posts).toHaveLength(1);
+		const after = await sceneProjection(owner, world, scene);
+		expect(after.posts).toHaveLength(1);
+		expect(after.posts[0].roll).toEqual(projection.posts[0].roll);
 	} finally {
 		await playerContext.close();
 	}

@@ -1,37 +1,115 @@
 <script lang="ts">
+	import { beforeNavigate } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { onMount } from 'svelte';
+	import { SvelteURLSearchParams } from 'svelte/reactivity';
+	import { accountLabel, type Account } from '#lib/components/accounts.js';
 	import { world } from '#lib/motet/world.js';
+	import { fullHandle, playerIdentifier } from '#lib/components/players.js';
 
-	let { returnTo, signupHost }: { returnTo: string; signupHost: string | null } = $props();
-	let identifier = $state('');
+	let {
+		returnTo,
+		signupHost,
+		account,
+		notice = '',
+		playerDomain
+	}: {
+		returnTo: string;
+		signupHost: string | null;
+		account: Account | null;
+		notice?: string;
+		playerDomain?: string | null;
+	} = $props();
+
+	let input = $state('');
+	const domain = $derived(playerDomain && fullHandle(playerDomain) ? playerDomain : null);
+	const identifier = $derived(playerIdentifier(input, domain));
+	const title = $derived(account ? 'Add an account' : 'Sign in');
+	let pending: AbortController | undefined;
 	let starting = $state(false);
 	let authError = $state('');
+	let replaceRequired = $state(false);
+	let replace = $state(false);
+	const disabled = $derived(starting || (replaceRequired && !replace));
+
+	// The reader can return to Motet while the provider is still answering.
+	function abandon() {
+		pending?.abort();
+		starting = false;
+		replace = false;
+	}
+
+	beforeNavigate(abandon);
+
+	onMount(() => {
+		window.addEventListener('motet:changing-account', abandon);
+
+		return () => {
+			window.removeEventListener('motet:changing-account', abandon);
+			abandon();
+		};
+	});
 
 	async function startAuth(event: SubmitEvent, signup: boolean) {
 		event.preventDefault();
 
-		if (starting) return;
+		if (disabled) return;
+		pending = new AbortController();
+		const { signal } = pending;
 		starting = true;
 		authError = '';
 
-		const params = signup
-			? new URLSearchParams({ returnTo })
-			: new URLSearchParams({ returnTo, identifier });
+		const params = new SvelteURLSearchParams({ returnTo });
+
+		if (!signup) params.set('identifier', identifier);
+
+		if (account) params.set('add', 'true');
+		else if (replaceRequired && replace) params.set('replace', 'true');
+		const headers = new Headers({ 'content-type': 'application/x-www-form-urlencoded' });
+
+		if (account) headers.set('X-Motet-Account', account.did);
 
 		try {
 			const response = await fetch(signup ? '/oauth/sign-up' : '/oauth/sign-in', {
 				method: 'POST',
-				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				mode: 'same-origin',
+				redirect: 'error',
+				signal,
+				headers,
 				body: params
 			});
 
+			if (response.status === 409) {
+				const conflict: { reason?: string } | null = await response.json().catch(() => null);
+
+				if (signal.aborted) return;
+				replaceRequired = !account && conflict?.reason === 'replace';
+				replace = false;
+
+				if (conflict?.reason === 'limit') {
+					authError =
+						'This browser has reached the account limit. Sign out of one account to add another.';
+				} else if (!replaceRequired) {
+					authError = 'Your accounts changed. Reload this page before trying again.';
+				}
+
+				starting = false;
+
+				return;
+			}
+
 			if (!response.ok) throw new Error('OAuth start failed');
 			const result: { authorizeUrl: string } = await response.json();
+
+			if (signal.aborted) return;
 			const destination = new URL(result.authorizeUrl);
 
 			if (destination.protocol !== 'https:' || destination.username || destination.password)
 				throw new Error('Invalid authorization destination');
 			window.location.assign(destination.href);
 		} catch {
+			if (signal.aborted) return;
+			replace = false;
 			authError = signup
 				? 'Could not start account creation. Please try again.'
 				: 'Could not start sign-in. Check your handle and try again.';
@@ -42,8 +120,10 @@
 	const pageRef = { world: 'motet' };
 </script>
 
+<svelte:window onpagehide={abandon} />
+
 <svelte:head>
-	<title>Sign in</title>
+	<title>{title}</title>
 </svelte:head>
 
 <div
@@ -52,7 +132,26 @@
 	style="box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 48px max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px))"
 >
 	<main id="main-content" tabindex="-1" class="m-page__card">
-		<h1 style="margin: 0; font: 600 26px/32px var(--font-ui)">Sign in</h1>
+		<h1 style="margin: 0; font: 600 26px/32px var(--font-ui)">{title}</h1>
+		{#if replaceRequired}
+			<p role="alert">
+				Your session expired. Signing in again removes the other saved accounts from this browser.
+			</p>
+			<label class="m-checkbox__root">
+				<input
+					class="m-checkbox__control"
+					type="checkbox"
+					bind:checked={replace}
+					disabled={starting}
+				/>
+				<span class="m-checkbox__text"
+					><span class="m-checkbox__label">Remove saved accounts when I sign in</span></span
+				>
+			</label>
+		{/if}
+		{#if !starting && (authError || (!replaceRequired && notice))}
+			<p role="alert">{authError || notice}</p>
+		{/if}
 		<form
 			action="/oauth/sign-in"
 			method="POST"
@@ -69,10 +168,11 @@
 					<input
 						class="m-input__control"
 						id="handle"
-						bind:value={identifier}
+						bind:value={input}
+						disabled={starting}
 						name="identifier"
 						type="text"
-						placeholder="you.example.com"
+						placeholder={domain ? 'Your name or full handle' : 'you.example.com'}
 						autocomplete="username"
 						autocapitalize="none"
 						spellcheck="false"
@@ -81,15 +181,26 @@
 						style="font-size: 16px"
 					/>
 				</div>
-				<div class="m-field__help" id="handle-help">
-					Use the handle from your AT Protocol account.
+				<div
+					class="m-field__help"
+					id="handle-help"
+					aria-live="polite"
+					style="overflow-wrap: anywhere"
+				>
+					{#if domain && identifier !== input.trim().replace(/^@/, '')}
+						Continue as <strong>@{identifier}</strong>
+					{:else if domain}
+						Use your name on {domain} or a full handle.
+					{:else}
+						Enter your full handle, including the domain.
+					{/if}
 				</div>
 			</div>
 			<button
 				class="m-button m-button--variant_filled"
 				type="submit"
 				style="justify-content: center; min-height: 48px"
-				disabled={starting}
+				{disabled}
 				><span>Continue</span><span class="m-icon" aria-hidden="true">arrow_forward</span></button
 			>
 		</form>
@@ -107,7 +218,7 @@
 				<input type="hidden" name="returnTo" value={returnTo} />
 				<button
 					class="m-button m-button--variant_outline"
-					disabled={starting}
+					{disabled}
 					type="submit"
 					style="justify-content: center; min-height: 44px; width: 100%"
 					><span class="m-icon" aria-hidden="true">person_add</span>
@@ -115,8 +226,12 @@
 				>
 			</form>
 		{/if}
-		{#if authError}
-			<p role="alert">{authError}</p>
+		{#if account}
+			<a class="m-button m-button--variant_text" href={resolve('/')} style="overflow-wrap: anywhere"
+				>Return as {accountLabel(account)}</a
+			>
+		{:else if notice || replaceRequired || authError}
+			<a class="m-button m-button--variant_text" href={resolve('/')}>Back to Motet</a>
 		{/if}
 	</main>
 </div>

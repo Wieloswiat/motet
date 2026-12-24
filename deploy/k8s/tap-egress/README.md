@@ -1,7 +1,7 @@
 # Tap egress on Talos
 
-Deploy the app with `kubectl apply -k deploy/k8s/tap-egress`. The app base
-keeps Tap at zero replicas: this overlay enables Tap and adds the firewall in
+On OVH, deploy with the [OVH overlay](../README.md), which includes this
+firewall. The app base keeps Tap at zero replicas. This overlay enables Tap and adds the firewall in
 the same Deployment update. Create `namespace.yaml` before creating Tap's
 secrets. Do not separately apply or scale up the app base.
 
@@ -20,10 +20,14 @@ with these exceptions needed for Tap to run:
 - DNS (UDP and TCP 53) to CoreDNS at `10.96.0.10`.
 - TCP 5432 to PostgreSQL at `10.96.0.15`.
 - TCP 443 to Caddy at `10.96.0.16`.
+- TCP 443 to `motet-tap-https` at `10.96.0.17`. The pod redirects HTTPS
+  connections for the node IP to this Service before filtering packets.
+  HAProxy routes only the PDS, tenor and their handle names. It rejects
+  other TLS names instead of forwarding them to NetBird.
 - Tap replies on established incoming TCP connections to port 2480.
 
-The rules block [special-use IPv4 ranges][iana] and the node's IPv4 address
-(even when it is public). This deployment is IPv4-only, and new IPv6 traffic is denied.
+The rules block [special-use IPv4 ranges][iana] and direct access to the
+node. This deployment is IPv4-only, and new IPv6 traffic is denied.
 The rules do not inspect HTTP, verify TLS, or authenticate Tap API clients.
 Keep Tap's admin password and do not expose its Service at the public edge.
 A fetch can still reach the explicitly allowed infrastructure ports; keep
@@ -43,10 +47,14 @@ dynamic.
 Flannel alone does not enforce Kubernetes `NetworkPolicy`, and an optional HTTP
 proxy would not protect a client that connects directly.
 
-For rollout, check that the firewall init container exits successfully and
-Tap's readiness probe passes. From the Tap network namespace, verify a DNS
+Apply the [player edge](../edge/players/) before updating Tap. Verify that
+`motet-tap-https` selects the router pod and has port 9444 in its endpoints.
+Check that the firewall init container exits successfully and Tap is ready.
+From the Tap network namespace, verify a DNS
 lookup, the database socket, and HTTPS to the configured PLC directory and relay.
-Check that loopback, link-local, a different ClusterIP, the node's public IP,
+Check HTTPS with assigned player and World hostnames through the private
+listener. An unknown TLS name on the same address must not reach NetBird.
+Check that loopback, link-local, a different ClusterIP, every other node port,
 IPv6, and a public non-443 port are blocked. Use disposable test endpoints
 rather than sending test traffic to unrelated hosts. From AppView, check the
 normal authenticated Tap connection; a passing outbound check alone would miss

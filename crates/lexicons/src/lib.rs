@@ -40,6 +40,40 @@ pub fn valid_directory_label(label: &str) -> bool {
         && !label.chars().any(char::is_control)
 }
 
+fn simple_dice(count: i64, sides: i64, modifier: i64) -> bool {
+    (1..=20).contains(&count) && (2..=1000).contains(&sides) && (-1000..=1000).contains(&modifier)
+}
+
+impl at_motet_pilot_dicedefs::Request {
+    /// Reject extensions rather than rolling with rules the player didn't request.
+    #[must_use]
+    pub fn is_simple(&self) -> bool {
+        self.extra.is_empty() && simple_dice(self.count, self.sides, self.modifier)
+    }
+}
+
+impl at_motet_pilot_dicedefs::Result {
+    /// A valid total alone cannot stand in for all the requested dice.
+    #[must_use]
+    pub fn is_simple(&self) -> bool {
+        self.extra.is_empty()
+            && simple_dice(self.count, self.sides, self.modifier)
+            && usize::try_from(self.count) == Ok(self.faces.len())
+            && self.faces.iter().all(|face| (1..=self.sides).contains(face))
+            && self.faces.iter().sum::<i64>() + self.modifier == self.total
+    }
+
+    /// Check the World's result against the request in the exact admitted post.
+    #[must_use]
+    pub fn matches_request(&self, request: &at_motet_pilot_dicedefs::Request) -> bool {
+        request.is_simple()
+            && self.is_simple()
+            && self.count == request.count
+            && self.sides == request.sides
+            && self.modifier == request.modifier
+    }
+}
+
 /// A record type: its collection NSID and record-key kind.
 pub trait Record {
     const NSID: &'static str;

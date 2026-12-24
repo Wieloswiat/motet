@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { world } from '#lib/motet/world.js';
+	import { accountLabel } from '#lib/components/accounts.js';
 	import CharacterForm from './CharacterForm.svelte';
 	import type { PageProps } from './$types';
 
@@ -31,7 +32,7 @@
 										{#if card.summary}<p class="m-character__epithet" dir="auto">
 												{card.summary}
 											</p>{/if}
-										<span class="m-character__owner">Played by {data.session.handle}</span>
+										<span class="m-character__owner">Played by {accountLabel(data.session)}</span>
 									</div>
 									<div class="m-character__foot">
 										<span class="m-chip m-chip--kind_fact"

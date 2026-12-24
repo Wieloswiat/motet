@@ -19,15 +19,22 @@ buildGoModule {
   patches = [
     ../patches/indigo-private-hosts.patch
     ../patches/indigo-signal-collections.patch
+    ../patches/indigo-hosted-sync.patch
   ];
   subPackages = [
     "cmd/relay"
     "cmd/tap"
   ];
 
-  # Both services use the CGO SQLite driver; integration checks own service tests.
+  # Both services use the CGO SQLite driver. The hosted checks use in-memory
+  # SQLite and signed repositories without opening a network listener.
   env.CGO_ENABLED = "1";
-  doCheck = false;
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    go test -run '^TestHosted' ./cmd/tap
+    runHook postCheck
+  '';
 
   meta = {
     description = "AT Protocol relay and Tap repository synchronization services";

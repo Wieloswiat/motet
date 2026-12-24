@@ -83,10 +83,7 @@ export const search = {
 			lane: 'In character',
 			laneIcon: 'theater_comedy',
 			when: 'Mar 3',
-			href: resolve('/w/[world]/play/[scene]', {
-				world: 'gilded-reach',
-				scene: 'feast-of-lanterns'
-			}),
+			href: resolve('/design/w/gilded-reach/visitor#h-read'),
 			isCharacter: true,
 			isAccount: false
 		},
@@ -133,10 +130,7 @@ export const search = {
 			world: 'The Gilded Reach',
 			mark: marks.vellum,
 			where: 'Harrowgate Keep, the great hall',
-			href: resolve('/w/[world]/play/[scene]', {
-				world: 'gilded-reach',
-				scene: 'feast-of-lanterns'
-			}),
+			href: resolve('/design/w/gilded-reach/visitor#h-read'),
 			archived: false
 		},
 		{

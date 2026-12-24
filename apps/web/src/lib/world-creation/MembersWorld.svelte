@@ -1,5 +1,7 @@
 <script lang="ts">
-	import { beforeNavigate } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { guardOwnerKey } from './guard.js';
+	import WorldDetails from './WorldDetails.svelte';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
 	import Membership from '#lib/components/Membership.svelte';
@@ -8,7 +10,7 @@
 	import MemberSceneOpen from '#lib/member-play/MemberSceneOpen.svelte';
 	import { didKey, generate, sign } from '#lib/owner-key/index.js';
 	import { signGenesis } from '#lib/plc/index.js';
-	import { forgetAttempt, keepAttempt, type ConsentHint } from './attempt.js';
+	import { forgetAttempt, keepAttempt, pauseAttempt, type ConsentHint } from './attempt.js';
 	import {
 		finishMembersWorld,
 		membersWorldStatus,
@@ -24,7 +26,7 @@
 		resumeAttempt,
 		hint,
 		oncompletion,
-		ondiscarded
+		onexit
 	}: {
 		actor: string;
 		worldHandleDomain: string | null;
@@ -32,7 +34,7 @@
 		resumeAttempt: string | null;
 		hint: ConsentHint;
 		oncompletion: (complete: boolean) => void;
-		ondiscarded: () => void;
+		onexit: () => void;
 	} = $props();
 
 	type View =
@@ -57,8 +59,7 @@
 
 	let view = $state<View>('checking');
 	let attempt = $state('');
-	let name = $state('');
-	let handle = $state('');
+
 	let draft = $state.raw<Draft | null>(null);
 	let backup = $state.raw<Backup | null>(null);
 	let verified = $state.raw<Signed | null>(null);
@@ -119,21 +120,7 @@
 		discardLocalKey();
 	});
 
-	function warnBeforeUnload(event: BeforeUnloadEvent): void {
-		if (!unsavedKey) return;
-
-		event.preventDefault();
-		event.returnValue = '';
-	}
-
-	beforeNavigate(({ cancel, willUnload }) => {
-		if (
-			unsavedKey &&
-			!willUnload &&
-			!window.confirm('Your draft isn’t ready to leave. Leave anyway?')
-		)
-			cancel();
-	});
+	guardOwnerKey(() => unsavedKey, 'Your draft isn’t ready to leave. Leave anyway?');
 
 	async function run(action: () => Promise<void>, notice = ''): Promise<void> {
 		if (busy || !active) return;
@@ -161,7 +148,8 @@
 
 		switch (status.phase) {
 			case 'preparing':
-				show(prepareAccepted ? 'details' : 'prepare');
+				// The hint only reveals the form. Reserve checks the provider’s grant.
+				show(prepareAccepted || hint === 'granted' ? 'details' : 'prepare');
 				break;
 			case 'reserving':
 			case 'reserved':
@@ -188,7 +176,7 @@
 
 	async function restore(): Promise<void> {
 		try {
-			applyStatus(await membersWorldStatus(attempt));
+			applyStatus(await membersWorldStatus(actor, attempt));
 		} catch (error) {
 			if (!active) return;
 
@@ -207,7 +195,7 @@
 			const id = crypto.randomUUID();
 
 			try {
-				keepAttempt(id);
+				keepAttempt(actor, id);
 			} catch {
 				message = 'This tab can’t keep your progress. Allow site storage before continuing.';
 
@@ -226,14 +214,20 @@
 		await restore();
 	}
 
-	async function reserve(): Promise<void> {
+	function retryReservation(): void {
+		const current = draft;
+
+		if (current) void run(() => reserve(current.handle, current.name));
+	}
+
+	async function reserve(handle: string, name: string): Promise<void> {
 		if (draft === null) {
 			const key = await generate();
 			const rotationKey = await didKey(key.publicKey);
 
 			if (!active) return;
 
-			draft = { key, rotationKey, handle: handle.trim(), name: name.trim() };
+			draft = { key, rotationKey, handle, name };
 		}
 
 		const local = draft;
@@ -298,7 +292,7 @@
 			signedOperation: verified?.signedOperation
 		});
 
-		const status = await membersWorldStatus(attempt);
+		const status = await membersWorldStatus(actor, attempt);
 
 		if (!active) return;
 
@@ -330,7 +324,7 @@
 	}
 
 	async function enter(): Promise<void> {
-		const status = await membersWorldStatus(attempt);
+		const status = await membersWorldStatus(actor, attempt);
 		const world = status.world;
 
 		if (!active) return;
@@ -372,14 +366,30 @@
 
 		if (!active) return;
 
-		forgetAttempt(attempt);
+		leaveSetup();
+	}
+
+	function setAside(): void {
+		try {
+			pauseAttempt(actor, attempt);
+		} catch {
+			message = 'This tab couldn’t keep the request. Stay here to check it again.';
+
+			return;
+		}
+
+		onexit();
+	}
+
+	function leaveSetup(): void {
+		forgetAttempt(actor, attempt);
 		discardLocalKey();
-		ondiscarded();
+		oncompletion(false);
+		onexit();
 	}
 </script>
 
 <svelte:window
-	onbeforeunload={warnBeforeUnload}
 	onpageshow={(event) => {
 		if (event.persisted && view === 'member') {
 			memberHandle = '';
@@ -405,50 +415,22 @@
 			onclick={() => run(prepare)}>Continue with your account</button
 		>
 	{:else if view === 'details'}
-		<form
-			class="members-details"
-			onsubmit={(event) => {
-				event.preventDefault();
-				void run(reserve);
-			}}
-		>
-			<div class="m-field__root">
-				<label class="m-field__label" for="member-world-name">World name</label>
-				<div class="m-input__root">
-					<input
-						id="member-world-name"
-						class="m-input__control"
-						bind:value={name}
-						maxlength="640"
-						required
-						disabled={busy || draft !== null}
-					/>
-				</div>
-			</div>
-			<div class="m-field__root">
-				<label class="m-field__label" for="member-world-handle">World handle</label>
-				<div class="m-input__root">
-					<input
-						id="member-world-handle"
-						class="m-input__control"
-						bind:value={handle}
-						placeholder={`your-world.${worldHandleDomain ?? 'example.com'}`}
-						autocomplete="off"
-						autocapitalize="none"
-						spellcheck="false"
-						required
-						disabled={busy || draft !== null}
-					/>
-				</div>
-			</div>
+		{#if draft}
+			<p>@{draft.handle}</p>
 			<button
 				class="m-button m-button--variant_filled action"
-				type="submit"
-				disabled={busy || !handle.trim() || !name.trim()}
+				type="button"
+				disabled={busy}
+				onclick={retryReservation}>Retry</button
 			>
-				{draft === null ? 'Continue to backup' : 'Retry'}</button
-			>
-		</form>
+		{:else}
+			<WorldDetails
+				domain={worldHandleDomain}
+				{busy}
+				button="Continue to backup"
+				oncreate={(handle, name) => run(() => reserve(handle, name))}
+			/>
+		{/if}
 	{:else if view === 'backup' && backup !== null}
 		<WorldOwnerBackup
 			key={backup.draft.key}
@@ -495,7 +477,7 @@
 			{/if}
 		</div>
 	{:else if view === 'created'}
-		<p>You checked your backup. Open your World to check your access.</p>
+		<p>Open your World to manage scenes and invitations.</p>
 		<button
 			class="m-button m-button--variant_filled action"
 			type="button"
@@ -506,7 +488,10 @@
 		<p>Member access confirmed.</p>
 		<p>Who can read scenes: World members.</p>
 		{#if memberPlay === 'available'}
-			<MemberSceneOpen world={memberDid} onrecheck={() => run(enter)} />
+			<a class="m-button m-button--variant_text action" href={resolve('/play/continue')}
+				>Member scenes</a
+			>
+			<MemberSceneOpen {actor} world={memberDid} onrecheck={() => run(enter)} />
 			<button
 				class="m-button m-button--variant_outline"
 				type="button"
@@ -537,24 +522,43 @@
 			{view === 'unsaved' ? 'Discard draft and start again' : 'Start again'}</button
 		>
 	{:else if view === 'unavailable'}
-		<p>Return with the same account and tab before trying again.</p>
+		<p>Only the original sign-in can continue this setup. The World may already exist.</p>
+		<p>
+			You can set this request aside in this tab without cancelling it. Check your Worlds before
+			starting another.
+		</p>
+		{#if memberPlay === 'available'}
+			<a class="m-button m-button--variant_outline action" href={resolve('/play/continue')}
+				>Return to member scenes</a
+			>
+		{/if}
 		<button
 			class="m-button m-button--variant_text action"
 			type="button"
 			disabled={busy}
 			onclick={() => run(restore)}>Check again</button
 		>
+		<button
+			class="m-button m-button--variant_text action"
+			type="button"
+			disabled={busy}
+			onclick={setAside}>Set aside and return to setup</button
+		>
 	{/if}
 	{#if message}<p role="alert">{message}</p>{/if}
+	{#if view === 'created' || view === 'member'}
+		<button
+			class="m-button m-button--variant_text action"
+			type="button"
+			disabled={busy}
+			onclick={leaveSetup}>Start another World</button
+		>
+	{:else if (view === 'prepare' && attempt) || view === 'details' || view === 'finish'}
+		<button
+			class="m-button m-button--variant_text action"
+			type="button"
+			disabled={busy}
+			onclick={() => run(discard)}>Discard draft</button
+		>
+	{/if}
 </section>
-
-<style>
-	.members-details {
-		display: grid;
-		gap: 16px;
-		justify-items: start;
-	}
-	.members-details > .m-field__root {
-		width: 100%;
-	}
-</style>

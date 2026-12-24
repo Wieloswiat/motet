@@ -1,0 +1,41 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.deletePost",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Delete the signed-in author's public post only if the admitted version is still current. Deletion withdraws all earlier versions at this address from Motet after indexing. Public copies may remain.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["uri", "cid"],
+					"properties": {
+						"uri": { "type": "string", "format": "at-uri" },
+						"cid": { "type": "string", "format": "cid" }
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"description": "The requested version. The author's host confirmed that no record is current at this address.",
+					"required": ["uri", "cid"],
+					"properties": {
+						"uri": { "type": "string", "format": "at-uri" },
+						"cid": { "type": "string", "format": "cid" }
+					}
+				}
+			},
+			"errors": [
+				{ "name": "NotFound", "description": "No visible public admission matches this version." },
+				{ "name": "PostConflict", "description": "Another version is current at this address." },
+				{
+					"name": "UpstreamFailure",
+					"description": "Could not confirm deletion with the author’s host."
+				}
+			]
+		}
+	}
+}

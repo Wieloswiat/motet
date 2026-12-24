@@ -1,0 +1,86 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.listMemberWorlds",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Use a single-use token for the tenor’s own DID to list the issuer’s current hosted Worlds and invitations.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 256,
+							"description": "Opaque continuation for this account. Even an empty page can have a continuation."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "worlds"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"worlds": {
+							"type": "array",
+							"maxLength": 16,
+							"items": {
+								"type": "ref",
+								"ref": "#world"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 256,
+							"description": "Opaque continuation for this account. Even an empty page can have a continuation."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		},
+		"world": {
+			"type": "object",
+			"required": ["did", "status", "membersOnly"],
+			"properties": {
+				"did": {
+					"type": "string",
+					"format": "did"
+				},
+				"handle": {
+					"type": "string",
+					"format": "handle"
+				},
+				"displayName": {
+					"type": "string",
+					"maxLength": 640,
+					"description": "Name from the World’s public meta Space, when available."
+				},
+				"status": {
+					"type": "string",
+					"enum": ["owner", "member", "invited"]
+				},
+				"membersOnly": {
+					"type": "boolean",
+					"description": "The World uses members-only scenes. Membership alone does not grant scene access."
+				}
+			}
+		}
+	}
+}

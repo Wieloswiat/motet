@@ -114,7 +114,7 @@
 			const existingSearch = document.querySelector<HTMLInputElement>('main input[type="search"]');
 
 			if (existingSearch) existingSearch.focus();
-			else void goto(resolve('/search'));
+			else void goto(resolve('/design/search'));
 		}
 	}
 
@@ -131,7 +131,7 @@
 
 <div class="m-chrome__root" bind:this={rootEl}>
 	<nav class="m-chrome__island" aria-label="Motet">
-		<a class="m-chrome__home" href={resolve('/')} aria-label="Motet home">motet</a>
+		<a class="m-chrome__home" href={resolve('/design/shelves')} aria-label="Motet home">motet</a>
 		<span class="m-chrome__sep" aria-hidden="true"></span>
 		<div style="position: relative; display: flex">
 			<button
@@ -219,7 +219,7 @@
 					<a
 						class="m-menu__item"
 						role="menuitem"
-						href={resolve('/search')}
+						href={resolve('/design/search')}
 						onclick={() => close(false)}
 						><span class="m-icon" aria-hidden="true">explore</span>Find a World</a
 					>
@@ -237,7 +237,7 @@
 	<nav class="m-chrome__island" aria-label="Account and activity">
 		<a
 			class="m-chrome__search"
-			href={resolve('/search')}
+			href={resolve('/design/search')}
 			aria-label="Search"
 			style="text-decoration: none"
 			><span class="m-icon" aria-hidden="true">search</span><span class="m-chrome__label"
@@ -246,7 +246,7 @@
 		>
 		<a
 			class="m-icon-button m-icon-button--variant_standard"
-			href={resolve('/inbox')}
+			href={resolve('/design/inbox')}
 			aria-label={inbox > 0 ? `Inbox, ${inbox} items need you` : 'Inbox'}
 			aria-current={current === 'inbox' ? 'page' : undefined}
 			style="text-decoration: none"
@@ -297,17 +297,19 @@
 						</span>
 					</div>
 					<hr class="m-menu__separator" />
+					{#if account !== 'nadia'}
+						<a
+							class="m-menu__item"
+							role="menuitem"
+							href={resolve('/design/profile/[handle]', { handle: person.handle })}
+							onclick={() => close(false)}
+							><span class="m-icon" aria-hidden="true">person</span>Profile</a
+						>
+					{/if}
 					<a
 						class="m-menu__item"
 						role="menuitem"
-						href={resolve('/profile/[handle]', { handle: person.handle })}
-						onclick={() => close(false)}
-						><span class="m-icon" aria-hidden="true">person</span>Profile</a
-					>
-					<a
-						class="m-menu__item"
-						role="menuitem"
-						href={resolve('/settings')}
+						href={resolve('/design/settings')}
 						onclick={() => close(false)}
 						><span class="m-icon" aria-hidden="true">settings</span>Settings</a
 					>

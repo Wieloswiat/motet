@@ -1,33 +1,63 @@
 <script lang="ts">
 	import { at_motet_pilot_membership as membership } from '@motet/lexicons';
-	import { flushSync, onMount } from 'svelte';
+	import { flushSync, onDestroy, onMount } from 'svelte';
 	import { procedure, XrpcError } from '#lib/api.js';
+	import AccountPicker from './AccountPicker.svelte';
+	import { playerLabels } from './players.js';
 
-	let { world, actor }: { world: string; actor: string } = $props();
+	let {
+		world,
+		actor,
+		onstatus
+	}: { world: string; actor: string; onstatus?: (status: string, membersOnly?: boolean) => void } =
+		$props();
 
 	type Change =
 		| { action: 'invite'; member: string }
-		| { action: 'accept' | 'decline'; revision: string }
+		| { action: 'accept' | 'decline' | 'leave'; revision: string }
 		| { action: 'remove' | 'cancel'; member: string; revision: string };
 
 	let result = $state.raw<membership.MembershipOutput | null>(null);
 	let retry = $state.raw<membership.MembershipInput | null>(null);
 	let target = $state('');
+	let input = $state('');
+	let labels = $state.raw<Map<string, string>>(new Map());
 	let removing = $state('');
 	let busy = $state(false);
 	let issue = $state('');
 	let hidden = $state(false);
+	let left = $state(false);
+	let leaveDialog = $state<HTMLDialogElement>();
+	const id = $props.id();
+	const requests = new AbortController();
+
+	$effect(() => {
+		labels = new Map();
+
+		if (result?.status !== 'owner' || !result.invitations || !result.members) return;
+		const dids = [...result.invitations, ...result.members].map(({ member }) => member);
+		const controller = new AbortController();
+		void playerLabels(actor, dids, controller.signal).then((entries) => {
+			if (!controller.signal.aborted) labels = entries;
+		});
+
+		return () => controller.abort();
+	});
 
 	onMount(() => {
 		void refresh();
 	});
 
+	onDestroy(() => requests.abort());
+
 	function hide(): void {
+		requests.abort();
 		flushSync(() => {
 			hidden = true;
 			result = null;
 			retry = null;
-			target = '';
+			clearTarget();
+			onstatus?.('');
 			removing = '';
 		});
 	}
@@ -41,7 +71,7 @@
 	}
 
 	async function send(input: membership.MembershipInput): Promise<void> {
-		if (busy || hidden) return;
+		if (busy || requests.signal.aborted) return;
 
 		busy = true;
 		issue = '';
@@ -51,18 +81,23 @@
 		try {
 			const reply = await procedure<membership.MembershipInput, membership.MembershipOutput>(
 				membership.MembershipNsid,
-				input
+				input,
+				requests.signal
 			);
 
-			if (hidden) return;
+			if (requests.signal.aborted) return;
 			result = reply;
+			left = input.action === 'leave' && reply.status === 'outside';
+			onstatus?.(reply.status, reply.membersOnly);
 
-			if (input.action === 'invite' || reply.status !== 'owner') target = '';
+			if (input.action === 'invite' || reply.status !== 'owner') clearTarget();
 		} catch (error) {
-			if (hidden) return;
+			if (requests.signal.aborted) return;
 
 			// A failed refresh or conflict must not leave the previous roster actionable.
 			result = null;
+			clearTarget();
+			onstatus?.('');
 			const code = error instanceof XrpcError ? error.error : '';
 
 			if (code === 'AuthRequired' || code === 'OAuthSessionRequired') {
@@ -71,15 +106,25 @@
 				issue = 'Membership may have changed. Refresh before trying again.';
 			} else if (code === 'InvalidRequest') {
 				issue = 'Check the DID and refresh membership.';
-			} else if (code === 'Forbidden' || code === 'NotFound' || input.action === 'status') {
+			} else if (code === 'Forbidden' && input.action === 'invite') {
+				issue =
+					'We couldn’t invite this player. For members-only play, choose an active Motet account.';
+			} else if (code === 'Forbidden' || code === 'NotFound') {
 				issue = 'We couldn’t confirm membership. Check the World DID and your account.';
+			} else if (input.action === 'status') {
+				issue = 'We couldn’t check membership. Try again later.';
 			} else {
 				issue = 'We couldn’t confirm the change. Retry the same request or refresh membership.';
 				retry = input;
 			}
 		} finally {
-			busy = false;
+			if (!requests.signal.aborted) busy = false;
 		}
+	}
+
+	function clearTarget() {
+		input = '';
+		target = '';
 	}
 
 	function invite(event: SubmitEvent): void {
@@ -87,7 +132,7 @@
 		const member = target.trim();
 
 		if (!member.startsWith('did:') || member === actor || member === world) {
-			issue = 'Enter another player’s DID.';
+			issue = 'Choose another player.';
 
 			return;
 		}
@@ -103,45 +148,34 @@
 	}}
 />
 
+{#snippet player(member: string)}
+	<span>
+		{#if labels.has(member)}<strong>@{labels.get(member)}</strong>{/if}
+		<bdi class="m-field__help">{member}</bdi>
+	</span>
+{/snippet}
+
 {#if !hidden}
 	<section class="membership" aria-label="World membership" aria-busy={busy}>
-		<div class="identity">
-			<p>World DID: <strong>{world}</strong></p>
-			<p>Your player DID: <strong>{actor}</strong></p>
-		</div>
 		{#if result?.status === 'owner' && result.invitations && result.members}
 			<form method="post" onsubmit={invite}>
-				<div class="m-field__root">
-					<label class="m-field__label" for="invite-player">Player DID</label>
-					<div class="m-input__root">
-						<input
-							id="invite-player"
-							class="m-input__control"
-							bind:value={target}
-							autocomplete="off"
-							autocapitalize="none"
-							spellcheck="false"
-							maxlength="512"
-							required
-							disabled={busy}
-							aria-describedby="invite-help"
-						/>
-					</div>
-				</div>
-				<button class="m-button m-button--variant_filled" type="submit" disabled={busy}
+				<AccountPicker
+					{actor}
+					label="Player handle or DID"
+					bind:input
+					bind:did={target}
+					disabled={busy}
+				/>
+				<button class="m-button m-button--variant_filled" type="submit" disabled={busy || !target}
 					>Invite player</button
 				>
 			</form>
-			<p class="m-field__help" id="invite-help">
-				Check the player’s DID before inviting them. Share the World DID with them privately so they
-				can accept.
-			</p>
 			<h3>Pending invitations · {result.invitations.length}</h3>
 			{#if result.invitations.length}
 				<ul>
 					{#each result.invitations as { member, revision } (member)}
 						<li>
-							<span>{member}</span>
+							{@render player(member)}
 							<button
 								class="m-button m-button--variant_text m-button--size_sm"
 								type="button"
@@ -158,7 +192,7 @@
 				<ul>
 					{#each result.members as { member, revision } (member)}
 						<li>
-							<span>{member}</span>
+							{@render player(member)}
 							{#if removing === member}
 								<p>Remove this player from the World? Their posts will remain.</p>
 								<button
@@ -188,7 +222,7 @@
 			{/if}
 		{:else if result?.status === 'invited' && result.revision}
 			{@const revision = result.revision}
-			<p>The owner has invited you to join this World. Check the World DID before accepting.</p>
+			<p>The owner invited you to join this World.</p>
 			<div class="choices">
 				<button
 					class="m-button m-button--variant_filled"
@@ -205,9 +239,46 @@
 			</div>
 		{:else if result?.status === 'member'}
 			<p role="status">You’re a member of this World.</p>
+			{#if result.revision}
+				{@const revision = result.revision}
+				<div class="choices">
+					<button
+						class="m-button m-button--variant_text m-button--tone_danger"
+						type="button"
+						disabled={busy}
+						onclick={() => leaveDialog?.showModal()}>Leave World</button
+					>
+				</div>
+				<dialog
+					class="m-dialog__root"
+					bind:this={leaveDialog}
+					aria-labelledby="{id}-leave"
+					aria-describedby="{id}-consequences"
+				>
+					<h2 class="m-dialog__title" id="{id}-leave">Leave this World?</h2>
+					<p class="m-dialog__body" id="{id}-consequences">
+						Your posts will remain, and you’ll need a new invitation to rejoin.
+					</p>
+					<div class="m-dialog__actions">
+						<button
+							class="m-button m-button--variant_text"
+							type="button"
+							onclick={() => leaveDialog?.close()}>Stay in World</button
+						>
+						<button
+							class="m-button m-button--variant_filled m-button--tone_danger"
+							type="button"
+							onclick={() => {
+								leaveDialog?.close();
+								void change({ action: 'leave', revision });
+							}}>Confirm leaving</button
+						>
+					</div>
+				</dialog>
+			{/if}
 		{:else if result?.status === 'outside'}
 			<p role="status">
-				No invitation is pending. Share your player DID with the owner to request one.
+				{left ? 'You left this World.' : 'No invitation is pending for this account.'}
 			</p>
 		{:else if result}
 			<p role="alert">We couldn’t confirm membership.</p>
@@ -232,10 +303,21 @@
 				<span class="m-icon" aria-hidden="true">refresh</span>Refresh membership
 			</button>
 		</div>
+		<details class="identity">
+			<summary>World and player IDs</summary>
+			<p>World DID: <strong>{world}</strong></p>
+			<p>Your player DID: <strong>{actor}</strong></p>
+		</details>
 	</section>
 {/if}
 
 <style>
+	dialog {
+		margin: auto;
+	}
+	dialog p {
+		margin-top: 8px;
+	}
 	.membership {
 		display: grid;
 		width: 100%;
@@ -262,7 +344,6 @@
 		border-top: 1px solid var(--line);
 	}
 	li,
-	form,
 	.choices {
 		display: flex;
 		flex-wrap: wrap;
@@ -270,11 +351,18 @@
 		gap: 8px;
 	}
 	form {
-		align-items: flex-end;
-	}
-	.m-field__root {
-		flex: 1 1 18rem;
+		display: grid;
+		gap: 8px;
 		min-width: 0;
+	}
+	form > button {
+		justify-self: start;
+	}
+	summary {
+		cursor: pointer;
+	}
+	li bdi {
+		display: block;
 	}
 	li {
 		padding-block: 8px;

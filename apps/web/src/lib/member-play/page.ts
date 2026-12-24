@@ -1,7 +1,11 @@
+import { decodeRoll, type RollResult } from '../components/dice.js';
+import { playerDid } from '../components/players.js';
+
 const maxScenePlaces = 16;
 const maxTitleBytes = 1200;
 const maxBodyBytes = 65_536;
 const utf8 = new TextEncoder();
+const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
 type JsonObject = { [name: string]: JsonValue | undefined };
 
@@ -10,7 +14,14 @@ export type JsonValue = null | boolean | number | string | JsonObject | JsonValu
 export type Place = { epoch: number; seq: number };
 
 export type MemberPlace = { place: Place } & (
-	| { kind: 'post'; body: string; register: 'in-character' | 'out-of-character' }
+	| {
+			kind: 'post';
+			body: string;
+			register: 'in-character' | 'out-of-character';
+			author: string;
+			createdAt?: string;
+			roll?: RollResult;
+	  }
 	| { kind: 'withheld' }
 );
 
@@ -60,17 +71,46 @@ function decodeMemberPlace(value: JsonValue): MemberPlace | null {
 	if (value.kind === 'withheld')
 		return hasFields(value, ['kind', 'place']) ? { kind: 'withheld', place } : null;
 
-	const { kind, register, body } = value;
+	const { kind, register, body, author, createdAt } = value;
+	const fields = ['kind', 'place', 'body', 'register', 'author'];
+	let roll: RollResult | undefined;
+
+	if (Object.hasOwn(value, 'roll')) {
+		if (!isObject(value.roll)) return null;
+		const result = decodeRoll(value.roll);
+
+		if (!result) return null;
+		roll = result;
+		fields.push('roll');
+	}
+
+	if (Object.hasOwn(value, 'createdAt')) {
+		if (
+			!boundedText(createdAt, 64) ||
+			!timestamp.test(createdAt) ||
+			!Number.isFinite(Date.parse(createdAt))
+		)
+			return null;
+		fields.push('createdAt');
+	}
 
 	if (
 		kind !== 'post' ||
-		!hasFields(value, ['kind', 'place', 'body', 'register']) ||
+		!hasFields(value, fields) ||
+		!isText(author) ||
+		!playerDid(author) ||
 		(register !== 'in-character' && register !== 'out-of-character') ||
 		!boundedText(body, maxBodyBytes)
 	)
 		return null;
 
-	return { kind, place, register, body };
+	const post: MemberPlace = { kind, place, register, body, author };
+
+	if (isText(createdAt)) post.createdAt = createdAt;
+
+	if (roll) post.roll = roll;
+
+	return post;
 }
 
 function laterThan(place: Place, previous: Place): boolean {

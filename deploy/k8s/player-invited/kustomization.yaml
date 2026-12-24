@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: motet
+resources:
+  - ../player-pds
+  - service.yaml
+patches:
+  - path: listener.yaml
+images:
+  - name: ghcr.io/wieloswiat/motet-appview
+    newName: localhost:5000/motet-appview
+    digest: sha256:ebabaa53b3e080748a59e87fe56b5d6723e9c1de171899b26fcfe2aff6e0fe54

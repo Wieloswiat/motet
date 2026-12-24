@@ -27,6 +27,12 @@ pub fn run(packages: Option<PathBuf>) -> std::io::Result<()> {
         limits: wire.limits.clamp_to_ceiling(),
     };
     apply_job_limits(job.limits)?;
+    // Each process renders one post. A pool sized for the host can exhaust
+    // the job's address space on thread stacks before Typst sees the post.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build_global()
+        .map_err(std::io::Error::other)?;
     let mut stdout = std::io::stdout().lock();
     match wire.format {
         Format::Svg => serde_json::to_writer(&mut stdout, &render(&job, packages)).map_err(std::io::Error::other)?,

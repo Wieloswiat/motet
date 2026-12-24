@@ -92,6 +92,7 @@ typst-html = "0.15.1"
 typst-assets = { version = "0.15.1", features = ["fonts"] }
 typst-layout = "0.15.1"
 typst-svg = "0.15.1"
+rayon = "1.12"
 rlimit = "0.11"
 
 # Testing.

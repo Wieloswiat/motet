@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { opening } from '#lib/member-play/attempt.js';
+import { storePostAttempt } from '#lib/member-play/post.js';
 import { render } from 'vitest-browser-svelte';
 import { replies } from '../../../../test/member-requests.js';
 import MemberSceneOpen from '#lib/member-play/MemberSceneOpen.svelte';
@@ -6,6 +8,7 @@ import MemberPage from './+page.svelte';
 import type { PageProps } from './$types';
 
 const world = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+const actor = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
 const label = 'Follow the river';
 const choice = 'f'.repeat(64);
 const title = 'A private title';
@@ -14,7 +17,10 @@ const props: PageProps = {
 	params: {},
 	form: null,
 	data: {
-		session: { did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb', handle: 'member.example.test' },
+		canManageInvites: false,
+		playerDomain: null,
+		memberPlayEnabled: true,
+		session: { did: actor, handle: 'member.example.test' },
 		memberPlay: 'available',
 		pending: null,
 		postingAvailable: false
@@ -23,6 +29,8 @@ const props: PageProps = {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	opening.write(actor, null);
+	storePostAttempt(actor, null);
 });
 
 // A default label copied from the title would expose it to every member before scene approval.
@@ -31,7 +39,11 @@ it.each(['', label])(
 	async (directoryLabel) => {
 		const requests = replies(Response.json({ attempt: crypto.randomUUID() }));
 
-		const screen = await render(MemberSceneOpen, { world, onrecheck: async () => {} });
+		const screen = await render(MemberSceneOpen, {
+			world,
+			actor,
+			onrecheck: async () => {}
+		});
 
 		await screen.getByRole('button', { name: 'Open a scene' }).click();
 		await screen.getByRole('textbox', { name: 'Scene title' }).fill(title);
@@ -84,4 +96,356 @@ it('sends only the chosen opaque value and forgets the label when access is stal
 	for (const value of [world, label, choice]) {
 		expect(saved).not.toContain(value);
 	}
+});
+
+// A role says nothing about who can read scenes. A public World must not send
+// the player to private consent, including accounts without private play.
+it.each([
+	{ status: 'owner', memberPlay: 'available' },
+	{ status: 'member', memberPlay: 'off' }
+] as const)(
+	'opens a public World by DID for a $status without private consent',
+	async ({ status, memberPlay }) => {
+		const requests = replies(
+			Response.json({ status, membersOnly: false, invitations: [], members: [] })
+		);
+
+		const screen = await render(MemberPage, { ...props, data: { ...props.data, memberPlay } });
+		await screen.getByRole('textbox', { name: 'World DID' }).fill(world);
+		await screen.getByRole('button', { name: 'Check invitations' }).click();
+		await expect
+			.element(screen.getByRole('link', { name: 'View public World' }))
+			.toHaveAttribute('href', `/w/${encodeURIComponent(world)}`);
+		await expect
+			.element(screen.getByRole('button', { name: 'Find scenes' }))
+			.not.toBeInTheDocument();
+		expect(requests).toEqual([{ action: 'status', world, actor }]);
+	}
+);
+
+// A stale public row must never put the DID in a link after a private status
+// reply. Losing the next reply must remove the previous owner's controls.
+it('uses the live scene policy and withdraws access when membership cannot be checked', async () => {
+	replies(
+		Response.json({
+			worlds: [{ did: world, displayName: title, status: 'owner', membersOnly: false }]
+		}),
+		Response.json({ status: 'owner', membersOnly: true, invitations: [], members: [] }),
+		new Response(null, { status: 503 })
+	);
+	const screen = await render(MemberPage, props);
+	await screen.getByRole('button', { name: 'Show my Worlds and invitations' }).click();
+	await screen.getByRole('button', { name: /A private title/ }).click();
+	const check = screen.getByRole('button', { name: 'Check access to open scenes' });
+	const publicWorld = screen.getByRole('link', { name: 'View public World' });
+	await expect.element(check).toBeVisible();
+	await expect.element(publicWorld).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Refresh membership' }).click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(check).not.toBeInTheDocument();
+	await expect.element(publicWorld).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Invite player' }))
+		.not.toBeInTheDocument();
+});
+
+// A direct invitation has no directory row. Neither the invitation nor a
+// policy-free role can safely identify a private World for a roster request.
+it('waits for a confirmed private membership and a click before looking for scenes by DID', async () => {
+	const requests = replies(
+		Response.json({ status: 'invited', revision: 'r', membersOnly: true }),
+		Response.json({ status: 'member' }),
+		Response.json({ status: 'member', membersOnly: true }),
+		Response.json({ directory: 'empty' })
+	);
+
+	const screen = await render(MemberPage, props);
+	await screen.getByRole('textbox', { name: 'World DID' }).fill(world);
+	await screen.getByRole('button', { name: 'Check invitations' }).click();
+	const play = screen.getByRole('button', { name: 'Find scenes' });
+	await screen.getByRole('button', { name: 'Accept invitation' }).click();
+	await expect.element(screen.getByText('You’re a member of this World.')).toBeVisible();
+	await expect.element(play).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Refresh membership' }).click();
+	await expect.element(play).toBeVisible();
+	await expect
+		.element(screen.getByRole('link', { name: 'View public World' }))
+		.not.toBeInTheDocument();
+	expect(requests).toHaveLength(3);
+	await play.click();
+	await expect.element(screen.getByText('No scenes yet.')).toBeVisible();
+	expect(requests.at(-1)).toEqual({ action: 'selectRoster', world });
+});
+
+// An inferred permission from a directory row would reveal scenes before acceptance,
+// and an actor link for a private World would leave its ID in history and server logs.
+it('accepting a listed invitation still requires an explicit scene lookup', async () => {
+	const item = { did: world, displayName: title, membersOnly: true, status: 'invited' };
+
+	const requests = replies(
+		Response.json({ worlds: [], cursor: 'next' }),
+		Response.json({ worlds: [item] }),
+		Response.json({ status: 'invited', revision: 'r' }),
+		Response.json({ status: 'member' }),
+		Response.json({ directory: 'empty' })
+	);
+
+	const screen = await render(MemberPage, props);
+	expect(requests).toEqual([]);
+	await screen.getByRole('button', { name: 'Show my Worlds and invitations' }).click();
+	await screen.getByRole('button', { name: 'More Worlds' }).click();
+	await screen.getByRole('button', { name: /A private title/ }).click();
+	const play = screen.getByRole('button', { name: 'Find scenes' });
+	await expect.element(play).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Accept invitation' }).click();
+	await expect.element(play).toBeVisible();
+	expect(requests).toHaveLength(4);
+	expect(requests[1]).toEqual({ cursor: 'next' });
+	expect(requests[3]).toMatchObject({ action: 'accept', world, revision: 'r' });
+
+	for (const link of screen.getByRole('link').elements()) {
+		expect(decodeURIComponent(link.getAttribute('href') ?? '')).not.toContain(world);
+	}
+
+	await play.click();
+	await expect.element(screen.getByText('Member access confirmed.')).toBeVisible();
+	expect(requests.at(-1)).toEqual({ action: 'selectRoster', world });
+	const saved = JSON.stringify([localStorage, sessionStorage, history.state]);
+	expect(saved).not.toContain(title);
+	expect(saved).not.toContain(world);
+});
+
+// A fresh open after a dropped response would duplicate the scene. The tab may
+// keep the operation ID, not the title, label, player, or an instruction to send.
+it('reload retries a private scene only by explicit confirmation of the original attempt', async () => {
+	const attempt = crypto.randomUUID();
+	const id = crypto.randomUUID();
+	const player = 'did:plc:cccccccccccccccccccccccc';
+
+	const requests = replies(
+		Response.json({ attempt }),
+		new Response(null, { status: 503 }),
+		Response.json({
+			opened: true,
+			continuation: 'selected',
+			pending: { id, purpose: 'read', status: 'selected' }
+		})
+	);
+
+	const draft = await render(MemberSceneOpen, {
+		world,
+		actor,
+		onrecheck: async () => {}
+	});
+
+	await draft.getByRole('button', { name: 'Open a scene' }).click();
+	await draft.getByRole('textbox', { name: 'Scene title' }).fill(title);
+	await draft.getByRole('combobox', { name: 'Cast members (optional)' }).fill(player);
+	await draft.getByRole('button', { name: 'Review scene' }).click();
+	await draft.getByRole('button', { name: 'Open scene', exact: true }).click();
+	await expect.element(draft.getByRole('alert')).toBeVisible();
+	await draft.unmount();
+
+	const other = await render(MemberPage, {
+		...props,
+		data: {
+			...props.data,
+			session: { did: 'did:plc:dddddddddddddddddddddddd', handle: 'other.example.test' },
+			pending: { id: crypto.randomUUID(), purpose: 'read', status: 'opening' }
+		}
+	});
+
+	await expect
+		.element(other.getByText('Check the request in the tab where you started it.'))
+		.toBeVisible();
+	await expect
+		.element(other.getByRole('button', { name: 'Retry the same opening' }))
+		.not.toBeInTheDocument();
+	await other.unmount();
+
+	const screen = await render(MemberPage, {
+		...props,
+		data: { ...props.data, pending: { id, purpose: 'read', status: 'opening' } }
+	});
+
+	const retry = screen.getByRole('button', { name: 'Retry the same opening' });
+	await expect.element(retry).toBeVisible();
+	expect(requests).toEqual([{ action: 'stage', world, title, cast: [player] }, { attempt }]);
+
+	for (const secret of [title, world, player])
+		expect(JSON.stringify([localStorage, sessionStorage])).not.toContain(secret);
+	await retry.click();
+	await expect.element(screen.getByRole('button', { name: 'View scene' })).toBeVisible();
+	expect(requests.slice(1)).toEqual([{ attempt }, { attempt }]);
+	expect(opening.read(actor)).toBeNull();
+});
+
+// An owner label in the World directory can be stale. Neither it nor a new
+// OAuth callback authorizes opening without the current role and exact World.
+it.each(['owner', 'member'])(
+	'rechecks the current %s role before preparing to open a private scene',
+	async (status) => {
+		const requests = replies(
+			Response.json({
+				worlds: [{ did: world, displayName: title, status: 'owner', membersOnly: true }]
+			}),
+			Response.json({ status, members: [], invitations: [] }),
+			Response.json({ did: world, access: 'member', sceneRead: 'membersOnly' })
+		);
+
+		const screen = await render(MemberPage, props);
+		await screen.getByRole('button', { name: 'Show my Worlds and invitations' }).click();
+		await screen.getByRole('button', { name: /A private title/ }).click();
+		await expect.element(screen.getByRole('button', { name: 'Find scenes' })).toBeVisible();
+		const check = screen.getByRole('button', { name: 'Check access to open scenes' });
+		const open = screen.getByRole('button', { name: 'Open a scene' });
+		await expect.element(open).not.toBeInTheDocument();
+		expect(requests).toHaveLength(2);
+
+		if (status === 'member') {
+			await expect.element(check).not.toBeInTheDocument();
+
+			return;
+		}
+
+		await check.click();
+		await expect.element(open).toBeVisible();
+		expect(requests.slice(2)).toEqual([{ world, resume: 'play' }]);
+	}
+);
+
+const next = { epoch: 1, seq: 0 };
+const firstPage = { title, places: [{ kind: 'withheld', place: next }], next };
+
+function openComposer(id: string) {
+	return render(MemberPage, {
+		...props,
+		data: {
+			...props.data,
+			postingAvailable: true,
+			pending: { id, purpose: 'post', status: 'ready' }
+		}
+	});
+}
+
+// A network failure must hide the last page, not act like consent to discard an unsaved post.
+it('restores a private draft and roll only after reading the same selection again', async () => {
+	const id = crypto.randomUUID();
+	const text = 'Unpublished private post';
+	const requests = replies(Response.json(firstPage), Response.error(), Response.json(firstPage));
+	const screen = await openComposer(id);
+	const view = screen.getByRole('button', { name: 'View scene' });
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	await view.click();
+	await editor.fill(text);
+	await screen.getByRole('combobox', { name: 'Posting as' }).selectOptions('out-of-character');
+	await screen.getByRole('button', { name: 'Add roll' }).click();
+	await screen.getByRole('spinbutton', { name: 'Modifier' }).fill('7');
+	await screen.getByRole('button', { name: 'Next page' }).click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(screen.getByText(title)).not.toBeInTheDocument();
+	await expect.element(editor).not.toBeInTheDocument();
+	vi.stubGlobal('confirm', () => false);
+	await screen.getByRole('button', { name: 'Cancel request' }).click();
+	await view.click();
+	await expect.element(editor).toHaveValue(text);
+	await expect
+		.element(screen.getByRole('combobox', { name: 'Posting as' }))
+		.toHaveValue('out-of-character');
+	await expect.element(screen.getByRole('spinbutton', { name: 'Modifier' })).toHaveValue(7);
+	expect(requests).toEqual([{ id }, { id, after: next }, { id }]);
+	expect(JSON.stringify([localStorage, sessionStorage, history.state])).not.toContain(text);
+});
+
+// An expired selection can reject a page turn or the send itself. Neither
+// should destroy the writer's only copy or let the old selection send again.
+it.each(['paging', 'sending'])(
+	'keeps only copyable text after access expires while %s',
+	async (step) => {
+		const id = crypto.randomUUID();
+		const text = 'A private draft after a long pause';
+
+		const requests = replies(
+			Response.json(firstPage),
+			Response.json({ error: 'NotFound' }, { status: 404 })
+		);
+
+		const screen = await openComposer(id);
+		await screen.getByRole('button', { name: 'View scene' }).click();
+		await screen.getByRole('textbox', { name: 'Write a post' }).fill(text);
+		await screen.getByRole('button', { name: 'Add roll' }).click();
+		await screen
+			.getByRole('button', { name: step === 'paging' ? 'Next page' : 'Post', exact: true })
+			.click();
+
+		const recovered = screen.getByRole('textbox', { name: 'Your draft text' });
+		await expect.element(recovered).toHaveValue(text);
+		await expect.element(recovered).toHaveAttribute('readonly');
+		await expect.element(screen.getByText(title)).not.toBeInTheDocument();
+		await expect
+			.element(
+				screen.getByRole('button', {
+					name: /^(View scene|Post|Send the same draft again|Remove roll)$/
+				})
+			)
+			.not.toBeInTheDocument();
+		expect(JSON.stringify([localStorage, sessionStorage, history.state])).not.toContain(text);
+
+		if (step === 'sending') {
+			await expect.element(screen.getByRole('button', { name: 'Check post status' })).toBeVisible();
+			await screen.rerender({
+				data: {
+					...props.data,
+					postingAvailable: true,
+					session: { did: 'did:plc:cccccccccccccccccccccccc', handle: 'other.example.test' }
+				}
+			});
+			await expect
+				.element(screen.getByRole('button', { name: 'Check post status' }))
+				.not.toBeInTheDocument();
+		} else {
+			vi.stubGlobal('confirm', () => false);
+			const discard = screen.getByRole('button', { name: 'Discard draft text' });
+			await discard.click();
+			await expect.element(recovered).toHaveValue(text);
+			vi.stubGlobal('confirm', () => true);
+			await discard.click();
+		}
+
+		await expect.element(recovered).not.toBeInTheDocument();
+		await expect
+			.element(screen.getByRole('button', { name: 'Show my Worlds and invitations' }))
+			.toBeVisible();
+		expect(requests).toHaveLength(2);
+	}
+);
+
+// Losing the page must not turn a retry into a new submission, or offer it before another read.
+it('keeps the original send frozen while the private scene is unavailable', async () => {
+	const id = crypto.randomUUID();
+
+	const requests = replies(
+		Response.json(firstPage),
+		Response.json({ status: 'prepared' }),
+		new Response(null, { status: 503 }),
+		Response.json(firstPage),
+		Response.json({ status: 'admitted', epoch: 1, seq: 1, published: true })
+	);
+
+	const screen = await openComposer(id);
+	const view = screen.getByRole('button', { name: 'View scene' });
+	const retry = screen.getByRole('button', { name: 'Send the same draft again' });
+	await view.click();
+	await screen.getByRole('textbox', { name: 'Write a post' }).fill('Private draft');
+	await screen.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.element(retry).toBeVisible();
+	await screen.getByRole('button', { name: 'Next page' }).click();
+	await expect.element(view).toBeVisible();
+	await expect.element(retry).not.toBeInTheDocument();
+	await view.click();
+	await retry.click();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted and published.');
+	expect(requests).toHaveLength(5);
+	expect(requests[1]).toMatchObject({ action: 'send', selection: id });
+	expect(requests[4]).toEqual(requests[1]);
 });

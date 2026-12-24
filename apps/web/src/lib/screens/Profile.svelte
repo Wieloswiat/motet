@@ -36,7 +36,7 @@
 						</div>
 						<div style="display: flex; gap: 8px; align-items: center">
 							{#if data.own}
-								<a class="m-button m-button--variant_tonal" href={resolve('/settings')}
+								<a class="m-button m-button--variant_tonal" href={resolve('/design/settings')}
 									><span class="m-icon" aria-hidden="true">edit</span><span>Edit profile</span></a
 								>
 							{/if}

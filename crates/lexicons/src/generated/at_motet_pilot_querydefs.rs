@@ -10,11 +10,19 @@ use serde::{Deserialize, Serialize};
 pub struct AdmittedPost {
     pub admission: StrongRef,
     pub author: String,
+    /// The author's latest indexed handle, not a historical attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_handle: Option<String>,
+    /// The name on the author's current public player profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
     /// Current public name, only for a character record in this author’s own repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_name: Option<String>,
     pub cid: String,
     pub place: Place,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<super::at_motet_pilot_dicedefs::Result>,
     pub uri: String,
     pub value: serde_json::Value,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.

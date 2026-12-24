@@ -1,0 +1,55 @@
+# Run separately after bootstrap and after node restarts. Never mount the parent.
+apiVersion: v1
+kind: Pod
+metadata:
+  generateName: motet-protected-store-check-
+  namespace: motet-release
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: kourai-ovh
+  restartPolicy: Never
+  activeDeadlineSeconds: 90
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  volumes:
+    - name: data
+      hostPath:
+        path: /var/motet/data/protected-store
+        type: DirectoryOrCreate
+  containers:
+    - name: verify-volume
+      image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      workingDir: /state
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          test -f binding
+          test ! -L binding
+          test "$(wc -c < binding)" -eq 65
+          grep -Eq '^[0-9a-f]{64}$' binding
+          test -d weed
+          test ! -L weed
+          test -x weed
+          stat -c 'Protected archive device:inode %d:%i' .
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: data
+          mountPath: /state
+          readOnly: true
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          memory: 32Mi

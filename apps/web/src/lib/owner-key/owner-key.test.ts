@@ -338,39 +338,49 @@ describe('owner rotation key and encrypted backup boundaries', () => {
 
 	// Accepting 10,000,000 iterations (the inclusive ceiling) in both export and
 	// import prevents off-by-one rejection of maximum-strength backups.
-	it('accepts the inclusive 10,000,000 PBKDF2 iteration ceiling in exportBackup', async () => {
-		const key = await generate();
+	// These two cases run the full KDF, not the usual 600,000 iterations.
+	const ceilingBudget = { timeout: 30_000 };
+	it(
+		'accepts the inclusive 10,000,000 PBKDF2 iteration ceiling in exportBackup',
+		ceilingBudget,
+		async () => {
+			const key = await generate();
 
-		const exported = JSON.parse(
-			await exportBackup({ key, worldDid, passphrase, iterations: 10_000_000 })
-		);
+			const exported = JSON.parse(
+				await exportBackup({ key, worldDid, passphrase, iterations: 10_000_000 })
+			);
 
-		expect(exported.kdf.iterations).toBe(10_000_000);
-	});
+			expect(exported.kdf.iterations).toBe(10_000_000);
+		}
+	);
 
-	it('accepts the inclusive 10,000,000 PBKDF2 iteration ceiling in verifyBackup', async () => {
-		const key = await generate();
-		const keyDid = await didKey(key.publicKey);
+	it(
+		'accepts the inclusive 10,000,000 PBKDF2 iteration ceiling in verifyBackup',
+		ceilingBudget,
+		async () => {
+			const key = await generate();
+			const keyDid = await didKey(key.publicKey);
 
-		const ceilingEnvelope = JSON.stringify({
-			format: 'at.motet.owner-key.backup',
-			version: 1,
-			worldDid,
-			didKey: keyDid,
-			kdf: {
-				name: 'PBKDF2-SHA-256',
-				iterations: 10_000_000,
-				salt: encodeBase64url(new Uint8Array(16))
-			},
-			cipher: {
-				name: 'AES-256-GCM',
-				iv: encodeBase64url(new Uint8Array(12)),
-				ciphertext: encodeBase64url(new Uint8Array(16))
-			}
-		});
+			const ceilingEnvelope = JSON.stringify({
+				format: 'at.motet.owner-key.backup',
+				version: 1,
+				worldDid,
+				didKey: keyDid,
+				kdf: {
+					name: 'PBKDF2-SHA-256',
+					iterations: 10_000_000,
+					salt: encodeBase64url(new Uint8Array(16))
+				},
+				cipher: {
+					name: 'AES-256-GCM',
+					iv: encodeBase64url(new Uint8Array(12)),
+					ciphertext: encodeBase64url(new Uint8Array(16))
+				}
+			});
 
-		await expect(
-			verifyBackup(ceilingEnvelope, passphrase, { worldDid, didKey: keyDid })
-		).rejects.toMatchObject({ code: 'authentication-failed' });
-	});
+			await expect(
+				verifyBackup(ceilingEnvelope, passphrase, { worldDid, didKey: keyDid })
+			).rejects.toMatchObject({ code: 'authentication-failed' });
+		}
+	);
 });

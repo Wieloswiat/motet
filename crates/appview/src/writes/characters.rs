@@ -1,5 +1,7 @@
 //! Public characters live in the player's own repo. A card names one exact version.
 
+mod changes;
+
 use std::sync::Arc;
 
 use atproto_dasl::compute_cid_from_json;
@@ -12,13 +14,13 @@ use chrono::{DateTime, SecondsFormat};
 use motet_lexicons::at_motet_pilot_character::Character;
 use motet_lexicons::at_motet_pilot_createcharacter::{self as create_character, CreateCharacterInput};
 use motet_lexicons::at_motet_pilot_listcharacters::{self as list_characters, Card, ListCharactersOutput};
-use motet_lexicons::{Record as _, at_motet_pilot_getcharacter};
+use motet_lexicons::{Record as _, at_motet_pilot_getcharacter, at_motet_pilot_getpubliccharacter};
 use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::api::State;
+use crate::api::{self, State};
 use crate::auth::{pds::PdsClient, store::SessionRef};
 
 const PAGE_SIZE: usize = 20;
@@ -40,8 +42,18 @@ const GET: Method = Method {
     ..LIST
 };
 
+const PUBLIC: Method = Method {
+    nsid: at_motet_pilot_getpubliccharacter::NSID,
+    access: Access::Public,
+    ..LIST
+};
+
 pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
-    service.method(CREATE, create).method(LIST, list).method(GET, get)
+    changes::register(service)
+        .method(CREATE, create)
+        .method(LIST, list)
+        .method(GET, get)
+        .method(PUBLIC, public)
 }
 
 fn upstream() -> XrpcError {
@@ -129,7 +141,7 @@ async fn create(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
     Ok(Json(card).into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, sqlx::FromRow)]
 struct Published {
     uri: String,
     cid: String,
@@ -137,23 +149,28 @@ struct Published {
 }
 
 impl Published {
-    fn card(self, did: &str) -> Result<Card, XrpcError> {
-        let Self { uri, cid, value } = self;
-        let Some((repo, path)) = uri.strip_prefix("at://").and_then(|path| path.split_once('/')) else {
+    fn checked_key(&self, did: &str) -> Result<&str, XrpcError> {
+        let Some((repo, path)) = self.uri.strip_prefix("at://").and_then(|path| path.split_once('/')) else {
             return Err(upstream());
         };
         let (collection, rkey) = path.split_once('/').ok_or_else(upstream)?;
         if repo != did
             || collection != Character::NSID
             || Tid::decode(rkey).is_err()
-            || !valid_character(&value)?
-            || compute_cid_from_json(&value).map_err(|_| upstream())?.to_string() != cid
+            || !valid_character(&self.value)?
+            || compute_cid_from_json(&self.value).map_err(|_| upstream())?.to_string() != self.cid
         {
             return Err(upstream());
         }
+        Ok(rkey)
+    }
+
+    fn card(self, did: &str) -> Result<Card, XrpcError> {
+        let rkey = self.checked_key(did)?.to_owned();
+        let Self { uri, cid, value } = self;
         let record: Character = serde_json::from_value(value).map_err(|_| upstream())?;
         Ok(Card {
-            rkey: rkey.to_owned(),
+            rkey,
             uri,
             cid,
             created_at: record.created_at,
@@ -164,16 +181,19 @@ impl Published {
     }
 }
 
-/// Resolve the player's own current record before referencing it in a post.
-pub(super) async fn read(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -> Result<Card, XrpcError> {
+async fn current(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -> Result<Published, XrpcError> {
     Tid::decode(rkey).map_err(|_| invalid())?;
     let reply = pds
-        .get_record_by_ref(session, Character::NSID, rkey)
+        .get_current_record_by_ref(session, did, Character::NSID, rkey)
         .await
         .map_err(|_| upstream())?
         .ok_or(XrpcError::NotFound)?;
-    let record: Published = serde_json::from_value(reply).map_err(|_| upstream())?;
-    let card = record.card(did)?;
+    serde_json::from_value(reply).map_err(|_| upstream())
+}
+
+/// Resolve the player's own current record before referencing it in a post.
+pub(super) async fn read(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -> Result<Card, XrpcError> {
+    let card = current(pds, session, did, rkey).await?.card(did)?;
     if card.rkey != rkey {
         return Err(upstream());
     }
@@ -188,6 +208,28 @@ async fn get(state: Arc<State>, caller: Caller, input: Input) -> Result<Response
     };
     let card = read(state.auth.pds(), &session, &did, rkey).await?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(card)).into_response())
+}
+
+async fn public(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    api::validate_params(&input, &["author", "rkey"])?;
+    let author = api::optional_param(&input, "author")
+        .filter(|did| api::valid_did(did))
+        .ok_or_else(invalid)?;
+    let rkey = api::optional_param(&input, "rkey").ok_or_else(invalid)?;
+    Tid::decode(rkey).map_err(|_| invalid())?;
+    // Never use a reader's grant or historical versions to fill a missing public sheet.
+    let record: Published = sqlx::query_as(
+        "SELECT r.uri, r.cid, r.record AS value FROM projection.records r \
+         LEFT JOIN projection.accounts a USING (did) \
+         WHERE r.uri = $1 AND r.cid IS NOT NULL AND a.active IS DISTINCT FROM false",
+    )
+    .bind(format!("at://{author}/{}/{rkey}", Character::NSID))
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| api::database_error(&error))?
+    .ok_or(XrpcError::NotFound)?;
+    let card = record.card(author).map_err(|_| XrpcError::NotFound)?;
+    Ok(api::scene_response(card))
 }
 
 #[derive(Deserialize)]

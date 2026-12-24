@@ -3,9 +3,13 @@ import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { DEFAULT_PREFERENCES, updatePreferences } from '#lib/motet/preferences.js';
 import '../../app.css';
+import CharacterForm from '../../routes/characters/CharacterForm.svelte';
+import Settings from '../../routes/settings/+page.svelte';
 import AccountBar from './AccountBar.svelte';
+import AccountGuard from './AccountGuard.svelte';
 
 const session = { did: 'did:plc:cbkjy5n7bk3ax2wplmtjofq2', handle: 'alice.motet.test' };
+const other = { did: 'did:plc:e4jxp6zbu2rdl6khd3vngosy', handle: 'bob.motet.test' };
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -15,6 +19,7 @@ afterEach(() => {
 // A reader must not lose keyboard focus or the appearance controls when
 // the signed-in header replaces its text with an avatar.
 it('opens one account panel by keyboard and returns focus on Escape', async () => {
+	vi.stubGlobal('fetch', () => Promise.resolve(Response.json({ accounts: [session] })));
 	const screen = await render(AccountBar, { session });
 	const trigger = screen.getByRole('button', { name: 'Account menu' });
 	const panel = screen.getByRole('dialog', { name: 'Account' });
@@ -32,7 +37,6 @@ it('opens one account panel by keyboard and returns focus on Escape', async () =
 	await expect.element(panel.getByText(session.handle, { exact: true })).toBeVisible();
 	await expect.element(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
 
-	await panel.getByText('Appearance', { exact: true }).click();
 	const dark = panel.getByRole('button', { name: 'Dark', exact: true });
 
 	await dark.click();
@@ -43,19 +47,130 @@ it('opens one account panel by keyboard and returns focus on Escape', async () =
 	expect(screen.getByRole('dialog').elements()).toHaveLength(0);
 });
 
-// A failed request must still reach a reader as visible feedback after the
-// sign-out action moves inside the account panel.
-it('reports a failed sign-out inside the account panel', async () => {
+// A failed request must still reach a reader if focusing the dialog closed the menu.
+it('reports a failed sign-out even when the saved account list is unavailable', async () => {
 	vi.stubGlobal('fetch', () => Promise.reject(new TypeError('network down')));
+	const guard = await render(AccountGuard, { active: session.did });
 	const screen = await render(AccountBar, { session });
 
 	await screen.getByRole('button', { name: 'Account menu' }).click();
 	const panel = screen.getByRole('dialog', { name: 'Account' });
 
-	await panel.getByRole('button', { name: 'Sign out', exact: true }).click();
+	await panel.getByRole('button', { name: `Sign out of @${session.handle}` }).click();
 	await expect
-		.element(panel.getByRole('alert'))
+		.element(guard.getByRole('alert'))
 		.toHaveTextContent('Could not sign out. Please try again.');
+	await guard.getByRole('button', { name: 'Close', exact: true }).click();
+	await expect.element(guard.getByRole('dialog')).not.toBeInTheDocument();
+});
+
+// A switch can take longer than closing the menu and starting a new draft.
+// A failed attempt must return control and keep the editor's leave guard armed.
+it('blocks new edits until a switch settles, then releases the editor on failure', async () => {
+	const pending = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', (_url: RequestInfo | URL, init?: RequestInit) =>
+		init?.method === 'POST'
+			? pending.promise
+			: Promise.resolve(Response.json({ accounts: [session, other] }))
+	);
+	const guard = await render(AccountGuard, { active: session.did });
+	const screen = await render(AccountBar, { session });
+	const form = await render(CharacterForm, { player: session });
+	const name = form.getByRole('textbox', { name: 'Name', exact: true });
+	const field = name.element();
+
+	if (!(field instanceof HTMLInputElement)) throw new Error('Expected character name input.');
+	const trigger = screen.getByRole('button', { name: 'Account menu' });
+	await trigger.click();
+	await screen.getByRole('button', { name: `Switch to ${other.handle}` }).click();
+	await userEvent.keyboard('{Escape}{Escape}');
+	field.focus();
+	expect(document.activeElement).not.toBe(field);
+	pending.resolve(Response.error());
+	await expect.element(guard.getByRole('alert')).toHaveTextContent(/Could not switch/);
+	await userEvent.keyboard('{Escape}');
+	await expect.element(trigger).toHaveFocus();
+	await name.fill('After the switch failed');
+	vi.stubGlobal('confirm', () => false);
+	expect(window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))).toBe(
+		false
+	);
+});
+
+// A stale tab must not change the active account. Checking only at menu
+// open leaves a race between loading the accounts and clicking a switch.
+it('pins switches to the visible account and protects work when a tab becomes stale', async () => {
+	let active = session;
+	const changes: Request[] = [];
+	vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+		const request = new Request(input, init);
+
+		if (request.method === 'POST') {
+			changes.push(request);
+
+			return Promise.resolve(new Response(null, { status: 409 }));
+		}
+
+		return Promise.resolve(Response.json({ accounts: [active, other] }));
+	});
+	const screen = await render(AccountBar, { session });
+	await screen.getByRole('button', { name: 'Account menu' }).click();
+	const guard = await render(AccountGuard, { active: session.did });
+	const change = screen.getByRole('button', { name: `Switch to ${other.handle}` });
+	window.addEventListener('motet:before-sign-out', (event) => event.preventDefault(), {
+		once: true
+	});
+	await change.click();
+	expect(changes).toHaveLength(0);
+	active = other;
+	await change.click();
+	const dialog = guard.getByRole('dialog', { name: 'Check your account' });
+	await expect.element(dialog).toBeVisible();
+	expect(changes).toHaveLength(1);
+	expect(changes[0]?.headers.get('X-Motet-Account')).toBe(session.did);
+	expect((await changes[0]?.formData())?.get('did')).toBe(other.did);
+	await userEvent.keyboard('{Escape}{Escape}');
+	await expect.element(dialog).toBeVisible();
+	const modal = dialog.element();
+
+	if (!(modal instanceof HTMLDialogElement)) throw new Error('Expected the account dialog.');
+	// Browsers can also deliver a close request that cannot be cancelled.
+	modal.close();
+	await expect.element(dialog).toBeVisible();
+	active = session;
+	await dialog.getByRole('button', { name: 'Check again' }).click();
+	await expect.element(dialog).not.toBeInTheDocument();
+});
+
+// A switch back to the same DID can leave Settings mounted with a new second account.
+// A stale count hides both the switch to that account and the option to sign out of all.
+it('refreshes the saved accounts in open Settings when the original player returns', async () => {
+	let accounts = [session];
+	vi.stubGlobal('fetch', () => Promise.resolve(Response.json({ accounts })));
+	const guard = await render(AccountGuard, { active: session.did });
+
+	const settings = await render(Settings, {
+		params: {},
+		data: { session, canManageInvites: false, playerDomain: null, memberPlayEnabled: false }
+	});
+
+	await expect
+		.element(settings.getByRole('button', { name: 'Sign out', exact: true }))
+		.toBeVisible();
+	window.dispatchEvent(new Event('motet:stale-account'));
+	const dialog = guard.getByRole('dialog', { name: 'Check your account' });
+	await expect.element(dialog).toBeVisible();
+	accounts = [session, other];
+	await dialog.getByRole('button', { name: 'Check again' }).click();
+	await expect
+		.element(settings.getByRole('button', { name: `Switch to ${other.handle}` }))
+		.toBeVisible();
+	await expect
+		.element(settings.getByRole('button', { name: `Sign out of @${session.handle}` }))
+		.toBeVisible();
+	await expect
+		.element(settings.getByRole('button', { name: 'Sign out all accounts in this browser' }))
+		.toBeVisible();
 });
 
 // A guest must be able to set appearance without having an account.

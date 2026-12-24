@@ -1,0 +1,85 @@
+# Motet player portal: presentation only; keep sign_up_handle and OAuth upstream.
+--- a/crates/atproto-pds/src/http/portal.rs
++++ b/crates/atproto-pds/src/http/portal.rs
+@@ -574,4 +574,5 @@
+ </head>
+ <body>
++<header class="motet"><b>motet</b> Player accounts</header>
+ {body}
+ </body>
+@@ -621,4 +622,5 @@
+ </head>
+ <body>
++<header class="motet"><b>motet</b> Player accounts</header>
+ {body}
+ </body>
+@@ -1567,13 +1569,9 @@
+             "On this server.".to_string(),
+             format!(
+-                r#"<label for="name">Handle</label>
+-  <input id="name" name="name" type="text" required autofocus autocomplete="username"
+-         value="{name}" maxlength="63">
+-  {handle_hint}
++                r#"{handle_field}
+   <label for="email">Email address</label>
+   <input id="email" name="email" type="email" required autocomplete="email" value="{email}">"#,
+-                name = keep(&prior.name),
+                 email = keep(&prior.email),
+-                handle_hint = sign_up_handle_hint(&state.service_handle_domains),
++                handle_field = player_handle_field(&state.service_handle_domains, prior.name.as_deref()),
+             ),
+         ),
+@@ -1710,4 +1708,26 @@
+             String::new()
+         },
++    )
++}
++
++/// Show the default suffix beside the field. A full handle is also valid,
++/// so do not append the suffix to the submitted value.
++pub(super) fn player_handle_field(domains: &[String], name: Option<&str>) -> String {
++    let hint = match domains {
++        [domain] => format!(
++            r#"<span class="suffix">Ends in <bdi>.{}</bdi></span>"#,
++            esc(domain.trim_start_matches('.'))
++        ),
++        _ => sign_up_handle_hint(domains),
++    };
++    format!(
++        r#"<label for="name">Handle</label>
++  <div class="player-handle">
++    <input id="name" name="name" type="text" required autofocus autocomplete="username"
++           value="{name}" maxlength="63" spellcheck="false" autocapitalize="none"
++           aria-describedby="handle-domain">
++    <div id="handle-domain">{hint}</div>
++  </div>"#,
++        name = esc(name.unwrap_or_default()),
+     )
+ }
+--- a/crates/atproto-pds/src/http/portal_signup_link.rs
++++ b/crates/atproto-pds/src/http/portal_signup_link.rs
+@@ -24,5 +24,5 @@
+ use crate::http::errors::XrpcError;
+ use crate::http::portal::{
+-    Onward, PortalQuery, esc, notice, redirect, sign_up_handle_hint, urlencoding_encode,
++    Onward, PortalQuery, esc, notice, player_handle_field, redirect, urlencoding_encode,
+ };
+ use crate::http::state::HttpState;
+@@ -132,8 +132,5 @@
+ <section>
+ <form method="POST" action="/account/signup/link">{next_field}
+-  <label for="name">Handle</label>
+-  <input id="name" name="name" type="text" required autofocus autocomplete="username"
+-         value="{name}" maxlength="63">
+-  {hint}
++  {handle_field}
+   <label for="email">Email address</label>
+   <input id="email" name="email" type="email" required autocomplete="email" value="{email}">{invite}
+@@ -148,6 +145,5 @@
+         ),
+         have_one = esc(&have_one),
+-        hint = sign_up_handle_hint(&state.service_handle_domains),
+-        name = keep(&prior.name),
++        handle_field = player_handle_field(&state.service_handle_domains, prior.name.as_deref()),
+         email = keep(&prior.email),
+     )

@@ -1,6 +1,9 @@
 <script lang="ts">
+	import RollPicker from '#lib/components/RollPicker.svelte';
+	import { rollRequest, type RollRequest } from '#lib/components/dice.js';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
+	import { guardProse, composerKeydown } from './leave.js';
 	import {
 		checkMemberPost,
 		sendMemberPost,
@@ -13,15 +16,23 @@
 	} from './post.js';
 
 	let {
+		actor,
 		selection,
+		pausedSelection,
+		onsenderror,
 		onrefresh
 	}: {
+		actor: string;
 		selection: string | null;
+		pausedSelection?: string;
+		onsenderror?: (selection: string, code: string) => void;
 		onrefresh?: () => Promise<void>;
 	} = $props();
 
 	let attempt = $state<string | null>(null);
 	let body = $state('');
+	let recovery = $state('');
+	let roll = $state<RollRequest>();
 	let register = $state<Register>('in-character');
 	let sent = $state.raw<PostDraft | null>(null);
 	let sentSelection = $state<string | null>(null);
@@ -32,6 +43,21 @@
 	let editor = $state<HTMLTextAreaElement | null>(null);
 	let active = true;
 	let previousSelection: string | null = null;
+
+	const confirmLeave = guardProse(() => !!body.trim() || !!recovery);
+
+	// Keep only the writer's text. A new selection cannot inherit a sendable draft.
+	export function recoverText(): void {
+		if (body.trim()) recovery = body;
+	}
+
+	export function recovering(): boolean {
+		return !!recovery;
+	}
+
+	export function canLeave(): boolean {
+		return confirmLeave();
+	}
 
 	const refusal: Record<Refusal, string> = {
 		UnknownScene: 'This scene is no longer available.',
@@ -69,7 +95,7 @@
 	);
 
 	onMount(() => {
-		attempt = storedPostAttempt();
+		attempt = storedPostAttempt(actor);
 	});
 
 	onDestroy(() => {
@@ -77,12 +103,14 @@
 	});
 
 	$effect(() => {
-		const target = selection;
+		// A failed page read hides the editor without authorizing another send.
+		const target = selection ?? pausedSelection ?? null;
 
 		if (target === previousSelection) return;
 		previousSelection = target;
 		body = '';
 		register = 'in-character';
+		roll = undefined;
 		sent = null;
 		sentSelection = null;
 	});
@@ -103,7 +131,7 @@
 			: Object.hasOwn(descriptions, reply.status);
 	}
 
-	async function report(request: () => Promise<AuthorProgress>): Promise<void> {
+	async function report(request: () => Promise<AuthorProgress>, sendingTo?: string): Promise<void> {
 		busy = true;
 		issue = '';
 		abandon = false;
@@ -117,13 +145,17 @@
 			progress = reply;
 
 			if (reply.status === 'admitted') {
+				recovery = '';
 				body = '';
+				roll = undefined;
 				sent = null;
 			}
 		} catch (error) {
 			if (!active) return;
 
 			const code = error instanceof XrpcError ? error.error : '';
+
+			if (sendingTo) onsenderror?.(sendingTo, code);
 
 			if (code === 'ConsentRequired' || code === 'AuthRequired') {
 				issue = 'Posting access could not be confirmed. Check your account and scene access.';
@@ -156,13 +188,21 @@
 			return;
 		}
 
+		const request = roll && rollRequest(roll);
+
+		if (request === null) {
+			issue = 'Check the dice count, sides and modifier.';
+
+			return;
+		}
+
 		const id = crypto.randomUUID();
-		const draft = { attempt: id, selection, body, register };
+		const draft = { attempt: id, selection, body, register, roll: request };
 		attempt = id;
 		sent = draft;
 		sentSelection = selection;
-		storePostAttempt(id);
-		await report(() => sendMemberPost(draft));
+		storePostAttempt(actor, id);
+		await report(() => sendMemberPost(draft), draft.selection);
 	}
 
 	async function check(action: 'status' | 'retry'): Promise<void> {
@@ -176,7 +216,7 @@
 		if (!sent || busy || !canResend) return;
 
 		const draft = sent;
-		await report(() => sendMemberPost(draft));
+		await report(() => sendMemberPost(draft), draft.selection);
 	}
 
 	function forget(): void {
@@ -188,11 +228,32 @@
 		sentSelection = null;
 		issue = '';
 		abandon = false;
-		storePostAttempt(null);
+		storePostAttempt(actor, null);
 		void tick().then(() => editor?.focus());
 	}
 </script>
 
+{#if recovery}
+	<section class="compose-section" aria-labelledby="recovery-title">
+		<h2 id="recovery-title">Your draft text</h2>
+		<p>Copy this text before checking access again. It’s only in this tab.</p>
+		<textarea
+			class="m-composer__editor"
+			aria-labelledby="recovery-title"
+			rows="8"
+			autocomplete="off"
+			readonly
+			value={recovery}
+			onfocus={(event) => event.currentTarget.select()}></textarea>
+		<button
+			class="m-button m-button--variant_outline"
+			type="button"
+			onclick={() => {
+				if (window.confirm('Discard your draft text?')) recovery = '';
+			}}>Discard draft text</button
+		>
+	</section>
+{/if}
 {#if selection || attempt}
 	<section aria-labelledby="private-composer" class="compose-section" aria-busy={busy}>
 		<h2 id="private-composer">{selection ? 'Write a post' : 'Your last post'}</h2>
@@ -204,7 +265,9 @@
 						<option value="in-character">In character</option>
 						<option value="out-of-character">Out of character</option>
 					</select>
-					<span class="m-field__help">Audience: Members with scene access</span>
+					<span class="m-meta"
+						><span class="m-icon" aria-hidden="true">lock</span>Members with scene access</span
+					>
 				</div>
 				<label class="m-visually-hidden" for="member-post-body">Write a post</label>
 				<textarea
@@ -216,16 +279,23 @@
 					maxlength="65536"
 					required
 					autocomplete="off"
+					onkeydown={composerKeydown}
 					aria-describedby="private-draft-note"></textarea>
+				<RollPicker bind:roll disabled={busy} />
 				<div class="m-composer__foot composer-foot">
 					<p class="m-field__help" id="private-draft-note">
-						Draft not saved. Keep this tab open while writing.
+						Draft not saved · Ctrl/⌘ + Enter to post
 					</p>
 					<button class="m-button m-button--variant_filled" type="submit" disabled={busy}
 						>Post</button
 					>
 				</div>
 			</form>
+		{/if}
+		{#if attempt && !progress && !issue}
+			<p role="status">
+				{busy ? 'Waiting for confirmation…' : 'Check your last post before starting another.'}
+			</p>
 		{/if}
 		{#if progress}
 			<p role="status">
@@ -279,7 +349,8 @@
 						class="m-button m-button--variant_text"
 						type="button"
 						onclick={forget}
-						disabled={busy}>Dismiss post result</button
+						disabled={busy}
+						>{published && selection ? 'Write another post' : 'Dismiss post result'}</button
 					>
 				{:else if abandon}
 					<p>Stopping the check won’t undo a post that was already sent.</p>
@@ -307,6 +378,7 @@
 		width: 100%;
 		min-width: 0;
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 12px;
 	}
 	h2 {
@@ -322,6 +394,7 @@
 	}
 	.composer-head > select {
 		width: auto;
+		max-width: 100%;
 	}
 	.post-actions {
 		display: flex;

@@ -35,10 +35,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !config.members_play || config.listen.ip().is_loopback(),
-        "members play requires a loopback tenor listener"
-    );
+    let invited = config.validate_play()?;
     let bucket = AmazonS3Builder::new()
         .with_endpoint(&config.s3_endpoint)
         .with_bucket_name(&config.s3_bucket)
@@ -55,6 +52,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let shard = shard::Shard::open(Arc::new(bucket), &config.shard, Arc::new(master))
         .await
         .context("replaying the shard")?;
+    config.validate_replay(&shard.reader()).await?;
     let handle = shard::spawn(
         shard,
         shard::Options {
@@ -80,26 +78,30 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .context("identity configuration")?
         .with_members_world_writes(config.members_world_writes),
     );
-    let audience = hosting.audience().to_owned();
     let state = Arc::new(api::State {
         shard: handle.clone(),
         records: pds::Pds::new(fetcher.clone(), Arc::<DidResolver>::clone(&resolver)),
         hosting: Arc::clone(&hosting),
     });
-    let authenticate = motet_xrpc::service_auth::authenticate(
-        Arc::<DidResolver>::clone(&resolver),
-        Arc::new(move |aud| api::accepts_audience(aud, &audience)),
-    );
     let limits = motet_xrpc::limits::Limits::new(
         config.max_in_flight,
         config.max_firehose_connections,
         Duration::from_secs(config.request_timeout_secs),
         Some("/xrpc/com.atproto.sync.subscribeRepos"),
     );
-    let app = if config.members_play {
-        api::served_router_with_members_play(state, authenticate, limits)?
+    let app = if let Some(provider) = invited {
+        api::served_router_with_invited_players(state, provider, limits)?
     } else {
-        api::served_router(state, authenticate, limits)?
+        let audience = hosting.audience().to_owned();
+        let authenticate = motet_xrpc::service_auth::authenticate(
+            Arc::<DidResolver>::clone(&resolver),
+            Arc::new(move |aud| api::accepts_audience(aud, &audience)),
+        );
+        if config.members_play {
+            api::served_router_with_members_play(state, authenticate, limits)?
+        } else {
+            api::served_router(state, authenticate, limits)?
+        }
     };
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;

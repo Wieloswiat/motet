@@ -19,6 +19,9 @@ pub struct SubmitMembersPostInput {
     /// Required only for send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register: Option<String>,
+    /// Optional only on send. Retry and status never accept fresh dice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<super::at_motet_pilot_dicedefs::Request>,
     /// Required only for send: the same session’s ready post continuation. Neither retry nor status accepts a selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,

@@ -65,15 +65,23 @@ test('only authorized readers control scenes, and lost cast/close responses retr
 
 		const castAttempts = await loseFirstResponse(page, setCast.SetSceneCastNsid);
 		await page.getByRole('button', { name: 'Edit cast', exact: true }).click();
-		await page.getByLabel('Cast handles or DIDs').fill(`${owner.did}\n${account.handle}`);
+		await page.getByLabel('Add cast member').fill(`@${account.handle}`);
+		await page.getByRole('button', { name: 'Check account' }).click();
+		await expect(page.getByRole('status').filter({ hasText: account.did })).toBeVisible();
 		await page.getByRole('button', { name: 'Save cast', exact: true }).click();
 		await expect(page.getByRole('alert')).toContainText('Retry', { timeout: interactionTimeout });
-		await expect(page.getByLabel('Cast handles or DIDs')).toBeDisabled();
+		await expect(page.getByLabel('Add cast member')).toBeDisabled();
 		await page.getByRole('button', { name: 'Retry scene change', exact: true }).click();
 		await expect(page.getByRole('status').filter({ hasText: 'Cast updated.' })).toBeVisible({
 			timeout: projectionTimeout
 		});
 		expect(castAttempts()).toBe(2);
+		await page
+			.getByRole('region', { name: 'Cast', exact: true })
+			.locator('details')
+			.filter({ hasText: account.did })
+			.locator('summary')
+			.click();
 		await expect(
 			page
 				.getByRole('region', { name: 'Cast', exact: true })
@@ -85,7 +93,7 @@ test('only authorized readers control scenes, and lost cast/close responses retr
 
 		await page.unroute(`**/xrpc/${setCast.SetSceneCastNsid}`);
 		await page.getByRole('button', { name: 'Edit cast', exact: true }).click();
-		await page.getByLabel('Cast handles or DIDs').fill(owner.did);
+		await page.getByRole('button', { name: /Remove .* from cast/ }).click();
 		await page.getByRole('button', { name: 'Save cast', exact: true }).click();
 		await expect(page.getByRole('status').filter({ hasText: 'Cast updated.' })).toBeVisible({
 			timeout: projectionTimeout

@@ -40,6 +40,7 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.closeScene?aud=* ",
     "rpc:at.motet.pilot.play.getSceneControls?aud=* ",
     "rpc:at.motet.pilot.play.membership?aud=* ",
+    "rpc:at.motet.pilot.play.listMemberWorlds?aud=* ",
     "rpc:at.motet.pilot.play.submitAdmission?aud=*",
 );
 
@@ -97,6 +98,12 @@ pub struct Pending {
     pkce_verifier: String,
     dpop_private_key: Vec<u8>,
     created_at: i64,
+}
+
+impl Pending {
+    pub(super) fn matches_callback(&self, state: &str, issuer: &str) -> bool {
+        self.state == state && self.issuer == issuer
+    }
 }
 
 impl fmt::Debug for Pending {
@@ -258,8 +265,7 @@ impl Client {
         redirect_uri: &str,
     ) -> Result<Grant, Error> {
         let now = Utc::now().timestamp();
-        if state != pending.state
-            || issuer != pending.issuer
+        if !pending.matches_callback(state, issuer)
             || code.is_empty()
             || now < pending.created_at
             || now >= pending.created_at.saturating_add(LOGIN_SECONDS)
@@ -421,6 +427,12 @@ impl Client {
             let pds = permitted_endpoint(&self.fetcher, identifier)?;
             return Ok((None, None, pds.as_str().trim_end_matches('/').to_owned()));
         }
+        let (did, handle, pds) = self.resolve_player(identifier).await?;
+        Ok((Some(did), handle, pds))
+    }
+
+    // Unlike sign-in, a player lookup cannot start at a PDS or entryway URL.
+    pub(super) async fn resolve_player(&self, identifier: &str) -> Result<(String, Option<String>, String), Error> {
         let (did, handle) =
             match parse_input(identifier).map_err(|_| Error::Invalid("enter a valid handle, DID or PDS URL"))? {
                 InputType::Handle(handle) => {
@@ -432,7 +444,7 @@ impl Client {
         let document = self.document(&did).await?;
         confirm_handle(&document, handle.as_deref())?;
         let pds = pds_endpoint(&self.fetcher, &document)?.to_owned();
-        Ok((Some(did), handle, pds))
+        Ok((did, handle, pds))
     }
 
     async fn reconsent_server(&self, did: &str, pds: &str, issuer: &str) -> Result<Metadata, Error> {

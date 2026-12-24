@@ -2,6 +2,8 @@
 
 #[path = "public_reads/cutoff.rs"]
 mod cutoff;
+#[path = "public_reads/directory.rs"]
+mod directory;
 mod support;
 
 use std::sync::Arc;
@@ -55,6 +57,14 @@ fn delete(did: &str, collection: &str, key: &str, rev: u32) -> Event {
         cid: None,
         record: None,
     })
+}
+
+fn inactive(did: &str) -> Event {
+    Event::Account {
+        did: did.into(),
+        active: false,
+        status: Some("deactivated".into()),
+    }
 }
 
 fn world(did: &str) -> Event {
@@ -159,12 +169,20 @@ fn expected_scene(key: &str) -> Value {
 }
 
 async fn setup() -> (PgPool, Archive, Indexer, axum::Router) {
+    setup_with(Archive::new(motet_testkit::services::bucket(), "archive")).await
+}
+
+async fn setup_with(archive: Archive) -> (PgPool, Archive, Indexer, axum::Router) {
     let pool = motet_testkit::services::database().await;
     MIGRATOR.run(&pool).await.expect("migrations");
-    let archive = Archive::new(motet_testkit::services::bucket(), "archive");
     let indexer = Indexer::start(pool.clone(), &archive).await.expect("indexer");
-    let authenticate: Authenticate = Arc::new(|_| Box::pin(async { Ok(Caller::Anonymous) }));
-    let router = api::router(
+    let router = router_as(&pool, Caller::Anonymous);
+    (pool, archive, indexer, router)
+}
+
+fn router_as(pool: &PgPool, caller: Caller) -> axum::Router {
+    let authenticate: Authenticate = Arc::new(move |_| Box::pin(std::future::ready(Ok(caller.clone()))));
+    api::router(
         Arc::new(State {
             pool: pool.clone(),
             auth: support::oauth(pool.clone()),
@@ -172,8 +190,7 @@ async fn setup() -> (PgPool, Archive, Indexer, axum::Router) {
         }),
         authenticate,
     )
-    .expect("router");
-    (pool, archive, indexer, router)
+    .expect("router")
 }
 
 async fn query(router: &axum::Router, path: &str) -> (StatusCode, Value) {
@@ -290,6 +307,106 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+fn rolled_admission(key: &str, post_key: &str, cid: &str, seq: u32, result: Option<Value>) -> Event {
+    let mut decision = admission(key, post_key, cid, AUTHOR, SCENE, 1, seq);
+    if let (Event::Record(record), Some(result)) = (&mut decision, result) {
+        record.record.as_mut().expect("World decision")["roll"] = result;
+    }
+    decision
+}
+
+/// A badge belongs to the exact admitted post, even when the author's current
+/// request changed. Never display author-supplied faces or malformed World results.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL and S3 (devenv up)"]
+async fn scene_rolls_follow_only_matching_world_and_post_pins() {
+    let (pool, archive, mut indexer, router) = setup().await;
+    let request = json!({"count":2,"sides":6,"modifier":-3});
+    let result = json!({"count":2,"sides":6,"modifier":-3,"faces":[1,6],"total":4});
+    let mut extended = result.clone();
+    extended["note"] = json!("untrusted");
+    let mut invalid = result.clone();
+    invalid["total"] = json!(0);
+    let mut events = vec![world(WORLD), scene(SCENE)];
+    for (seq, input, outcome) in [
+        (1, request.clone(), Some(result.clone())),
+        (2, json!({"count":2,"sides":8,"modifier":-3}), Some(result.clone())),
+        (3, request.clone(), Some(extended)),
+        (4, request.clone(), Some(invalid)),
+        (5, result.clone(), Some(result.clone())),
+        (6, request.clone(), None),
+        (7, request, Some(json!("bad"))),
+    ] {
+        let key = format!("p{seq}");
+        let mut value = post_value(WORLD, SCENE, "A challenge");
+        value["roll"] = input;
+        let decision = rolled_admission(&key, &key, &key, seq, outcome);
+        events.extend([decision, post(&key, seq, &key, value)]);
+    }
+    events.push(post_edit("p1", 8, "new", post_value(WORLD, SCENE, "No longer asking")));
+    indexer.ingest(&events).await.expect("ingest rolls");
+    let page = ok(&router, &scene_path("")).await;
+    let posts = page["posts"].as_array().expect("admitted prose");
+    assert_eq!(posts.len(), 7);
+    assert_eq!(posts[0]["cid"], "p1");
+    assert_eq!(posts[0]["roll"], result);
+    let admission = version(WORLD, ADMISSION, "p1", "admit-p1");
+    assert_eq!(ok(&router, &admission).await["value"]["roll"], result);
+    assert!(posts[1..].iter().all(|post| post.get("roll").is_none()));
+    projection::rebuild(&pool, &archive).await.expect("archive rebuild");
+    assert_eq!(ok(&router, &scene_path("")).await, page);
+    indexer
+        .ingest(&[delete(AUTHOR, POST, "p1", 9)])
+        .await
+        .expect("delete rolled post");
+    let deleted = ok(&router, &scene_path("")).await;
+    assert_eq!(query(&router, &admission).await.0, StatusCode::NOT_FOUND);
+    assert!(
+        deleted["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|post| post.get("roll").is_none())
+    );
+}
+
+/// A World cannot present two rolls for the same pin by placing it on different
+/// pages. Exact reads must not reveal those results or a deactivated World's roll.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL and S3 (devenv up)"]
+async fn public_rolls_require_one_visible_placement_even_across_pages() {
+    let (_, _, mut indexer, router) = setup().await;
+    let mut value = post_value(WORLD, SCENE, "Roll once");
+    value["roll"] = json!({"count":1,"sides":6,"modifier":0});
+    let outcome = |face: u8| json!({"count":1,"sides":6,"modifier":0,"faces":[face],"total":face});
+    indexer
+        .ingest(&[
+            scene(SCENE),
+            post("p", 1, "same", value.clone()),
+            post("q", 2, "same", value),
+            rolled_admission("a", "p", "same", 1, Some(outcome(2))),
+            rolled_admission("b", "q", "same", 2, Some(outcome(3))),
+            rolled_admission("c", "p", "same", 3, Some(outcome(6))),
+        ])
+        .await
+        .expect("two placements of one pin and one unrelated roll");
+    let first = ok(&router, &scene_path("&limit=1")).await;
+    let cursor = first["cursor"].as_str().expect("next page");
+    let next = ok(&router, &scene_path(&format!("&cursor={cursor}"))).await;
+    for (post, seq, key) in [(&first["posts"][0], 1, "a"), (&next["posts"][1], 3, "c")] {
+        assert_eq!(post["place"]["seq"], seq);
+        assert_eq!(post["value"]["body"], "Roll once");
+        assert!(post.get("roll").is_none());
+        let path = version(WORLD, ADMISSION, key, &format!("admit-{key}"));
+        assert_eq!(query(&router, &path).await.0, StatusCode::NOT_FOUND);
+    }
+    let unique = version(WORLD, ADMISSION, "b", "admit-b");
+    assert_eq!(next["posts"][0]["roll"], outcome(3));
+    assert_eq!(ok(&router, &unique).await["value"]["roll"], outcome(3));
+    indexer.ingest(&[inactive(WORLD)]).await.expect("deactivate World");
+    assert_eq!(query(&router, &unique).await.0, StatusCode::NOT_FOUND);
 }
 
 fn named_scene_streams() -> Vec<Vec<Event>> {

@@ -75,6 +75,17 @@ pub enum SpaceError {
     Invalid(String),
 }
 
+async fn require_public_scenes(txn: &Txn<'_>, world: &Did) -> Result<(), SpaceError> {
+    if matches!(
+        crate::world::scene_read_policy(txn, world).await?,
+        crate::world::SceneReadPolicy::Public
+    ) {
+        Ok(())
+    } else {
+        Err(SpaceError::NotAuthorized)
+    }
+}
+
 /// Creation inputs which do not require uploading blobs first.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

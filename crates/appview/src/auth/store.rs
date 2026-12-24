@@ -79,7 +79,79 @@ struct PendingRow {
     expires_at: DateTime<Utc>,
 }
 
+pub(super) struct LoginSlot {
+    id: RowId,
+    pub(super) binding: String,
+}
+
+impl LoginSlot {
+    // The random placeholder ID never leaves the server. No OAuth credentials
+    // exist yet. A cancelled request expires even if the browser never returns.
+    pub(super) async fn reserve(tx: &mut Transaction<'_, Postgres>, binding: String) -> Result<Self, StoreError> {
+        let mut id = [0; 32];
+        getrandom::fill(&mut id).map_err(|_| StoreError::Random)?;
+        PendingRow {
+            id,
+            binding: hash(&binding),
+            sealed: Vec::new(),
+            expires_at: Utc::now() + chrono::Duration::seconds(super::LOGIN_SECONDS),
+        }
+        .replace_login(&mut **tx)
+        .await?;
+        // Prune abandoned ordinary logins in small batches without waiting
+        // for callbacks or touching private consent and receipt proofs.
+        sqlx::query(
+            "DELETE FROM service.oauth_pending_logins WHERE id IN ( \
+               SELECT id FROM service.oauth_pending_logins WHERE exchanging IS NOT NULL \
+                 AND expires_at <= statement_timestamp() LIMIT 16 FOR UPDATE SKIP LOCKED)",
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok(Self { id, binding })
+    }
+
+    // PAR can finish after a later sign-in, switch or logout. Only replace
+    // this reservation. Never insert a new row after contacting the provider.
+    pub(super) async fn activate<T: Serialize + Sync>(
+        &self,
+        store: &SessionStore,
+        state: &str,
+        pending: &T,
+    ) -> Result<bool, StoreError> {
+        let id = hash(state);
+        let sealed = store.seal(PENDING_PURPOSE, &id, pending)?;
+        let result = sqlx::query(
+            "UPDATE service.oauth_pending_logins SET id = $3, sealed = $4 \
+             WHERE id = $1 AND browser_binding = $2 AND NOT exchanging AND octet_length(sealed) = 0 \
+               AND expires_at > clock_timestamp()",
+        )
+        .bind(self.id.as_slice())
+        .bind(hash(&self.binding).as_slice())
+        .bind(id.as_slice())
+        .bind(sealed)
+        .execute(&store.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+}
+
 impl PendingRow {
+    async fn replace_login<'e>(self, exec: impl PgExecutor<'e>) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO service.oauth_pending_logins (id, browser_binding, sealed, expires_at, exchanging) \
+             VALUES ($1, $2, $3, $4, false) \
+             ON CONFLICT (browser_binding) WHERE exchanging IS NOT NULL DO UPDATE SET \
+                 id = EXCLUDED.id, sealed = EXCLUDED.sealed, expires_at = EXCLUDED.expires_at, exchanging = false",
+        )
+        .bind(self.id.as_slice())
+        .bind(self.binding.as_slice())
+        .bind(self.sealed)
+        .bind(self.expires_at)
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
     async fn insert<'e>(self, exec: impl PgExecutor<'e>) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO service.oauth_pending_logins (id, browser_binding, sealed, expires_at) \
@@ -227,25 +299,75 @@ impl SessionStore {
         grant: &T,
         expires_at: DateTime<Utc>,
     ) -> Result<String, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let cookie = self.insert_session(&mut tx, grant, expires_at).await?;
+        tx.commit().await?;
+        Ok(cookie)
+    }
+
+    pub(super) async fn insert_session<T: Serialize + Sync>(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        grant: &T,
+        expires_at: DateTime<Utc>,
+    ) -> Result<String, StoreError> {
         let mut secret = [0; SECRET_LEN];
         getrandom::fill(&mut secret).map_err(|_| StoreError::Random)?;
         let cookie = URL_SAFE_NO_PAD.encode(secret);
         let id = hash(&cookie);
         let (sealed, account) = self.seal_with_account_hint(SESSION_PURPOSE, &id, grant)?;
-        let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT INTO service.oauth_sessions (id, account, sealed, expires_at) VALUES ($1, $2, $3, $4)")
             .bind(id.as_slice())
             .bind(account.as_deref())
             .bind(sealed)
             .bind(expires_at)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("INSERT INTO service.oauth_session_locks (id) VALUES ($1)")
             .bind(id.as_slice())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        tx.commit().await?;
         Ok(cookie)
+    }
+
+    /// Browser authentication must reject a single saved secret, even though
+    /// internal jobs can still use its original persistent reference.
+    pub(super) async fn browser_session<T: DeserializeOwned>(
+        &self,
+        reference: SessionRef,
+        binding: Option<&[u8]>,
+        observe_only: bool,
+    ) -> Result<Option<Session<T>>, StoreError> {
+        let read = || {
+            sqlx::query_as::<_, StoredSession>(
+                "SELECT sealed, generation, refreshing FROM service.oauth_sessions \
+                 WHERE id = $1 AND browser_binding IS NOT DISTINCT FROM $2 \
+                   AND NOT revoked AND expires_at > clock_timestamp()",
+            )
+            .bind(reference.as_bytes())
+            .bind(binding)
+            .fetch_optional(&self.pool)
+        };
+        let mut row = read().await?;
+        if !observe_only && row.as_ref().is_some_and(|row| row.2) {
+            // A switch can race the end of a refresh. Check the cookie again
+            // rather than authorizing solely on the saved session reference.
+            if self.get_session_by_ref::<T>(&reference).await?.is_none() {
+                return Ok(None);
+            }
+            row = read().await?;
+        }
+        row.filter(|row| !row.2)
+            .map(|row| self.open_session(&reference.0, row))
+            .transpose()
+    }
+
+    pub(super) fn session_identity<T: DeserializeOwned>(
+        &self,
+        reference: SessionRef,
+        sealed: Vec<u8>,
+    ) -> Result<T, StoreError> {
+        self.open(SESSION_PURPOSE, &reference.0, sealed)
     }
 
     /// Reads a live grant. An active refresh is awaited rather than mistaken
@@ -576,8 +698,8 @@ impl SessionStore {
         session
     }
 
-    /// Stores the entire pending login, bound to unpredictable OAuth state
-    /// and a separate unpredictable browser cookie. Both secrets are hashed.
+    /// Replace this browser's previous ordinary login, even if its provider
+    /// exchange is still in flight. Hash both the state and browser cookie.
     pub async fn store_pending<T: Serialize + Sync>(
         &self,
         state: &str,
@@ -585,8 +707,16 @@ impl SessionStore {
         pending: &T,
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.store_pending_for(PENDING_PURPOSE, state, hash(browser_binding), pending, expires_at)
-            .await
+        let id = hash(state);
+        let sealed = self.seal(PENDING_PURPOSE, &id, pending)?;
+        PendingRow {
+            id,
+            binding: hash(browser_binding),
+            sealed,
+            expires_at,
+        }
+        .replace_login(&self.pool)
+        .await
     }
 
     pub(super) async fn store_private_pending<T: Serialize + Sync>(
@@ -632,8 +762,21 @@ impl SessionStore {
         state: &str,
         browser_binding: &str,
     ) -> Result<Option<T>, StoreError> {
-        self.consume_pending_for(PENDING_PURPOSE, state, hash(browser_binding))
-            .await
+        let id = hash(state);
+        // Claim once before contacting the provider. Keep the row until the
+        // session commits so a newer login can still supersede this exchange.
+        // NOT leaves NULL unchanged: a private row stays outside the login
+        // index even if a legacy caller tries to open it under this purpose.
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "UPDATE service.oauth_pending_logins SET exchanging = NOT exchanging \
+             WHERE id = $1 AND browser_binding = $2 AND exchanging IS NOT TRUE AND octet_length(sealed) > 0 \
+               AND expires_at > clock_timestamp() RETURNING sealed",
+        )
+        .bind(id.as_slice())
+        .bind(hash(browser_binding).as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(sealed,)| self.open(PENDING_PURPOSE, &id, sealed)).transpose()
     }
 
     pub(super) async fn consume_private_pending<T: DeserializeOwned>(
@@ -983,7 +1126,7 @@ async fn invalidate_locked(tx: &mut Transaction<'_, Postgres>, id: &RowId) -> Re
     Ok(())
 }
 
-fn hash(secret: &str) -> RowId {
+pub(super) fn hash(secret: &str) -> RowId {
     Sha256::digest(secret.as_bytes()).into()
 }
 

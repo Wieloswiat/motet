@@ -55,7 +55,7 @@ spec:
             - name: TAP_FULL_NETWORK
               value: 'false'
             - name: TAP_SIGNAL_COLLECTIONS
-              value: 'group.opensocial.declaration,at.motet.pilot.post,at.motet.pilot.scene'
+              value: 'group.opensocial.declaration,at.motet.pilot.post,at.motet.pilot.scene,at.motet.pilot.profile,at.motet.pilot.character'
             - name: TAP_COLLECTION_FILTERS
               value: 'at.motet.pilot.*,group.opensocial.*,org.atgrp.declaration'
             - name: TAP_DISABLE_ACKS

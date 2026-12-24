@@ -453,6 +453,58 @@ impl Op for QueueRevocation {
     }
 }
 
+/// A registration made before protection must not forward subsequent private
+/// activity. Blocking every delivery would also strand credential revocations.
+#[tokio::test]
+async fn protected_worlds_retire_queued_updates_but_still_revoke_credentials() {
+    use crate::shard::{Entry, Mutation, Write};
+
+    let (_store, handle) = fixture(true).await;
+    handle
+        .run(Receive(payload(OWNER, &Tid::new().to_string(), 4)))
+        .await
+        .unwrap()
+        .unwrap();
+    let expires = i64::try_from(now_ms().unwrap() / 1000).unwrap() + 600;
+    handle.run(QueueRevocation { expires }).await.unwrap().unwrap();
+    let rows = pending(handle.reader()).await;
+    assert_eq!(rows.len(), 2);
+    let prepare = |key: &[u8]| {
+        handle.run(Prepare {
+            key: key.to_vec(),
+            now_ms: now_ms().unwrap(),
+        })
+    };
+    for (key, _) in &rows {
+        assert!(prepare(key).await.unwrap().unwrap().is_some());
+    }
+    let protect = Entry::Write(Write {
+        mutations: vec![Mutation {
+            key: keys::members_only_scenes(&Did::new(WORLD)).into(),
+            value: Some(Bytes::from_static(b"v1")),
+        }],
+        events: vec![],
+    });
+    handle.submit(protect).await.unwrap().unwrap();
+    for (key, value) in rows {
+        let queued: Intent = decode(&value).unwrap();
+        let prepared = prepare(&key).await.unwrap().unwrap();
+        assert_eq!(
+            prepared.is_some(),
+            matches!(queued.notification, Notification::Revoked { .. })
+        );
+    }
+    assert_eq!(pending(handle.reader()).await.len(), 1);
+    assert!(
+        handle
+            .reader()
+            .get(&keys::space_notify_registration(&space(), SYNCER))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// An unresolved repo host remains owed a revocation until that credential expires.
 /// This catches dropping an unresolved destination or retrying against the longer subscription lifetime.
 #[tokio::test]

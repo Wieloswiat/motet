@@ -5,20 +5,20 @@ import { expect, test } from '@playwright/test';
 // only, so these tests check loading and theming, not any World workflow.
 const screens = [
 	'/design/shelves',
-	'/board',
-	'/inbox',
-	'/search',
-	'/settings',
-	'/profile/aurelia.bsky.social',
-	'/profile/iga.bsky.social',
-	'/w/gilded-reach/visitor',
-	'/w/gilded-reach/apply',
-	'/w/gilded-reach/characters',
-	'/w/gilded-reach/characters/lady-maren',
-	'/w/gilded-reach/lore',
+	'/design/board',
+	'/design/inbox',
+	'/design/search',
+	'/design/settings',
+	'/design/profile/aurelia.bsky.social',
+	'/design/profile/iga.bsky.social',
+	'/design/w/gilded-reach/visitor',
+	'/design/w/gilded-reach/apply',
+	'/design/w/gilded-reach/characters',
+	'/design/w/gilded-reach/characters/lady-maren',
+	'/design/w/gilded-reach/lore',
 	'/design/members',
-	'/w/gilded-reach/settings',
-	'/w/gilded-reach/manage'
+	'/design/w/gilded-reach/settings',
+	'/design/w/gilded-reach/manage'
 ];
 
 for (const path of screens) {
@@ -46,8 +46,23 @@ for (const path of screens) {
 	});
 }
 
+// Leaving a second copy in the active router could make a sample look like a real account or World.
+test('sample inbox, profiles and Worlds have no public copies outside the gallery', async ({
+	request
+}) => {
+	for (const path of [
+		'/inbox',
+		'/board',
+		'/profile/iga.bsky.social',
+		'/w/gilded-reach/characters'
+	]) {
+		const response = await request.get(path);
+		expect(response.status(), path).toBe(404);
+	}
+});
+
 test('a gallery World paints its own art once the engine mounts it', async ({ page }) => {
-	await page.goto('/w/gilded-reach/characters');
+	await page.goto('/design/w/gilded-reach/characters');
 
 	// The art is painted on the root's ::before. Without the engine, or with
 	// Motet's own record in its place, the page has no art at all.
@@ -70,7 +85,7 @@ test('the root home page exposes real navigation without sample World shelves', 
 
 	const response = await page.goto('/', { waitUntil: 'networkidle' });
 	expect(response?.status()).toBe(200);
-	await expect(page.getByRole('heading', { name: 'Recent Worlds', level: 1 })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Discover', level: 2 })).toBeVisible();
 	await expect(page.getByRole('link', { name: 'Start a World', exact: true })).toHaveAttribute(
 		'href',
 		'/new-world'
@@ -80,11 +95,32 @@ test('the root home page exposes real navigation without sample World shelves', 
 		'href',
 		'/sign-in'
 	);
-	await page.getByRole('button', { name: 'Find a World', exact: true }).click();
-	await expect(page.getByRole('button', { name: 'Open World', exact: true })).toBeVisible();
+	await expect(page.getByRole('searchbox', { name: 'Search Worlds' })).toBeVisible();
 	await expect(page.locator('a[href^="/design"]')).toHaveCount(0);
-	await expect(page.getByText('The Gilded Reach')).toHaveCount(0);
+	await page.getByRole('button', { name: 'Find a World', exact: true }).click();
+	await expect(page.getByRole('heading', { name: 'Browse Worlds', level: 1 })).toBeVisible();
 	expect(errors).toEqual([]);
+});
+
+// A compact icon must let a phone user enter a name instead of submitting an empty search.
+test('mobile search from World setup keeps punctuation in the query, then opens a direct address', async ({
+	page
+}) => {
+	await page.setViewportSize({ width: 320, height: 640 });
+	await page.goto('/new-world');
+	const search = page.getByRole('searchbox', { name: 'Search Worlds' });
+	await search.click();
+	await expect(search).toBeFocused();
+	await search.fill('Night & Day');
+	await search.press('Enter');
+	await expect(page.getByRole('heading', { name: 'Worlds matching “Night & Day”' })).toBeVisible();
+	await expect(search).toHaveValue('Night & Day');
+	await search.click();
+	const handle = `unknown-${randomBytes(8).toString('hex')}.motet.test`;
+	await search.fill(`@${handle}`);
+	await search.press('Enter');
+	await expect(page).toHaveURL(`/w/${handle}`);
+	await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
 });
 
 // A missing font or disabled ligatures leaves the icon name on the button as text.
@@ -115,7 +151,7 @@ test('the sign-in Continue button renders a Material Symbols ligature', async ({
 test('the site header takes a reader home from World setup', async ({ page }) => {
 	await page.goto('/new-world');
 	await page.getByRole('banner').getByRole('link', { name: 'Motet home' }).click();
-	await expect(page.getByRole('heading', { name: 'Recent Worlds', exact: true })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Discover', exact: true })).toBeVisible();
 });
 
 test('an unknown World is a 404, not an empty screen', async ({ page }) => {

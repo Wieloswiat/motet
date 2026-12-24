@@ -1,3 +1,4 @@
+import { rollRequest, type RollRequest } from '#lib/components/dice.js';
 import { at_motet_pilot_character } from '@motet/lexicons';
 
 // v1 saved by World and scene only. Never attribute ownerless prose to the next reader.
@@ -16,6 +17,7 @@ export interface Draft {
 	body: string;
 	register: string;
 	character?: string;
+	roll?: RollRequest;
 }
 
 export interface SavedDraft {
@@ -75,7 +77,11 @@ export function readDraft(destination: Destination): SavedDraft | null {
 
 	const { op, body, register, character } = value;
 
-	return { raw, draft: { op, body, register, character } };
+	const roll = value.roll === undefined ? undefined : rollRequest(value.roll);
+
+	if (roll === null) throw new UnreadableDraft(raw);
+
+	return { raw, draft: { op, body, register, character, roll } };
 }
 
 export class DraftConflict extends Error {}

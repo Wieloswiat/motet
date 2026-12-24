@@ -108,7 +108,7 @@ impl DocumentCache {
 pub struct DidResolver {
     fetcher: Fetcher,
     plc_directory: String,
-    cache: Arc<Mutex<DocumentCache>>,
+    cache: Option<Arc<Mutex<DocumentCache>>>,
 }
 
 impl DidResolver {
@@ -117,8 +117,16 @@ impl DidResolver {
         Self {
             fetcher,
             plc_directory: plc_directory.into().trim_end_matches('/').to_owned(),
-            cache: Arc::new(Mutex::new(DocumentCache::default())),
+            cache: Some(Arc::new(Mutex::new(DocumentCache::default()))),
         }
+    }
+
+    /// Resolve every request against the authority, for checks that cannot
+    /// tolerate the usual five-second delay on an account move.
+    #[must_use]
+    pub fn without_cache(mut self) -> Self {
+        self.cache = None;
+        self
     }
 
     fn finish_resolution(
@@ -128,9 +136,13 @@ impl DidResolver {
         body_bytes: usize,
         started: Instant,
     ) -> anyhow::Result<Document> {
+        let Some(cache) = &self.cache else {
+            require_fresh(started)?;
+            return Ok(document);
+        };
         let bytes = body_bytes.saturating_add(subject.len());
         let newer = {
-            let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = Instant::now();
             if let Some((cached_at, cached)) = cache.get(subject, now)
                 && cached_at >= started
@@ -240,11 +252,12 @@ impl IdentityResolver for DidResolver {
             .document_url(subject)
             .ok_or_else(|| anyhow::anyhow!("{subject} is not a DID Motet resolves"))?;
         let started = Instant::now();
-        let cached = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(subject, Instant::now());
+        let cached = self.cache.as_ref().and_then(|cache| {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(subject, Instant::now())
+        });
         if let Some((cached_at, document)) = cached {
             let document = (*document).clone();
             require_fresh(cached_at)?;
@@ -496,6 +509,8 @@ mod tests {
         // the JWT clock. The next verification must fetch the new document.
         resolver
             .cache
+            .as_ref()
+            .expect("shared cache enabled")
             .lock()
             .expect("cache")
             .entries

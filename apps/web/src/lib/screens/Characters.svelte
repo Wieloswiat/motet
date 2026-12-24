@@ -110,10 +110,7 @@
 									<span style="margin-inline-start: auto; display: flex; gap: 4px"
 										><a
 											class="m-button m-button--variant_text m-button--size_sm"
-											href={resolve('/w/[world]/characters/[character]', {
-												world: 'gilded-reach',
-												character: 'lady-maren'
-											})}
+											href={resolve('/design/w/gilded-reach/characters/lady-maren')}
 											><span class="m-icon" aria-hidden="true">description</span><span
 												>Full card</span
 											></a
@@ -129,10 +126,7 @@
 						{#each g.items as c (c.name)}
 							<a
 								class="lrow m-vt m-vt-box"
-								href={resolve('/w/[world]/characters/[character]', {
-									world: 'gilded-reach',
-									character: 'lady-maren'
-								})}
+								href={resolve('/design/w/gilded-reach/characters/lady-maren')}
 								style="--vt: {c.vtn}; display: grid; grid-template-columns: 40px minmax(0, 2fr) minmax(0, 1.4fr) minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--line)"
 							>
 								<span

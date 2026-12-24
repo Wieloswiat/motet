@@ -296,6 +296,7 @@ impl Fixture {
             posts.insert(
                 post.uri.to_string(),
                 Fetched {
+                    roll: None,
                     cid: post.cid,
                     author: Did::new(fetched_author),
                     world: Did::new(fetched_world),

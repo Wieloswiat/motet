@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - volume.yaml
+configMapGenerator:
+  - name: motet-protected-store-scripts
+    namespace: motet
+    files:
+      - stage.sh
+      - check-bucket.sh
+    options:
+      immutable: true
+patches:
+  - path: appview-patch.yaml

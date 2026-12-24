@@ -252,14 +252,17 @@ fn a_validated_open_yields_only_its_original_scene_selection() {
         .validate(WORLD)
         .expect("validated reply from the trusted producer fixture");
     let session = SessionRef::from_db(&[17; 32]).expect("fixture opener session");
+    let observed = Instant::now();
     let receipt = ValidatedOpened {
         body,
         session,
         space,
         generation,
-        observed: Instant::now(),
+        observed,
     };
     let (output, selection) = receipt.into_parts();
+    // The owner can still be writing half an hour after opening the scene.
+    assert!(selection.deadline() > observed + std::time::Duration::from_mins(30));
     assert_eq!(serde_json::to_value(output).expect("same wire shape"), wire);
     let (bound, target, expected_generation) = selection.consent_target().expect("fresh opaque selection");
     assert_eq!(bound, session);

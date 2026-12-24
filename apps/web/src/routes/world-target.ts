@@ -1,17 +1,14 @@
-export type WorldTarget = { ok: true; actor: string } | { ok: false; message: string };
+import { fullHandle } from '#lib/components/players.js';
 
-/** Normalize a World handle or DID entered on the home page before route navigation. */
-export function parseWorldTarget(input: string): WorldTarget {
-	const trimmed = input.trim();
-	const actor = trimmed.startsWith('@') ? trimmed.slice(1) : trimmed;
+/** An explicit address opens a World. Bare fragments, including dotted names, remain searchable. */
+export function worldAddress(query: string): string | null {
+	const text = query.trim();
 
-	if (!actor) {
-		return { ok: false, message: 'Enter a World handle or DID.' };
-	}
+	if (/^did:[a-z0-9]+:[a-zA-Z0-9._:-]+$/.test(text)) return text;
 
-	if (actor === '.' || actor === '..' || /[\s/?#\\]/.test(actor)) {
-		return { ok: false, message: 'Enter a World handle or DID, not a URL or path.' };
-	}
+	if (!text.startsWith('@')) return null;
 
-	return { ok: true, actor };
+	const handle = text.slice(1);
+
+	return fullHandle(handle) ? handle : null;
 }

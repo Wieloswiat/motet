@@ -5,9 +5,11 @@
 	let { data }: PageProps = $props();
 </script>
 
-<StartWorld
-	actor={data.session?.did ?? null}
-	worldHandleDomain={data.worldHandleDomain}
-	membersCapability={data.membersCapability}
-	memberPlay={data.memberPlay}
-/>
+{#key data.session?.did}
+	<StartWorld
+		actor={data.session?.did ?? null}
+		worldHandleDomain={data.worldHandleDomain}
+		membersCapability={data.membersCapability}
+		memberPlay={data.memberPlay}
+	/>
+{/key}

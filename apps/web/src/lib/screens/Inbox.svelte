@@ -28,7 +28,7 @@
 					</button>
 				{/each}
 				<hr style="width: 100%; border: 0; border-top: 1px solid var(--line); margin: 6px 0" />
-				<a class="m-page__navItem" href={resolve('/settings')}
+				<a class="m-page__navItem" href={resolve('/design/settings')}
 					><span class="m-icon" aria-hidden="true">tune</span><span>Notification settings</span></a
 				>
 			</nav>

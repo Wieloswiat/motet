@@ -42,7 +42,8 @@ export const load: PageServerLoad = async ({ parent, request }) => {
 	]);
 
 	return {
-		worldHandleDomain: process.env.MOTET_WORLD_HANDLE_DOMAIN?.trim() || null,
+		worldHandleDomain:
+			process.env.MOTET_WORLD_HANDLE_DOMAIN?.trim().toLowerCase().replace(/^\./, '') || null,
 		membersCapability: creation,
 		memberPlay: play.kind
 	};

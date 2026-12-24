@@ -1,13 +1,16 @@
-//! An internal scene page; no HTTP method exposes it.
+//! Materialize private scene records and limit the play response to authorized display fields.
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::io;
 use std::time::{Duration, Instant};
 
 use atproto_dasl::{DecodeConfig, from_slice_to_json_with_config};
 use atproto_identity::resolve::{InputType, parse_input};
+use atproto_lexicon::validation::{ValidateFlags, syntax::validate_datetime};
 use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
+use motet_lexicons::at_motet_pilot_dicedefs::Result as Roll;
 use motet_lexicons::at_motet_pilot_memberscenecontinuation::DirectoryEntry;
 use motet_lexicons::{Record, at_motet_pilot_scene::Scene};
 use motet_rules::world::Place;
@@ -30,7 +33,9 @@ use crate::writes::world::members_scene::ValidatedOpened;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAGE_BYTES: usize = 1024 * 1024;
 pub(in crate::private_spaces) const MAX_PLAY_SEQUENCE: u64 = (1_u64 << 53) - 1;
-const SELECTION_LIFETIME: Duration = Duration::from_secs(120);
+// Writing a forum post can take an evening. The choice names a scene; it
+// never substitutes for the live membership and grant checks on each use.
+const SELECTION_LIFETIME: Duration = Duration::from_hours(2);
 
 /// A short-lived scene choice verified by the server, not a reader grant or an OAuth continuation.
 /// It is in-process only and cannot be serialized or replayed after a restart.
@@ -376,10 +381,9 @@ async fn stage_page<'client, 'pds>(
     })
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum PageFormat {
     Pinned,
-    Play,
+    Play(BTreeMap<Place, Roll>),
 }
 
 pub(super) async fn stage_parsed_page<'client, 'pds>(
@@ -404,7 +408,7 @@ pub(super) async fn stage_parsed_page<'client, 'pds>(
     let page = Page { scene, places, next };
     match format {
         PageFormat::Pinned => serde_json::to_writer(&mut output, &page),
-        PageFormat::Play => serde_json::to_writer(&mut output, &PlayPage::from_page(page)?),
+        PageFormat::Play(rolls) => serde_json::to_writer(&mut output, &PlayPage::from_page(page, rolls)?),
     }
     .map_err(|error| {
         if error.is_io() {
@@ -439,11 +443,15 @@ impl PlayPage {
             places,
             next,
         }: Page,
+        mut rolls: BTreeMap<Place, Roll>,
     ) -> Result<Self, SceneError> {
         let title = take_text(&mut scene.value, "title")?;
         let places = places
             .into_iter()
-            .map(PlayPlace::from_placed)
+            .map(|post| {
+                let roll = rolls.remove(&post.place);
+                PlayPlace::from_placed(post, roll)
+            })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             title,
@@ -460,6 +468,11 @@ enum PlayPlace {
         place: Place,
         body: String,
         register: PlayRegister,
+        author: String,
+        #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
+        created_at: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        roll: Option<Roll>,
     },
     Withheld {
         place: Place,
@@ -467,18 +480,32 @@ enum PlayPlace {
 }
 
 impl PlayPlace {
-    fn from_placed(PlacedPost { place, post }: PlacedPost) -> Result<Self, SceneError> {
+    fn from_placed(PlacedPost { place, post }: PlacedPost, roll: Option<Roll>) -> Result<Self, SceneError> {
         let place = play_place(place)?;
         let Some(mut post) = post else {
             return Ok(Self::Withheld { place });
         };
+        let roll = roll.and_then(|result| crate::api::admitted_roll(&post.value, result));
         let body = take_text(&mut post.value, "body")?;
         let register = match post.value.get("register").and_then(Value::as_str) {
             Some("in-character") => PlayRegister::InCharacter,
             Some("out-of-character") => PlayRegister::OutOfCharacter,
             _ => return Err(SceneError::Unavailable),
         };
-        Ok(Self::Post { place, body, register })
+        let created_at = match post.value.get_mut("createdAt").map(Value::take) {
+            None => None,
+            Some(Value::String(stamp)) if validate_datetime(&stamp, ValidateFlags::empty()).is_ok() => Some(stamp),
+            _ => return Err(SceneError::Unavailable),
+        };
+        Ok(Self::Post {
+            place,
+            body,
+            register,
+            // The archive pin fixes the author's repository. The record can claim any author.
+            author: post.uri.author_did,
+            created_at,
+            roll,
+        })
     }
 }
 
@@ -511,9 +538,14 @@ struct PlacedPost {
 
 #[derive(Serialize)]
 struct PinnedRecord {
-    uri: String,
+    #[serde(serialize_with = "serialize_uri")]
+    uri: RecordUri,
     cid: String,
     value: Value,
+}
+
+fn serialize_uri<S: serde::Serializer>(uri: &RecordUri, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(uri)
 }
 
 async fn materialize(store: &PrivateStore, body: BodyRef, remaining: &mut usize) -> Result<PinnedRecord, SceneError> {
@@ -537,7 +569,7 @@ async fn materialize(store: &PrivateStore, body: BodyRef, remaining: &mut usize)
         body.pin.address.rkey,
     );
     Ok(PinnedRecord {
-        uri: uri.to_string(),
+        uri,
         cid: body.pin.cid,
         value,
     })
@@ -563,73 +595,132 @@ impl io::Write for BoundedPage {
 mod tests {
     use super::*;
 
-    /// Display only admitted text and numeric positions, never the source
-    /// identifiers carried by the internal read. Equal content is not one place.
-    #[test]
-    fn play_presentation_keeps_distinct_places_but_not_private_identifiers() {
-        let pinned = |value| PinnedRecord {
+    const AUTHOR: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+    const WRITTEN: &str = "2026-12-24T01:00:00.123456Z";
+
+    fn pinned(value: Value) -> PinnedRecord {
+        let uri = format!(
+            "at:space/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/{MEMBERS_SCENE}/3k5c5oqqa2222/{AUTHOR}/at.motet.pilot.post/3k5c5oqqa2223"
+        );
+        PinnedRecord {
             cid: "private-cid".into(),
-            uri: "private-uri".into(),
+            uri: RecordUri::parse(&uri).expect("private test URI"),
             value,
-        };
+        }
+    }
+
+    /// Spoofed author fields must not change the byline. Withheld places
+    /// reveal neither author nor time, and older posts need no invented time.
+    #[test]
+    fn play_presentation_credits_the_pinned_author_only_at_visible_places() {
         let post = || {
-            pinned(
-                serde_json::json!({"body":"same text","register":"out-of-character","scene":"hidden","author":"hidden"}),
-            )
+            serde_json::json!({
+                "body":"same text", "register":"out-of-character", "scene":"hidden", "author":"did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+            })
         };
+        let mut dated = post();
+        dated["createdAt"] = Value::from(WRITTEN);
         let place = |seq| Place { epoch: 2, seq };
-        let page = PlayPage::from_page(Page {
-            scene: pinned(serde_json::json!({"title":"A scene","openedBy":"hidden"})),
-            places: vec![
-                PlacedPost {
-                    place: place(4),
-                    post: Some(post()),
-                },
-                PlacedPost {
-                    place: place(5),
-                    post: Some(post()),
-                },
-                PlacedPost {
-                    place: place(6),
-                    post: None,
-                },
-            ],
-            next: Some(place(MAX_PLAY_SEQUENCE)),
-        })
+        let page = PlayPage::from_page(
+            Page {
+                scene: pinned(serde_json::json!({"title":"A scene","openedBy":"hidden"})),
+                places: vec![
+                    PlacedPost {
+                        place: place(4),
+                        post: Some(pinned(post())),
+                    },
+                    PlacedPost {
+                        place: place(5),
+                        post: Some(pinned(dated)),
+                    },
+                    PlacedPost {
+                        place: place(6),
+                        post: None,
+                    },
+                ],
+                next: Some(place(MAX_PLAY_SEQUENCE)),
+            },
+            BTreeMap::new(),
+        )
         .expect("safe authorized presentation");
         let rendered = serde_json::to_value(page).expect("play wire JSON");
         assert!(
             rendered
                 == serde_json::json!({"title":"A scene","places":[
-            {"kind":"post","place":{"epoch":2,"seq":4},"body":"same text","register":"out-of-character"},
-            {"kind":"post","place":{"epoch":2,"seq":5},"body":"same text","register":"out-of-character"},
+            {"kind":"post","place":{"epoch":2,"seq":4},"body":"same text","register":"out-of-character","author":AUTHOR},
+            {"kind":"post","place":{"epoch":2,"seq":5},"body":"same text","register":"out-of-character",
+                "author":AUTHOR,"createdAt":WRITTEN},
             {"kind":"withheld","place":{"epoch":2,"seq":6}}
         ],"next":{"epoch":2,"seq":MAX_PLAY_SEQUENCE}}),
             "presentation leaked a field or lost a place"
         );
         assert!(
-            PlayPage::from_page(Page {
-                scene: pinned(serde_json::json!({"title":"A scene"})),
-                places: vec![],
-                next: Some(place(MAX_PLAY_SEQUENCE + 1)),
-            })
+            PlayPage::from_page(
+                Page {
+                    scene: pinned(serde_json::json!({"title":"A scene"})),
+                    places: vec![],
+                    next: Some(place(MAX_PLAY_SEQUENCE + 1)),
+                },
+                BTreeMap::new()
+            )
             .is_err()
         );
     }
 
-    /// An admitted body without a recognized register is not a valid preview or a withheld place.
+    /// A removal can arrive between preparing decisions and releasing posts.
+    /// A matching result must not escape on a withheld place or a different request.
+    #[test]
+    fn play_rolls_require_the_matching_visible_post() {
+        let place = |seq| Place { epoch: 1, seq };
+        let outcome = serde_json::json!({"count":2,"sides":6,"modifier":-3,"faces":[2,1],"total":0});
+        let rolls = (1..=4)
+            .map(|seq| (place(seq), serde_json::from_value(outcome.clone()).unwrap()))
+            .collect();
+        let post = |seq, request| PlacedPost {
+            place: place(seq),
+            post: Some(pinned(serde_json::json!({
+                "body":"same text", "register":"in-character", "roll":request
+            }))),
+        };
+        let page = Page {
+            scene: pinned(serde_json::json!({"title":"A scene"})),
+            places: vec![
+                PlacedPost {
+                    place: place(1),
+                    post: None,
+                },
+                post(2, serde_json::json!({"count":2,"sides":8,"modifier":-3})),
+                post(3, outcome.clone()),
+                post(4, serde_json::json!({"count":2,"sides":6,"modifier":-3})),
+            ],
+            next: None,
+        };
+        let rendered = serde_json::to_value(PlayPage::from_page(page, rolls).expect("play page")).unwrap();
+        let places = rendered["places"].as_array().unwrap();
+        assert_eq!(places[0], serde_json::json!({"kind":"withheld","place":place(1)}));
+        for entry in &places[1..3] {
+            assert_eq!(entry["body"], "same text");
+            assert!(entry.get("roll").is_none());
+        }
+        assert_eq!(places[3]["roll"], outcome);
+    }
+
+    /// A malformed post must not smuggle arbitrary text into the byline or become a withheld place.
     #[test]
     fn play_presentation_rejects_malformed_admitted_post() {
-        let post = PinnedRecord {
-            uri: "internal-uri".into(),
-            cid: "internal-cid".into(),
-            value: serde_json::json!({"body":"admitted source","register":"unexpected"}),
-        };
-        let placed = PlacedPost {
-            place: Place { epoch: 0, seq: 1 },
-            post: Some(post),
-        };
-        assert!(matches!(PlayPlace::from_placed(placed), Err(SceneError::Unavailable)));
+        for value in [
+            serde_json::json!({"body":"admitted source", "register":"unexpected"}),
+            serde_json::json!({"body":"admitted source", "register":"in-character", "createdAt":"hidden"}),
+        ] {
+            let placed = PlacedPost {
+                place: Place { epoch: 0, seq: 1 },
+                post: Some(pinned(value)),
+            };
+            assert!(matches!(
+                PlayPlace::from_placed(placed, None),
+                Err(SceneError::Unavailable)
+            ));
+        }
     }
 
     /// A displayed choice must still name the same unique row. A positional

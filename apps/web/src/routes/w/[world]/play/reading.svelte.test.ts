@@ -37,10 +37,14 @@ function post(seq: number) {
 	};
 }
 
+const layout = { canManageInvites: false, playerDomain: null, memberPlayEnabled: false };
+const homeData = { memberPlayEnabled: false, yours: null, discover: { worlds: [] } };
+
 const props = {
 	params: { world: world.did, scene: 'gate' },
 	form: null,
 	data: {
+		...layout,
 		world,
 		session: alice,
 		sceneKey: 'gate',
@@ -93,7 +97,13 @@ it('saves an admitted place beyond page one and resumes it from the index and a 
 	const index = await render(Index, {
 		params: { world: world.did },
 		form: null,
-		data: { session: alice, world, listing: { scenes: [scene] }, returnTo: '/w/did:plc:world/play' }
+		data: {
+			...layout,
+			session: alice,
+			world,
+			listing: { scenes: [scene] },
+			returnTo: '/w/did:plc:world/play'
+		}
 	});
 
 	await expect
@@ -101,17 +111,17 @@ it('saves an admitted place beyond page one and resumes it from the index and a 
 		.toHaveAttribute('href', path);
 	await index.unmount();
 
-	const home = await render(Home, { data: { session: alice, memberPlay: 'off' } });
+	const home = await render(Home, { data: { ...homeData, session: alice } });
 	await expect
 		.element(home.getByRole('link', { name: /The rebuilt gate.*Later posts/ }), update)
 		.toHaveAttribute('href', path);
-	await home.rerender({ data: { session: bob, memberPlay: 'off' } });
+	await home.rerender({ data: { ...homeData, session: bob } });
 	await expect
 		.element(home.getByRole('heading', { name: 'Continue' }), update)
 		.not.toBeInTheDocument();
-	await home.rerender({ data: { session: alice, memberPlay: 'off' } });
+	await home.rerender({ data: { ...homeData, session: alice } });
 	await expect.element(home.getByRole('link', { name: /The rebuilt gate/ }), update).toBeVisible();
-	await home.rerender({ data: { session: null, memberPlay: 'off' } });
+	await home.rerender({ data: { ...homeData, session: null } });
 	await expect
 		.element(home.getByRole('heading', { name: 'Continue' }), update)
 		.not.toBeInTheDocument();
@@ -121,7 +131,7 @@ it('saves an admitted place beyond page one and resumes it from the index and a 
 it('allows removal of unavailable scenes without rendering an unverified link', async () => {
 	setPlace(alice.did, world.did, 'missing', { epoch: 2, seq: 0 });
 	vi.stubGlobal('fetch', async () => Response.json(props.data.scenePage));
-	const home = await render(Home, { data: { session: alice, memberPlay: 'off' } });
+	const home = await render(Home, { data: { ...homeData, session: alice } });
 	await expect.element(home.getByText('Scene unavailable.'), update).toBeVisible();
 	await expect.element(home.getByRole('link', { name: /gate/ }), update).not.toBeInTheDocument();
 	await home.getByRole('button', { name: 'Remove' }).click();

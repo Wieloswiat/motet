@@ -1,47 +1,25 @@
 <script lang="ts">
 	import { Popover } from '@ark-ui/svelte/popover';
-	import { goto, invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import type { at_motet_pilot_auth_getsession as getSession } from '@motet/lexicons';
+	import AccountActions from './AccountActions.svelte';
 	import ReaderMenu from './ReaderMenu.svelte';
+	import { accountLabel, type Account } from './accounts.js';
 
 	let {
 		session,
-		showSignInLink = true
+		showSignInLink = true,
+		canManageInvites = false
 	}: {
-		session: getSession.GetSessionOutput | null;
+		session: Account | null;
 		showSignInLink?: boolean;
+		canManageInvites?: boolean;
 	} = $props();
 
 	let open = $state(false);
-	let signingOut = $state(false);
-	let signOutError = $state('');
 	let panelTitle = $derived(session ? 'Account' : 'Reading and appearance');
 
-	async function signOut(): Promise<void> {
-		// Revocation invalidates the page before navigation guards can protect unsaved work.
-		if (!window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))) return;
-
-		signingOut = true;
-		signOutError = '';
-
-		try {
-			const response = await fetch('/oauth/sign-out', { method: 'POST' });
-
-			// Even a remote revocation failure clears the local session cookie.
-			await invalidateAll();
-
-			if (response.ok) {
-				open = false;
-				await goto(resolve('/sign-in'));
-			} else {
-				signOutError = 'Could not revoke the session with your account host.';
-			}
-		} catch {
-			signOutError = 'Could not sign out. Please try again.';
-		} finally {
-			signingOut = false;
-		}
+	function close() {
+		open = false;
 	}
 </script>
 
@@ -56,14 +34,18 @@
 		{open}
 		onOpenChange={(details) => (open = details.open)}
 		lazyMount
+		unmountOnExit
 		positioning={{ placement: 'bottom-end', gutter: 8 }}
 	>
 		<Popover.Trigger
-			class="m-button m-button--variant_text account-trigger"
+			class="m-icon-button m-icon-button--variant_standard account-trigger"
 			aria-label={session ? 'Account menu' : 'Appearance'}
+			title={session ? accountLabel(session) : 'Appearance'}
 		>
 			{#if session}
-				<span aria-hidden="true">{(session.handle[0] ?? '?').toUpperCase()}</span>
+				<span class="m-avatar m-avatar--kind_account m-avatar--size_sm" aria-hidden="true"
+					>{accountLabel(session)[0]?.toUpperCase()}</span
+				>
 			{:else}
 				<span class="m-icon" aria-hidden="true">tune</span>
 			{/if}
@@ -71,40 +53,36 @@
 		<Popover.Positioner class="account-anchor">
 			<Popover.Content class="m-popover__root account-panel" aria-label={panelTitle}>
 				<div class="m-popover__header">
-					<Popover.Title class="m-popover__title">
-						{panelTitle}
-					</Popover.Title>
+					<Popover.Title class="m-popover__title">{panelTitle}</Popover.Title>
 					<Popover.CloseTrigger
-						class="m-button m-button--variant_text m-button--size_sm"
+						class="m-icon-button m-icon-button--variant_standard"
 						aria-label={session ? 'Close account menu' : 'Close appearance settings'}
 					>
-						Close
+						<span class="m-icon" aria-hidden="true">close</span>
 					</Popover.CloseTrigger>
 				</div>
 				<div class="m-popover__body">
 					{#if session}
-						<p class="account-handle">{session.handle}</p>
-						<p class="account-did">{session.did}</p>
-						<a class="m-page__navItem" href={resolve('/characters')} onclick={() => (open = false)}>
-							<span class="m-icon" aria-hidden="true">person</span> Characters
-						</a>
-						<details class="account-appearance">
-							<summary>Appearance</summary>
-							<ReaderMenu />
-						</details>
-						<button
-							type="button"
-							class="m-button m-button--variant_text m-button--size_sm"
-							onclick={signOut}
-							disabled={signingOut}
-						>
-							Sign out
-						</button>
+						{#key session.did}
+							<AccountActions {session} onadd={close}>
+								<div class="links">
+									<a class="m-page__navItem" href={resolve('/characters')} onclick={close}>
+										<span class="m-icon" aria-hidden="true">person</span> Characters
+									</a>
+									<a class="m-page__navItem" href={resolve('/settings')} onclick={close}>
+										<span class="m-icon" aria-hidden="true">settings</span> Settings
+									</a>
+									{#if canManageInvites}
+										<a class="m-page__navItem" href={resolve('/admin')} onclick={close}>
+											<span class="m-icon" aria-hidden="true">admin_panel_settings</span> Manage invites
+										</a>
+									{/if}
+								</div>
+								<ReaderMenu compact />
+							</AccountActions>
+						{/key}
 					{:else}
 						<ReaderMenu />
-					{/if}
-					{#if signOutError}
-						<p role="alert">{signOutError}</p>
 					{/if}
 				</div>
 			</Popover.Content>
@@ -119,36 +97,21 @@
 		gap: 8px;
 	}
 	:global(.account-trigger) {
-		display: inline-grid;
-		place-items: center;
 		width: 44px;
 		height: 44px;
-		padding: 0;
-		border: 1px solid var(--line);
-		border-radius: 50%;
-		font-weight: 600;
 	}
 	:global(.account-anchor) {
 		z-index: 65;
 	}
 	:global(.account-panel) {
-		--popover-w: 340px;
+		--popover-w: 336px;
+		max-height: calc(100dvh - var(--chrome-offset, 72px) - 16px);
+		overscroll-behavior: contain;
+		background-color: var(--chrome-bg-solid);
 	}
-	.account-handle,
-	.account-did {
-		margin: 0;
-		overflow-wrap: anywhere;
-	}
-	.account-did {
-		font-size: 13px;
-		color: var(--ink-muted);
-	}
-	.account-appearance {
-		padding-block: 4px 8px;
-	}
-	.account-appearance summary {
-		padding-block: 8px;
-		cursor: pointer;
-		font-weight: 600;
+	.links {
+		border-top: 1px solid var(--line);
+		margin-block: 4px 12px;
+		padding-top: 4px;
 	}
 </style>

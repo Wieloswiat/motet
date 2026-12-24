@@ -26,7 +26,7 @@ pub struct ReadMemberSceneOutput {
     /// Position to send as after on the same read choice. Omitted when this page has no continuation; never null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Place>,
-    /// Ordered by numeric epoch and sequence, without author identifiers, record paths, record versions, or totals. Equal text at two places is still two entries.
+    /// Ordered by numeric epoch and sequence, without record paths, record versions, or totals. Equal text at two places is still two entries.
     pub places: Vec<serde_json::Value>,
     /// Title from the authorized scene record.
     pub title: String,

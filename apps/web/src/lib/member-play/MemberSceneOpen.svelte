@@ -2,13 +2,26 @@
 	import { resolve } from '$app/paths';
 	import { onDestroy, tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
-	import { openMemberScene, stageMemberScene, validDirectoryLabel } from './api.js';
+	import {
+		isOpaqueMemberId,
+		openMemberScene,
+		stageMemberScene,
+		validDirectoryLabel
+	} from './api.js';
+	import { opening } from './attempt.js';
+	import CastPicker from './CastPicker.svelte';
 
-	let { world, onrecheck }: { world: string; onrecheck: () => Promise<void> } = $props();
+	let {
+		world,
+		actor,
+		onrecheck
+	}: { world: string; actor: string; onrecheck: () => Promise<void> } = $props();
+
 	let phase = $state<'closed' | 'draft' | 'review' | 'opened'>('closed');
 	let title = $state('');
 	let directoryLabel = $state('');
-	let cast = $state('');
+	let cast = $state<string[]>([]);
+	let picker = $state<CastPicker>();
 	let attempt = $state('');
 	let busy = $state(false);
 	let recheck = $state(false);
@@ -47,26 +60,27 @@
 			return;
 		}
 
+		if (!picker?.includePlayer()) return;
 		busy = true;
 		message = '';
 
 		try {
-			const members = [...new Set(cast.split(/\s+/).filter(Boolean))];
+			const members = cast.filter((member) => member !== actor);
 			const result = await stageMemberScene(world, sceneTitle, members, label || undefined);
 
 			if (!active) return;
 
-			if (!result.attempt) throw new Error('Unconfirmed scene draft');
+			if (!result.attempt || !isOpaqueMemberId(result.attempt))
+				throw new Error('Unconfirmed scene draft');
 			attempt = result.attempt;
 			title = sceneTitle;
 			directoryLabel = label;
-			cast = '';
 			show('review');
 		} catch (error) {
 			if (!active) return;
 			message =
 				error instanceof XrpcError && error.status === 400 && error.error === 'InvalidRequest'
-					? 'Check the title, directory label and cast member DIDs.'
+					? 'Check the title, directory label and cast.'
 					: 'We couldn’t prepare the scene. Try again.';
 		} finally {
 			busy = false;
@@ -81,12 +95,16 @@
 		message = '';
 
 		try {
+			const owner = actor;
+			opening.write(owner, attempt);
 			const result = await openMemberScene(attempt);
 
-			if (!active) return;
+			if (!active || actor !== owner) return;
 
 			if (result.opened !== true) throw new Error('Unconfirmed open');
 			canView = result.continuation === 'selected' && result.pending?.status === 'selected';
+
+			if (canView && opening.read(owner) === attempt) opening.write(owner, null);
 			show('opened');
 		} catch (error) {
 			if (!active) return;
@@ -112,13 +130,24 @@
 		if (busy || !recheck) return;
 
 		busy = true;
-		await onrecheck();
-		busy = false;
+
+		try {
+			await onrecheck();
+		} finally {
+			busy = false;
+		}
 	}
 </script>
 
 {#if phase === 'closed'}
-	<button class="m-button m-button--variant_outline" type="button" onclick={() => show('draft')}>
+	<button
+		class="m-button m-button--variant_outline"
+		type="button"
+		onclick={() => {
+			cast = [actor];
+			show('draft');
+		}}
+	>
 		Open a scene
 	</button>
 {:else}
@@ -149,9 +178,8 @@
 				<div class="m-field__root">
 					<label class="m-field__label" for="member-scene-label">Directory label (optional)</label>
 					<p class="m-field__help" id="member-label-help">
-						All World members can see this label, even outside the cast. Use up to 80 characters.
-						With more than one scene, only scenes with a unique, nonempty label can be selected
-						here.
+						Visible to all World members. If you have multiple scenes, only unique labels (up to 80
+						characters) appear in the list.
 					</p>
 					<div class="m-input__root">
 						<input
@@ -165,22 +193,17 @@
 						/>
 					</div>
 				</div>
-				<div class="m-field__root">
-					<label class="m-field__label" for="member-scene-cast">Cast members (optional)</label>
-					<p class="m-field__help" id="member-cast-help">
-						Enter an account DID per line. You are included as the opener.
-					</p>
-					<textarea
-						id="member-scene-cast"
-						class="m-field__control"
-						bind:value={cast}
-						rows="3"
-						maxlength="12000"
-						autocomplete="off"
-						spellcheck="false"
-						aria-describedby="member-cast-help"
-						disabled={busy}></textarea>
-				</div>
+				<fieldset disabled={busy}>
+					<legend>Cast</legend>
+					<p class="m-field__help">World members can read. Only cast members can post.</p>
+					<CastPicker
+						bind:this={picker}
+						bind:cast
+						{actor}
+						disabled={busy}
+						label="Cast members (optional)"
+					/>
+				</fieldset>
 				<div class="actions">
 					<button class="m-button m-button--variant_filled" type="submit" disabled={busy}
 						>Review scene</button
@@ -190,7 +213,7 @@
 		{:else}
 			<p class="scene-title">{title}</p>
 			{#if phase === 'review'}
-				<p>World members can read this scene.</p>
+				<p>World members can read. Cast members can post. Cast: {cast.length} including you.</p>
 				{#if directoryLabel}<p class="scene-title">
 						Label visible to all World members: <strong>{directoryLabel}</strong>
 					</p>{/if}
@@ -231,11 +254,16 @@
 
 <style>
 	.scene-form,
-	form {
+	form,
+	fieldset {
+		width: 100%;
+		min-width: 0;
+		grid-template-columns: minmax(0, 1fr);
 		display: grid;
 		gap: 16px;
 	}
-	h3 {
+	h3,
+	legend {
 		margin: 0;
 		font: 600 18px/24px var(--font-ui);
 	}

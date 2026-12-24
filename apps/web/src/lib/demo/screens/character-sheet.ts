@@ -66,10 +66,7 @@ export const characterSheet = {
 			where: 'Harrowgate Keep, the great hall',
 			posts: '12 posts',
 			time: '2h',
-			href: resolve('/w/[world]/play/[scene]', {
-				world: 'gilded-reach',
-				scene: 'feast-of-lanterns'
-			})
+			href: resolve('/design/w/gilded-reach/visitor#h-read')
 		},
 		{
 			title: 'The Steward’s Ledger',

@@ -4,7 +4,9 @@
 	import '../app.css';
 	import favicon from '#lib/assets/favicon.svg';
 	import AccountBar from '#lib/components/AccountBar.svelte';
+	import AccountGuard from '#lib/components/AccountGuard.svelte';
 	import SessionUnavailableNotice from '#lib/components/SessionUnavailableNotice.svelte';
+	import WorldSearch from './WorldSearch.svelte';
 	import type { LayoutProps } from './$types';
 
 	let { children, data }: LayoutProps = $props();
@@ -17,13 +19,23 @@
 
 <a class="m-skip-link" href="#main-content">Skip to main content</a>
 
+<AccountGuard active={data.session?.did} />
 <header class="site-header">
 	<div class="m-chrome__root site-chrome">
 		<nav class="m-chrome__island" aria-label="Motet">
 			<a class="m-chrome__home" href={resolve('/')} aria-label="Motet home">motet</a>
 		</nav>
 		<nav class="m-chrome__island" aria-label="Account">
-			<AccountBar session={data.session} showSignInLink={!onSignIn} />
+			{#key page.url.pathname}
+				<WorldSearch
+					query={page.route.id === '/search' ? (page.url.searchParams.get('q') ?? '') : ''}
+				/>
+			{/key}
+			<AccountBar
+				session={data.session}
+				showSignInLink={!onSignIn}
+				canManageInvites={data.canManageInvites}
+			/>
 		</nav>
 	</div>
 </header>

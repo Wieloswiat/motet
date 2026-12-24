@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Use the signed-in account to manage World invitations. Only owners may invite, cancel or remove ordinary members. Only the intended player may accept or decline. Returns the current relationship; only owners see pending invitations and ordinary memberships.",
+			"description": "Use the signed-in account to manage World invitations. Only owners may invite, cancel or remove ordinary members. Only the intended player may accept or decline. Ordinary members may leave. Returns the current relationship; only owners see pending invitations and ordinary memberships.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
@@ -17,7 +17,7 @@
 						},
 						"action": {
 							"type": "string",
-							"enum": ["status", "invite", "accept", "decline", "cancel", "remove"]
+							"enum": ["status", "invite", "accept", "decline", "cancel", "remove", "leave"]
 						},
 						"member": {
 							"type": "string",
@@ -28,7 +28,7 @@
 							"type": "string",
 							"minLength": 1,
 							"maxLength": 512,
-							"description": "Exact invitation for accept, decline or cancel; current membership CID for remove."
+							"description": "Exact invitation for accept, decline or cancel; current membership CID for remove or leave."
 						},
 						"op": {
 							"type": "string",
@@ -53,11 +53,15 @@
 							"type": "string",
 							"enum": ["owner", "member", "invited", "outside"]
 						},
+						"membersOnly": {
+							"type": "boolean",
+							"description": "Whether scenes are members-only. Omitted for outsiders. This describes the World, not permission to read a scene."
+						},
 						"revision": {
 							"type": "string",
 							"minLength": 1,
 							"maxLength": 512,
-							"description": "Present only for an invited player."
+							"description": "Invitation revision for an invited player or membership CID for an ordinary member who can leave."
 						},
 						"invitations": {
 							"type": "array",

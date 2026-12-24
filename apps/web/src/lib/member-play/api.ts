@@ -28,6 +28,8 @@ export type MemberSceneChoice = {
 
 export type MemberSceneStatus = { pending: MemberSceneChoice | null; postingAvailable?: boolean };
 
+export type HostedWorld = import('@motet/lexicons').at_motet_pilot_play_listmemberworlds.World;
+
 export type MemberDirectory = 'empty' | 'sole' | 'multiple' | 'incomplete';
 
 export function decodeMemberSceneStatus({

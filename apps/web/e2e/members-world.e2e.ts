@@ -189,10 +189,11 @@ test.describe('controlled members-only World creation', () => {
 			local: Object.values(localStorage)
 		}));
 
-		const attempt = stored.session.find(([key]) => key === 'motet.membersWorldAttempt.v1')?.[1];
+		const attemptKey = `motet.membersWorldAttempt.v2:${account.did}`;
+		const attempt = stored.session.find(([key]) => key === attemptKey)?.[1];
 		expect(attempt).toMatch(/^[a-f0-9-]{36}$/);
 		expect(stored.session.filter(([key]) => key.startsWith('motet.membersWorld'))).toEqual([
-			['motet.membersWorldAttempt.v1', attempt]
+			[attemptKey, attempt]
 		]);
 
 		const persisted = JSON.stringify(stored);

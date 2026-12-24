@@ -16,16 +16,14 @@ use uuid::Uuid;
 use super::login;
 use super::private_consent::{ConsentError, Intent, PendingConsent, covers};
 use super::store::{SceneSlot, Session, SessionRef, StoreError};
-use super::{
-    CallbackQuery, Error, Server, generate_state, login_cookie_name, no_store, session_cookie, set_cookie,
-    unique_cookie,
-};
+use super::{CallbackQuery, Error, Server, generate_state, login_cookie_name, no_store, set_cookie, unique_cookie};
 use crate::auth::pds::Grant;
 use crate::private_spaces::credential::SceneSelection;
 
 pub(super) const CALLBACK: &str = "/oauth/member-scene-consent/callback";
 pub(super) const PREFIX: &str = "ms1-";
 const OPEN_WINDOW: Duration = Duration::from_secs(120);
+const CONSENT_WINDOW: Duration = Duration::from_secs(120);
 
 /// Whether this router actually dispatches the controlled post procedure.
 #[derive(Clone, Copy)]
@@ -487,7 +485,7 @@ impl Server {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(ContinuationError::Gone);
         };
-        let seconds = i64::try_from(remaining.as_secs()).map_err(|_| ContinuationError::Gone)?;
+        let seconds = i64::try_from(remaining.min(CONSENT_WINDOW).as_secs()).map_err(|_| ContinuationError::Gone)?;
         if seconds == 0 {
             return Err(ContinuationError::Gone);
         }
@@ -617,17 +615,8 @@ async fn finish(
     let binding = unique_cookie(headers, &name)
         .map_err(|()| Error::Invalid)?
         .ok_or(Error::Invalid)?;
-    let session =
-        SessionRef::from_cookie(session_cookie(headers).map_err(|_| Error::Invalid)?).ok_or(Error::Invalid)?;
-    if server
-        .store
-        .stable_session::<Grant>(&session)
-        .await
-        .map_err(|_| Error::Internal)?
-        .is_none()
-    {
-        return Err(Error::Invalid);
-    }
+    let (secret, _) = server.browser_session(headers).await?;
+    let session = SessionRef::from_cookie(secret).ok_or(Error::Invalid)?;
     let pending = server
         .store
         .consume_scene_pending::<PendingScene>(&query.state, &session, binding)

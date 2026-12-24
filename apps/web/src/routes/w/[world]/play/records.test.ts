@@ -149,3 +149,51 @@ describe('public scene record boundaries', () => {
 		}
 	});
 });
+
+// An untrusted character URI must not redirect a byline to somebody else’s
+// sheet, or turn the path into a different route. The prose stays readable.
+it('links only an in-character post to its own author’s character', () => {
+	const rkey = '3k6kycarnmw2x';
+	const uri = `at://${post.author}/at.motet.pilot.character/${rkey}`;
+
+	const read = (character: string, register = 'in-character') =>
+		decodePost({
+			...post,
+			value: {
+				$type: 'at.motet.pilot.post',
+				body: 'A post',
+				createdAt: '2026-01-01T00:00:00Z',
+				register,
+				character
+			}
+		});
+
+	expect(read(uri)?.characterKey).toBe(rkey);
+
+	for (const value of [
+		read(uri.replace(post.author, 'did:plc:else')),
+		read(uri, 'out-of-character'),
+		read(`${uri}/..`)
+	]) {
+		expect(value?.body).toBe('A post');
+		expect(value?.characterKey).toBeUndefined();
+	}
+});
+
+// A post can claim any outcome. Only the admission may supply faces and a total.
+it('never promotes an author roll to an admitted result', () => {
+	const claim = { count: 1, sides: 20, modifier: 0, faces: [20], total: 20 };
+
+	const value = {
+		$type: 'at.motet.pilot.post',
+		body: 'Twenty!',
+		register: 'out-of-character',
+		createdAt: '2026-01-01T00:00:00Z',
+		roll: claim
+	};
+
+	const admitted = { ...claim, faces: [1], total: 1 };
+	expect(decodePost({ ...post, value })?.roll).toBeUndefined();
+	expect(decodePost({ ...post, value, roll: admitted })?.roll).toEqual(admitted);
+	expect(decodePost({ ...post, value, roll: { ...admitted, total: 20 } })?.roll).toBeUndefined();
+});

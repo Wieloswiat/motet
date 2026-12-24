@@ -1,0 +1,55 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.listMemberWorlds",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "List the signed-in account’s current Worlds and invitations on the default tenor. Browser sessions only.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 256,
+							"description": "Opaque continuation for this account. Even an empty page can have a continuation."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["worlds"],
+					"properties": {
+						"worlds": {
+							"type": "array",
+							"maxLength": 16,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.play.listMemberWorlds#world"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 256,
+							"description": "Opaque continuation for this account. Even an empty page can have a continuation."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

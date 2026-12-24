@@ -1,0 +1,113 @@
+/* Motet's default tones (packages/design/src/tokens.css). The PDS embeds
+   this sheet; use its own controls and keep every resource on its origin. */
+:root {
+  --font-ui: "IBM Plex Sans", system-ui, sans-serif;
+  --leading: 1.5;
+  --radius-sm: 6px;
+  --radius-md: 14px;
+  --radius-lg: 22px;
+  --bg: light-dark(#e1ebf2, #060c10);
+  --surface: light-dark(#f5fafd, #10171a);
+  --raised: light-dark(#eaf3f7, #191f23);
+  --border: light-dark(#cddce4, #2b363c);
+  --border-soft: var(--border);
+  --text: light-dark(#202b30, #d1dfe6);
+  --muted: light-dark(#53656e, #a0b3be);
+  --dim: var(--muted);
+  --heading-soft: var(--muted);
+  --accent: light-dark(#2b6b8a, #7bbadc);
+  --btn-bg: var(--accent);
+  --btn-text: light-dark(#f5fbff, #02111a);
+  --quiet-bg: light-dark(#d2ebf9, #1f333e);
+  --field-bg: light-dark(#fdfeff, #191f23);
+  --field-border: light-dark(#7b8c95, #7a8a94);
+}
+
+.motet {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  align-items: baseline;
+  margin-bottom: var(--space-sm);
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+.motet b {
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--accent);
+  padding-right: var(--space-xs);
+  border-right: 1px solid var(--border);
+}
+
+/* A single card for short tasks. Keep the wide account manager and the
+   consent page's separate permission pane. */
+html { background: var(--bg); }
+body:has(> section > form:is([action^="/account/sign"], [action^="/account/password/"], [action^="/oauth/authorize"])) {
+  max-width: min(34rem, 100% - 1.5rem);
+  padding: clamp(1rem, 4vw, 2rem);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 2px 6px rgb(15 23 42 / 12%);
+
+  & > section { margin: 1rem 0 0; padding: 0; border: 0; border-radius: 0; overflow: visible; }
+  & > section + section { border-top: 1px solid var(--border); padding-top: 1rem; }
+  & > h1 { margin-top: 0; }
+  & p.muted { font-size: 0.9375rem; margin-block: 0.5rem; }
+  & form:not(.inline) > button:not([aria-controls]) { width: 100%; margin-inline: 0; }
+}
+
+h1 { font-size: clamp(1.5rem, 7vw, 1.625rem); line-height: 1.25; font-weight: 600; }
+a { text-underline-offset: 0.15em; }
+label { font-size: 0.9375rem; font-weight: 600; }
+label.inline { display: flex; margin-top: var(--space-sm); }
+button, button.quiet {
+  font-family: var(--font-ui);
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  min-height: 44px;
+}
+input:is([type=text], [type=email], [type=password]) {
+  min-height: 48px;
+  padding-inline: var(--space-xs);
+}
+
+/* The upstream script inserts Show after the field. With JS disabled
+   the field still gets the full width. */
+form input:has(+ button[aria-controls]) { width: calc(100% - 5rem); vertical-align: middle; }
+input + button[aria-controls] {
+  width: 4.5rem;
+  margin-left: 0.5rem;
+  min-height: 48px;
+  padding-inline: 0.25rem;
+  vertical-align: middle;
+}
+.player-handle:has(.suffix) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(54%);
+  align-items: center;
+  gap: var(--space-2xs);
+}
+.suffix { display: block; font-size: 0.8125rem; color: var(--muted); }
+.suffix bdi {
+  display: block;
+  color: var(--accent);
+  font-size: clamp(0.8125rem, 4vw, 0.9375rem);
+  font-weight: 600;
+}
+
+/* Allow full handles to wrap. A sticky action area must not cover
+   permission details on a short screen or when zoomed. */
+.consent-head .account-card form { min-width: 0; }
+.consent-scopes .scope-group-head, .scopes-head { flex-wrap: wrap; }
+@media (max-width: 56rem) {
+  .consent-decide { position: static; }
+}
+@media (min-width: 56rem) and (max-height: 32rem) {
+  section.consent-scopes { max-height: none; }
+}

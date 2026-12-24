@@ -3,6 +3,7 @@ import { app, interactionTimeout, signUp, uniqueLabel } from './journey-support.
 import { consent } from './members-world-support.js';
 import {
 	approveSceneRead,
+	selectListedWorld,
 	checkKnownWorld,
 	createMembersWorld,
 	reviewScene,
@@ -18,6 +19,7 @@ const bridge = '/xrpc/at.motet.pilot.memberSceneContinuation';
 const status = '/xrpc/at.motet.pilot.getMemberSceneContinuation';
 const open = '/xrpc/at.motet.pilot.openAndSelectMemberScene';
 const read = '/xrpc/at.motet.pilot.readMemberScene';
+const list = '/xrpc/at.motet.pilot.listMemberWorlds';
 
 // Auth callbacks, backup material and private Scene data are not trace artifacts.
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
@@ -49,14 +51,14 @@ test('member play off keeps the regular World lookup and rejects private entry',
 
 	await page.goto('/');
 	await page.getByRole('button', { name: 'Find a World' }).click();
-	await expect(page.getByLabel('World handle or DID')).toBeVisible();
-	await expect(page.getByRole('link', { name: 'Open with member access' })).toHaveCount(0);
+	await expect(page.getByRole('heading', { name: 'Browse Worlds', level: 1 })).toBeVisible();
+	await expect(page.getByRole('link', { name: 'Your Worlds and invitations' })).toHaveCount(0);
 	const landing = await page.goto('/play/continue?consent=granted');
 
 	expect(landing?.status()).toBe(404);
-	expect(observed.urls.some((url) => [bridge, status, open, read].includes(url.pathname))).toBe(
-		false
-	);
+	expect(
+		observed.urls.some((url) => [bridge, status, open, read, list].includes(url.pathname))
+	).toBe(false);
 });
 
 // The actual opener and the roster member each need their own exact Scene access.
@@ -93,7 +95,10 @@ test('an owner opens a scene and a different member can find and explicitly read
 		const title = `A scene for members ${uniqueLabel('s')}`;
 
 		memberPlayStage(info, 'Invite a player and accept with their own account');
-		await joinByInvitation(alice, bob, world, bobAccount.did);
+		await joinByInvitation(alice, bob, world, bobAccount);
+		expect(bobRequests.count(list)).toBe(1);
+		expect(bobRequests.count(bridge)).toBe(0);
+		expect(bobRequests.count(read)).toBe(0);
 		await reviewScene(alice, title, bobAccount.did);
 		await alice.reload();
 		await expect(alice.getByRole('button', { name: 'Open World', exact: true })).toBeVisible();
@@ -114,10 +119,11 @@ test('an owner opens a scene and a different member can find and explicitly read
 
 		memberPlayStage(info, 'Check roster from a known World and exercise denial then approval');
 		await bob.goto('/');
-		await bob.getByRole('button', { name: 'Find a World' }).click();
-		await bob.getByRole('link', { name: 'Open with member access' }).click();
+		await bob.getByRole('link', { name: 'Browse all Worlds' }).click();
+		await expect(bob.getByRole('heading', { name: 'Browse Worlds', level: 1 })).toBeVisible();
+		await bob.getByRole('link', { name: 'Your Worlds and invitations' }).click();
 		await expect(bob).toHaveURL(play);
-		await checkKnownWorld(bob, world, 'consent-required');
+		await checkKnownWorld(bob, world, 'consent-required', bobAccount);
 		await bob.getByRole('button', { name: 'Allow member access check' }).click();
 		await consent(bob, bobAccount, false, '/play/continue');
 		await expect(bob.getByRole('status')).toHaveText('Approval didn’t complete.');
@@ -163,7 +169,11 @@ test('an owner opens a scene and a different member can find and explicitly read
 		expect(readable.headers()['cache-control']).toBe('private, no-store');
 
 		const foreign = await alice.request.post(`${app}${read}`, {
-			headers: { origin: app, 'sec-fetch-site': 'same-origin' },
+			headers: {
+				origin: app,
+				'sec-fetch-site': 'same-origin',
+				'X-Motet-Account': aliceAccount.did
+			},
 			data: { id: readable.request().postDataJSON().id }
 		});
 
@@ -183,8 +193,9 @@ test('an owner opens a scene and a different member can find and explicitly read
 
 		// A second Scene prevents an unnamed single choice, not World entry.
 		memberPlayStage(info, 'Open the second scene');
-		await alice.goto('/new-world');
-		await alice.getByRole('button', { name: 'Open World', exact: true }).click();
+		await alice.goto(play);
+		await selectListedWorld(alice, aliceAccount, world, 'owner');
+		await alice.getByRole('button', { name: 'Check access to open scenes' }).click();
 		const secondTitle = `A second scene ${uniqueLabel('s')}`;
 		const label = `Thursday ${uniqueLabel('l')}`;
 		await reviewScene(alice, secondTitle, bobAccount.did, label);
@@ -242,7 +253,9 @@ test('an owner opens a scene and a different member can find and explicitly read
 			)
 		).toBe(false);
 		await bob.getByRole('link', { name: 'Back to Home' }).click();
-		await expect(bob.getByText('No recent Worlds yet.')).toBeVisible();
+		await expect(bob.getByRole('heading', { name: 'Home', level: 1 })).toBeAttached();
+		await expect(bob.getByRole('heading', { name: 'Recent Worlds' })).toHaveCount(0);
+		await expect(bob.locator('a').filter({ hasText: title })).toHaveCount(0);
 	} finally {
 		await bobContext.close();
 	}

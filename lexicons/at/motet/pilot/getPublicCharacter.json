@@ -1,0 +1,36 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getPublicCharacter",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Read the current indexed public character by player DID and record key. This is not a historical snapshot.",
+			"parameters": {
+				"type": "params",
+				"required": ["author", "rkey"],
+				"properties": {
+					"author": {
+						"type": "string",
+						"format": "did"
+					},
+					"rkey": {
+						"type": "string",
+						"format": "tid"
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.listCharacters#card"
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound"
+				}
+			]
+		}
+	}
+}

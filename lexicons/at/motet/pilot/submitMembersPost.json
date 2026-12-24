@@ -37,6 +37,11 @@
 							"type": "string",
 							"enum": ["in-character", "out-of-character"],
 							"description": "Required only for send."
+						},
+						"roll": {
+							"type": "ref",
+							"ref": "at.motet.pilot.diceDefs#request",
+							"description": "Optional only on send. Retry and status never accept fresh dice."
 						}
 					}
 				}

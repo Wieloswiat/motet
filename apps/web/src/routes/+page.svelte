@@ -1,269 +1,150 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
-	import { goto } from '$app/navigation';
+	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { readRecentWorlds, type RecentWorld } from '#lib/motet/recent-worlds.js';
 	import { world } from '#lib/motet/world.js';
 	import Continue from './Continue.svelte';
-	import { parseWorldTarget } from './world-target.js';
+	import MemberAccess from './MemberAccess.svelte';
+	import WorldCards from './WorldCards.svelte';
 	import type { PageProps } from './$types';
 
-	let { data }: { data?: Pick<PageProps['data'], 'memberPlay' | 'session'> } = $props();
-	let lookupOpen = $state(false);
-	let lookupInput: HTMLInputElement;
-	let actor = $state('');
-	let targetError = $state('');
-	let recentWorlds = $state<RecentWorld[]>([]);
+	let {
+		data
+	}: { data: Pick<PageProps['data'], 'session' | 'memberPlayEnabled' | 'yours' | 'discover'> } =
+		$props();
 
+	let recentWorlds = $state<RecentWorld[]>([]);
 	const pageRef = { world: 'motet' };
 
 	onMount(() => {
 		recentWorlds = readRecentWorlds();
 	});
-
-	async function toggleLookup(): Promise<void> {
-		lookupOpen = !lookupOpen;
-
-		if (lookupOpen) {
-			await tick();
-			lookupInput.focus();
-		}
-	}
-
-	async function openWorld(event: SubmitEvent): Promise<void> {
-		event.preventDefault();
-		const parsed = parseWorldTarget(actor);
-
-		if (!parsed.ok) {
-			targetError = parsed.message;
-			lookupInput.focus();
-
-			return;
-		}
-
-		targetError = '';
-		await goto(resolve('/w/[world]', { world: parsed.actor }));
-	}
 </script>
 
-<svelte:head>
-	<title>Motet</title>
-</svelte:head>
+<svelte:head><title>Motet</title></svelte:head>
 
-<div {@attach world(pageRef)} class="m-page__root home-root">
-	<main class="m-page__main home-main" id="main-content" tabindex="-1">
-		<section class="shelf" aria-labelledby="recent-worlds-heading">
-			<div class="shelf-heading">
-				<h1 id="recent-worlds-heading">Recent Worlds</h1>
-				<div class="shelf-actions">
-					<a class="m-button m-button--variant_text m-button--size_sm" href={resolve('/new-world')}>
-						<span class="m-icon" aria-hidden="true">add</span><span>Start a World</span>
-					</a>
-					<button
-						class="m-button m-button--variant_text m-button--size_sm"
-						type="button"
-						aria-expanded={lookupOpen}
-						aria-controls="world-lookup"
-						onclick={toggleLookup}
-					>
-						<span class="m-icon" aria-hidden="true">search</span><span>Find a World</span>
-					</button>
-				</div>
-			</div>
-
-			<div id="world-lookup" hidden={!lookupOpen}>
-				<form class="lookup" onsubmit={openWorld} novalidate>
-					<div class="lookup-fields">
-						<div class="m-field__root lookup-field">
-							<label class="m-field__label" for="world-actor">World handle or DID</label>
-							<div class="m-input__root">
-								<input
-									class="m-input__control"
-									id="world-actor"
-									name="world"
-									bind:this={lookupInput}
-									bind:value={actor}
-									type="text"
-									autocomplete="off"
-									autocapitalize="none"
-									spellcheck="false"
-									aria-invalid={targetError ? 'true' : undefined}
-									aria-describedby={targetError ? 'world-actor-error' : undefined}
-									required
-								/>
-							</div>
-						</div>
-						<button class="m-button m-button--variant_outline" type="submit">Open World</button>
+<div {@attach world(pageRef)} class="m-page__root">
+	<main class="m-page__main" id="main-content" tabindex="-1">
+		<h1 class="m-visually-hidden">Home</h1>
+		{#snippet startWorld()}
+			<a class="m-button m-button--variant_text" href={resolve('/new-world')}>
+				<span class="m-icon" aria-hidden="true">add</span>Start a World
+			</a>
+		{/snippet}
+		{#if data.session}
+			<nav aria-label="Play">
+				{#if data.memberPlayEnabled}<MemberAccess />{/if}
+				<a class="m-button m-button--variant_text" href={resolve('/characters')}>
+					<span class="m-icon" aria-hidden="true">theater_comedy</span>Characters
+				</a>
+				{@render startWorld()}
+			</nav>
+			{#key data.session.did}<Continue account={data.session.did} />{/key}
+			{#if data.yours?.worlds.length}
+				<section aria-labelledby="posted-heading">
+					<div class="heading">
+						<h2 id="posted-heading">Worlds with your public posts</h2>
+						{#if data.yours.cursor}
+							<a class="m-button m-button--variant_text" href={resolve('/search?mine=1')}
+								>View all</a
+							>
+						{/if}
 					</div>
-					{#if targetError}
-						<p class="form-error" id="world-actor-error" role="alert">{targetError}</p>
-					{/if}
-				</form>
-				{#if data?.memberPlay === 'available'}
-					<a
-						class="m-button m-button--variant_text m-button--size_sm"
-						href={resolve('/play/continue')}
-						data-sveltekit-reload
-					>
-						Open with member access
-					</a>
-				{:else if data?.memberPlay === 'unavailable'}
-					<p>Member access checks are unavailable. Try again, or look up a public World.</p>
-				{/if}
-			</div>
-
-			{#if recentWorlds.length > 0}
-				<ul class="recent-list">
+					<WorldCards worlds={data.yours.worlds} />
+				</section>
+			{:else if !data.yours}
+				<p role="alert">Couldn’t load your public post history.</p>
+			{/if}
+		{/if}
+		{#if recentWorlds.length}
+			<section aria-labelledby="recent-heading">
+				<div class="heading">
+					<h2 id="recent-heading">Recent Worlds</h2>
+					<span>On this device</span>
+				</div>
+				<ul>
 					{#each recentWorlds as entry (entry.actor)}
 						<li>
-							<a class="recent-row" href={resolve('/w/[world]', { world: entry.actor })}>
-								<span class="m-icon recent-icon" aria-hidden="true">public</span>
-								<span class="recent-label">
-									<span class="recent-name">{entry.name}</span>
+							<a
+								class="m-page__navItem"
+								href={resolve('/w/[world]', { world: encodeURIComponent(entry.actor) })}
+							>
+								<span class="m-icon" aria-hidden="true">history</span>
+								<span>
+									<bdi>{entry.name}</bdi>
 									{#if entry.actor !== entry.name}
-										<span class="recent-address">{entry.actor}</span>
+										<small>{entry.actor}</small>
 									{/if}
 								</span>
-								<span class="m-icon recent-chevron" aria-hidden="true">chevron_right</span>
 							</a>
 						</li>
 					{/each}
 				</ul>
+			</section>
+		{/if}
+		<section aria-labelledby="discover-heading">
+			<div class="heading">
+				<h2 id="discover-heading">Discover</h2>
+				{#if !data.session}{@render startWorld()}{/if}
+				<a class="m-button m-button--variant_text" href={resolve('/search')}>
+					Browse all Worlds<span class="m-icon" aria-hidden="true">arrow_forward</span>
+				</a>
+			</div>
+			{#if !data.discover}
+				<p role="alert">
+					Couldn’t load public Worlds. <a href={resolve('/')} data-sveltekit-reload>Try again</a>
+				</p>
+			{:else if data.discover.worlds.length}
+				<WorldCards worlds={data.discover.worlds} />
 			{:else}
-				<div class="empty-shelf">
-					<span class="m-icon recent-icon" aria-hidden="true">history</span>
-					<p>No recent Worlds yet.</p>
-				</div>
+				<p>No public Worlds yet.</p>
 			{/if}
 		</section>
-		{#if data?.session}
-			{#key data.session.did}<Continue account={data.session.did} />{/key}
-		{/if}
 	</main>
 </div>
 
 <style>
-	.home-root {
+	main.m-page__main {
 		display: flex;
 		flex-direction: column;
+		gap: clamp(24px, 4vw, 48px);
+		padding-top: clamp(16px, 3vw, 32px);
 	}
-	.home-main {
-		box-sizing: border-box;
-		width: 100%;
-		max-width: 920px;
-		margin-inline: auto;
-		padding: clamp(24px, 5vw, 56px) clamp(16px, 4vw, 32px) 56px;
-	}
-	.shelf {
+	section {
 		display: grid;
 		gap: 16px;
 	}
-	.shelf-heading,
-	.shelf-actions {
+	.heading,
+	nav {
 		display: flex;
 		align-items: center;
-		flex-wrap: wrap;
-		gap: 4px 8px;
-	}
-	.shelf-heading {
-		justify-content: space-between;
-		column-gap: 16px;
-	}
-	.shelf-heading h1 {
-		margin: 0;
-		font: 600 20px/28px var(--font-ui);
-		color: var(--ink);
-	}
-	.shelf-actions .m-button {
-		min-block-size: 40px;
-	}
-	.lookup {
-		display: grid;
 		gap: 8px;
-	}
-	.lookup-fields {
-		display: flex;
 		flex-wrap: wrap;
-		align-items: end;
-		gap: 8px 12px;
 	}
-	.lookup-field {
-		flex: 1 1 240px;
-		max-width: 440px;
-		min-width: 0;
+	h2 {
+		margin: 0 auto 0 0;
+		font: 600 20px/28px var(--font-ui);
 	}
-	.form-error {
+	p,
+	.heading > span {
 		margin: 0;
-		font-size: 13px;
-		color: var(--danger-ink, var(--ink));
-	}
-	.empty-shelf,
-	.recent-list {
-		margin: 0;
-		border: 1px solid var(--line);
-		border-radius: var(--radius-lg);
-		corner-shape: var(--corner-shape);
-	}
-	.empty-shelf {
-		display: flex;
-		align-items: center;
-		gap: 12px;
-		padding: 24px 16px;
-		border-style: dashed;
 		color: var(--ink-muted);
 	}
-	.empty-shelf p {
+	ul {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
+		gap: 8px 16px;
 		margin: 0;
-		font: 400 14px/20px var(--font-ui);
-	}
-	.recent-list {
 		padding: 0;
 		list-style: none;
-		background: var(--surface);
 	}
-	.recent-list li + li {
-		border-block-start: 1px solid var(--line);
-	}
-	.recent-row {
-		display: grid;
-		grid-template-columns: auto minmax(0, 1fr) auto;
-		align-items: center;
-		gap: 12px;
-		padding: 12px 16px;
-		border-radius: var(--radius-lg);
-		color: var(--ink);
-		text-decoration: none;
-	}
-	.recent-row:hover .recent-name {
-		text-decoration: underline;
-	}
-	.recent-row:focus-visible {
-		outline: 2px solid var(--focus);
-		outline-offset: -2px;
-	}
-	.recent-label {
-		display: grid;
-		gap: 2px;
+	li a {
 		overflow-wrap: anywhere;
+		background: var(--surface-quiet);
 	}
-	.recent-name {
-		font: 600 15px/20px var(--font-ui);
-	}
-	.recent-address {
+	small {
+		display: block;
 		font: 400 13px/18px var(--font-ui);
-		color: var(--ink-muted);
-	}
-	.recent-icon {
-		display: grid;
-		place-items: center;
-		width: 36px;
-		height: 36px;
-		border: 1px solid var(--line);
-		border-radius: 50%;
-		background: var(--surface);
-		color: var(--ink-muted);
-	}
-	.recent-chevron {
 		color: var(--ink-muted);
 	}
 </style>

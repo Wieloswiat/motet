@@ -23,24 +23,18 @@
 		primaryHeading?: boolean;
 	} = $props();
 
-	const world = 'gilded-reach';
-
-	// Members land on what is theirs; visitors and applicants on what the World is.
 	const tabs = $derived([
 		{
 			icon: 'explore',
 			label: 'Overview',
-			href:
-				role === 'player' || role === 'gm'
-					? resolve('/w/[world]', { world })
-					: resolve('/w/[world]/visitor', { world })
+			href: resolve('/design/w/gilded-reach/visitor')
 		},
-		{ icon: 'forum', label: 'Play', href: resolve('/w/[world]/play', { world }) },
-		{ icon: 'group', label: 'Characters', href: resolve('/w/[world]/characters', { world }) },
-		{ icon: 'menu_book', label: 'Lore', href: resolve('/w/[world]/lore', { world }) },
+		{ icon: 'forum', label: 'Play', href: resolve('/design/w/gilded-reach/visitor#h-read') },
+		{ icon: 'group', label: 'Characters', href: resolve('/design/w/gilded-reach/characters') },
+		{ icon: 'menu_book', label: 'Lore', href: resolve('/design/w/gilded-reach/lore') },
 		{ icon: 'groups', label: 'Members', href: resolve('/design/members') },
 		...(role === 'gm'
-			? [{ icon: 'shield_person', label: 'Manage', href: resolve('/w/[world]/manage', { world }) }]
+			? [{ icon: 'shield_person', label: 'Manage', href: resolve('/design/w/gilded-reach/manage') }]
 			: [])
 	]);
 
@@ -108,7 +102,9 @@
 						><span class="m-icon" aria-hidden="true">{following ? 'check' : 'bookmark_add'}</span
 						><span>{following ? 'Following' : 'Follow'}</span></button
 					>
-					<a class="m-button m-button--variant_filled" href={resolve('/w/[world]/apply', { world })}
+					<a
+						class="m-button m-button--variant_filled"
+						href={resolve('/design/w/gilded-reach/apply')}
 						><span class="m-icon" aria-hidden="true">person_add</span><span>Apply to join</span></a
 					>
 				</div>
@@ -119,7 +115,7 @@
 				>
 					<a
 						class="m-icon-button m-icon-button--variant_standard"
-						href={resolve('/w/[world]/settings', { world })}
+						href={resolve('/design/w/gilded-reach/settings')}
 						aria-label="Your settings in this World"
 						title="Your settings in this World"
 						aria-current={current === 'Settings' ? 'page' : undefined}

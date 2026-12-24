@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { replies } from '../../../test/member-requests.js';
 import '../../app.css';
@@ -59,6 +60,7 @@ it('removes only after confirmation and preserves the exact operation after a lo
 			invitations: [],
 			members: [{ member, revision: 'original' }]
 		}),
+		Response.error(), // Roster labels unavailable.
 		Response.json({ error: 'UpstreamFailure' }, { status: 503 }),
 		Response.json({ status: 'owner', invitations: [], members: [] })
 	);
@@ -69,18 +71,144 @@ it('removes only after confirmation and preserves the exact operation after a lo
 	await remove.click();
 	await screen.getByRole('button', { name: 'Keep member' }).click();
 	await remove.click();
-	expect(requests).toHaveLength(1);
+	expect(requests).not.toContainEqual(expect.objectContaining({ action: 'remove' }));
 	await screen.getByRole('button', { name: 'Confirm removal' }).click();
 	await expect.element(screen.getByRole('alert')).toBeVisible();
 	await expect.element(remove).not.toBeInTheDocument();
 	await screen.getByRole('button', { name: 'Retry change' }).click();
 	await expect.element(screen.getByRole('button', { name: 'Invite player' })).toBeVisible();
-	expect(requests).toHaveLength(3);
-	expect(requests[1]).toEqual({
+	const removals = requests.filter((request) => 'action' in request && request.action === 'remove');
+	expect(removals).toHaveLength(2);
+	expect(removals[0]).toEqual({
 		world,
 		actor,
 		member,
 		action: 'remove',
+		revision: 'original',
+		op: expect.any(String)
+	});
+	expect(removals[1]).toEqual(removals[0]);
+});
+
+// Closing and reopening the same World reuses both DIDs. A late acceptance or
+// transport error from the old view must not replace the new membership status.
+it.each(['accepted', 'failed'])(
+	'ignores a late %s join after leaving the view',
+	async (outcome) => {
+		replies(Response.json({ status: 'invited', revision: 'original' }));
+		const statuses: string[] = [];
+		const props = { world, actor, onstatus: (status: string) => statuses.push(status) };
+		const previous = await render(Membership, props);
+		const accept = previous.getByRole('button', { name: 'Accept invitation' });
+		await expect.element(accept).toBeVisible();
+		const pending = Promise.withResolvers<Response>();
+		let signal: AbortSignal | null | undefined;
+		vi.stubGlobal('fetch', (_url: RequestInfo | URL, init?: RequestInit) => {
+			signal = init?.signal;
+
+			return pending.promise;
+		});
+		await accept.click();
+		await previous.unmount();
+		expect(signal?.aborted).toBe(true);
+		pending.resolve(
+			outcome === 'accepted' ? Response.json({ status: 'member' }) : Response.error()
+		);
+		replies(Response.json({ status: 'outside' }));
+		const current = await render(Membership, props);
+		await expect.element(current.getByRole('status')).toHaveTextContent(/No invitation/);
+		expect(statuses).toEqual(['invited', 'outside']);
+	}
+);
+
+const roster = { status: 'owner', invitations: [], members: [] };
+const hint = { did: member, handle: 'river.example' };
+
+// A transferred handle must not silently switch a selected suggestion to another player.
+it('checks the selected account before enabling an invitation and drops it on edit', async () => {
+	const requests = replies(
+		Response.json(roster),
+		Response.json([hint]),
+		Response.json([{ ...hint, did: 'did:plc:dddddddddddddddddddddddd' }]),
+		Response.json([hint]),
+		Response.json(roster)
+	);
+
+	const screen = await render(Membership, { world, actor });
+	const field = screen.getByRole('combobox');
+	const invite = screen.getByRole('button', { name: 'Invite player' });
+	await field.fill('@riv');
+	await expect.element(screen.getByRole('option')).toBeVisible();
+	await userEvent.keyboard('{ArrowDown}{Enter}');
+	await expect.element(screen.getByText(/account has changed/)).toBeVisible();
+	await expect.element(invite).toBeDisabled();
+	await screen.getByRole('button', { name: 'Check account' }).click();
+	await expect.element(invite).toBeEnabled();
+	await field.fill('r');
+	await expect.element(invite).toBeDisabled();
+	await field.fill(member);
+	await invite.click();
+	await expect.element(field).toHaveValue('');
+	expect(requests).toEqual([
+		{ world, actor, action: 'status' },
+		{ action: 'suggest', query: 'riv' },
+		{ action: 'resolve', query: hint.handle },
+		{ action: 'resolve', query: hint.handle },
+		{ action: 'invite', world, actor, member, op: expect.any(String) }
+	]);
+});
+
+// A directory outage or miss must not send a private query to another service.
+it('asks Bluesky only on request, then invites the verified DID without World data in search', async () => {
+	const requests = replies(
+		Response.json(roster),
+		Response.json([]),
+		Response.json([hint]),
+		Response.json([hint]),
+		Response.json({ ...roster, invitations: [{ member, revision: 'original' }] }),
+		Response.json([hint])
+	);
+
+	const screen = await render(Membership, { world, actor });
+	await screen.getByRole('combobox').fill('river');
+	await expect.element(screen.getByText(/No suggestions/)).toBeVisible();
+	expect(requests).toHaveLength(2);
+	await screen.getByRole('button', { name: 'Search Bluesky' }).click();
+	await screen.getByRole('option').click();
+	await screen.getByRole('button', { name: 'Invite player' }).click();
+	await expect.element(screen.getByText('@river.example', { exact: true })).toBeVisible();
+	expect(requests.slice(1, 5)).toEqual([
+		{ action: 'suggest', query: 'river' },
+		{ action: 'bluesky', query: 'river' },
+		{ action: 'resolve', query: hint.handle },
+		{ action: 'invite', world, actor, member, op: expect.any(String) }
+	]);
+});
+
+// A stray click must not end membership. A lost reply must not target a replacement membership.
+it('leaves only after confirmation and retries against the original membership', async () => {
+	const requests = replies(
+		Response.json({ status: 'member', revision: 'original' }),
+		Response.error(),
+		Response.json({ status: 'outside' })
+	);
+
+	const screen = await render(Membership, { world, actor });
+	const leave = screen.getByRole('button', { name: 'Leave World' });
+	await leave.click();
+	const stay = screen.getByRole('button', { name: 'Stay in World' });
+	await expect.element(stay).toHaveFocus();
+	await stay.click();
+	await expect.element(leave).toHaveFocus();
+	await leave.click();
+	expect(requests).toEqual([{ action: 'status', world, actor }]);
+	await screen.getByRole('button', { name: 'Confirm leaving' }).click();
+	await screen.getByRole('button', { name: 'Retry change' }).click();
+	await expect.element(screen.getByText('You left this World.')).toBeVisible();
+	expect(requests[1]).toEqual({
+		world,
+		actor,
+		action: 'leave',
 		revision: 'original',
 		op: expect.any(String)
 	});

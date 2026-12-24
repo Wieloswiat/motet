@@ -1,0 +1,51 @@
+# First deployment only. Keep the existing certificate store on upgrades.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: motet-player-caddy-directory
+  namespace: motet-release
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: kourai-ovh
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      volumes:
+        - name: data
+          hostPath:
+            path: /var/motet/data/player-caddy
+            type: DirectoryOrCreate
+      containers:
+        - name: prepare-volume
+          image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              entry=$(find /data -mindepth 1 -maxdepth 1 -print -quit)
+              if [ -n "$entry" ]; then
+                echo 'Player certificate directory already contains data; verify ownership manually.' >&2
+                exit 1
+              fi
+              chmod 0700 /data
+              chown 65534:65534 /data
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN, DAC_OVERRIDE, FOWNER]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              memory: 32Mi

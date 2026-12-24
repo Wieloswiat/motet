@@ -1,6 +1,9 @@
 <script lang="ts">
+	import RollPicker from '#lib/components/RollPicker.svelte';
+	import { notation, rollRequest, type RollRequest } from '#lib/components/dice.js';
 	import ProsePreview from '#lib/components/ProsePreview.svelte';
-	import { beforeNavigate } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { guardProse, composerKeydown } from '#lib/member-play/leave.js';
 	import { onDestroy, onMount } from 'svelte';
 	import {
 		at_motet_pilot_auth_getsession as getSession,
@@ -34,8 +37,10 @@
 	let { author, world, scene, blocked, closed, onpost }: Props = $props();
 	let destination = $derived({ author, world, scene });
 	let body = $state('');
+	let tooLong = $derived(new TextEncoder().encode(body).length > 65_536);
 	let register = $state('in-character');
 	let speaker = $state('');
+	let roll = $state<RollRequest>();
 	let character = $derived(register === 'in-character' && speaker ? speaker : undefined);
 	let characters = $state<{ name: string; uri: string }[]>();
 	let cursor = $state<string>();
@@ -56,7 +61,21 @@
 	}
 
 	function matches(draft?: Draft): boolean {
-		return draft?.body === body && draft.register === register && draft.character === character;
+		return (
+			draft?.body === body &&
+			draft.register === register &&
+			draft.character === character &&
+			!!draft.roll === !!roll &&
+			draft.roll?.count === roll?.count &&
+			draft.roll?.sides === roll?.sides &&
+			draft.roll?.modifier === roll?.modifier
+		);
+	}
+
+	function clearIfUnchanged(draft: Draft): void {
+		if (!matches(draft)) return;
+		body = '';
+		roll = undefined;
 	}
 
 	function snapshot(): Draft {
@@ -64,7 +83,11 @@
 
 		if (attempt && matches(attempt)) return attempt;
 
-		return { op: nextTid(), body, register, character };
+		const request = roll && rollRequest(roll);
+
+		if (request === null) throw new Error('Invalid dice request.');
+
+		return { op: nextTid(), body, register, character, roll: request };
 	}
 
 	function checkStorage(): void {
@@ -88,31 +111,11 @@
 		}
 	}
 
-	onMount(() => {
-		checkStorage();
-		window.addEventListener(
-			'motet:before-sign-out',
-			(event) => {
-				if (unsaved && !window.confirm('Sign out without saving your latest changes?'))
-					event.preventDefault();
-			},
-			{ signal }
-		);
-	});
+	guardProse(() => unsaved);
+
+	onMount(checkStorage);
 
 	onDestroy(() => controller.abort());
-
-	function warnBeforeUnload(event: BeforeUnloadEvent): void {
-		if (!unsaved) return;
-
-		event.preventDefault();
-		event.returnValue = '';
-	}
-
-	beforeNavigate(({ cancel, willUnload }) => {
-		if (unsaved && !willUnload && !window.confirm('Leave without saving your latest changes?'))
-			cancel();
-	});
 
 	const boundedFetch: typeof fetch = (input, init) =>
 		fetch(input, { ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
@@ -188,6 +191,7 @@
 			body = copy.draft.body;
 			register = copy.draft.register;
 			speaker = copy.draft.character ?? '';
+			roll = copy.draft.roll && { ...copy.draft.roll };
 		});
 	}
 
@@ -204,11 +208,13 @@
 		if (!expected) return;
 
 		await changeDraft(destination, expected, null, signal);
+
+		// Losing cast access can leave newer, unsaved prose in the read-only editor.
+		if (closed && saved) clearIfUnchanged(saved.draft);
+
 		saved = null;
 		unreadable = null;
 		available = false;
-
-		if (closed) body = '';
 	}
 
 	function discardCopy(): void {
@@ -219,7 +225,13 @@
 	function post(event: SubmitEvent): void {
 		event.preventDefault();
 
-		if (closed || !hasText()) return;
+		if (closed || tooLong) return;
+
+		if (!hasText()) {
+			notice = 'Write something before posting.';
+
+			return;
+		}
 
 		void run('post', async () => {
 			const sent = snapshot();
@@ -230,8 +242,7 @@
 				if (signal.aborted) return;
 
 				attempt = undefined;
-
-				if (matches(sent)) body = '';
+				clearIfUnchanged(sent);
 
 				if (saved?.draft.op === sent.op) {
 					cleanup = discard().catch(() => {
@@ -243,19 +254,9 @@
 			await cleanup;
 		});
 	}
-
-	function composerKeydown(event: KeyboardEvent): void {
-		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-			const form =
-				event.currentTarget instanceof HTMLElement ? event.currentTarget.closest('form') : null;
-
-			form?.requestSubmit();
-		}
-	}
 </script>
 
 <svelte:window
-	onbeforeunload={warnBeforeUnload}
 	onstorage={(event) => {
 		if (!event.key || event.key === draftKey(destination)) checkStorage();
 	}}
@@ -275,6 +276,7 @@
 {#if closed}
 	{#if body}
 		<pre class="closed-draft">{body}</pre>
+		{#if roll}<p class="m-field__help">Requested roll: {notation(roll)}</p>{/if}
 	{:else if available && !unreadable}
 		<button
 			type="button"
@@ -290,6 +292,7 @@
 		onsubmit={post}
 	>
 		<div class="m-composer__head composer-head">
+			<span class="m-meta"><span class="m-icon" aria-hidden="true">public</span>Public</span>
 			<label class="m-field__label" for="post-register">Posting as</label>
 			<select
 				id="post-register"
@@ -318,7 +321,9 @@
 						{/each}
 					</select>
 				{:else if characters}
-					<span class="m-field__help">No characters here.</span>
+					<a class="m-button m-button--variant_text m-button--size_sm" href={resolve('/characters')}
+						>Create a character</a
+					>
 				{/if}
 				{#if laterPage}
 					<button
@@ -353,13 +358,17 @@
 				onkeydown={composerKeydown}
 				disabled={busy}></textarea>
 		</div>
+		{#if tooLong}
+			<p role="alert">This post is too long. Shorten it before posting.</p>
+		{/if}
 		<ProsePreview source={body} />
+		<RollPicker bind:roll disabled={blocked || busy} />
 		<div class="m-composer__foot composer-foot">
 			{#if !available || (saved && body)}
 				<button
 					type="button"
 					class="m-button m-button--variant_outline m-button--size_sm"
-					disabled={blocked || busy || !unsaved}
+					disabled={blocked || busy || !unsaved || (!!roll && !rollRequest(roll))}
 					onclick={save}>Save draft</button
 				>
 			{:else}
@@ -372,7 +381,11 @@
 			{/if}
 			{@render discardButton()}
 			<div class="m-composer__submit">
-				<button type="submit" class="m-button m-button--variant_filled" disabled={blocked || busy}>
+				<button
+					type="submit"
+					class="m-button m-button--variant_filled"
+					disabled={blocked || busy || tooLong}
+				>
 					{action === 'post' ? 'Posting…' : 'Post'}
 				</button>
 			</div>

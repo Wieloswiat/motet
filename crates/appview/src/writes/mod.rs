@@ -2,6 +2,7 @@
 
 pub(crate) mod characters;
 pub mod client;
+pub(crate) mod delete_post;
 pub mod members_post;
 pub mod post;
 pub mod world;

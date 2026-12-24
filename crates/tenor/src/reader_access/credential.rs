@@ -1,5 +1,7 @@
 //! Hosted scene reader verdict for a directly delegated, app-attested credential.
 
+use std::sync::Arc;
+
 use atproto_identity::resolve::{InputType, parse_input};
 use atproto_record::tid::Tid;
 use atproto_space::SpaceUri;
@@ -13,6 +15,7 @@ use motet_xrpc::{Access, Kind, Method, XrpcError};
 use serde::Deserialize;
 
 use super::{MAX_SPACE_URI_BYTES, check_space_info, eligible_reader, explicit_generation};
+use crate::invited::Players;
 use crate::shard::{Handle, Op, Txn};
 use crate::spaces::SpaceError;
 use crate::spaces::credentials::{self, CredentialError, VerifiedCredential};
@@ -28,11 +31,20 @@ pub(crate) fn is_method(nsid: &str) -> bool {
     nsid == NSID
 }
 
-pub(crate) fn register<S: Clone + Send + Sync + 'static>(service: Service<S>, shard: &Handle) -> Service<S> {
+pub(crate) fn register<S: Clone + Send + Sync + 'static>(
+    service: Service<S>,
+    shard: &Handle,
+    players: Option<Arc<Players>>,
+) -> Service<S> {
     let shard = shard.clone();
     service.method(METHOD, move |_, _, input| {
         let shard = shard.clone();
-        async move { check(&shard, input).await.map(|output| Json(output).into_response()) }
+        let players = players.clone();
+        async move {
+            check(&shard, input, players.as_deref())
+                .await
+                .map(|output| Json(output).into_response())
+        }
     })
 }
 
@@ -43,7 +55,11 @@ struct Request {
     reader: String,
 }
 
-async fn check(shard: &Handle, input: Input) -> Result<CheckMembersSceneReaderOutput, XrpcError> {
+async fn check(
+    shard: &Handle,
+    input: Input,
+    players: Option<&Players>,
+) -> Result<CheckMembersSceneReaderOutput, XrpcError> {
     let invalid = || XrpcError::InvalidRequest("expected canonical scene Space and reader in the body".into());
     if !input.params.is_empty() {
         return Err(invalid());
@@ -65,6 +81,12 @@ async fn check(shard: &Handle, input: Input) -> Result<CheckMembersSceneReaderOu
     let credential = credentials::verify_http(shard.reader(), &input.headers, &space, &world)
         .await
         .map_err(|error| refusal(&error))?;
+    if let Some(players) = players {
+        players.check(&request.reader).await.map_err(|error| match error {
+            XrpcError::AuthRequired => XrpcError::NotFound,
+            other => other,
+        })?;
+    }
     let generation = shard
         .run(Check {
             credential,

@@ -191,17 +191,14 @@
 									<div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: -6px">
 										<a
 											class="m-button m-button--variant_outline m-button--size_sm"
-											href={resolve('/w/[world]/play/[scene]', {
-												world: 'gilded-reach',
-												scene: 'feast-of-lanterns'
-											})}
+											href={resolve('/design/w/gilded-reach/visitor#h-read')}
 											><span class="m-icon" aria-hidden="true">open_in_new</span><span
 												>Go to post</span
 											></a
 										>
 										<a
 											class="m-button m-button--variant_text m-button--size_sm"
-											href={resolve('/profile/[handle]', { handle: 'aurelia.bsky.social' })}
+											href={resolve('/design/profile/[handle]', { handle: 'aurelia.bsky.social' })}
 											><span class="m-icon" aria-hidden="true">person</span><span
 												>{data.rep.author}’s profile</span
 											></a
@@ -725,7 +722,7 @@
 								</h2>
 								<a
 									class="m-button m-button--variant_text m-button--size_sm"
-									href={resolve('/w/[world]/apply', { world: 'gilded-reach' })}
+									href={resolve('/design/w/gilded-reach/apply')}
 									><span class="m-icon" aria-hidden="true">visibility</span><span
 										>Preview the form</span
 									></a

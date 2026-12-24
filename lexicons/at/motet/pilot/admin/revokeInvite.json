@@ -1,0 +1,38 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.admin.revokeInvite",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Disable one signup code. Repeat requests and unknown codes have no effect. Existing accounts are not affected.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["code"],
+					"properties": {
+						"code": {
+							"type": "string",
+							"maxLength": 14
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

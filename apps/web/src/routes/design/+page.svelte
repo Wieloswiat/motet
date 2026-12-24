@@ -5,31 +5,31 @@
 
 	let theme: ThemeName = $state('light');
 
-	// These remaining design-export screens still show sample content.
-	const world = 'gilded-reach';
-
 	const screens = [
 		{ href: resolve('/design/shelves'), label: 'Home: shelves' },
-		{ href: resolve('/board'), label: 'Home: notice board (alternative)' },
-		{ href: resolve('/inbox'), label: 'Inbox' },
-		{ href: resolve('/search'), label: 'Search' },
-		{ href: resolve('/settings'), label: 'Settings' },
+		{ href: resolve('/design/board'), label: 'Home: notice board (alternative)' },
+		{ href: resolve('/design/inbox'), label: 'Inbox' },
+		{ href: resolve('/design/search'), label: 'Search' },
+		{ href: resolve('/design/settings'), label: 'Settings' },
 		{
-			href: resolve('/profile/[handle]', { handle: 'aurelia.bsky.social' }),
+			href: resolve('/design/profile/[handle]', { handle: 'aurelia.bsky.social' }),
 			label: 'Profile: someone else'
 		},
-		{ href: resolve('/profile/[handle]', { handle: 'iga.bsky.social' }), label: 'Profile: yours' },
-		{ href: resolve('/w/[world]/visitor', { world }), label: 'World overview: visitor' },
-		{ href: resolve('/w/[world]/apply', { world }), label: 'Apply and create a character' },
-		{ href: resolve('/w/[world]/characters', { world }), label: 'Characters' },
 		{
-			href: resolve('/w/[world]/characters/[character]', { world, character: 'lady-maren' }),
+			href: resolve('/design/profile/[handle]', { handle: 'iga.bsky.social' }),
+			label: 'Profile: yours'
+		},
+		{ href: resolve('/design/w/gilded-reach/visitor'), label: 'World overview: visitor' },
+		{ href: resolve('/design/w/gilded-reach/apply'), label: 'Apply and create a character' },
+		{ href: resolve('/design/w/gilded-reach/characters'), label: 'Characters' },
+		{
+			href: resolve('/design/w/gilded-reach/characters/lady-maren'),
 			label: 'Character sheet'
 		},
-		{ href: resolve('/w/[world]/lore', { world }), label: 'Lore' },
+		{ href: resolve('/design/w/gilded-reach/lore'), label: 'Lore' },
 		{ href: resolve('/design/members'), label: 'Members' },
-		{ href: resolve('/w/[world]/settings', { world }), label: 'Your settings in this World' },
-		{ href: resolve('/w/[world]/manage', { world }), label: 'GM view and World settings' }
+		{ href: resolve('/design/w/gilded-reach/settings'), label: 'Your settings in this World' },
+		{ href: resolve('/design/w/gilded-reach/manage'), label: 'GM view and World settings' }
 	];
 </script>
 

@@ -4,6 +4,8 @@
 //! write obtains a short-lived service token for one audience and method; it
 //! never hands the member's OAuth token to the tenor.
 
+mod records;
+
 use std::fmt;
 use std::time::Duration;
 
@@ -461,20 +463,9 @@ impl PdsClient {
         collection: &str,
         rkey: &str,
     ) -> Result<Option<Value>, PdsError> {
-        let mut url = method_url(&self.fetcher, &grant.pds, GET_RECORD)?;
-        url.query_pairs_mut()
-            .append_pair("repo", &grant.did)
-            .append_pair("collection", collection)
-            .append_pair("rkey", rkey);
-        let response = resource_call(&self.fetcher, grant, Method::GET, &url, None).await?;
+        let response = self.record_response(grant, collection, rkey).await?;
         if response.status == StatusCode::NOT_FOUND
-            || (response.status == StatusCode::BAD_REQUEST
-                && response
-                    .body
-                    .as_ref()
-                    .and_then(|body| body.get("error"))
-                    .and_then(Value::as_str)
-                    == Some("RecordNotFound"))
+            || (response.status == StatusCode::BAD_REQUEST && xrpc_error(&response) == Some("RecordNotFound"))
         {
             return Ok(None);
         }
@@ -597,11 +588,38 @@ impl PdsClient {
 
         // The store rereads the grant while holding its cross-instance lock. A
         // waiter uses a newer generation instead of spending its refresh token.
-        let refreshed = self
+        let mut attempted = false;
+        let observed = self
             .store
-            .refresh_by_ref(session, stored.generation, |grant: Grant| self.refresh_grant(grant))
-            .await?
-            .ok_or(PdsError::Session)?;
+            .refresh_by_ref(session, stored.generation, |grant| {
+                attempted = true;
+                self.refresh_grant(grant)
+            })
+            .await?;
+        // Switching away fences older consent but leaves the grant untouched.
+        // If that change won the race to mark this refresh, use its generation
+        // once. Never retry a token we already presented to the provider.
+        let mut refreshed = match observed {
+            Some(current) => current,
+            None if !attempted => self
+                .store
+                .get_session_by_ref::<Grant>(session)
+                .await?
+                .ok_or(PdsError::Session)?,
+            None => return Err(PdsError::Session),
+        };
+        if !attempted
+            && refreshed.generation > stored.generation
+            && refreshed.grant.expires_at == stored.grant.expires_at
+            && refreshed.grant.access_token == stored.grant.access_token
+            && refreshed.grant.refresh_token == stored.grant.refresh_token
+        {
+            refreshed = self
+                .store
+                .refresh_by_ref(session, refreshed.generation, |grant| self.refresh_grant(grant))
+                .await?
+                .ok_or(PdsError::Session)?;
+        }
         if refreshed.grant.expires_at <= Utc::now().timestamp() {
             return Err(PdsError::Refresh);
         }

@@ -14,7 +14,7 @@ export const homeShelves = {
 			name: 'The Gilded Reach',
 			as: 'Lady Maren and Anwen',
 			asIcon: 'person',
-			href: resolve('/w/[world]', { world: 'gilded-reach' }),
+			href: resolve('/design/w/gilded-reach/visitor'),
 			flag: 'turn',
 			ref: {
 				world: 'vellum'

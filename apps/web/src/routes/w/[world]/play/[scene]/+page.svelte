@@ -1,8 +1,10 @@
 <script lang="ts">
+	import DeletePost from '#lib/components/DeletePost.svelte';
 	import ProsePreview from '#lib/components/ProsePreview.svelte';
 	import { Dialog } from '@ark-ui/svelte/dialog';
 	import { resolve } from '$app/paths';
 	import { onMount, tick, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import {
 		at_motet_pilot_createpost,
 		at_motet_pilot_post,
@@ -22,6 +24,10 @@
 	import { world } from '#lib/motet/world.js';
 	import { cursorBefore, readPlaces, setPlace, type Place } from '../reading.js';
 	import { decodePost, decodeScene } from '../records.js';
+	import WorldRoll from '#lib/components/WorldRoll.svelte';
+	import LaneFilter from '#lib/member-play/LaneFilter.svelte';
+	import { playerLabels } from '#lib/components/players.js';
+	import CastPicker from '#lib/member-play/CastPicker.svelte';
 	import PublicComposer from './PublicComposer.svelte';
 	import type { PageProps } from './$types';
 
@@ -55,9 +61,10 @@
 	let postController: AbortController | null = null;
 	let moreController: AbortController | null = null;
 	let controlController: AbortController | null = null;
-	let editingCast = $state(false);
-	let castInput = $state('');
-	let castTextarea = $state<HTMLTextAreaElement | null>(null);
+	let castVersion = $state<string>();
+	let cast = $state<string[]>([]);
+	let picker = $state<CastPicker>();
+	let editForm = $state<HTMLFormElement>();
 	let editCastButton = $state<HTMLButtonElement | null>(null);
 	let controlPending = $state(false);
 	let controlError = $state('');
@@ -105,8 +112,8 @@
 		postStatus = '';
 		submitting = false;
 		moreLoading = false;
-		editingCast = false;
-		castInput = '';
+		castVersion = undefined;
+		cast = [];
 		controlPending = false;
 		controlError = '';
 		controlStatus = '';
@@ -354,30 +361,88 @@
 		}
 	}
 
+	let castHandles = $state.raw<Map<string, string>>(new Map());
+
+	$effect(() => {
+		castHandles = new Map();
+		const actor = data.session?.did;
+
+		if (!actor || !scene) return;
+		const controller = new AbortController();
+		void playerLabels(
+			actor,
+			scene.cast.filter((member) => member !== actor),
+			controller.signal
+		).then((handles) => {
+			if (!controller.signal.aborted) castHandles = handles;
+		});
+
+		return () => controller.abort();
+	});
+
+	const authorHandles = $derived.by(() => {
+		const labels = new SvelteMap<string, string>();
+
+		for (const { author, authorHandle } of posts) {
+			if (authorHandle && authorHandle !== 'handle.invalid') labels.set(author, authorHandle);
+		}
+
+		if (data.session && data.session.handle !== 'handle.invalid')
+			labels.set(data.session.did, data.session.handle);
+
+		return labels;
+	});
+
+	function playerName(did: string): string {
+		const handle = authorHandles.get(did) ?? castHandles.get(did);
+
+		return handle ? `@${handle}` : `Player · ${did.slice(-8)}`;
+	}
+
+	const timestamp = new Intl.DateTimeFormat('en', {
+		dateStyle: 'medium',
+		timeStyle: 'short',
+		timeZone: 'UTC'
+	});
+
+	function dateLabel(value: string): string {
+		const date = Date.parse(value);
+
+		return Number.isFinite(date) ? `${timestamp.format(date)} UTC` : value;
+	}
+
 	function editCast(): void {
-		if (!scene) return;
-		castInput = scene.cast.join('\n');
-		editingCast = true;
-		void tick().then(() => castTextarea?.focus());
+		if (!scene || !scenePage) return;
+		// Posting can refresh the scene while the editor still shows the previous cast.
+		castVersion = scenePage.scene.cid;
+		cast = [...new Set(scene.cast)];
+		void tick().then(() => editForm?.querySelector('input')?.focus());
 	}
 
 	function cancelCastEdit(): void {
-		editingCast = false;
+		castVersion = undefined;
 		void tick().then(() => editCastButton?.focus());
 	}
 
 	function saveCast(event: SubmitEvent): void {
 		event.preventDefault();
 
-		if (!scenePage || !data.sceneControls?.setCast || controlOperation || controlPending) return;
+		if (
+			!castVersion ||
+			!data.sceneControls?.setCast ||
+			controlOperation ||
+			controlPending ||
+			!picker?.includePlayer()
+		)
+			return;
 		controlOperation = {
 			kind: 'cast',
 			input: {
 				world: data.world.did,
 				scene: data.sceneKey,
 				op: crypto.randomUUID(),
-				swapRecord: scenePage.scene.cid,
-				cast: castInput.split(/[\s,]+/).filter(Boolean)
+				swapRecord: castVersion,
+				cast: [...cast]
 			}
 		};
 		void runControl();
@@ -413,26 +478,11 @@
 		signal: AbortSignal
 	): Promise<at_motet_pilot_closescene.CloseSceneOutput> {
 		// A timed-out write may have committed. Only the exact request may be retried.
-		const response = await fetch(`/xrpc/${method}`, {
-			method: 'POST',
-			headers: { 'content-type': 'application/json', accept: 'application/json' },
-			body: JSON.stringify(input),
-			signal: AbortSignal.any([signal, AbortSignal.timeout(pollBudget)])
-		});
-
-		if (!response.ok) {
-			const failure: { error?: string; message?: string } = await response.json();
-			throw new XrpcError(
-				response.status,
-				failure.error ?? 'RequestFailed',
-				failure.message ?? `Scene update failed (${response.status})`
-			);
-		}
-
-		// Both generated scene mutation outputs carry the same scene, uri and cid contract.
-		const result: at_motet_pilot_closescene.CloseSceneOutput = await response.json();
-
-		return result;
+		return procedure<typeof input, at_motet_pilot_closescene.CloseSceneOutput>(
+			method,
+			input,
+			AbortSignal.any([signal, AbortSignal.timeout(pollBudget)])
+		);
 	}
 
 	async function runControl(): Promise<void> {
@@ -483,7 +533,7 @@
 					posts = result.posts;
 					cursor = result.cursor;
 					controlOperation = undefined;
-					editingCast = false;
+					castVersion = undefined;
 					controlStatus = operation.kind === 'close' ? 'Scene closed.' : 'Cast updated.';
 
 					return;
@@ -494,7 +544,7 @@
 
 			if (!controller.signal.aborted)
 				throw new Error(
-					'Your change was saved, but its version is not visible. Projection may be delayed, or another editor may have superseded it. Reload to see the current scene.'
+					'Your change was saved, but its version is not visible. It may be delayed or another editor may have made a later change. Reload to see the current scene.'
 				);
 		} catch (cause) {
 			if (!controller.signal.aborted) {
@@ -516,7 +566,7 @@
 			draft.author !== data.session.did ||
 			draft.world !== data.world.did ||
 			draft.scene !== data.sceneKey ||
-			!scene ||
+			!scene?.cast.includes(draft.author) ||
 			closed ||
 			controlPending ||
 			submitting ||
@@ -597,6 +647,13 @@
 	<title>{scene ? `${scene.title} · Motet` : 'Scene · Motet'}</title>
 </svelte:head>
 
+{#snippet identity(did: string)}
+	<details class="account">
+		<summary><bdi>{playerName(did)}</bdi></summary>
+		<bdi>{did}</bdi>
+	</details>
+{/snippet}
+
 <div {@attach world(pageRef)} class="m-world__root">
 	<main class="m-world__page scene-page" id="main-content" tabindex="-1">
 		<nav class="scene-nav" aria-label="Scene navigation">
@@ -626,7 +683,7 @@
 		{#if !scenePage}
 			<section class="state-card">
 				<h1>Scene is appearing</h1>
-				{#if sceneLoading}<p role="status">Waiting for this scene to appear in the AppView…</p>{/if}
+				{#if sceneLoading}<p role="status">Waiting for this scene…</p>{/if}
 				{#if sceneError}
 					<div
 						class="m-alert__root m-alert__root--tone_danger m-alert__root--variant_inline"
@@ -661,36 +718,13 @@
 			</section>
 		{:else}
 			<header class="m-world__sceneHeader scene-header">
-				<p class="world-crumb">{data.world.displayName ?? data.world.handle ?? data.world.did}</p>
-				<h1 class="m-world__sceneTitle">{scene.title}</h1>
+				<p class="world-crumb">
+					Public · {data.world.displayName ?? data.world.handle ?? data.world.did}
+				</p>
+				<h1 class="m-world__sceneTitle" style="overflow-wrap:anywhere">{scene.title}</h1>
 				<div class="m-world__sceneFields">
 					<span class="m-chip m-chip--kind_fact">{scene.state}</span>
-					<div class="lane-pills" role="group" aria-label="Filter posts by lane">
-						<button
-							type="button"
-							class="m-chip m-chip--kind_filter"
-							aria-pressed={laneFilter === 'both'}
-							onclick={() => (laneFilter = 'both')}
-						>
-							All
-						</button>
-						<button
-							type="button"
-							class="m-chip m-chip--kind_filter"
-							aria-pressed={laneFilter === 'ic'}
-							onclick={() => (laneFilter = 'ic')}
-						>
-							In character
-						</button>
-						<button
-							type="button"
-							class="m-chip m-chip--kind_filter"
-							aria-pressed={laneFilter === 'ooc'}
-							onclick={() => (laneFilter = 'ooc')}
-						>
-							Out of character
-						</button>
-					</div>
+					<LaneFilter bind:lane={laneFilter} />
 				</div>
 				{#if data.from || (data.session && posts.length)}
 					<div class="reading-tools">
@@ -740,16 +774,22 @@
 							<article
 								id={index === posts.length - 1 ? 'latest-post' : undefined}
 								class={`m-post__root ${isOoc ? 'm-post__root--lane_ooc' : 'm-post__root--lane_ic'} admitted-post`}
-								aria-label={`Post by ${post.author}`}
+								aria-label={`Post by ${playerName(post.author)}`}
 							>
 								<header class="post-head">
 									<div class="post-identity">
-										{#if post.characterName}
-											<strong class="post-author"><bdi>{post.characterName}</bdi></strong>
-											<span class="post-register">by {post.author}</span>
-										{:else}
-											<strong class="post-author">{post.author}</strong>
+										{#if post.characterName && content?.characterKey}
+											<a
+												class="post-author"
+												href={resolve('/characters/public/[author]/[rkey]', {
+													author: encodeURIComponent(post.author),
+													rkey: content.characterKey
+												})}><bdi>{post.characterName}</bdi></a
+											>
+										{:else if post.authorName}
+											<strong class="post-author"><bdi>{post.authorName}</bdi></strong>
 										{/if}
+										{@render identity(post.author)}
 										{#if content}
 											<span class="post-register">
 												{content.register === 'out-of-character'
@@ -762,9 +802,9 @@
 									</div>
 									<div class="post-meta">
 										<span>Place {post.place.seq + 1}</span>
-										<span>Epoch {post.place.epoch}</span>
+										{#if post.place.epoch > 0}<span>Epoch {post.place.epoch}</span>{/if}
 										{#if content}
-											<time datetime={content.createdAt}>{content.createdAt}</time>
+											<time datetime={content.createdAt}>{dateLabel(content.createdAt)}</time>
 										{/if}
 									</div>
 								</header>
@@ -773,6 +813,7 @@
 										class={isOoc
 											? 'm-prose m-prose--ui post-body'
 											: 'm-prose post-body'}>{content.body}</pre>
+									{#if content.roll}<WorldRoll roll={content.roll} />{/if}
 									{#if data.session}
 										<ProsePreview source={content.body} createdAt={content.createdAt} />
 									{/if}
@@ -783,17 +824,20 @@
 								{/if}
 								{#if data.session && content}
 									{@const marked = atPlace(saved, post.place)}
-									<button
-										class="m-button m-button--variant_text m-button--size_sm place-button"
-										type="button"
-										aria-pressed={marked}
-										onclick={() => togglePlace(post.place)}
-									>
-										<span class="m-icon" aria-hidden="true"
-											>{marked ? 'bookmark_added' : 'bookmark_add'}</span
+									<div class="post-actions">
+										<button
+											class="m-button m-button--variant_text m-button--size_sm"
+											type="button"
+											aria-pressed={marked}
+											onclick={() => togglePlace(post.place)}
 										>
-										{marked ? 'Place saved' : 'Save place'}
-									</button>
+											<span class="m-icon" aria-hidden="true"
+												>{marked ? 'bookmark_added' : 'bookmark_add'}</span
+											>
+											{marked ? 'Place saved' : 'Save place'}
+										</button>
+										{#if data.session.did === post.author}<DeletePost {post} />{/if}
+									</div>
 									{#if atPlace(saveFailed, post.place)}<p role="alert" class="status-note">
 											Could not update your saved place on this device.
 										</p>{/if}
@@ -837,10 +881,13 @@
 								A close request is unresolved. Retry the scene change before posting.
 							</p>
 						{:else if data.session}
+							{#if !closed && !scene.cast.includes(data.session.did)}
+								<p class="empty-note">Only cast members can post. Ask the owner to add you.</p>
+							{/if}
 							{#key JSON.stringify([data.session.did, data.world.did, data.sceneKey])}
 								<PublicComposer
 									bind:this={composer}
-									{closed}
+									closed={closed || !scene.cast.includes(data.session.did)}
 									author={data.session.did}
 									world={data.world.did}
 									scene={data.sceneKey}
@@ -868,36 +915,30 @@
 						<ul class="cast-list">
 							{#each scene.cast as member, index (`${member}:${index}`)}
 								<li class="cast-member">
-									<span>{member}</span>{member === scene.openedBy ? ' — opener' : ''}
+									{@render identity(member)}{#if member === scene.openedBy}<span>Opener</span>{/if}
 								</li>
 							{/each}
 						</ul>
 					</section>
 
-					{#if data.sceneControls?.setCast || data.sceneControls?.close}
+					{#if !closed && (data.sceneControls?.setCast || data.sceneControls?.close)}
 						<section
 							class="m-page__panel rail-card"
 							aria-labelledby="controls-heading"
 							aria-busy={controlPending}
 						>
 							<h2 id="controls-heading" class="rail-title">Scene controls</h2>
-							{#if data.sceneControls.setCast && !closed}
-								{#if editingCast}
-									<form class="control-form" onsubmit={saveCast}>
-										<label class="m-field__label" for="scene-cast">Cast handles or DIDs</label>
-										<p class="m-field__help" id="cast-help">
-											Enter one handle or DID per line, or separate them with commas. Keep the
-											opener in the cast.
-										</p>
-										<textarea
-											bind:this={castTextarea}
-											id="scene-cast"
-											class="m-field__control"
-											bind:value={castInput}
-											rows="5"
-											maxlength="32768"
-											aria-describedby="cast-help"
-											disabled={!!controlOperation || controlPending}></textarea>
+							{#if data.session && data.sceneControls.setCast}
+								{#if castVersion}
+									<form class="control-form" bind:this={editForm} onsubmit={saveCast}>
+										<CastPicker
+											actor={data.session.did}
+											opener={scene.openedBy}
+											bind:cast
+											bind:this={picker}
+											name={playerName}
+											disabled={!!controlOperation || controlPending || submitting}
+										/>
 										<div class="control-actions">
 											<button
 												type="submit"
@@ -923,7 +964,7 @@
 									>
 								{/if}
 							{/if}
-							{#if data.sceneControls.close && !closed}
+							{#if data.sceneControls.close}
 								<div class="close-block">
 									<p class="m-field__help">Closing this scene stops new posts.</p>
 									<Dialog.Root
@@ -963,10 +1004,9 @@
 							{/if}
 						</section>
 					{/if}
-					{#if data.sceneControlsUnavailable}
+					{#if !closed && data.sceneControlsUnavailable && data.session && scene.cast.includes(data.session.did)}
 						<p class="m-field__help" role="status">
-							Scene controls are unavailable. Reload to check your permissions again. If you signed
-							in before these controls were added, sign out and sign in again.
+							Scene controls are unavailable. Reload to check again.
 						</p>
 					{/if}
 					{#if controlStatus}<p class="status-note" role="status">{controlStatus}</p>{/if}
@@ -1020,6 +1060,7 @@
 	}
 	.scene-tools {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 4px;
 	}
@@ -1034,12 +1075,6 @@
 		color: var(--ink-muted);
 		overflow-wrap: anywhere;
 	}
-	.lane-pills {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 6px;
-		margin-inline-start: auto;
-	}
 	.reading-tools {
 		display: flex;
 		align-items: center;
@@ -1047,19 +1082,31 @@
 		gap: 4px 12px;
 		margin-block-start: 12px;
 	}
-	.place-button {
-		justify-self: start;
+	.post-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 4px 8px;
 	}
 	.scene-layout {
 		align-items: start;
 		row-gap: 32px;
+	}
+	.scene-stream,
+	.posts-section,
+	.admitted-post,
+	.compose-section,
+	.scene-tools,
+	.control-form,
+	.rail-card {
+		min-width: 0;
+		grid-template-columns: minmax(0, 1fr);
 	}
 	.posts-section {
 		display: grid;
 		gap: var(--post-gap, 28px);
 	}
 	.admitted-post {
-		display: grid;
 		gap: 10px;
 		padding-block: 16px;
 		border-top: 1px solid var(--line);
@@ -1087,6 +1134,19 @@
 		align-items: baseline;
 		gap: 4px 10px;
 		min-width: 0;
+	}
+	.account {
+		min-width: 0;
+		font: 500 13px/1.5 var(--font-ui);
+		overflow-wrap: anywhere;
+	}
+	.account summary {
+		cursor: pointer;
+		color: var(--ink);
+	}
+	.account > bdi {
+		color: var(--ink-muted);
+		user-select: all;
 	}
 	.post-author {
 		font-family: var(--font-ui);
@@ -1165,6 +1225,10 @@
 		color: var(--ink-muted);
 	}
 	.cast-member {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 4px 8px;
 		overflow-wrap: anywhere;
 	}
 	.control-form {

@@ -107,8 +107,8 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Replace the target only when attaching a receipt to its own opening claim.
-    /// A deliberate post choice rotates the id but cannot extend the read deadline.
+    /// The opener's receipt starts the selection window, bounded by the login.
+    /// Switching to Post rotates its id without renewing that window.
     pub(in crate::auth) async fn replace_scene_slot(
         &self,
         session: &SessionRef,
@@ -126,7 +126,7 @@ impl SessionStore {
         let sealed = self.seal(CHOICE_PURPOSE, &choice_key(session, replacement.id), choice)?;
         let result = sqlx::query(
             "UPDATE service.members_scene_continuations c SET id = $5, purpose = $6, status = $7, sealed = $8, \
-             expires_at = LEAST(c.expires_at, $9) \
+             expires_at = LEAST(CASE WHEN c.status = 'opening' THEN s.expires_at ELSE c.expires_at END, $9) \
              FROM service.oauth_sessions s WHERE c.session_id = $1 AND c.id = $2 AND c.purpose = $3 AND c.status = $4 \
              AND c.expires_at > clock_timestamp() AND s.id = c.session_id AND s.expires_at > clock_timestamp() \
              AND NOT s.revoked AND NOT s.refreshing",

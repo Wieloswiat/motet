@@ -10,6 +10,7 @@
 		type ThemeChoice
 	} from '#lib/motet/preferences.js';
 
+	let { compact = false }: { compact?: boolean } = $props();
 	let prefs = $state<StoredPreferences>({ ...DEFAULT_PREFERENCES });
 
 	onMount(() => {
@@ -34,6 +35,10 @@
 		{ value: 'indented', label: 'Indented' }
 	];
 
+	let visibleThemes = $derived(
+		compact && !prefs.theme.startsWith('contrast-') ? themeOptions.slice(0, 3) : themeOptions
+	);
+
 	function setTheme(theme: ThemeChoice): void {
 		prefs = updatePreferences({ theme });
 	}
@@ -43,11 +48,25 @@
 	}
 </script>
 
+{#snippet toggle(label: string, checked: boolean, patch: Partial<StoredPreferences>)}
+	<label class="reader-row">
+		<span class="reader-label">{label}</span>
+		<button
+			type="button"
+			class="m-switch__root"
+			role="switch"
+			aria-label={label}
+			aria-checked={checked}
+			onclick={() => updatePreferences(patch)}><span class="m-switch__thumb"></span></button
+		>
+	</label>
+{/snippet}
+
 <div class="reader-body">
 	<fieldset class="reader-group">
-		<legend class="m-field__label">Theme</legend>
+		<legend class="m-field__label">{compact ? 'Appearance' : 'Theme'}</legend>
 		<div class="reader-pills" role="group" aria-label="Theme">
-			{#each themeOptions as option (option.value)}
+			{#each visibleThemes as option (option.value)}
 				<button
 					type="button"
 					class="m-chip m-chip--kind_filter"
@@ -60,125 +79,39 @@
 		</div>
 	</fieldset>
 
-	<fieldset class="reader-group">
-		<legend class="m-field__label">Paragraphs</legend>
-		<div class="reader-pills" role="group" aria-label="Paragraph style">
-			{#each paragraphOptions as option (option.value)}
-				<button
-					type="button"
-					class="m-chip m-chip--kind_filter"
-					aria-pressed={prefs.paragraphs === option.value}
-					onclick={() => setParagraphs(option.value)}
-				>
-					{option.label}
-				</button>
-			{/each}
-		</div>
-	</fieldset>
+	{#if !compact}
+		<fieldset class="reader-group">
+			<legend class="m-field__label">Paragraphs</legend>
+			<div class="reader-pills" role="group" aria-label="Paragraph style">
+				{#each paragraphOptions as option (option.value)}
+					<button
+						type="button"
+						class="m-chip m-chip--kind_filter"
+						aria-pressed={prefs.paragraphs === option.value}
+						onclick={() => setParagraphs(option.value)}
+					>
+						{option.label}
+					</button>
+				{/each}
+			</div>
+		</fieldset>
 
-	<div class="reader-toggles">
-		<div class="reader-row">
-			<span class="reader-label" id="pref-plain-display">Plain display text</span>
-			<button
-				type="button"
-				role="switch"
-				class="m-switch__root"
-				aria-labelledby="pref-plain-display"
-				aria-checked={prefs.plainDisplay}
-				onclick={() => (prefs = updatePreferences({ plainDisplay: !prefs.plainDisplay }))}
-			>
-				<span class="m-switch__thumb"></span>
-			</button>
+		<div class="reader-toggles">
+			{@render toggle('Plain display text', prefs.plainDisplay, {
+				plainDisplay: !prefs.plainDisplay
+			})}
+			{@render toggle('Focus mode', prefs.focus, { focus: !prefs.focus })}
+			{@render toggle('World decoration', prefs.decoration === 'on', {
+				decoration: prefs.decoration === 'on' ? 'off' : 'on'
+			})}
+			{@render toggle('Use Motet appearance', prefs.plain, { plain: !prefs.plain })}
+			{@render toggle('Hide unread counts', prefs.hideCounts, { hideCounts: !prefs.hideCounts })}
+			{@render toggle('Reduce motion', prefs.reduceMotion, { reduceMotion: !prefs.reduceMotion })}
+			{@render toggle('Reduce transparency', prefs.reduceTransparency, {
+				reduceTransparency: !prefs.reduceTransparency
+			})}
 		</div>
-
-		<div class="reader-row">
-			<span class="reader-label" id="pref-focus">Focus mode</span>
-			<button
-				type="button"
-				role="switch"
-				class="m-switch__root"
-				aria-labelledby="pref-focus"
-				aria-checked={prefs.focus}
-				onclick={() => (prefs = updatePreferences({ focus: !prefs.focus }))}
-			>
-				<span class="m-switch__thumb"></span>
-			</button>
-		</div>
-
-		<div class="reader-row">
-			<span class="reader-label" id="pref-decor">World decoration</span>
-			<button
-				type="button"
-				role="switch"
-				class="m-switch__root"
-				aria-labelledby="pref-decor"
-				aria-checked={prefs.decoration === 'on'}
-				onclick={() =>
-					(prefs = updatePreferences({
-						decoration: prefs.decoration === 'on' ? 'off' : 'on'
-					}))}
-			>
-				<span class="m-switch__thumb"></span>
-			</button>
-		</div>
-
-		<div class="reader-row">
-			<span class="reader-label" id="pref-plain">Use Motet appearance</span>
-			<button
-				type="button"
-				role="switch"
-				class="m-switch__root"
-				aria-labelledby="pref-plain"
-				aria-checked={prefs.plain}
-				onclick={() => (prefs = updatePreferences({ plain: !prefs.plain }))}
-			>
-				<span class="m-switch__thumb"></span>
-			</button>
-		</div>
-
-		<div class="reader-row">
-			<span class="reader-label" id="pref-counts">Hide unread counts</span>
-			<button
-				type="button"
-				role="switch"
-				class="m-switch__root"
-				aria-labelledby="pref-counts"
-				aria-checked={prefs.hideCounts}
-				onclick={() => (prefs = updatePreferences({ hideCounts: !prefs.hideCounts }))}
-			>
-				<span class="m-switch__thumb"></span>
-			</button>
-		</div>
-
-		<div class="reader-row">
-			<span class="reader-label" id="pref-motion">Reduce motion</span>
-			<button
-				type="button"
-				role="switch"
-				class="m-switch__root"
-				aria-labelledby="pref-motion"
-				aria-checked={prefs.reduceMotion}
-				onclick={() => (prefs = updatePreferences({ reduceMotion: !prefs.reduceMotion }))}
-			>
-				<span class="m-switch__thumb"></span>
-			</button>
-		</div>
-
-		<div class="reader-row">
-			<span class="reader-label" id="pref-trans">Reduce transparency</span>
-			<button
-				type="button"
-				role="switch"
-				class="m-switch__root"
-				aria-labelledby="pref-trans"
-				aria-checked={prefs.reduceTransparency}
-				onclick={() =>
-					(prefs = updatePreferences({ reduceTransparency: !prefs.reduceTransparency }))}
-			>
-				<span class="m-switch__thumb"></span>
-			</button>
-		</div>
-	</div>
+	{/if}
 </div>
 
 <style>
@@ -187,6 +120,7 @@
 		gap: 14px;
 	}
 	.reader-group {
+		min-width: 0;
 		margin: 0;
 		padding: 0;
 		border: 0;
@@ -208,6 +142,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
+		min-height: 36px;
 		gap: 12px;
 	}
 	.reader-label {

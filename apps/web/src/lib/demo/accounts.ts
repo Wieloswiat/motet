@@ -32,7 +32,7 @@ export const accounts = {
 				key: 'vellum',
 				name: 'The Gilded Reach',
 				as: 'Lady Maren of Ost',
-				href: resolve('/w/[world]/play', { world: 'gilded-reach' }),
+				href: resolve('/design/w/gilded-reach/visitor#h-read'),
 				turn: true
 			},
 			{
@@ -72,7 +72,7 @@ export const accounts = {
 				key: 'vellum',
 				name: 'The Gilded Reach',
 				as: 'Game master',
-				href: resolve('/w/[world]/manage', { world: 'gilded-reach' }),
+				href: resolve('/design/w/gilded-reach/manage'),
 				turn: false
 			},
 			{

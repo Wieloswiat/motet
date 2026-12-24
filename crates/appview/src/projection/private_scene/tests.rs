@@ -48,6 +48,16 @@ fn post(index: u64, body: &str) -> SerializedRecord {
 }
 
 async fn world(audience: &SpaceGeneration, rev: &str, posts: &[SerializedRecord]) -> VerifiedSceneRepo {
+    world_with_rolls(audience, rev, posts, &[]).await
+}
+
+async fn world_with_rolls(
+    audience: &SpaceGeneration,
+    rev: &str,
+    posts: &[SerializedRecord],
+    rolls: &[u8],
+) -> VerifiedSceneRepo {
+    let mut faces = rolls.iter();
     let mut records = vec![
         SerializedRecord::encode(
             Scene::NSID,
@@ -60,16 +70,15 @@ async fn world(audience: &SpaceGeneration, rev: &str, posts: &[SerializedRecord]
     let space = audience.space.space_ref();
     for (place, post) in (1_u64..).zip(posts) {
         let uri = format!("{space}/{AUTHOR}/{}/{}", Post::NSID, post.rkey);
-        records.push(
-            SerializedRecord::encode(
-                Admission::NSID,
-                key(place),
-                &json!({"$type":Admission::NSID,
-            "post":{"uri":uri,"cid":post.cid.to_string()}, "author":AUTHOR, "scene":SCENE,
-            "place":{"epoch":1,"seq":place}, "authorityRev":1, "createdAt":CREATED}),
-            )
-            .expect("encode admission"),
-        );
+        let mut admission = json!({
+            "$type": Admission::NSID, "post": {"uri": uri, "cid": post.cid.to_string()},
+            "author": AUTHOR, "scene": SCENE, "place": {"epoch":1, "seq":place},
+            "authorityRev": 1, "createdAt": CREATED
+        });
+        if let Some(face) = faces.next() {
+            admission["roll"] = json!({"count":1, "sides":6, "modifier":0, "faces":[face], "total":face});
+        }
+        records.push(SerializedRecord::encode(Admission::NSID, key(place), &admission).expect("encode admission"));
     }
     records.sort_by_cached_key(SerializedRecord::path);
     verified_fixture(audience, WORLD, rev, records).await
@@ -206,7 +215,7 @@ async fn refresh_accepts_observed_removal_but_rejects_changed_prefix_or_world() 
     ));
 }
 
-/// A second definite placement prohibits serving an already-retained body,
+/// A second placement must not expose an already-retained post or a reroll,
 /// even when the first placement lies before the requested cursor.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
@@ -214,8 +223,16 @@ async fn refresh_suppresses_duplicate_retained_pin_across_cursor() {
     let pool = motet_testkit::services::database().await;
     let mut writer = writer(&pool).await;
     let mut audience = audience();
-    let record = post(1, "one body with two later placements");
-    let first_world = world(&audience, FIRST, std::slice::from_ref(&record)).await;
+    let record = SerializedRecord::encode(
+        Post::NSID,
+        key(1),
+        &json!({
+            "$type":Post::NSID, "world": WORLD, "scene": SCENE, "body":"A challenge",
+            "register":"out-of-character", "createdAt":CREATED, "roll":{"count":1,"sides":6,"modifier":0}
+        }),
+    )
+    .expect("encode roll request");
+    let first_world = world_with_rolls(&audience, FIRST, std::slice::from_ref(&record), &[2]).await;
     let initial = ingest(&mut writer, &mut audience, &first_world).await;
     let author = verified_fixture(&audience, AUTHOR, FIRST, vec![record.clone()]).await;
     ingest(&mut writer, &mut audience, &author).await;
@@ -229,19 +246,23 @@ async fn refresh_suppresses_duplicate_retained_pin_across_cursor() {
         )
         .await
         .expect("retain unique admission");
-    let (_, page) = plan_refresh(&pool, &audience, initial.seq, &initial.head, None)
+    let (plan, page) = plan_refresh(&pool, &audience, initial.seq, &initial.head, None)
         .await
         .expect("read unique placement");
     let first = page.places.first().expect("unique retained body");
     assert!(matches!(first.state, RefreshState::Retained { .. }));
 
-    let duplicate = world(&audience, LATER, &[record.clone(), record.clone()]).await;
+    let rolls = plan.rolls(&first_world).expect("World admission");
+    assert_eq!(rolls.get(&first.place).expect("requested roll").faces, [2]);
+    let duplicate = world_with_rolls(&audience, LATER, &[record.clone(), record.clone()], &[2, 6]).await;
+    assert!(matches!(plan.rolls(&duplicate), Err(RefreshError::Stale)));
     let next = ingest(&mut writer, &mut audience, &duplicate).await;
-    let (_, suppressed) = plan_refresh(&pool, &audience, next.seq, &next.head, Some(first.place))
+    let (later, suppressed) = plan_refresh(&pool, &audience, next.seq, &next.head, Some(first.place))
         .await
         .expect("read after the first placement");
     assert_eq!(suppressed.places.len(), 0);
     assert_eq!(suppressed.next, None);
+    assert!(later.rolls(&duplicate).expect("current World").is_empty());
     assert!(
         writer
             .retain_private_author(

@@ -4,8 +4,11 @@ import { decodeMemberScenePage, type JsonValue } from './page.js';
 
 const title = 'A quiet scene';
 const place = { epoch: 1, seq: 2 };
-const post = { kind: 'post', place, body: 'Same text', register: 'in-character' };
+const author = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+const createdAt = '2026-12-24T00:01:02.123456Z';
+const post = { kind: 'post', place, author, body: 'Same text', register: 'in-character' };
 const withheld = { kind: 'withheld', place };
+const roll = { count: 2, sides: 6, modifier: -3, faces: [1, 6], total: 4 };
 
 function page(places: JsonValue[], next?: JsonValue) {
 	return next === undefined ? { title, places } : { title, places, next };
@@ -13,7 +16,13 @@ function page(places: JsonValue[], next?: JsonValue) {
 
 describe('decodeMemberScenePage', () => {
 	it('preserves identical bodies at distinct places and permits text-free places', () => {
-		const second = { ...post, place: { epoch: 1, seq: 3 } };
+		const second = {
+			...post,
+			author: 'did:web:player.test',
+			createdAt,
+			place: { epoch: 1, seq: 3 }
+		};
+
 		const last = { ...withheld, place: { epoch: 2, seq: 0 } };
 		const input = page([post, second, last], last.place);
 		expect(decodeMemberScenePage(input)).toEqual(input);
@@ -26,9 +35,34 @@ describe('decodeMemberScenePage', () => {
 		for (const extra of [
 			{ body: 'Do not render' },
 			{ register: 'in-character' },
-			{ uri: 'hidden' }
+			{ uri: 'hidden' },
+			{ author },
+			{ createdAt },
+			{ roll }
 		]) {
 			expect(decodeMemberScenePage(page([post, { ...late, ...extra }]))).toBeNull();
+		}
+	});
+
+	// A plausible total must not excuse missing or impossible faces. One bad
+	// result invalidates the response, rather than releasing part of the page.
+	it('accepts a complete World roll and rejects inconsistent private pages', () => {
+		const second = { ...post, place: { epoch: 1, seq: 3 }, createdAt };
+		const input = page([post, { ...second, roll }]);
+		expect(decodeMemberScenePage(input)).toEqual(input);
+
+		for (const invalid of [
+			null,
+			{ ...roll, total: 7 },
+			{ ...roll, faces: [0, 7] },
+			{ ...roll, faces: [1.5, 5.5] },
+			{ ...roll, faces: [1, 3, 3] },
+			{ ...roll, extra: true },
+			{ ...roll, sides: 1001 },
+			{ ...roll, modifier: -1001, total: -994 },
+			{ ...roll, count: 21, faces: Array(21).fill(1), total: 18 }
+		]) {
+			expect(decodeMemberScenePage(page([post, { ...second, roll: invalid }]))).toBeNull();
 		}
 	});
 
@@ -37,7 +71,12 @@ describe('decodeMemberScenePage', () => {
 			{ ...post, kind: 'unknown' },
 			{ ...post, register: 'unknown' },
 			{ ...post, body: 42 },
-			{ ...post, cid: 'hidden' }
+			{ ...post, cid: 'hidden' },
+			{ ...post, author: 'river.test' },
+			{ ...post, author: 'did:plc:invalid' },
+			{ ...post, createdAt: null },
+			{ ...post, createdAt: '2026' },
+			{ ...post, createdAt: '2026-12-24T01:00:00' }
 		]) {
 			expect(decodeMemberScenePage(page([invalid]))).toBeNull();
 		}

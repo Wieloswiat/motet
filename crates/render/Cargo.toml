@@ -14,9 +14,18 @@ required-features = ["worker"]
 
 [features]
 default = ["worker"]
-worker = ["dep:rlimit", "dep:typst", "dep:typst-assets", "dep:typst-html", "dep:typst-layout", "dep:typst-svg"]
+worker = [
+  "dep:rayon",
+  "dep:rlimit",
+  "dep:typst",
+  "dep:typst-assets",
+  "dep:typst-html",
+  "dep:typst-layout",
+  "dep:typst-svg",
+]
 
 [dependencies]
+rayon = { workspace = true, optional = true }
 rlimit = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

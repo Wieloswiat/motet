@@ -3,7 +3,8 @@
 Play-by-forum roleplaying on atproto. People's posts and characters live in
 their own repositories; each World is a group account hosted by a **tenor**,
 which admits posts into the World's scenes and hosts its Spaces. Motet's
-**AppView** indexes public Worlds and scenes and serves the web app.
+**AppView** indexes public Worlds and checks access to members-only scenes
+before serving them to the web app.
 
 The design is in [docs/architecture/overview.md](docs/architecture/overview.md);
 the decisions behind it are in [docs/adr](docs/adr/README.md).
@@ -65,19 +66,33 @@ browser trust, DNS, service origins and how to reset state.
 
 The web app and AppView share `https://motet.test`; the AppView is the OAuth
 client of the user's PDS and accepts both browser session cookies and verified
-`atproto-proxy` service tokens on its XRPC API. `/` shows real sign-in state,
-World creation (`/new-world`) and World lookup (`/w/[world]`), keeping the
-owner's rotation key in the browser; sample design screens (including
-`/design/shelves`) live under `/design`. The web server requires
+`atproto-proxy` service tokens on its XRPC API. The web server requires
 `MOTET_APPVIEW_PUBLIC_ORIGIN` to name the trusted AppView origin (the dev shell
 sets it); it never forwards session cookies to a request's Host header. Give
 both the web server and AppView the same `MOTET_APPVIEW_DEFAULT_PDS` at runtime.
 The sign-in page displays this provider for signup; without a valid origin it
-only offers existing-account sign-in. The Theme Creator runs separately with
-`theme-creator`.
+only offers existing-account sign-in. The [player portal](docs/adr/0029-player-portal.md)
+runs on the PDS.
 
-The [OVH Kubernetes runbook](deploy/k8s/README.md) covers the single-node deployment,
-image delivery, public routing, and backup limits.
+## Playing
+
+- Browse public Worlds on Home or search by name, handle or DID at `/search`.
+  Anyone can read public scenes. Sign in to start a World at `/new-world`,
+  publish character cards and play. World owners invite players. Posting
+  requires both World membership and a place in the cast.
+- Members-only play is off by default. In invited mode, players need an active
+  account on the configured host. A signup code does not join a World. Use
+  `/play/continue` to check hosted Worlds and invitations, then approve access
+  to a scene before reading or posting.
+- When starting a World, save and verify the encrypted owner key in your
+  browser. It protects the World's identity, not its posts or player accounts.
+- `/design` contains sample screens. The Theme Creator runs separately with
+  `theme-creator` and does not save to a World.
+
+See [joining a World and playing](docs/architecture/overview.md#joining-a-world-and-playing)
+for permissions and limits. The [OVH Kubernetes runbook](deploy/k8s/README.md)
+describes a single-node deployment. Without off-node backups, a disk failure
+can permanently destroy player accounts and private scenes.
 
 ## Layout
 

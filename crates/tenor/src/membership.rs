@@ -1,6 +1,8 @@
 //! Invitations are private shard state. Only acceptance creates a membership,
 //! through the same Space write that reconciles credential and writer access.
 
+use std::sync::Arc;
+
 use atproto_lexicon::validation::syntax::validate_did;
 use atproto_oauth::scopes::SpaceAction;
 use atproto_record::{record_key::check_record_key, tid::Tid};
@@ -41,14 +43,40 @@ pub(crate) fn register<S: Clone + Send + Sync + 'static>(
     service: Service<S>,
     shard: &Handle,
     members_play: bool,
+    players: Option<Arc<crate::invited::Players>>,
 ) -> Service<S> {
     let shard = shard.clone();
     service.method(METHOD, move |_, caller, input| {
         let shard = shard.clone();
+        let players = players.clone();
         async move {
             let request: Request = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
             request.validate()?;
             let actor = Actor::from_caller(caller, Did::new(request.world)).map_err(error)?;
+            if let Some(players) = players
+                && let Action::Invite { member } = &request.action
+                && shard
+                    .reader()
+                    .get(&keys::members_only_scenes(&actor.world))
+                    .await
+                    .map_err(|_| XrpcError::Internal)?
+                    .is_some()
+            {
+                // Check ownership before looking up another account. The shard
+                // checks the owner's current permissions again before writing.
+                let info = world::get(shard.reader(), &actor.world)
+                    .await
+                    .map_err(|_| XrpcError::Internal)?;
+                if !info.is_some_and(|info| info.did == actor.world && info.owner == actor.member) {
+                    return Err(error(SpaceError::NotAuthorized));
+                }
+                // The caller is signed in. An ineligible invitee is not a
+                // session failure. Leave transient host errors retryable.
+                players.check(member).await.map_err(|failure| match failure {
+                    XrpcError::AuthRequired => error(SpaceError::NotAuthorized),
+                    other => other,
+                })?;
+            }
             let operation = Manage {
                 actor,
                 action: request.action,
@@ -101,6 +129,7 @@ enum Action {
     Invite { member: String },
     Accept { revision: String },
     Decline { revision: String },
+    Leave { revision: String },
     Cancel { member: String, revision: String },
     Remove { member: String, revision: String },
 }
@@ -124,6 +153,7 @@ impl Request {
         }
         if let Action::Accept { revision }
         | Action::Decline { revision }
+        | Action::Leave { revision }
         | Action::Cancel { revision, .. }
         | Action::Remove { revision, .. } = &self.action
             && (!(1..=512).contains(&revision.len()) || revision.chars().any(char::is_control))
@@ -135,14 +165,20 @@ impl Request {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
+#[serde(tag = "status", rename_all = "lowercase", rename_all_fields = "camelCase")]
 enum Status {
     Owner {
+        members_only: bool,
         invitations: Vec<Entry>,
         members: Vec<Entry>,
     },
-    Member,
+    Member {
+        members_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
     Invited {
+        members_only: bool,
         revision: String,
     },
     Outside,
@@ -213,6 +249,7 @@ impl Roster {
                 return Err(SpaceError::Conflict);
             }
             return Ok(Status::Owner {
+                members_only: self.private,
                 invitations: invitations
                     .into_iter()
                     .map(|(_, raw)| spaces::decode(&raw))
@@ -221,15 +258,54 @@ impl Roster {
             });
         }
         if !spaces::access::roles_txn(txn, world, actor.as_str()).await?.is_empty() {
-            return Ok(Status::Member);
+            let row = spaces::record_txn(txn, &self.members, Membership::NSID, actor.as_str())
+                .await?
+                .ok_or(SpaceError::Conflict)?;
+            // Look at every assigned role, even a retired one. A filtered
+            // role list cannot authorize deleting the whole membership.
+            let current: Membership = spaces::record_value(&row)?;
+            let revision = if current.roles == [WORLD_MEMBER_ROLE] && self.can_leave(txn).await? {
+                Some(row.cid)
+            } else {
+                None
+            };
+            return Ok(Status::Member {
+                members_only: self.private,
+                revision,
+            });
         }
         if let Some(raw) = txn.get(&keys::invitation(world, actor.as_str())).await? {
             let invite: Entry = spaces::decode(&raw)?;
             return Ok(Status::Invited {
+                members_only: self.private,
                 revision: invite.revision,
             });
         }
         Ok(Status::Outside)
+    }
+
+    // The owner may have changed what this role means or lost the right to
+    // remove it. Only advertise the ordinary departure action while it applies.
+    async fn can_leave(&self, txn: &Txn<'_>) -> Result<bool, SpaceError> {
+        let check = async {
+            self.require_private_rosters(txn).await?;
+            let policy = self.ordinary_policy(txn).await?;
+            policy.assign(WORLD_MEMBER_ROLE)?;
+            policy.space(&self.members, Some(Membership::NSID), SpaceAction::Delete)
+        };
+        match check.await {
+            Ok(()) => Ok(true),
+            Err(SpaceError::NotAuthorized | SpaceError::Conflict) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn require_private_rosters(&self, txn: &Txn<'_>) -> Result<(), SpaceError> {
+        let gms = spaces::world_space(&self.info.did, spaces::GMS)?;
+        if spaces::access_txn(txn, &gms, None).await?.read || spaces::access_txn(txn, &self.members, None).await?.read {
+            return Err(SpaceError::NotAuthorized);
+        }
+        Ok(())
     }
 
     async fn ordinary_members(&self, txn: &Txn<'_>) -> Result<Vec<Entry>, SpaceError> {
@@ -265,14 +341,12 @@ impl Roster {
             Action::Remove { member, .. } => ("remove", member.as_str()),
             Action::Accept { .. } => ("accept", actor.member.as_str()),
             Action::Decline { .. } => ("decline", actor.member.as_str()),
+            Action::Leave { .. } => ("leave", actor.member.as_str()),
         };
         if target == self.info.owner.as_str() {
             return Err(SpaceError::NotAuthorized);
         }
-        let gms = spaces::world_space(world, spaces::GMS)?;
-        if spaces::access_txn(txn, &gms, None).await?.read || spaces::access_txn(txn, &self.members, None).await?.read {
-            return Err(SpaceError::NotAuthorized);
-        }
+        self.require_private_rosters(txn).await?;
         let key = keys::invitation(world, target);
         let pending = txn.get(&key).await?;
         match action {
@@ -295,12 +369,16 @@ impl Roster {
                 };
                 txn.put(key, spaces::encode(&invite)?);
             }
-            Action::Remove { revision, .. } => {
+            Action::Remove { revision, .. } | Action::Leave { revision } => {
                 let row = spaces::record_txn(txn, &self.members, Membership::NSID, target)
                     .await?
                     .ok_or(SpaceError::Conflict)?;
                 let current: Membership = spaces::record_value(&row)?;
-                if current.roles != [WORLD_MEMBER_ROLE] || row.cid != *revision {
+                if current.member != target
+                    || row.rkey != target
+                    || current.roles != [WORLD_MEMBER_ROLE]
+                    || row.cid != *revision
+                {
                     return Err(SpaceError::Conflict);
                 }
                 self.write(

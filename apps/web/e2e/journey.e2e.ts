@@ -1,3 +1,4 @@
+import { nextTid } from '../src/lib/tid.js';
 import { code, encode } from '@ipld/dag-cbor';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import {
@@ -147,6 +148,15 @@ test('World backup requires the right passphrase and sends no actual owner secre
 test('retrying a lost World reservation completes the same handle', async ({ page }) => {
 	await signUp(page);
 	await createWorld(page, 'retry');
+});
+
+// A replacement key or signature after a committed finish would strand the owner
+// with a file for a different World, even if a second creation happened to work.
+test('retrying a lost signed finish opens the World whose key the owner saved', async ({
+	page
+}) => {
+	await signUp(page);
+	await createWorld(page, 'finish');
 });
 
 // A reload discards the unsaved owner key; a new attempt must replace the
@@ -355,12 +365,31 @@ test('the first admitted post is place 1 and a nonmember is refused without appe
 		expect(stranger.did).not.toBe(owner.did);
 		await outsider.goto(`/w/${encodeURIComponent(world.did)}/play/${encodeURIComponent(scene)}`);
 		const immediateText = `Immediately refused post ${uniqueLabel('p')}`;
-		const immediate = await post(outsider, immediateText);
-		expect(immediate.status).toBe('refused');
-		expect(immediate.reason).toBe('Forbidden');
-		await expect(outsider.getByText('Refused: Forbidden', { exact: true })).toBeVisible({
-			timeout: interactionTimeout
+		await expect(outsider.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
+
+		const request = await outsider.request.post(`/xrpc/${createPost.CreatePostNsid}`, {
+			headers: { origin: app, 'sec-fetch-site': 'same-origin', 'X-Motet-Account': stranger.did },
+			data: {
+				world: world.did,
+				scene,
+				author: stranger.did,
+				op: nextTid(),
+				register: 'in-character',
+				body: immediateText
+			}
 		});
+
+		expect(request.status()).toBe(200);
+		expect(await request.json()).toMatchObject({ status: 'refused', reason: 'Forbidden' });
+
+		// Even a cast member cannot publish into the scene without World membership.
+		await page.getByRole('button', { name: 'Edit cast' }).click();
+		await page.getByLabel('Add cast member').fill(stranger.did);
+		await page.getByRole('button', { name: 'Save cast' }).click();
+		await expect(page.getByRole('status').filter({ hasText: 'Cast updated.' })).toBeVisible({
+			timeout: projectionTimeout
+		});
+		await outsider.reload();
 
 		// The outbox may reach a refusal after the browser receives pending.
 		await outsider.route(`**/xrpc/${createPost.CreatePostNsid}`, async (route) => {

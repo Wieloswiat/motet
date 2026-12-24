@@ -1,6 +1,11 @@
+use atproto_identity::key::{KeyType, generate_key, to_public};
+use atproto_space::SpaceUri;
+use atproto_space::credential::{DELEGATION_TOKEN_TTL_SECS, create_delegation_token};
 use atproto_space::space_repo::OpAction;
 use axum::http::StatusCode;
+use motet_net::identity::DidResolver;
 use motet_rules::Did;
+use motet_tenor::spaces::credentials::{self, MintRequest};
 use motet_tenor::{spaces, store::keys};
 use serde_json::{Value, json};
 
@@ -55,17 +60,19 @@ async fn only_the_owner_can_invite_and_only_the_recipient_can_join() {
     let invited = succeed(&f, invite("first"), OWNER).await;
     let revision = &invited["invitations"][0]["revision"];
     assert_eq!(invited["members"], json!([]));
-    assert_eq!(status(&f, GM).await, json!({"status":"member"}));
+    assert_eq!(status(&f, GM).await, json!({"status":"member","membersOnly":false}));
     assert_eq!(
         status(&f, STRANGER).await,
-        json!({"status":"invited","revision":revision})
+        json!({"status":"invited","revision":revision,"membersOnly":false})
     );
     let accept = respond(revision, "accept");
     assert_eq!(f.post(METHOD, accept.clone(), MEMBER).await.0, StatusCode::CONFLICT);
     let mut forged = accept.clone();
     forged["member"] = STRANGER.into();
     assert_eq!(f.post(METHOD, forged, MEMBER).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(succeed(&f, accept, STRANGER).await, json!({"status":"member"}));
+    let joined = succeed(&f, accept, STRANGER).await;
+    assert_eq!(joined["status"], "member");
+    assert_eq!(joined["revision"], status(&f, OWNER).await["members"][0]["revision"]);
     let opened = json!({"world":WORLD,"op":"open","title":"Public", "cast":[STRANGER]});
     assert_eq!(f.post(OPEN, opened.clone(), STRANGER).await.0, StatusCode::FORBIDDEN);
     let (_, scene) = f.post(OPEN, opened, OWNER).await;
@@ -120,9 +127,11 @@ async fn guarded_membership_changes_private_reads_and_retries_do_not_restore_acc
     let invited = succeed(&f, invite("invite"), OWNER).await;
     assert_eq!(f.reader_access(space, STRANGER).await.0, StatusCode::NOT_FOUND);
     let accept = respond(&invited["invitations"][0]["revision"], "accept");
-    succeed(&f, accept.clone(), STRANGER).await;
+    assert_eq!(status(&f, STRANGER).await["membersOnly"], true);
+    assert_eq!(succeed(&f, accept.clone(), STRANGER).await["membersOnly"], true);
     assert_eq!(f.reader_access(space, STRANGER).await.0, StatusCode::OK);
     let roster = status(&f, OWNER).await;
+    assert_eq!(roster["membersOnly"], true);
     assert_eq!(roster["invitations"], json!([]));
     assert_eq!(roster["members"][0]["member"], STRANGER);
     assert_eq!(
@@ -141,6 +150,109 @@ async fn guarded_membership_changes_private_reads_and_retries_do_not_restore_acc
             .expect("event scan"),
         before
     );
+}
+
+async fn mint_reader(f: &Fixture, space: &SpaceUri) -> String {
+    let delegation =
+        create_delegation_token(STRANGER, space, &f.signing, DELEGATION_TOKEN_TTL_SECS).expect("PDS signs delegation");
+    let holder = generate_key(KeyType::P256Private).expect("reader key");
+    let resolver = DidResolver::new(f.fetcher.clone(), f.plc.origin());
+    let request = MintRequest {
+        space: space.clone(),
+        credential_key: to_public(&holder).expect("public key").to_string(),
+        delegation_token: Some(delegation),
+        client_attestation: None,
+        notify: None,
+    };
+    let prepared = credentials::prepare_mint(f.handle().reader(), &resolver, &f.fetcher, request)
+        .await
+        .expect("valid delegation");
+    credentials::authorize_sync(f.handle(), &f.fetcher, prepared)
+        .await
+        .expect("writer response")
+        .expect("current member can read")
+        .claims
+        .jti
+}
+
+/// Only the exact ordinary membership can be surrendered. A stale operation
+/// must neither eject another player nor undo a later rejoin after replay.
+#[tokio::test]
+async fn leaving_revokes_private_access_without_touching_a_replacement_membership() {
+    let mut f = Fixture::with_scene_policy(true).await;
+    f.members_play = true;
+    let opened = f
+        .open_members(private_input("open"), &f.token(OWNER, WORLD, OPEN_MEMBERS))
+        .await
+        .expect("private scene opens");
+    let space = opened["space"].as_str().expect("private scene Space URI");
+    let invited = succeed(&f, invite("first"), OWNER).await;
+    let first = respond(&invited["invitations"][0]["revision"], "accept");
+    let joined = succeed(&f, first, STRANGER).await;
+    let scene = SpaceUri::parse(space).expect("private scene");
+    let credential = mint_reader(&f, &scene).await;
+    let leave = respond(&joined["revision"], "leave");
+    let mut forged = leave.clone();
+    forged["member"] = STRANGER.into();
+    assert_eq!(f.post(METHOD, forged, MEMBER).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(f.post(METHOD, leave.clone(), OWNER).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(f.reader_access(space, STRANGER).await.0, StatusCode::OK);
+    assert_eq!(succeed(&f, leave.clone(), STRANGER).await, json!({"status":"outside"}));
+    assert_eq!(f.reader_access(space, STRANGER).await.0, StatusCode::NOT_FOUND);
+    let invited = succeed(&f, invite("second"), OWNER).await;
+    let mut second = respond(&invited["invitations"][0]["revision"], "accept");
+    second["op"] = "rejoin".into();
+    let rejoined = succeed(&f, second, STRANGER).await;
+    assert_ne!(joined["revision"], rejoined["revision"]);
+    f.reopen().await;
+    assert!(
+        credentials::issued(f.handle().reader(), &scene, &credential)
+            .await
+            .expect("credential ledger")
+            .expect("original credential")
+            .revoked,
+        "rejoining must not restore a previous reader credential"
+    );
+    assert_eq!(succeed(&f, leave.clone(), STRANGER).await, rejoined);
+    let mut stale = leave;
+    stale["op"] = "another-tab".into();
+    assert_eq!(f.post(METHOD, stale, STRANGER).await.0, StatusCode::CONFLICT);
+    assert_eq!(f.reader_access(space, STRANGER).await.0, StatusCode::OK);
+}
+
+/// Even the exact record CID must not turn a privileged role into an
+/// ordinary departure or leave a World without its owner.
+#[tokio::test]
+async fn privileged_accounts_cannot_leave_via_ordinary_membership() {
+    let f = Fixture::new().await;
+    let members = spaces::world_space(&Did::new(WORLD), spaces::MEMBERS).expect("members Space");
+    for (actor, refusal) in [(OWNER, StatusCode::FORBIDDEN), (GM, StatusCode::CONFLICT)] {
+        let row = spaces::record(f.handle().reader(), &members, WRITE_MEMBERSHIP, actor)
+            .await
+            .expect("roster read")
+            .expect("privileged membership");
+        let leave = respond(&json!(row.cid), "leave");
+        assert_eq!(f.post(METHOD, leave, actor).await.0, refusal);
+    }
+    assert_eq!(status(&f, OWNER).await["status"], "owner");
+    assert_eq!(status(&f, GM).await, json!({"status":"member","membersOnly":false}));
+}
+
+/// A grant change can make the original member role privileged without changing
+/// the membership CID. Don't offer a departure that can no longer be honored.
+#[tokio::test]
+async fn promoting_the_ordinary_role_withdraws_leave_without_changing_the_membership() {
+    let f = Fixture::new().await;
+    let invited = succeed(&f, invite("ordinary"), OWNER).await;
+    let join = respond(&invited["invitations"][0]["revision"], "accept");
+    let joined = succeed(&f, join, STRANGER).await;
+    let leave = respond(&joined["revision"], "leave");
+    f.grant_open(spaces::WORLD_MEMBER_ROLE).await;
+    assert_eq!(
+        status(&f, STRANGER).await,
+        json!({"status":"member","membersOnly":false})
+    );
+    assert_eq!(f.post(METHOD, leave, STRANGER).await.0, StatusCode::FORBIDDEN);
 }
 
 /// The owner's authority can disappear before the recipient accepts. Checking

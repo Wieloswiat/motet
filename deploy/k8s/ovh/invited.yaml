@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-appview
+  namespace: motet
+spec:
+  template:
+    spec:
+      containers:
+        - name: appview
+          env:
+            - name: MOTET_INVITED_PLAYER_PDS
+              value: 'https://pds.motet.at'
+            - name: MOTET_ADMIN_DIDS
+              valueFrom:
+                configMapKeyRef:
+                  name: motet-player-operators
+                  key: invite-issuers
+            - name: MOTET_INVITE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: motet-invitations
+                  key: password
+            - name: MOTET_APPVIEW_REQUEST_TIMEOUT_SECS
+              value: '50'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-tenor
+  namespace: motet
+spec:
+  template:
+    spec:
+      containers:
+        - name: tenor
+          env:
+            - name: MOTET_INVITED_PLAYER_PDS
+              value: 'https://pds.motet.at'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-web
+  namespace: motet
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          env:
+            - name: MOTET_ADMIN_DIDS
+              valueFrom:
+                configMapKeyRef:
+                  name: motet-player-operators
+                  key: invite-issuers
+            - name: MOTET_WEB_PLAYER_HANDLE_DOMAIN
+              value: 'player.motet.at'
+            - name: MOTET_WEB_MEMBERS_WORLD_CREATION
+              value: 'true'
+            - name: MOTET_WEB_MEMBERS_PLAY
+              value: 'true'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-tap
+  namespace: motet-tap
+spec:
+  template:
+    spec:
+      containers:
+        - name: tap
+          env:
+            - name: TAP_HOSTED_PDS
+              value: 'https://tenor.motet.at,https://pds.motet.at'

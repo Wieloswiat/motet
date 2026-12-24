@@ -13,8 +13,9 @@ use uuid::Uuid;
 use crate::api::State;
 use crate::auth::scene_continuation::SceneUse;
 use crate::private_spaces::continuation_wire;
+use crate::writes::post::{decode_input, decode_roll};
 
-use super::{Draft, MAX_POST_BYTES, Progress, Register, retry, send, status, unavailable, validate_body};
+use super::{Draft, MAX_POST_BYTES, Progress, Register, RollRequest, retry, send, status, unavailable, validate_body};
 
 const POST: Method = Method {
     nsid: at_motet_pilot_submitmemberspost::NSID,
@@ -43,6 +44,8 @@ enum Action {
         selection: OpaqueId,
         body: String,
         register: Register,
+        #[serde(default, deserialize_with = "decode_roll")]
+        roll: Option<RollRequest>,
     },
     Retry {
         attempt: OpaqueId,
@@ -80,6 +83,7 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
             selection,
             body,
             register,
+            roll,
         } => {
             let selection = state
                 .auth
@@ -92,7 +96,7 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
                 headers,
                 attempt.0,
                 &selection,
-                Draft { body, register },
+                Draft { body, register, roll },
             )
             .await?
         }
@@ -103,11 +107,7 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
 }
 
 fn decode(input: &Input) -> Result<Action, XrpcError> {
-    let invalid = || XrpcError::InvalidRequest("invalid private post action".into());
-    if !input.params.is_empty() {
-        return Err(invalid());
-    }
-    let action = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
+    let action = decode_input(input, "invalid private post action")?;
     if let Action::Send { body, .. } = &action {
         validate_body(body)?;
     }
@@ -143,6 +143,9 @@ mod tests {
         for action in ["retry", "status"] {
             let request = json!({"action":action, "attempt":ID});
             assert!(decode(&input(&request)).is_ok());
+            for roll in [Value::Null, json!({"count":1,"sides":20,"modifier":0})] {
+                assert!(decode(&input(&json!({"action":action, "attempt":ID, "roll":roll}))).is_err());
+            }
             for field in ["body", "selection", "world", "uri", "cid", "register"] {
                 let mut mixed = request.clone();
                 mixed
@@ -185,6 +188,37 @@ mod tests {
             .expect("fixture object")
             .insert("selection".into(), json!("00000000-0000-0000-0000-000000000000"));
         assert!(decode(&input(&wrong)).is_err());
+    }
+
+    /// Silently dropping a malformed or duplicate roll would publish a different post.
+    #[test]
+    fn send_allows_one_bounded_roll_but_never_an_author_result() {
+        let send = |fields: &str| {
+            let body = format!(
+                r#"{{"action":"send","attempt":"{ID}","selection":"{ID}",
+                    "body":"text","register":"out-of-character",{fields}}}"#
+            );
+            decode(&Input {
+                body: body.into(),
+                ..Input::default()
+            })
+        };
+        let valid = r#""roll":{"count":20,"sides":1000,"modifier":-1000}"#;
+        assert!(matches!(send(valid), Ok(Action::Send { roll: Some(_), .. })));
+        assert!(send(&format!("{valid},{valid}")).is_err());
+        for roll in [
+            "null",
+            "[1,0,20]",
+            r#"{"count":1,"sides":20}"#,
+            r#"{"count":1,"count":2,"sides":20,"modifier":0}"#,
+            r#"{"count":1,"sides":20,"modifier":0,"faces":[20],"total":20}"#,
+            r#"{"count":1,"sides":20,"modifier":0,"keep":1}"#,
+            r#"{"count":0,"sides":20,"modifier":0}"#,
+            r#"{"count":1,"sides":1,"modifier":0}"#,
+            r#"{"count":1,"sides":20,"modifier":1001}"#,
+        ] {
+            assert!(send(&format!(r#""roll":{roll}"#)).is_err(), "accepted {roll}");
+        }
     }
 
     #[test]

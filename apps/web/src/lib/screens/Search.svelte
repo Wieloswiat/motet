@@ -322,7 +322,7 @@
 							<a
 								{@attach world(data.worldRef)}
 								class="world-hit"
-								href={resolve('/w/[world]/visitor', { world: 'gilded-reach' })}
+								href={resolve('/design/w/gilded-reach/visitor')}
 								style="min-width: 0; text-decoration: none; color: var(--ink); background-color: var(--surface); background-image: var(--grain); border: 1px solid var(--line); border-radius: var(--radius-lg); corner-shape: var(--corner-shape); overflow: hidden"
 							>
 								<span
@@ -495,7 +495,7 @@
 							</h2>
 							<a
 								class="hit"
-								href={resolve('/w/[world]/lore', { world: 'gilded-reach' })}
+								href={resolve('/design/w/gilded-reach/lore')}
 								style="display: grid; gap: 4px; padding: 12px; margin-inline: -12px; text-decoration: none; color: var(--ink)"
 							>
 								<span style="font-size: 13px; color: var(--ink-muted)"
@@ -509,7 +509,7 @@
 							</a>
 							<a
 								class="hit"
-								href={resolve('/w/[world]/lore', { world: 'gilded-reach' })}
+								href={resolve('/design/w/gilded-reach/lore')}
 								style="display: grid; gap: 4px; padding: 12px; margin-inline: -12px; text-decoration: none; color: var(--ink)"
 							>
 								<span style="font-size: 13px; color: var(--ink-muted)"
@@ -536,10 +536,7 @@
 							</h2>
 							<a
 								class="hit"
-								href={resolve('/w/[world]/characters/[character]', {
-									world: 'gilded-reach',
-									character: 'lady-maren'
-								})}
+								href={resolve('/design/w/gilded-reach/characters/lady-maren')}
 								style="display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 2px 12px; padding: 12px; margin-inline: -12px; text-decoration: none; color: var(--ink); align-items: center"
 							>
 								<span

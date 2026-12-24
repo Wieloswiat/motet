@@ -1,0 +1,59 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.admin.listInvites",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "List up to 500 recent signup codes, newest first. Show remaining uses, not the identities of players.",
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["invites", "truncated"],
+					"properties": {
+						"invites": {
+							"type": "array",
+							"maxLength": 500,
+							"items": {
+								"type": "ref",
+								"ref": "#invite"
+							}
+						},
+						"truncated": {
+							"type": "boolean"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		},
+		"invite": {
+			"type": "object",
+			"required": ["code", "createdAt", "remaining", "disabled"],
+			"properties": {
+				"code": {
+					"type": "string",
+					"maxLength": 14
+				},
+				"createdAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"remaining": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"disabled": {
+					"type": "boolean"
+				}
+			}
+		}
+	}
+}

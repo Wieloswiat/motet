@@ -9,7 +9,7 @@ use motet_lexicons::{Record, at_motet_pilot_post::Post, at_motet_pilot_scene::Sc
 use motet_rules::{Cid, SceneId};
 use sha2::{Digest as _, Sha256};
 
-use super::{Actor, AdmitError, Command, Decision, Handle, Op, Outcome, ReadBack, Request, SubmitError, Txn, receipt};
+use super::{Actor, AdmitError, Command, Decision, Handle, Op, Outcome, ReadBack, Request, RollRequest, Txn, receipt};
 use crate::pds::{Pds, PrivateReadFailure};
 use crate::publication::{self, PublicationError};
 use crate::spaces::{self, MEMBERS_SCENE, SpaceError, SpaceInfo, credentials};
@@ -194,14 +194,18 @@ async fn decide(shard: &Handle, pds: &Pds, private: &PrivateRequest) -> Result<D
         jti: proof.claims.jti.clone(),
     };
     // The mint also queued timed retirement if the process stops here.
-    if let Err(failure) = verified {
-        shard.run(retire).await??;
-        return read_failed(shard, private, failure).await;
-    }
+    let roll = match verified {
+        Ok(roll) => roll,
+        Err(failure) => {
+            shard.run(retire).await??;
+            return read_failed(shard, private, failure).await;
+        }
+    };
     let error = match shard
         .run(Decide {
             private: private.clone(),
             proof,
+            roll,
         })
         .await
     {
@@ -295,6 +299,7 @@ impl Op for Mint {
 struct Decide {
     private: PrivateRequest,
     proof: credentials::AdmissionProof,
+    roll: Option<RollRequest>,
 }
 
 impl Op for Decide {
@@ -322,13 +327,13 @@ impl Op for Decide {
         private.actor.consume(txn).await?;
         let post = private.read_back();
         let outcome = txn
-            .command(
+            .command_with_roll(
                 private.actor.world.clone(),
                 private.request.op,
                 Command::Admit { post, replaces: None },
+                self.roll.as_ref(),
             )
-            .await
-            .map_err(SubmitError::from)?
+            .await?
             .map_err(AdmitError::Rejected)?;
         if let Some(action) = match &outcome {
             Outcome::Admitted(_) => Some("admit"),

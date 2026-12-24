@@ -1,45 +1,41 @@
 import { describe, expect, it } from 'vitest';
-import { parseWorldTarget } from './world-target.js';
+import { worldAddress } from './world-target.js';
 
-describe('home World navigation target validation', () => {
-	// Accepting URLs, path traversal segments or empty strings would navigate to
-	// unintended routes instead of `/w/[world]`.
-	it('normalizes handles and DIDs while rejecting empty or path-like inputs', () => {
-		expect(parseWorldTarget('  my-world.motet.test  ')).toEqual({
-			ok: true,
-			actor: 'my-world.motet.test'
-		});
-		expect(parseWorldTarget(' @my-world.motet.test ')).toEqual({
-			ok: true,
-			actor: 'my-world.motet.test'
-		});
-		expect(parseWorldTarget('did:plc:cbkjy5n7bk3ax2wplmtjofq2')).toEqual({
-			ok: true,
-			actor: 'did:plc:cbkjy5n7bk3ax2wplmtjofq2'
-		});
+describe('World address navigation', () => {
+	// Treating every single word as an actor would redirect ordinary names or partial handles to a 404.
+	it('opens explicit addresses but keeps partial handles and World names searchable', () => {
+		expect(worldAddress('  @my-world.motet.test  ')).toBe('my-world.motet.test');
+		expect(worldAddress('did:plc:cbkjy5n7bk3ax2wplmtjofq2')).toBe(
+			'did:plc:cbkjy5n7bk3ax2wplmtjofq2'
+		);
 
-		for (const blank of ['', '   ', '@', '  @  ']) {
-			expect(parseWorldTarget(blank)).toEqual({
-				ok: false,
-				message: 'Enter a World handle or DID.'
-			});
+		for (const term of [
+			'',
+			'Keep',
+			'Amber Keep',
+			'worlds.motet',
+			'@keep',
+			'@keep.',
+			'@keep..test'
+		]) {
+			expect(worldAddress(term)).toBeNull();
 		}
+	});
 
-		for (const pathLike of [
+	// A path or escaped separator must never control the redirect target, even after an address prefix.
+	it('never treats URLs or path segments as direct addresses', () => {
+		for (const path of [
 			'.',
 			'..',
-			'@..',
-			'https://motet.test/w/world',
-			'world/play',
-			'world?scene=1',
-			'world#top',
+			'https://other.example',
+			'world/other',
+			'a?scene=1',
+			'a#top',
 			'world\\other',
-			'two words'
+			'%2f..'
 		]) {
-			expect(parseWorldTarget(pathLike)).toEqual({
-				ok: false,
-				message: 'Enter a World handle or DID, not a URL or path.'
-			});
+			expect(worldAddress(`@${path}.test`)).toBeNull();
+			expect(worldAddress(`did:plc:world/${path}`)).toBeNull();
 		}
 	});
 });

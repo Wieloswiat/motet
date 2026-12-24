@@ -47,7 +47,7 @@
 {#if rows.length}
 	<section aria-labelledby="continue-heading">
 		<h2 id="continue-heading">Continue</h2>
-		<p>Public scenes saved for this account on this device only.</p>
+		<p>Public scenes saved on this device.</p>
 		<ul>
 			{#each rows as { place, summary } (summary)}
 				<li>
@@ -94,9 +94,6 @@
 {/if}
 
 <style>
-	section {
-		margin-block-start: 40px;
-	}
 	h2 {
 		margin: 0;
 		font: 600 20px/28px var(--font-ui);

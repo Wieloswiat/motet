@@ -12,13 +12,13 @@
 //! An unauthenticated request never gets as far as having its body read.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{FromRequestParts, Path, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method as Verb, StatusCode, Uri, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method as Verb, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures::future::BoxFuture;
@@ -28,6 +28,8 @@ use crate::{Caller, Kind, Method, Registry, RegistryError, XrpcError};
 /// What a handler receives besides its state and caller.
 #[derive(Debug, Default)]
 pub struct Input {
+    /// Request-local facts supplied by the authenticator, never by HTTP extensions.
+    pub auth: Extensions,
     /// Query parameters, in order, repeated keys kept (lexicon arrays).
     pub params: Vec<(String, String)>,
     /// The request body, already bounded by the method's `max_body`.
@@ -55,6 +57,9 @@ pub struct AuthenticationContext<'a> {
     pub uri: &'a Uri,
     /// The registry's resolved XRPC method, independent of URI encoding.
     pub nsid: &'a str,
+    /// An authenticator can pass facts from this credential check to the handler.
+    /// Dispatch starts with an empty slot for each request.
+    pub auth: &'a OnceLock<Extensions>,
 }
 
 /// Establishes who is calling from their credentials and HTTP context.
@@ -205,7 +210,9 @@ async fn serve<S: Clone + Send + Sync + 'static>(
             "requests must not combine Cookie and Authorization credentials".into(),
         ));
     }
+    let auth = OnceLock::new();
     let caller = (shared.authenticate)(AuthenticationContext {
+        auth: &auth,
         headers: &parts.headers,
         method: &parts.method,
         uri: &parts.uri,
@@ -237,6 +244,7 @@ async fn serve<S: Clone + Send + Sync + 'static>(
         shared.state.clone(),
         caller,
         Input {
+            auth: auth.into_inner().unwrap_or_default(),
             params,
             body,
             headers: parts.headers,

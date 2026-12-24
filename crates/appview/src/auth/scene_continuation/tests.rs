@@ -33,6 +33,45 @@ fn fixture() -> Choice {
     }
 }
 
+/// A slow writer should not lose the scene when the opening claim would have
+/// expired. The choice must still end no later than its login.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn attaching_a_scene_receipt_replaces_the_claim_deadline_but_not_the_session_limit() {
+    let (pool, first, second, _, session) = stores().await;
+    let opening = Stamp::new(Purpose::Read, Phase::Opening);
+    let claim = Choice {
+        target: Target::Opening(Uuid::new_v4()),
+        ..fixture()
+    };
+    let claim_deadline = Instant::now() + Duration::from_secs(30);
+    assert!(
+        first
+            .begin_scene_slot(&session, opening, &claim, claim_deadline)
+            .await
+            .expect("opening claim")
+    );
+    let selected = opening.at(Phase::Selected);
+    let writing = Instant::now() + Duration::from_hours(1);
+    assert!(
+        second
+            .replace_scene_slot(&session, opening, selected, &fixture(), writing)
+            .await
+            .expect("attach receipt")
+    );
+    let slot = first.scene_slot(&session).await.expect("status").expect("receipt");
+    assert!(slot.deadline > claim_deadline);
+    let bounded: bool = sqlx::query_scalar(
+        "SELECT c.expires_at <= s.expires_at FROM service.members_scene_continuations c \
+         JOIN service.oauth_sessions s ON s.id = c.session_id WHERE c.id = $1",
+    )
+    .bind(selected.id)
+    .fetch_one(&pool)
+    .await
+    .expect("session bound");
+    assert!(bounded);
+}
+
 /// Separate processes cannot each choose a scene for one live cookie or act
 /// on the stale status displayed before a newer phase.
 #[tokio::test]
@@ -226,7 +265,13 @@ async fn callback_commits_one_grant_and_ready_phase_together() {
     let next = Stamp::new(Purpose::Post, Phase::Selected);
     assert!(
         first
-            .replace_scene_slot(&session, slot.stamp, next, &slot.choice, slot.deadline)
+            .replace_scene_slot(
+                &session,
+                slot.stamp,
+                next,
+                &slot.choice,
+                deadline + Duration::from_secs(60)
+            )
             .await
             .expect("explicit post choice")
     );

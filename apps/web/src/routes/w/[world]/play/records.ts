@@ -3,6 +3,8 @@ import {
 	at_motet_pilot_scene,
 	type at_motet_pilot_querydefs
 } from '@motet/lexicons';
+import { decodeRoll, type RollResult } from '#lib/components/dice.js';
+import { ownCharacter } from './[scene]/public-draft.js';
 
 export interface SceneView {
 	key: string;
@@ -16,6 +18,8 @@ export interface PostView {
 	body: string;
 	register: string;
 	createdAt: string;
+	characterKey?: string;
+	roll?: RollResult;
 }
 
 // The field checks below are the boundary for untrusted record JSON.
@@ -92,5 +96,23 @@ export function decodePost(post: at_motet_pilot_querydefs.AdmittedPost): PostVie
 		return null;
 
 	/* oxlint-enable anti-slop/no-runtime-typeof */
-	return { body: value.body, register: value.register, createdAt: value.createdAt };
+	const content: PostView = {
+		body: value.body,
+		register: value.register,
+		createdAt: value.createdAt
+	};
+
+	// Only the admission can supply a result. Ignore any claim inside value.
+	if (post.roll) content.roll = decodeRoll(post.roll) ?? undefined;
+
+	if (
+		value.register === 'in-character' &&
+		'character' in value &&
+		isString(value.character) &&
+		ownCharacter(post.author, value.character)
+	) {
+		content.characterKey = value.character.split('/').at(-1);
+	}
+
+	return content;
 }

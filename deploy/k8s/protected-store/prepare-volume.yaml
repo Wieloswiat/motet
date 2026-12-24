@@ -1,0 +1,56 @@
+# First installation only. bootstrap.py supplies a fingerprint, never keys.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: motet-protected-store-directory
+  namespace: motet-release
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: kourai-ovh
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      volumes:
+        - name: data
+          hostPath:
+            path: /var/motet/data
+            type: Directory
+      containers:
+        - name: prepare-volume
+          image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              umask 077
+              fingerprint='FINGERPRINT'
+              echo "$fingerprint" | grep -Eq '^[0-9a-f]{64}$'
+              # No -p: even an empty directory may belong to a prior installation.
+              mkdir /data/protected-store
+              cd /data/protected-store
+              mkdir weed
+              echo "$fingerprint" > binding
+              touch first-install
+              chown 65534:65534 weed binding first-install .
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              memory: 32Mi

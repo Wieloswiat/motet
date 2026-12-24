@@ -933,6 +933,18 @@ impl Op for Prepare {
         if intent.due_ms > self.now_ms {
             return Ok(None);
         }
+        // Old subscriptions can outlive a change of host or account status.
+        // Retire them before delivery, without dropping credential revocations.
+        if let Notification::Syncer { credential_jti, .. } = &intent.notification
+            && txn
+                .get(&keys::members_only_scenes(&Did::new(&intent.space.space_did)))
+                .await?
+                .is_some()
+        {
+            withdraw_revoked(txn, &intent.space, &intent.audience, credential_jti).await?;
+            txn.delete(self.key);
+            return Ok(None);
+        }
         if let (Some(_), Notification::Revoked { credentials }) = (&intent.endpoint, &intent.notification) {
             for jti in credentials {
                 super::credentials::mark_admission_revoked(txn, &intent.space, jti).await?;

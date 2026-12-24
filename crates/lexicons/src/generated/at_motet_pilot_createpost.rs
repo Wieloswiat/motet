@@ -21,6 +21,8 @@ pub struct CreatePostInput {
     /// An author-chosen TID, reused for retries of the same post and used as its record key.
     pub op: String,
     pub register: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<super::at_motet_pilot_dicedefs::Request>,
     pub scene: String,
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.

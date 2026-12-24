@@ -10,6 +10,9 @@ pub const NSID: &str = "at.motet.pilot.reenterMembersWorld";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReenterMembersWorldInput {
+    /// Resume on the member play page after consent. Omit to resume World setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
     /// World DID from the owner’s creation receipt.
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.

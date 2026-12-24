@@ -1,0 +1,38 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.admin.createInvite",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Create one single-use signup code. After a lost response check recent codes before creating another.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["code"],
+					"properties": {
+						"code": {
+							"type": "string",
+							"maxLength": 14
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

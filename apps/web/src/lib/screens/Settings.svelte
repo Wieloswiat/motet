@@ -109,8 +109,8 @@
 							</div>
 						</div>
 						<div style="display: flex; gap: 8px; flex-wrap: wrap">
-							<a class="m-button m-button--variant_outline" href={resolve('/sign-in')}
-								><span class="m-icon" aria-hidden="true">logout</span><span>Sign out</span></a
+							<button type="button" class="m-button m-button--variant_outline" disabled
+								><span class="m-icon" aria-hidden="true">logout</span><span>Sign out</span></button
 							>
 							<button class="m-button m-button--variant_text" type="button"
 								><span>Sign out everywhere</span></button
@@ -552,7 +552,7 @@
 								Set differently in
 							</h3>
 							<a
-								href={resolve('/w/[world]/settings', { world: 'gilded-reach' })}
+								href={resolve('/design/w/gilded-reach/settings')}
 								class="setrow"
 								style="text-decoration: none; color: var(--ink)"
 							>

@@ -31,6 +31,7 @@ const APPVIEW_DID: &str = "did:web:motet.example";
 const ALICE: &str = "did:plc:aliceaccount222222222222";
 const BOB: &str = "did:plc:bobaccount22222222222222";
 const SESSION_COOKIE: &str = "__Host-motet_session";
+const LOGIN_COOKIE: &str = "__Host-motet_login_current";
 
 async fn setup() -> (SessionStore, axum::Router) {
     let pool = motet_testkit::services::database().await;
@@ -128,7 +129,7 @@ async fn cross_origin_login_starts_and_unbound_callbacks_are_refused() {
             ("iss", "https://attacker.example"),
         ],
     );
-    let cookie = format!("__Host-motet_login_{state}=attacker-binding");
+    let cookie = format!("{LOGIN_COOKIE}=attacker-binding");
     let response = router
         .oneshot(request(&callback, Some(&cookie)))
         .await
@@ -209,16 +210,8 @@ async fn metadata_publishes_the_matching_public_key_without_the_private_scalar()
     );
 }
 
-/// A code from another OAuth server or a different flow cannot complete the
-/// browser-bound login; otherwise an issuer mix-up could sign in an attacker.
-#[tokio::test]
-#[ignore = "integration: PostgreSQL"]
-async fn callback_refuses_mismatched_state_and_issuer_and_consumes_the_attempt() {
-    let (store, router) = setup().await;
-    let state = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ";
-    let other_state = "bcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR";
-    let binding = "unpredictable-browser-binding-for-test";
-    let pending = json!({
+fn pending_login(state: &str, previous: Option<&SessionRef>) -> Value {
+    json!({
         "pending": {
             "expected_did": "did:plc:alice",
             "handle": "alice.example",
@@ -233,13 +226,164 @@ async fn callback_refuses_mismatched_state_and_issuer_and_consumes_the_attempt()
             "dpop_private_key": [3, 4, 5],
             "created_at": Utc::now().timestamp()
         },
+        "browser": {
+            "previous": previous.map(SessionRef::as_bytes),
+            "signed_in": previous.is_some(),
+            "add": previous.is_some()
+        },
         "return_to": "/worlds"
-    });
+    })
+}
+
+/// A stale signed-out page cannot silently replace a live account if a
+/// different tab has signed in since the page loaded.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn starting_another_login_requires_the_displayed_account() {
+    let (store, router) = setup().await;
+    let current = store
+        .create_session(&grant(), Utc::now() + Duration::hours(1))
+        .await
+        .unwrap();
+    for mut start in [
+        form_request("/oauth/sign-up", Some(ORIGIN), &[]),
+        form_request("/oauth/sign-in", Some(ORIGIN), &[("identifier", "alice.example")]),
+    ] {
+        start
+            .headers_mut()
+            .insert(header::COOKIE, format!("{SESSION_COOKIE}={current}").parse().unwrap());
+        let response = router.clone().oneshot(start).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    assert!(store.get_session::<Grant>(&current).await.unwrap().is_some());
+}
+
+/// Only the latest ordinary login can complete. The old callback must
+/// neither consume the newer attempt nor expire its cookie.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_discarded_callback_preserves_the_newer_login() {
+    let (store, router) = setup().await;
+    let old = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ";
+    let new = "bcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR";
+    let binding = "unpredictable-browser-binding-for-test";
+    let cookie = format!("{LOGIN_COOKIE}={binding}");
+    for state in [old, new] {
+        store
+            .store_pending(
+                state,
+                binding,
+                &pending_login(state, None),
+                Utc::now() + Duration::minutes(10),
+            )
+            .await
+            .unwrap();
+    }
+    for (state, expected) in [
+        (old, StatusCode::BAD_REQUEST),
+        (new, StatusCode::SEE_OTHER),
+        (new, StatusCode::BAD_REQUEST),
+    ] {
+        let denied = query(
+            "/oauth/callback",
+            &[
+                ("state", state),
+                ("error", "access_denied"),
+                ("iss", "https://issuer.example"),
+            ],
+        );
+        let response = router.clone().oneshot(request(&denied, Some(&cookie))).await.unwrap();
+        assert_eq!(response.status(), expected);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+}
+
+/// A fresh session can arrive while a different tab is finishing the
+/// sign-in start request. Logging out must also cancel that tab's attempt.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn signing_out_cancels_an_ordinary_login_started_without_a_session() {
+    let (store, router) = setup().await;
+    let current = store
+        .create_session(&grant(), Utc::now() + Duration::hours(1))
+        .await
+        .unwrap();
+    let state = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ";
+    let binding = "unpredictable-browser-binding-for-test";
+    store
+        .store_pending(
+            state,
+            binding,
+            &pending_login(state, None),
+            Utc::now() + Duration::minutes(10),
+        )
+        .await
+        .unwrap();
+    let logout = Request::post("/oauth/sign-out-all")
+        .header(header::ORIGIN, ORIGIN)
+        .header(
+            header::COOKIE,
+            format!("{LOGIN_COOKIE}={binding}; {SESSION_COOKIE}={current}"),
+        )
+        .header("X-Motet-Account", "did:plc:alice")
+        .body(Body::empty())
+        .unwrap();
+    let response = router.oneshot(logout).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(store.consume_pending::<Value>(state, binding).await.unwrap().is_none());
+}
+
+/// Denying a second login returns to sign-in without replacing or clearing
+/// the first session; provider error strings cannot choose the redirect.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn provider_denial_keeps_the_original_account() {
+    let (store, router) = setup().await;
+    let current = store
+        .create_session(&grant(), Utc::now() + Duration::hours(1))
+        .await
+        .unwrap();
+    let reference = SessionRef::from_cookie(&current).unwrap();
+    let state = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ";
+    let binding = "unpredictable-browser-binding-for-test";
+    let pending = pending_login(state, Some(&reference));
+    let cookie = format!("{LOGIN_COOKIE}={binding}; {SESSION_COOKIE}={current}");
+    for (error, expected) in [("access_denied", "cancelled"), ("other&redirect=/", "failed")] {
+        store
+            .store_pending(state, binding, &pending, Utc::now() + Duration::minutes(10))
+            .await
+            .unwrap();
+        let denied = query(
+            "/oauth/callback",
+            &[("state", state), ("error", error), ("iss", "https://issuer.example")],
+        );
+        let response = router.clone().oneshot(request(&denied, Some(&cookie))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/sign-in?add=true&error={expected}")
+        );
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert!(store.get_session::<Grant>(&current).await.unwrap().is_some());
+    }
+}
+
+/// A code from another OAuth server or a different flow cannot complete the
+/// browser-bound login; otherwise an issuer mix-up could sign in an attacker.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn callback_refuses_mismatched_state_and_issuer_and_consumes_the_attempt() {
+    let (store, router) = setup().await;
+    let state = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ";
+    let other_state = "bcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR";
+    let binding = "unpredictable-browser-binding-for-test";
+    let pending = pending_login(state, None);
     store
         .store_pending(state, binding, &pending, Utc::now() + Duration::minutes(10))
         .await
         .expect("pending login");
-    let cookie = format!("__Host-motet_login_{state}={binding}");
+    let cookie = format!("{LOGIN_COOKIE}={binding}");
     let wrong_state = query(
         "/oauth/callback",
         &[

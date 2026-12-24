@@ -400,7 +400,7 @@ pub(crate) async fn pause(pool: &PgPool, job: &Job, owner: &str, outcome: &Value
 ///
 /// The caller must verify the session and DID before invoking this function.
 /// A worker already in flight keeps its lease and is fenced on completion.
-pub async fn resume_account(pool: &PgPool, did: &str, session: &SessionRef) -> sqlx::Result<()> {
+pub async fn resume_account<'e>(exec: impl sqlx::PgExecutor<'e>, did: &str, session: &SessionRef) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE service.outbox SET session_id = $2, \
          next_attempt_at = CASE WHEN paused THEN clock_timestamp() ELSE next_attempt_at END, paused = false \
@@ -409,7 +409,7 @@ pub async fn resume_account(pool: &PgPool, did: &str, session: &SessionRef) -> s
     .bind(did)
     .bind(session.as_bytes())
     .bind(POST_KIND)
-    .execute(pool)
+    .execute(exec)
     .await?;
     Ok(())
 }

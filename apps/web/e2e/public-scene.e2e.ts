@@ -182,16 +182,24 @@ async function expectScene(
 	await expect(page).toHaveURL(`${app}${fixture.path}`);
 	await expect(page).toHaveTitle(`${fixture.title} · Motet`);
 	await expect(page.getByRole('heading', { name: fixture.title, exact: true })).toBeVisible();
-	await expect(
-		page.getByRole('region', { name: 'Cast' }).getByText(fixture.owner.did, { exact: true })
-	).toBeVisible();
+	const cast = page.getByRole('region', { name: 'Cast' });
+	await cast.locator('summary').click();
+	await expect(cast.getByText(fixture.owner.did, { exact: true })).toBeVisible();
+	await cast.locator('summary').click();
 	const posts = page.getByRole('region', { name: 'Admitted posts' }).getByRole('article');
 	await expect(posts).toHaveCount(expected.length);
 
 	for (const [index, entry] of expected.entries()) {
 		const article = posts.nth(index);
-		await expect(article).toHaveAccessibleName(`Post by ${fixture.owner.did}`);
+		const account = article.locator('summary');
+		const label = await account.innerText();
+		expect([`@${fixture.owner.handle}`, `Player · ${fixture.owner.did.slice(-8)}`]).toContain(
+			label
+		);
+		await expect(article).toHaveAccessibleName(`Post by ${label}`);
+		await account.click();
 		await expect(article.getByText(fixture.owner.did, { exact: true })).toBeVisible();
+		await account.click();
 		await expect(article.locator('pre')).toHaveText(entry.body);
 		await expect(article.getByText(`Place ${entry.seq + 1}`, { exact: true })).toBeVisible();
 		await expect(article.locator('img')).toHaveCount(0);
@@ -248,6 +256,7 @@ test('anonymous readers navigate a public World and reload its exact admitted sc
 			reader.getByRole('heading', { name: fixture.world.name, exact: true })
 		).toBeVisible();
 		await expect(reader.getByText(`@${fixture.world.handle}`, { exact: true })).toBeVisible();
+		await reader.getByText('World ID', { exact: true }).click();
 		await expect(reader.getByText(fixture.world.did, { exact: true })).toBeVisible();
 		await expect(reader.getByRole('link', { name: 'Open scene', exact: true })).toHaveCount(0);
 		await reader.getByRole('link', { name: 'All scenes', exact: true }).click();

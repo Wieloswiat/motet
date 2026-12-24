@@ -1,4 +1,5 @@
 use chrono::{Duration, Utc};
+use proptest::prelude::*;
 use sqlx::PgPool;
 
 use super::store::Error;
@@ -21,6 +22,7 @@ fn draft(body: &str) -> Draft {
     Draft {
         body: body.into(),
         register: Register::InCharacter,
+        roll: None,
     }
 }
 
@@ -36,6 +38,33 @@ fn pin(draft: &Draft, created_at: &str, rkey: &str) -> Pin {
         created_at: created_at.into(),
         register: draft.register,
         op: Uuid::now_v7(),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// If the CID omitted the roll, changing only the dice could reuse an old admission.
+    #[test]
+    fn private_pins_require_the_same_dice_even_with_identical_prose(
+        count in 1..=20i64,
+        sides in 2..=1000i64,
+        modifier in -1000..=1000i64,
+        in_character in any::<bool>(),
+    ) {
+        let register = if in_character { "in-character" } else { "out-of-character" };
+        let roll = json!({"count": count, "sides": sides, "modifier": modifier});
+        let mut original: Draft = serde_json::from_value(json!({
+            "body": PRIVATE_MARKER, "register": register, "roll": roll,
+        })).expect("valid private post");
+        let pin = pin(&original, "2026-12-01T00:00:00Z", "3k5c5oqqa2223");
+        let record = pin.record(&space(), &original).expect("exact retry");
+        prop_assert_eq!(&record["roll"], &roll);
+        let changed = original.roll.as_mut().expect("dice");
+        changed.sides = if sides == 2 { 3 } else { 2 };
+        prop_assert!(pin.record(&space(), &original).is_err());
+        original.roll = None;
+        prop_assert!(pin.record(&space(), &original).is_err());
     }
 }
 
@@ -77,8 +106,16 @@ async fn racing_different_drafts_commit_one_immutable_pin_without_retaining_pros
     let browser = session(&vault).await;
     let different_login = session(&vault).await;
     let id = Uuid::now_v7();
-    let first = draft(PRIVATE_MARKER);
-    let second = draft("a different private draft");
+    let mut first = draft(PRIVATE_MARKER);
+    let mut second = draft("a different private draft");
+    for draft in [&mut first, &mut second] {
+        draft.roll = Some(RollRequest {
+            count: 2,
+            sides: 6,
+            modifier: -3,
+            extra: serde_json::Map::new(),
+        });
+    }
     let (a, b) = tokio::join!(
         left.accept(&browser, id, pin(&first, "2026-12-01T00:00:00Z", "3k5c5oqqa2223")),
         right.accept(&browser, id, pin(&second, "2026-12-01T00:00:01Z", "3k5c5oqqa2224")),
@@ -117,6 +154,7 @@ async fn racing_different_drafts_commit_one_immutable_pin_without_retaining_pros
     assert!(!payload.to_string().contains(PRIVATE_MARKER));
     assert!(!payload.to_string().contains("a different private draft"));
     assert!(!pin.contains_key("body"));
+    assert!(!pin.contains_key("roll"));
 }
 
 #[tokio::test]

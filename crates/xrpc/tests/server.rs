@@ -97,6 +97,46 @@ async fn declared_methods_reach_their_handler() {
     );
 }
 
+/// A middleware extension or a previous request must not be mistaken for a
+/// grant from the authenticator, even if the types match.
+#[tokio::test]
+async fn grants_do_not_leak_between_requests_or_come_from_http_extensions() {
+    #[derive(Clone)]
+    struct Grant;
+    let verify = authenticate();
+    let auth: Authenticate = Arc::new(move |request| {
+        let verified = verify(request);
+        Box::pin(async move {
+            let caller = verified.await?;
+            if matches!(caller, Caller::Account { .. }) {
+                let mut facts = axum::http::Extensions::new();
+                facts.insert(Grant);
+                request.auth.set(facts).expect("new request");
+            }
+            Ok(caller)
+        })
+    });
+    let method = Method {
+        nsid: "test.getThing",
+        kind: Kind::Query,
+        access: Access::Public,
+        max_body: 0,
+    };
+    let app = Service::new(auth)
+        .method(method, |(), _, input| async move {
+            input.auth.get::<Grant>().ok_or(XrpcError::AuthRequired)?;
+            Ok(StatusCode::OK.into_response())
+        })
+        .into_router(())
+        .expect("registered method");
+    let granted = Request::get("/xrpc/test.getThing").header("x-test-caller", "alice");
+    let forged = Request::get("/xrpc/test.getThing").extension(Grant);
+    for (request, expected) in [(granted, StatusCode::OK), (forged, StatusCode::UNAUTHORIZED)] {
+        let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
 /// Reject the route and verb before credential work or body polling.
 /// Moving authentication ahead of resolution would make invalid routes issue
 /// nonce challenges and perform signature verification.

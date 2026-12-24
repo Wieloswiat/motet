@@ -97,10 +97,7 @@
 				<div style="display: flex; flex-direction: column">
 					<a
 						class="m-scene-row__root m-scene-row__root--unread_true"
-						href={resolve('/w/[world]/play/[scene]', {
-							world: 'gilded-reach',
-							scene: 'feast-of-lanterns'
-						})}
+						href={resolve('/design/w/gilded-reach/visitor#h-read')}
 					>
 						<span class="m-scene-row__marker m-scene-row__marker--unread_true" aria-hidden="true"
 						></span>
@@ -219,7 +216,7 @@
 					style="display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap"
 				>
 					<h2 id="h-discover" style="margin: 0; font: 600 20px/28px var(--font-ui)">Discover</h2>
-					<a class="m-button m-button--variant_text" href={resolve('/search')}
+					<a class="m-button m-button--variant_text" href={resolve('/design/search')}
 						><span>Browse all Worlds</span><span class="m-icon" aria-hidden="true"
 							>arrow_forward</span
 						></a

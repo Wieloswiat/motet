@@ -18,6 +18,8 @@ pub struct Admission {
     /// For an edit, the version this supersedes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<super::at_motet_pilot_dicedefs::Result>,
     pub scene: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

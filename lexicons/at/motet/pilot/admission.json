@@ -10,10 +10,22 @@
 				"type": "object",
 				"required": ["post", "author", "scene", "place", "authorityRev", "createdAt"],
 				"properties": {
-					"post": { "type": "ref", "ref": "com.atproto.repo.strongRef" },
-					"author": { "type": "string", "format": "did" },
-					"scene": { "type": "string", "format": "record-key" },
-					"place": { "type": "ref", "ref": "#place" },
+					"post": {
+						"type": "ref",
+						"ref": "com.atproto.repo.strongRef"
+					},
+					"author": {
+						"type": "string",
+						"format": "did"
+					},
+					"scene": {
+						"type": "string",
+						"format": "record-key"
+					},
+					"place": {
+						"type": "ref",
+						"ref": "#place"
+					},
 					"authorityRev": {
 						"type": "integer",
 						"minimum": 0,
@@ -24,7 +36,14 @@
 						"format": "cid",
 						"description": "For an edit, the version this supersedes."
 					},
-					"createdAt": { "type": "string", "format": "datetime" }
+					"createdAt": {
+						"type": "string",
+						"format": "datetime"
+					},
+					"roll": {
+						"type": "ref",
+						"ref": "at.motet.pilot.diceDefs#result"
+					}
 				}
 			}
 		},
@@ -33,8 +52,14 @@
 			"description": "A position in a scene, numbered within a recovery epoch.",
 			"required": ["epoch", "seq"],
 			"properties": {
-				"epoch": { "type": "integer", "minimum": 0 },
-				"seq": { "type": "integer", "minimum": 0 }
+				"epoch": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"seq": {
+					"type": "integer",
+					"minimum": 0
+				}
 			}
 		}
 	}

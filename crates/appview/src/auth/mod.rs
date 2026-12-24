@@ -3,8 +3,10 @@
 //! The browser holds only opaque, host-only cookies. OAuth grants and pending
 //! PKCE/DPoP state are sealed outside PostgreSQL's trust boundary.
 
+mod accounts;
 pub mod login;
 pub mod pds;
+mod players;
 pub mod private_consent;
 pub(crate) mod scene_continuation;
 pub mod store;
@@ -39,7 +41,7 @@ use self::pds::{Grant, PdsClient};
 use self::store::{SessionRef, SessionStore};
 
 const SESSION_COOKIE: &str = "__Host-motet_session";
-const LOGIN_COOKIE_PREFIX: &str = "__Host-motet_login_";
+const LOGIN_COOKIE: &str = "__Host-motet_login_current";
 const LOGIN_SECONDS: i64 = 600;
 const SESSION_DAYS: i64 = 30;
 
@@ -54,6 +56,7 @@ pub struct Server {
     jwks: Value,
     private_consent: Option<private_consent::Config>,
     member_scene_continuation: bool,
+    players: players::Directory,
 }
 
 impl std::fmt::Debug for Server {
@@ -123,6 +126,7 @@ impl Server {
             jwks: json!({"keys": [public_key]}),
             private_consent: None,
             member_scene_continuation: false,
+            players: players::Directory::default(),
         }))
     }
 
@@ -154,7 +158,7 @@ impl Server {
                 let members_play = read || continuation || post;
                 let cookie = unique_cookie(context.headers, SESSION_COOKIE).map_err(|()| XrpcError::AuthRequired)?;
                 let Some(cookie) = cookie else {
-                    if members_play {
+                    if members_play || context.headers.contains_key(accounts::ACCOUNT) {
                         return Err(XrpcError::AuthRequired);
                     }
                     return service_auth(context).await;
@@ -167,27 +171,27 @@ impl Server {
                     motet_lexicons::at_motet_pilot_getmembersworldcreationcapability::NSID
                         | motet_lexicons::at_motet_pilot_getmembersworldattempt::NSID
                 );
-                let session = if creation_observation || members_play {
-                    // Status and intent checks must not recover an interrupted refresh.
-                    let reference = SessionRef::from_cookie(cookie).ok_or(XrpcError::AuthRequired)?;
-                    store.stable_session::<Grant>(&reference).await
-                } else {
-                    store.get_session::<Grant>(cookie).await
+                // Status and intent checks must not recover an interrupted refresh.
+                let session = accounts::authenticate(&store, cookie, creation_observation || members_play)
+                    .await
+                    .map_err(|_| {
+                        if read {
+                            read_wire::unavailable()
+                        } else if continuation {
+                            continuation_wire::unavailable()
+                        } else if post {
+                            members_post::unavailable()
+                        } else if entry::is_method(context.nsid) {
+                            entry::unavailable()
+                        } else {
+                            XrpcError::Internal
+                        }
+                    })?
+                    .ok_or(XrpcError::AuthRequired)?;
+                let pin = *context.method != axum::http::Method::GET && cookie.contains('.');
+                if !accounts::matches_account(context.headers, &session.grant.did, pin) {
+                    return Err(XrpcError::AuthRequired);
                 }
-                .map_err(|_| {
-                    if read {
-                        read_wire::unavailable()
-                    } else if continuation {
-                        continuation_wire::unavailable()
-                    } else if post {
-                        members_post::unavailable()
-                    } else if entry::is_method(context.nsid) {
-                        entry::unavailable()
-                    } else {
-                        XrpcError::Internal
-                    }
-                })?
-                .ok_or(XrpcError::AuthRequired)?;
                 Ok(Caller::AppviewSession {
                     did: session.grant.did,
                     handle: session.grant.handle,
@@ -290,7 +294,11 @@ impl Server {
             .route("/oauth/sign-in", post(sign_in))
             .route("/oauth/sign-up", post(sign_up))
             .route("/oauth/callback", get(callback))
-            .route("/oauth/sign-out", post(sign_out));
+            .route("/oauth/players", post(players::search))
+            .route("/oauth/accounts", get(accounts::list))
+            .route("/oauth/switch", post(accounts::switch))
+            .route("/oauth/sign-out", post(accounts::sign_out))
+            .route("/oauth/sign-out-all", post(accounts::sign_out_all));
         let router = if self.private_consent_enabled() {
             router.route(private_consent::CALLBACK, get(private_consent::callback))
         } else {
@@ -324,6 +332,10 @@ fn read_key(path: &Path) -> anyhow::Result<[u8; 32]> {
 enum Error {
     Invalid,
     Forbidden,
+    Changed,
+    Limit,
+    Duplicate,
+    Replace,
     Internal,
 }
 
@@ -332,10 +344,18 @@ impl IntoResponse for Error {
         let (status, message) = match self {
             Self::Invalid => (StatusCode::BAD_REQUEST, "The login request is invalid or expired."),
             Self::Forbidden => (StatusCode::FORBIDDEN, "The request origin is not permitted."),
+            Self::Changed => return account_conflict("changed", "Check your signed-in accounts and try again."),
+            Self::Limit => return account_conflict("limit", "Five accounts are already signed in."),
+            Self::Duplicate => return account_conflict("duplicate", "This account is already signed in."),
+            Self::Replace => return account_conflict("replace", "Signing in will sign out the saved accounts."),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "The sign-in service is unavailable."),
         };
         no_store((status, Json(json!({"error": message}))).into_response())
     }
+}
+
+fn account_conflict(reason: &str, message: &str) -> Response {
+    no_store((StatusCode::CONFLICT, Json(json!({"error": message, "reason": reason}))).into_response())
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -386,11 +406,16 @@ async fn jwks(State(server): State<Arc<Server>>) -> Json<Value> {
 struct StartForm {
     identifier: Option<String>,
     return_to: Option<String>,
+    #[serde(default)]
+    add: bool,
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 struct PendingLogin {
     pending: login::Pending,
+    browser: accounts::Login,
     return_to: String,
 }
 
@@ -407,7 +432,7 @@ async fn sign_in(
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or(Error::Invalid)?;
-    start(&server, login::Start::SignIn(identifier), query.return_to.as_deref()).await
+    start(&server, &headers, login::Start::SignIn(identifier), &query).await
 }
 
 async fn sign_up(
@@ -421,18 +446,31 @@ async fn sign_up(
     if query.identifier.is_some() {
         return Err(Error::Invalid);
     }
-    start(
-        &server,
-        login::Start::SignUp(&server.default_pds),
-        query.return_to.as_deref(),
-    )
-    .await
+    start(&server, &headers, login::Start::SignUp(&server.default_pds), &query).await
 }
 
-async fn start(server: &Server, target: login::Start<'_>, return_to: Option<&str>) -> Result<Response, Error> {
-    let return_to = safe_return_path(&server.origin, return_to.unwrap_or("/"))?;
+async fn start(
+    server: &Server,
+    headers: &HeaderMap,
+    target: login::Start<'_>,
+    form: &StartForm,
+) -> Result<Response, Error> {
+    let return_to = safe_return_path(&server.origin, form.return_to.as_deref().unwrap_or("/"))?;
+    let (browser, slot) = accounts::Login::start(server, headers, form.add, form.replace).await?;
     let started = server.client.start(target).await.map_err(|_| Error::Invalid)?;
-    stage_login(server, started, |pending| PendingLogin { pending, return_to }).await
+    let pending = PendingLogin {
+        pending: started.pending,
+        browser,
+        return_to,
+    };
+    if !slot
+        .activate(&server.store, &started.state, &pending)
+        .await
+        .map_err(|_| Error::Internal)?
+    {
+        return Err(Error::Changed);
+    }
+    login_response(&started.location, LOGIN_COOKIE, &slot.binding)
 }
 
 async fn stage_login<T: Serialize + Sync>(
@@ -444,20 +482,17 @@ async fn stage_login<T: Serialize + Sync>(
     let binding = generate_state();
     let expires_at = Utc::now() + Duration::seconds(LOGIN_SECONDS);
     let pending = envelope(started.pending);
-    let stored = if started.state.starts_with(private_consent::STATE_PREFIX) {
-        server
-            .store
-            .store_private_pending(&started.state, &binding, &pending, expires_at)
-            .await
-    } else {
-        server
-            .store
-            .store_pending(&started.state, &binding, &pending, expires_at)
-            .await
-    };
-    stored.map_err(|_| Error::Internal)?;
-    let mut response = Json(json!({"authorizeUrl": started.location})).into_response();
-    set_cookie(&mut response, &name, &binding, LOGIN_SECONDS)?;
+    server
+        .store
+        .store_private_pending(&started.state, &binding, &pending, expires_at)
+        .await
+        .map_err(|_| Error::Internal)?;
+    login_response(&started.location, &name, &binding)
+}
+
+fn login_response(location: &str, name: &str, binding: &str) -> Result<Response, Error> {
+    let mut response = Json(json!({"authorizeUrl": location})).into_response();
+    set_cookie(&mut response, name, binding, LOGIN_SECONDS)?;
     Ok(no_store(response))
 }
 
@@ -474,12 +509,13 @@ async fn callback(
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Result<Response, Error> {
-    let previous = unique_cookie(&headers, SESSION_COOKIE).map_err(|()| Error::Invalid)?;
-    if query.state.starts_with(private_consent::STATE_PREFIX) || query.state.starts_with(scene_continuation::PREFIX) {
+    if !valid_state(&query.state)
+        || query.state.starts_with(private_consent::STATE_PREFIX)
+        || query.state.starts_with(scene_continuation::PREFIX)
+    {
         return Err(Error::Invalid);
     }
-    let name = login_cookie_name(&query.state)?;
-    let binding = unique_cookie(&headers, &name)
+    let binding = unique_cookie(&headers, LOGIN_COOKIE)
         .map_err(|()| Error::Invalid)?
         .ok_or(Error::Invalid)?;
     let pending: PendingLogin = server
@@ -488,48 +524,34 @@ async fn callback(
         .await
         .map_err(|_| Error::Internal)?
         .ok_or(Error::Invalid)?;
-    let (Some(code), None) = (query.code, query.error) else {
+    if !pending.pending.matches_callback(&query.state, &query.iss) {
         return Err(Error::Invalid);
-    };
-    let grant = server
-        .client
-        .finish(pending.pending, &code, &query.state, &query.iss)
-        .await
-        .map_err(|_| Error::Invalid)?;
-    let cookie = server
-        .store
-        .create_session(&grant, Utc::now() + Duration::days(SESSION_DAYS))
-        .await
-        .map_err(|_| Error::Internal)?;
-    if let Some(previous) = previous {
-        server.pds.revoke(previous).await.map_err(|_| Error::Internal)?;
     }
-    let reference = SessionRef::from_cookie(&cookie).ok_or(Error::Internal)?;
-    crate::outbox::resume_account(&server.pool, &grant.did, &reference)
+    if !pending.browser.matches_cookie(&headers)? {
+        return Ok(pending.browser.recover("changed"));
+    }
+    let code = match (query.code.as_deref(), query.error.as_deref()) {
+        (Some(code), None) => code,
+        (None, Some("access_denied")) => return Ok(pending.browser.recover("cancelled")),
+        (None, Some(_)) => return Ok(pending.browser.recover("failed")),
+        _ => return Err(Error::Invalid),
+    };
+    let Ok(grant) = server
+        .client
+        .finish(pending.pending, code, &query.state, &query.iss)
         .await
-        .map_err(|_| Error::Internal)?;
+    else {
+        return Ok(pending.browser.recover("failed"));
+    };
+    let cookie = match pending.browser.finish(&server, &headers, &grant, &query.state).await {
+        Err(Error::Changed) => return Ok(pending.browser.recover("changed")),
+        Err(Error::Duplicate) => return Ok(pending.browser.recover("duplicate")),
+        result => result?,
+    };
     let mut response = Redirect::to(&pending.return_to).into_response();
     set_cookie(&mut response, SESSION_COOKIE, &cookie, SESSION_DAYS * 86_400)?;
-    set_cookie(&mut response, &name, "", 0)?;
-    Ok(no_store(response))
-}
-
-async fn sign_out(State(server): State<Arc<Server>>, headers: HeaderMap) -> Result<Response, Error> {
-    if !trusted_origin(&headers, &server.origin) {
-        return Err(Error::Forbidden);
-    }
-    let cookie = unique_cookie(&headers, SESSION_COOKIE)
-        .map_err(|()| Error::Invalid)?
-        .ok_or(Error::Invalid)?;
-    // Local revocation commits before the optional remote RFC 7009 request.
-    // Clear the browser cookie even if the remote server cannot be reached.
-    let status = if server.pds.revoke(cookie).await.is_ok() {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::BAD_GATEWAY
-    };
-    let mut response = status.into_response();
-    set_cookie(&mut response, SESSION_COOKIE, "", 0)?;
+    // Let the short-lived binding expire. Clearing it could interrupt a
+    // later attempt if the browser receives these replies out of order.
     Ok(no_store(response))
 }
 
@@ -538,15 +560,18 @@ fn trusted_origin(headers: &HeaderMap, origin: &str) -> bool {
     origins.next().and_then(|value| value.to_str().ok()) == Some(origin) && origins.next().is_none()
 }
 
-fn login_cookie_name(state: &str) -> Result<String, Error> {
-    if !(16..=128).contains(&state.len())
-        || !state
+fn valid_state(state: &str) -> bool {
+    (16..=128).contains(&state.len())
+        && state
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-    {
+}
+
+fn login_cookie_name(state: &str) -> Result<String, Error> {
+    if !valid_state(state) {
         return Err(Error::Invalid);
     }
-    Ok(format!("{LOGIN_COOKIE_PREFIX}{state}"))
+    Ok(format!("__Host-motet_login_{state}"))
 }
 
 fn set_cookie(response: &mut Response, name: &str, value: &str, max_age: i64) -> Result<(), Error> {
@@ -591,6 +616,7 @@ fn oauth_session_required() -> XrpcError {
 pub fn session_cookie(headers: &HeaderMap) -> Result<&str, XrpcError> {
     unique_cookie(headers, SESSION_COOKIE)
         .map_err(|()| XrpcError::AuthRequired)?
+        .map(accounts::active)
         .ok_or(XrpcError::AuthRequired)
 }
 

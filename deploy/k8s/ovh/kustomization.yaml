@@ -2,16 +2,26 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../tap-egress
+components:
+  - ../protected-store
+configMapGenerator:
+  - name: motet-signup
+    namespace: motet
+    behavior: merge
+    literals:
+      - MOTET_APPVIEW_DEFAULT_PDS=https://pds.motet.at
+patches:
+  - path: invited.yaml
 images:
   - name: ghcr.io/wieloswiat/motet-appview
     newName: localhost:5000/motet-appview
-    digest: sha256:694339e1eeaef483e28e8a15ce5a13299a74c9f4b49b3290940bcae725f74882
+    digest: sha256:ebabaa53b3e080748a59e87fe56b5d6723e9c1de171899b26fcfe2aff6e0fe54
   - name: ghcr.io/wieloswiat/motet-tenor
     newName: localhost:5000/motet-tenor
-    digest: sha256:f7a9ef23160bd998ef8f7476528d1e7a4437687bd1a1549885cc014a6c7df587
+    digest: sha256:7657434d22e8c7278579c706805da663b8f682a718fc76aacedc37c668f7d3cf
   - name: ghcr.io/wieloswiat/motet-tap
     newName: localhost:5000/motet-tap
-    digest: sha256:f2433f5d17825bfd7dd2ec43961552c94c96aae9ad89eed34b4e4be106da879f
+    digest: sha256:46d2694b0dfaedfe15974531040638d38da65c32e5654c0e567b40601e838c4d
   - name: ghcr.io/wieloswiat/motet-web
     newName: localhost:5000/motet-web
-    digest: sha256:755129c344f7c4413f7c7e9272aca305d1412da5d68af4ce39c24897a92f413d
+    digest: sha256:eded5bd7c553a3cb39002264d7e49029d257a30c63e9968333de6baac6370941

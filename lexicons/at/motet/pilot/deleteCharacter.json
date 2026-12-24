@@ -1,0 +1,59 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.deleteCharacter",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Delete the specified version of your public character from your repository. Does not remove posts or recall copies.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["author", "rkey", "cid"],
+					"properties": {
+						"author": {
+							"type": "string",
+							"format": "did",
+							"description": "Must match the signed-in player."
+						},
+						"rkey": {
+							"type": "string",
+							"format": "tid"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid",
+							"description": "The exact version the player chose to change."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["deleted"],
+					"properties": {
+						"deleted": {
+							"type": "boolean"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "CharacterConflict"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

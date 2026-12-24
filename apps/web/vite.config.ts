@@ -9,9 +9,14 @@ import { sveltekit } from '@sveltejs/kit/vite';
 const chromium = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined;
 
 export default defineConfig(({ command }) => ({
-	// Pre-bundle Ark UI entrypoints used across routes so Vitest Browser Mode never triggers mid-run reloads.
+	// Pre-bundle late imports so Vite does not reload running browser tests.
 	optimizeDeps: {
-		include: ['@ark-ui/svelte/dialog', '@ark-ui/svelte/popover', '@ark-ui/svelte/segment-group']
+		include: [
+			'@ark-ui/svelte/dialog',
+			'@ark-ui/svelte/popover',
+			'@ark-ui/svelte/segment-group',
+			'multiformats/bases/base64'
+		]
 	},
 	server: {
 		allowedHosts: ['motet.test'],

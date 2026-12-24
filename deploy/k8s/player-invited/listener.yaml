@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-player-pds
+  namespace: motet
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: pds
+          env:
+            - name: PDS_BIND
+              value: '0.0.0.0'
+            - name: PDS_CRAWLERS
+              value: 'https://relay1.us-east.bsky.network'
+            # The player edge replaces forwarded headers with the HAProxy connection source.
+            - name: PDS_TRUSTED_PROXY_HOPS
+              value: '1'
+            # Authorizes service-signed invitation requests only, never password-based admin routes.
+            - name: PDS_ADMIN_DIDS
+              valueFrom:
+                configMapKeyRef:
+                  name: motet-player-operators
+                  key: invite-issuers
+        - name: invitations
+          image: ghcr.io/wieloswiat/motet-appview:main
+          imagePullPolicy: IfNotPresent
+          args: [invite-proxy]
+          ports:
+            - name: invitations
+              containerPort: 4801
+          env:
+            - name: MOTET_INVITE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: motet-invitations
+                  key: password
+            - name: PDS_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: motet-player-pds-keys
+                  key: PDS_ADMIN_PASSWORD
+          readinessProbe:
+            tcpSocket: { port: invitations }
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 10m, memory: 24Mi }
+            limits: { cpu: 250m, memory: 128Mi }

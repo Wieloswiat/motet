@@ -3,9 +3,15 @@
 	import { resolve } from '$app/paths';
 	import { flushSync, onDestroy, onMount, tick } from 'svelte';
 	import Membership from '#lib/components/Membership.svelte';
+	import MemberWorlds from '#lib/member-play/MemberWorlds.svelte';
+	import MemberSceneOpen from '#lib/member-play/MemberSceneOpen.svelte';
+	import { opening } from '#lib/member-play/attempt.js';
+	import { reenterMembersWorld } from '#lib/world-creation/members-world-api.js';
 	import { XrpcError } from '#lib/api.js';
 	import {
 		changeMemberChoice,
+		openMemberScene,
+		type HostedWorld,
 		decodeMemberSceneStatus,
 		followMemberConsent,
 		readMemberScene,
@@ -29,13 +35,22 @@
 	let directory = $state<MemberDirectory | null>(null);
 	let worldInput = $state('');
 	let invitationActor = $state('');
+	let membership = $state('');
+	let membersOnly = $state<boolean>();
+	const privatePlay = $derived(data.memberPlayEnabled && data.memberPlay === 'available');
+	let selectedWorld = $state.raw<HostedWorld>();
+	let canOpen = $state(false);
+	let openingAttempt = $state<string | null>(null);
 	let labels = $state.raw<DirectoryEntry[]>([]);
 	let rosterApproval = $state('');
 	let sceneApproval = $state(false);
+	let composer = $state<MemberPostControls>();
 	let scene = $state.raw<MemberScenePage | null>(null);
 	let laterPage = $state(false);
+	let pausedSelection = $state<string>();
 	let busy = $state(false);
 	let issue = $state('');
+	let hidden = $state(false);
 	let notice = $state('');
 	let main = $state<HTMLElement | null>(null);
 	let active = true;
@@ -43,13 +58,14 @@
 	const pageRef = { world: 'motet' };
 
 	const directoryNote: Record<MemberDirectory, string> = {
-		empty: 'No entries were found in this directory.',
+		empty: 'No scenes yet.',
 		sole: '',
-		multiple: 'This directory found more than one scene. They can’t be selected individually here.',
+		multiple: 'No unique directory labels. Ask the owner about sharing scenes.',
 		incomplete: 'We couldn’t check the full scene directory.'
 	};
 
 	function forgetScene(): void {
+		pausedSelection = undefined;
 		scene = null;
 		laterPage = false;
 		sceneApproval = false;
@@ -59,6 +75,10 @@
 		forgetScene();
 		worldInput = '';
 		invitationActor = '';
+		membership = '';
+		membersOnly = undefined;
+		selectedWorld = undefined;
+		canOpen = false;
 		labels = [];
 		rosterApproval = '';
 		directory = null;
@@ -66,7 +86,8 @@
 
 	$effect(() => {
 		// Fresh AppView status may only prepare a visible choice, never take it.
-		choice = data.session && data.memberPlay === 'available' ? data.pending : null;
+		openingAttempt = data.session ? opening.read(data.session.did) : null;
+		choice = data.session && privatePlay ? data.pending : null;
 		forgetWorld();
 	});
 
@@ -79,7 +100,7 @@
 
 			if (outcome === 'denied' || outcome === 'retry') notice = 'Approval didn’t complete.';
 			else if (outcome === 'granted' && !data.pending)
-				notice = 'Enter the World DID again to check access.';
+				notice = 'Approval received. Choose your World again.';
 		}
 	});
 
@@ -90,6 +111,7 @@
 	function hidePrivateView(): void {
 		active = false;
 		flushSync(() => {
+			hidden = true;
 			forgetWorld();
 			choice = null;
 		});
@@ -115,7 +137,73 @@
 		}
 	}
 
-	async function enterWorld(checkInvitations: boolean): Promise<void> {
+	function selectWorld(item: HostedWorld): void {
+		if (busy || !data.session || !active) return;
+		issue = '';
+		notice = '';
+		worldInput = item.did;
+		selectedWorld = item;
+		invitationActor = data.session.did;
+		focusHeading();
+	}
+
+	function setMembership(status: string, policy?: boolean): void {
+		membership = status;
+		// Older tenors only report policy in the directory. A DID alone tells us nothing.
+		membersOnly =
+			status === 'owner' || status === 'member' || status === 'invited'
+				? (policy ?? selectedWorld?.membersOnly)
+				: undefined;
+
+		if (status !== 'owner' || !membersOnly) canOpen = false;
+	}
+
+	async function checkOpeningAccess(): Promise<void> {
+		const did = worldInput;
+
+		if (membership !== 'owner' || !membersOnly || !privatePlay) return;
+		const actor = data.session?.did;
+		const result = await reenterMembersWorld(did, 'play');
+
+		if (
+			!active ||
+			actor !== data.session?.did ||
+			worldInput !== did ||
+			membership !== 'owner' ||
+			!membersOnly ||
+			!privatePlay ||
+			followMemberConsent(result.authorizeUrl)
+		)
+			return;
+
+		if (result.did !== did || result.access !== 'member' || result.sceneRead !== 'membersOnly')
+			throw new Error('Unconfirmed World');
+		canOpen = true;
+	}
+
+	async function retryOpening(selected: MemberSceneChoice): Promise<void> {
+		const actor = data.session?.did;
+
+		if (!actor || !openingAttempt || selected.status !== 'opening') return;
+		const result = await openMemberScene(openingAttempt);
+
+		if (!active || choice !== selected || actor !== data.session?.did) return;
+		const next = decodeMemberSceneStatus({ pending: result.pending ?? null })?.pending;
+
+		if (
+			result.opened !== true ||
+			result.continuation !== 'selected' ||
+			next?.id !== selected.id ||
+			next.status !== 'selected'
+		)
+			throw new Error('Unconfirmed opening');
+		opening.write(actor, null);
+		openingAttempt = null;
+		choice = next;
+		focusHeading();
+	}
+
+	async function enterWorld(findScenes: boolean): Promise<void> {
 		const did = worldInput.trim();
 
 		if (!/^did:plc:[2-7a-z]{24}$/.test(did)) {
@@ -124,7 +212,7 @@
 			return;
 		}
 
-		if (checkInvitations) {
+		if (!findScenes || !privatePlay) {
 			worldInput = did;
 			invitationActor = data.session?.did ?? '';
 			focusHeading();
@@ -138,12 +226,12 @@
 	async function checkWorld(did: string, labelChoice?: string): Promise<void> {
 		const actor = data.session?.did;
 
-		if (labelChoice !== undefined) forgetWorld();
+		forgetWorld();
 
 		try {
 			const result = await selectMemberRoster(did, labelChoice);
 
-			if (!active || actor !== data.session?.did) return;
+			if (!active || !privatePlay || actor !== data.session?.did) return;
 
 			const pending = decodeMemberSceneStatus({ pending: result.pending ?? null })?.pending;
 
@@ -166,7 +254,7 @@
 			if (result.directory === 'sole' && pending) choice = pending;
 			focusHeading();
 		} catch (error) {
-			if (!active || actor !== data.session?.did) return;
+			if (!active || !privatePlay || actor !== data.session?.did) return;
 
 			const fault = error instanceof XrpcError ? error : null;
 
@@ -226,6 +314,8 @@
 	}
 
 	async function cancelChoice(selected: MemberSceneChoice): Promise<void> {
+		if (composer && !composer.canLeave()) return;
+
 		try {
 			await changeMemberChoice('cancel', selected);
 		} catch (error) {
@@ -239,6 +329,24 @@
 		choice = null;
 		forgetWorld();
 		focusHeading();
+	}
+
+	function expireScene(id: string, code: string): boolean {
+		if (
+			choice?.id !== id ||
+			!['NotFound', 'ConsentRequired', 'AuthRequired', 'NotSupported'].includes(code)
+		)
+			return false;
+
+		if (choice.purpose === 'post') composer?.recoverText();
+		choice = null;
+		forgetWorld();
+
+		if (!composer?.recovering())
+			issue = 'Scene access could not be confirmed. Check member access again.';
+		focusHeading();
+
+		return true;
 	}
 
 	async function viewScene(selected: MemberSceneChoice, after?: Place): Promise<void> {
@@ -256,29 +364,23 @@
 
 			if (!active || choice !== selected) return;
 			scene = result;
+			pausedSelection = undefined;
 			laterPage = after !== undefined;
 			focusHeading();
 		} catch (error) {
 			if (!active || choice !== selected) return;
-			forgetScene();
-
 			const code = error instanceof XrpcError ? error.error : '';
 
-			if (
-				code === 'NotFound' ||
-				code === 'ConsentRequired' ||
-				code === 'AuthRequired' ||
-				code === 'NotSupported'
-			) {
-				choice = null;
-				directory = null;
-				issue = 'Scene access could not be confirmed. Check member access again.';
-			} else if (code === 'ContinuationInUse') {
+			if (expireScene(selected.id, code)) return;
+			forgetScene();
+
+			if (code === 'ContinuationInUse') {
 				issue = 'Another member access request is in progress.';
 			} else {
 				issue = 'We couldn’t load the scene. Try again later.';
 			}
 
+			if (choice?.purpose === 'post') pausedSelection = choice.id;
 			focusHeading();
 		}
 	}
@@ -300,13 +402,15 @@
 		bind:this={main}
 		aria-busy={busy}
 	>
-		{#if scene && choice}
+		{#if scene && choice && data.session}
 			{@const selected = choice}
 			<MemberSceneThread
+				actor={data.session.did}
 				{scene}
 				{laterPage}
 				{busy}
 				onback={() => {
+					if (composer && !composer.canLeave()) return;
 					forgetScene();
 					focusHeading();
 				}}
@@ -320,10 +424,12 @@
 					disabled={busy}>Enable posting</button
 				>
 			{/if}
-		{:else}
+		{:else if !hidden}
 			<header class="m-world__sceneHeader">
 				<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>
-					{directory !== null ? 'World scenes' : 'Member access'}
+					{directory !== null
+						? 'World scenes'
+						: selectedWorld?.displayName || selectedWorld?.handle || 'Member access'}
 				</h1>
 			</header>
 			{#if data.sessionUnavailable}
@@ -334,12 +440,10 @@
 					class="m-button m-button--variant_filled"
 					href={resolve('/sign-in?returnTo=%2Fplay%2Fcontinue')}>Sign in</a
 				>
-			{:else if data.memberPlay !== 'available'}
-				<p>
-					{data.memberPlay === 'off'
-						? 'Member access isn’t available here.'
-						: 'Member access checks are unavailable. Try again, or look up a public World.'}
-				</p>
+			{:else if !data.memberPlayEnabled}
+				<p>Member access isn’t available here.</p>
+			{:else if composer?.recovering()}
+				<p role="alert">Scene access could not be confirmed.</p>
 			{:else if choice}
 				{@const selected = choice}
 				{#if directory !== null}<p>Member access confirmed.</p>{/if}
@@ -374,7 +478,17 @@
 						disabled={busy}>Check approval</button
 					>
 				{:else if selected.status === 'opening'}
-					<p>Scene opening hasn’t been confirmed. Return to the opening form to check it.</p>
+					<p>Scene opening hasn’t been confirmed.</p>
+					{#if openingAttempt}
+						<button
+							class="m-button m-button--variant_outline"
+							type="button"
+							disabled={busy}
+							onclick={() => run(() => retryOpening(selected))}>Retry the same opening</button
+						>
+					{:else}
+						<p>Check the request in the tab where you started it.</p>
+					{/if}
 				{:else}
 					<p>Approval didn’t complete.</p>
 				{/if}
@@ -431,32 +545,88 @@
 					disabled={busy}>Cancel request</button
 				>
 			{:else if invitationActor === data.session.did}
-				<Membership world={worldInput} actor={data.session.did} />
+				{@const target = worldInput}
+				{#if selectedWorld?.displayName && selectedWorld.handle}<p class="m-field__help">
+						@{selectedWorld.handle}
+					</p>{/if}
+				{#if membersOnly === false}
+					<a
+						class="m-button m-button--variant_filled"
+						href={resolve('/w/[world]', { world: encodeURIComponent(worldInput) })}
+						>View public World</a
+					>
+				{:else if membersOnly === true && privatePlay && (membership === 'owner' || membership === 'member')}
+					<button
+						class="m-button m-button--variant_filled"
+						type="button"
+						disabled={busy}
+						onclick={() => run(() => checkWorld(worldInput))}>Find scenes</button
+					>
+					{#if membership === 'owner'}
+						{#if canOpen}
+							<MemberSceneOpen
+								actor={data.session.did}
+								world={worldInput}
+								onrecheck={() => run(checkOpeningAccess)}
+							/>
+						{:else}
+							<button
+								type="button"
+								class="m-button m-button--variant_outline"
+								disabled={busy}
+								onclick={() => run(checkOpeningAccess)}>Check access to open scenes</button
+							>
+						{/if}
+					{/if}
+				{:else if membership === 'owner' || membership === 'member'}
+					<p>
+						{membersOnly === true
+							? 'Members-only scenes are unavailable.'
+							: 'We couldn’t check who can read scenes. Refresh membership to try again.'}
+					</p>
+				{/if}
+				{#key `${target}/${invitationActor}`}
+					<Membership
+						world={target}
+						actor={data.session.did}
+						onstatus={(status, policy) => {
+							if (invitationActor !== data.session?.did || worldInput !== target) return;
+							setMembership(status, policy);
+						}}
+					/>
+				{/key}
 				<button
-					class="m-button m-button--variant_outline"
+					class="m-button m-button--variant_text"
 					type="button"
+					disabled={busy}
 					onclick={() => {
-						invitationActor = '';
+						forgetWorld();
 						focusHeading();
 					}}>Back to member access</button
 				>
 			{:else}
-				<p class="m-field__help">
-					For an invitation, share your player DID with the owner:<br /><strong
-						>{data.session.did}</strong
-					>
-				</p>
+				{#if !privatePlay}
+					<p>
+						{data.memberPlay === 'off'
+							? 'Members-only scenes aren’t available for this account.'
+							: 'We couldn’t check access to members-only scenes. Try again later.'}
+					</p>
+				{/if}
+				{#key `${data.session.did}/${data.memberPlay}`}
+					<MemberWorlds disabled={busy} onselect={selectWorld} />
+				{/key}
+				<h2 class="direct">Have a World ID?</h2>
 				<form
 					method="post"
 					onsubmit={(event) => {
 						event.preventDefault();
-						void run(() => enterWorld(event.submitter?.getAttribute('value') === 'invitations'));
+						void run(() => enterWorld(event.submitter?.getAttribute('value') === 'scenes'));
 					}}
 				>
 					<div class="m-field__root">
 						<label class="m-field__label" for="member-world">World DID</label>
 						<p id="member-world-help" class="m-field__help">
-							Use the DID shared by someone in the World.
+							Enter the ID shared by the owner to check membership and invitations.
 						</p>
 						<div class="m-input__root">
 							<input
@@ -473,24 +643,34 @@
 							/>
 						</div>
 					</div>
-					<button class="m-button m-button--variant_filled" type="submit" disabled={busy}
-						>Check member access</button
+					<button class="m-button m-button--variant_outline" type="submit" disabled={busy}
+						>Check invitations</button
 					>
-					<button
-						class="m-button m-button--variant_outline"
-						type="submit"
-						value="invitations"
-						disabled={busy}>Check invitations</button
-					>
+					{#if privatePlay}
+						<p class="m-field__help" id="scene-help">
+							Already a member? Look for members-only scenes.
+						</p>
+						<button
+							class="m-button m-button--variant_outline"
+							type="submit"
+							value="scenes"
+							aria-describedby="scene-help"
+							disabled={busy}>Check member access</button
+						>
+					{/if}
 				</form>
 			{/if}
 		{/if}
-		{#if data.postingAvailable && data.session}
+		{#if !hidden && privatePlay && data.postingAvailable && data.session}
 			{@const selected =
 				scene && choice?.purpose === 'post' && choice.status === 'ready' ? choice : null}
 			{#key data.session.did}
 				<MemberPostControls
+					bind:this={composer}
+					actor={data.session.did}
 					selection={selected?.id ?? null}
+					{pausedSelection}
+					onsenderror={expireScene}
 					onrefresh={selected ? () => run(() => viewScene(selected)) : undefined}
 				/>
 			{/key}
@@ -515,11 +695,16 @@
 		width: 100%;
 		min-width: 0;
 	}
+	.direct {
+		margin-top: 8px;
+		font: 600 16px/24px var(--font-ui);
+	}
 	form {
 		display: grid;
 		gap: 16px;
 		justify-items: start;
 		width: min(100%, 30rem);
+		grid-template-columns: minmax(0, 1fr);
 	}
 	form > .m-field__root {
 		width: 100%;

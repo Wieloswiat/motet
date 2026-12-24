@@ -6,7 +6,7 @@ import {
 	randomBytes
 } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { expect, type Page, type Route } from '@playwright/test';
+import { expect, type Page, type Request, type Route } from '@playwright/test';
 import { openSignupDocument } from './signup-navigation.js';
 import {
 	at_motet_pilot_auth_getsession as getSession,
@@ -24,17 +24,22 @@ export const projectionTimeout = 120_000;
 export const interactionTimeout = 60_000;
 
 export type ProvisioningResource =
-	{ method: 'getWorld'; actor: string } | { method: 'getScene'; actor: string; scene: string };
+	| { method: 'getWorld'; actor: string; handle?: string }
+	| { method: 'getScene'; actor: string; scene: string };
 
 export type BrowserErrors = {
 	errors: string[];
-	worldProvisioning: (actor: string) => void;
+	worldProvisioning: (actor: string, handle?: string) => void;
 	sceneProvisioning: (actor: string, scene: string) => void;
 	provisioningComplete: () => void;
 };
 
 function provisioningSource(source: URL, resource: ProvisioningResource): boolean {
-	if (source.origin !== app || source.searchParams.get('actor') !== resource.actor) return false;
+	if (source.origin !== app) return false;
+	const actor = source.searchParams.get('actor');
+
+	if (actor !== resource.actor && !(resource.method === 'getWorld' && actor === resource.handle))
+		return false;
 
 	if (resource.method === 'getWorld') {
 		return source.pathname === `/xrpc/${getWorld.GetWorldNsid}` && source.searchParams.size === 1;
@@ -105,8 +110,8 @@ export function collectBrowserErrors(page: Page): BrowserErrors {
 
 	return {
 		errors,
-		worldProvisioning: (actor) => {
-			provisioning = { method: 'getWorld', actor };
+		worldProvisioning: (actor, handle) => {
+			provisioning = { method: 'getWorld', actor, handle };
 		},
 		sceneProvisioning: (actor, scene) => {
 			provisioning = { method: 'getScene', actor, scene };
@@ -262,7 +267,14 @@ export async function signIn(page: Page, account: Account): Promise<void> {
 	});
 	await page.getByLabel('Password', { exact: true }).fill(account.password);
 	await page.getByRole('button', { name: 'Continue', exact: true }).click();
-	await page.getByRole('button', { name: /^Allow as / }).click({ timeout: interactionTimeout });
+	// Another browser can still have a live grant. The PDS then skips consent
+	// after the password check, but the callback must select the same account.
+	const allow = page.getByRole('button', { name: `Allow as @${account.handle}`, exact: true });
+	await expect(allow.or(page.getByRole('button', { name: 'Account menu' }))).toBeVisible({
+		timeout: interactionTimeout
+	});
+
+	if (await allow.isVisible()) await allow.click();
 	await expectAccount(page, account.handle);
 	const session = await currentSession(page);
 	expect(session.did, 'sign-in must restore the same account').toBe(account.did);
@@ -389,7 +401,7 @@ async function waitForWorld(page: Page, world: World): Promise<void> {
 
 export async function createWorld(
 	page: Page,
-	lostResponse?: 'retry' | 'reload',
+	lostResponse?: 'retry' | 'reload' | 'finish',
 	browserErrors?: BrowserErrors
 ): Promise<World> {
 	const label = uniqueLabel('w');
@@ -399,14 +411,24 @@ export async function createWorld(
 	const wrongPassphrase = `Wrong #${randomBytes(12).toString('hex')} / owner`;
 	await page.goto('/new-world');
 	await page.getByLabel('World name').fill(name);
-	await page.getByLabel('World handle').fill(handle);
+	await page.getByLabel('World handle').fill(label);
 	await expect(page.getByLabel('Choose a backup passphrase')).toHaveCount(0);
 
 	let reservationAttempts = 0;
 	let firstInput: beginWorld.BeginWorldInput | undefined;
 	let firstReservation: beginWorld.BeginWorldOutput | undefined;
 
-	if (lostResponse) {
+	const finishUrl = `${app}/xrpc/${finishWorld.FinishWorldNsid}`;
+	const finishes: (string | null)[] = [];
+
+	const recordFinish = (request: Request) => {
+		if (request.url() === finishUrl && request.method() === 'POST')
+			finishes.push(request.postData());
+	};
+
+	page.on('request', recordFinish);
+
+	if (lostResponse === 'retry' || lostResponse === 'reload') {
 		await page.route(`**/xrpc/${beginWorld.BeginWorldNsid}`, async (route) => {
 			const input: beginWorld.BeginWorldInput = route.request().postDataJSON();
 			const response = await route.fetch();
@@ -437,7 +459,7 @@ export async function createWorld(
 				await route.fulfill({ response });
 			}
 		});
-		await page.getByRole('button', { name: 'Create World' }).click();
+		await page.getByRole('button', { name: 'Continue to World key' }).click();
 		await expect(page.getByRole('alert')).toContainText('Retry');
 
 		if (lostResponse === 'reload') {
@@ -455,47 +477,81 @@ export async function createWorld(
 		{ timeout: interactionTimeout }
 	);
 
-	const creationResponse = page.waitForResponse(
-		(response) =>
-			response.request().method() === 'POST' &&
-			response.url() === `${app}/xrpc/${finishWorld.FinishWorldNsid}`,
-		{ timeout: interactionTimeout }
-	);
-
-	const [reservation, creation] = await Promise.all([
-		reservationResponse.then((response) => {
-			expect(response.status(), 'the real tenor reservation must succeed').toBe(200);
-
-			return response;
-		}),
-		creationResponse,
+	const [reservation] = await Promise.all([
+		reservationResponse,
 		page
-			.getByRole('button', { name: lostResponse === 'retry' ? 'Retry creation' : 'Create World' })
+			.getByRole('button', {
+				name: lostResponse === 'retry' ? 'Retry preparation' : 'Continue to World key'
+			})
 			.click()
 	]);
 
-	if (lostResponse) expect(reservationAttempts).toBe(2);
+	expect(reservation.status(), 'the real tenor reservation must succeed').toBe(200);
+
+	if (lostResponse === 'retry' || lostResponse === 'reload') expect(reservationAttempts).toBe(2);
 
 	const reservationInput: beginWorld.BeginWorldInput = reservation.request().postDataJSON();
 	const reserved: beginWorld.BeginWorldOutput = await reservation.json();
 	expect(reservationInput.handle).toBe(handle);
 	expect(reservationInput.name).toBe(name);
 	expect(reservationInput.visibility).toBe('public');
-	expect(creation.status(), 'the signed World creation must succeed').toBe(200);
-	const created: finishWorld.FinishWorldOutput = await creation.json();
-	expect(created.did).toMatch(/^did:plc:/);
-	expect(created.handle).toBe(handle);
-	const backupHeading = page.getByRole('heading', { name: 'Save a recovery backup' });
+	const backupHeading = page.getByRole('heading', { name: 'Save your World key' });
 	await expect(backupHeading).toBeFocused({ timeout: interactionTimeout });
 	await page.getByLabel('Choose a backup passphrase').fill(passphrase);
 	const downloadEvent = page.waitForEvent('download', { timeout: interactionTimeout });
-	await page.getByRole('button', { name: 'Download backup' }).click();
+	await page.getByRole('button', { name: 'Download World key' }).click();
 	const download = await downloadEvent;
 	expect(download.suggestedFilename()).toMatch(/owner-key\.json$/);
 	const path = await download.path();
 
 	if (path === null) throw new Error('the encrypted owner backup was not saved');
 	const file = await readFile(path, 'utf8');
+	const backup: OwnerBackup = JSON.parse(file);
+	const confirm = page.getByRole('checkbox', { name: /I saved the file and passphrase/ });
+	const create = page.getByRole('button', { name: 'Create World', exact: true });
+	await expect(confirm).toBeFocused();
+	await expect(create).toBeDisabled();
+	expect(finishes.length, 'starting a download does not mean the file was saved').toBe(0);
+	await confirm.check();
+	browserErrors?.worldProvisioning(backup.worldDid, handle);
+
+	if (lostResponse === 'finish') {
+		await page.route(
+			finishUrl,
+			async (route) => {
+				const response = await route.fetch();
+				expect(response.status()).toBe(200);
+				const first: finishWorld.FinishWorldOutput = await response.json();
+				expect(first.did).toBe(backup.worldDid);
+				await route.abort();
+			},
+			{ times: 1 }
+		);
+		await create.click();
+		await expect(page.getByRole('alert')).toContainText('retry the same request', {
+			timeout: interactionTimeout
+		});
+		await expect(page.getByRole('region', { name: 'Created World' })).toHaveCount(0);
+	}
+
+	const [creation] = await Promise.all([
+		page.waitForResponse(finishUrl, { timeout: interactionTimeout }),
+		lostResponse === 'finish'
+			? page.getByRole('button', { name: 'Retry creation' }).click()
+			: create.click()
+	]);
+
+	page.off('request', recordFinish);
+	expect(creation.status(), 'the signed World creation must succeed').toBe(200);
+	const created: finishWorld.FinishWorldOutput = await creation.json();
+	expect(created.did).toMatch(/^did:plc:/);
+	expect(created.handle).toBe(handle);
+	expect(finishes.length).toBe(lostResponse === 'finish' ? 2 : 1);
+
+	if (lostResponse === 'finish')
+		expect(finishes[1] === finishes[0], 'retry the exact signed operation').toBe(true);
+	await expect(page.getByRole('heading', { name: 'World created' })).toBeVisible();
+	await expect(page.getByText(/Setup incomplete/)).toBeVisible();
 
 	const secrets = backupSecrets(
 		file,
@@ -505,9 +561,20 @@ export async function createWorld(
 		reservationInput.rotationKey
 	);
 
+	const world = { did: created.did, handle, name, tenor: reserved.tenor, secrets };
+	await waitForWorld(page, world);
+	await expect(page.getByRole('link', { name: 'Go to World' })).toBeVisible({
+		timeout: projectionTimeout
+	});
+	browserErrors?.provisioningComplete();
+	await page.getByRole('link', { name: 'Go to World' }).click();
+	await expect(page.getByRole('heading', { name })).toBeVisible({ timeout: interactionTimeout });
+
+	// Public play can start without re-import. The overview keeps the pending check available.
+	await expect(page.getByRole('link', { name: 'Open scene', exact: true })).toBeVisible();
+	await page.getByText(/Setup incomplete/).click();
 	const backupFileInput = page.getByLabel('Backup file');
 	const verifyPassphrase = page.getByLabel('Backup passphrase', { exact: true });
-	await expect(backupFileInput).toBeFocused();
 	await backupFileInput.setInputFiles(path);
 	await verifyPassphrase.fill(wrongPassphrase);
 	await page.getByRole('button', { name: 'Verify backup' }).click();
@@ -515,18 +582,12 @@ export async function createWorld(
 		'Could not verify backup. Check the file and passphrase.',
 		{ timeout: interactionTimeout }
 	);
-	await expect(page.getByRole('heading', { name: 'World ready' })).toHaveCount(0);
+	await expect(page.getByText(/Setup incomplete/)).toBeVisible();
 	await verifyPassphrase.fill(passphrase);
-	browserErrors?.worldProvisioning(handle);
 	await page.getByRole('button', { name: 'Verify backup' }).click();
-	await expect(page.getByRole('heading', { name: 'World ready' })).toBeVisible({
-		timeout: projectionTimeout
+	await expect(page.getByText('Backup verified', { exact: true })).toBeVisible({
+		timeout: interactionTimeout
 	});
-	const world = { did: created.did, handle, name, tenor: reserved.tenor, secrets };
-	await waitForWorld(page, world);
-	browserErrors?.provisioningComplete();
-	await page.getByRole('link', { name: 'Go to World' }).click();
-	await expect(page.getByRole('heading', { name })).toBeVisible({ timeout: interactionTimeout });
 
 	return world;
 }
@@ -551,7 +612,7 @@ export async function openPublicScene(
 ): Promise<string> {
 	await page.getByRole('link', { name: 'Open scene', exact: true }).click();
 	await expect(
-		page.getByRole('region', { name: 'Cast' }).getByText(owner.did, { exact: true })
+		page.getByRole('region', { name: 'Cast' }).getByText(`@${owner.handle}`, { exact: true })
 	).toBeVisible();
 	// Arm the exact scene before releasing its creation response: hydration can poll immediately.
 	const creationUrl = `${app}/xrpc/${openScene.OpenSceneNsid}`;
@@ -613,7 +674,7 @@ export async function openPublicScene(
 		timeout: interactionTimeout
 	});
 	await expect(
-		page.getByRole('region', { name: 'Cast' }).getByText(owner.did, { exact: true })
+		page.getByRole('region', { name: 'Cast' }).getByText(`@${owner.handle}`, { exact: true })
 	).toBeVisible();
 
 	return opened.scene;

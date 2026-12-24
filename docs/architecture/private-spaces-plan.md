@@ -19,14 +19,15 @@ under `crates/`.
 ## Starting a new members-only World
 
 The tenor’s `reserveMembersWorld`, `createMembersWorld` and `openMembersScene`
-methods are available only with `MOTET_TENOR_MEMBERS_WORLD_WRITES=true`. The
-production configuration does not set it. Each method requires its own service
+methods require either [invited mode](#private-play-for-invited-players) or
+`MOTET_TENOR_MEMBERS_WORLD_WRITES=true` on an isolated loopback listener.
+Do not combine the two modes. Each method requires its own service
 token; opening a scene also checks the actor’s current signed grant. These
 methods do not enforce Motet’s browser backup or consent steps for callers using
 a different client.
 
-In a controlled browser deployment, explicitly enable both the tenor setting
-above and the AppView’s `MOTET_APPVIEW_PRIVATE_CONSENT_PDS` for the approved
+In an isolated test stack, enable the loopback setting above and the
+AppView’s `MOTET_APPVIEW_PRIVATE_CONSENT_PDS` for the approved
 personal PDS and authorization-server origin. The signed-in web flow also
 requires its own server-side opt-in. `getMembersWorldCreationCapability` reads
 only the current AppView browser session: it does not refresh the account,
@@ -260,6 +261,29 @@ this is not a procedure for recovering a production private archive after loss.
 
 ## 4. Read and write one private scene end to end
 
+### Private play for invited players
+
+The OVH overlay sets `MOTET_INVITED_PLAYER_PDS` to the same HTTPS origin
+for AppView and tenor. It must also be the signup and private consent provider.
+This mode rejects the isolated stack's switches and private network access.
+It relies on the PDS requiring an invitation and refusing account migrations.
+
+A DID document can point at any PDS. For a private action, tenor resolves
+the document without using its usual five-second cache. It checks the endpoint
+on the document used to verify the service token and asks the player PDS
+whether the account is active. It checks invitation targets and delegated
+readers too. Generic Space management cannot change a private World's roster
+or cast. Public Worlds still accept players from other providers.
+
+A protected World does not accept sync callbacks. Readers request current
+state instead. Tenor discards queued sync updates for these Worlds but still
+sends revocations. After replay, a shard with protected Worlds cannot start
+with private play disabled. The isolated loopback modes remain explicit.
+
+The [OVH runbook](../../deploy/k8s/README.md) covers ingress, the separate
+protected store and the order of deployment. These checks do not convert
+existing Worlds or replace explicit consent to read or post.
+
 ### Run the controlled reader in an isolated stack
 
 `--members-play` (or `MOTET_MEMBERS_PLAY=true`) enables the AppView
@@ -306,10 +330,12 @@ public-only stack without the controlled flag and protected file needs no
 private deployment secrets.
 
 The browser requests one page with `readMemberScene` (same-origin POST,
-original cookie and sealed read choice). Only the released title and ordered
-post/withheld places are returned. The numeric continuation is a page position
-in that authorized scene, not an identifier or a grant; no record paths or
-totals are returned. The response and all refusals use `private, no-store`.
+original cookie and sealed read choice). The page includes the scene title
+and ordered places. A released post identifies the author by repository DID
+and can include a timestamp and the World’s roll. A withheld place reveals
+none of these. The numeric continuation is a page position, not an identifier
+or a grant. The response omits record paths and scene totals. Both success
+and refusal use `private, no-store`.
 
 **Scope:** open one Space per private scene cast using the tenor's conditional
 World Space writes (`SpaceWrite::swap`). Publish player posts to the author's
@@ -333,7 +359,7 @@ absent. The opener can pass a selection from the same validated tenor result;
 Motet never reconstructs that selection from the JSON reply. A selection is
 short-lived and lives only inside the current process. The consent callback
 cannot resume it after restart or serve a page.
-Only the explicitly controlled local configuration described above enables this path.
+Both the isolated reader and invited mode use these checks.
 
 The controlled browser bridge keeps one pending scene choice per original
 AppView session in PostgreSQL. AppView stores the verified choice sealed and
@@ -341,6 +367,13 @@ returns only an opaque ID, purpose and status. Status is read-only. Consent,
 cancel and post permission compare what the browser actually displayed. A
 cancelled or expired choice cannot change a newer grant when its OAuth callback
 arrives. The callback never opens, reads or posts to a scene.
+
+An opening claim and a provider callback each have at most two minutes.
+Selecting a scene or attaching a verified opening receipt gives the player
+up to two hours to read and write, never past login expiry. The choice does
+not grant access. AppView checks current permissions on every read and send.
+After expiry, a player can copy their unsent text or discard it. Motet does
+not transfer it to a new scene.
 
 A complete roster with one scene needs no label. With multiple scenes, the
 reader can select only an unambiguous label explicitly shared by the opener.

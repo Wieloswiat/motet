@@ -14,6 +14,7 @@
 //! ingestion uses [`admit`]; member requests also check current membership
 //! and record their actor in the decision's transaction.
 
+use motet_lexicons::at_motet_pilot_dicedefs::Request as RollRequest;
 use motet_rules::world::{Command, Outcome, ReadBack};
 use motet_rules::{Cid, Did, OperationId, SceneId, StrongRef};
 use thiserror::Error;
@@ -32,6 +33,7 @@ pub struct Fetched {
     pub author: Did,
     pub world: Did,
     pub scene: SceneId,
+    pub roll: Option<RollRequest>,
 }
 
 #[derive(Debug, Error)]
@@ -87,6 +89,8 @@ pub enum AdmitError {
     PrivateReadInvariant,
     #[error(transparent)]
     PrivatePublication(#[from] crate::publication::PublicationError),
+    #[error(transparent)]
+    Queue(#[from] crate::publication::QueueError),
     #[error(transparent)]
     Shard(#[from] SubmitError),
     #[error(transparent)]
@@ -164,6 +168,7 @@ async fn admit_inner(
         Some(actor) => {
             shard
                 .run(AdmitAs {
+                    roll: fetched.roll,
                     actor,
                     op: request.op,
                     post: read_back,
@@ -174,6 +179,7 @@ async fn admit_inner(
         None => {
             shard
                 .run(AdmitPublic {
+                    roll: fetched.roll,
                     world: request.world,
                     op: request.op,
                     post: read_back,
@@ -243,6 +249,7 @@ struct AdmitPublic {
     op: OperationId,
     post: ReadBack,
     replaces: Option<Cid>,
+    roll: Option<RollRequest>,
 }
 
 impl Op for AdmitPublic {
@@ -267,16 +274,16 @@ impl Op for AdmitPublic {
             Err(error) => return Err(error),
         }
         Ok(txn
-            .command(
+            .command_with_roll(
                 self.world,
                 self.op,
                 Command::Admit {
                     post: self.post,
                     replaces: self.replaces,
                 },
+                self.roll.as_ref(),
             )
-            .await
-            .map_err(SubmitError::from)?)
+            .await?)
     }
 }
 
@@ -343,6 +350,7 @@ struct AdmitAs {
     op: OperationId,
     post: ReadBack,
     replaces: Option<Cid>,
+    roll: Option<RollRequest>,
 }
 
 impl Op for AdmitAs {
@@ -363,16 +371,16 @@ impl Op for AdmitAs {
             .is_some_and(|world| world.has_operation(&self.op));
         let subject = (!seen).then(|| self.post.post.uri.clone());
         let applied = txn
-            .command(
+            .command_with_roll(
                 self.actor.world.clone(),
                 self.op,
                 Command::Admit {
                     post: self.post,
                     replaces: self.replaces,
                 },
+                self.roll.as_ref(),
             )
-            .await
-            .map_err(SubmitError::from)?
+            .await?
             .map_err(AdmitError::Rejected)?;
         // Refusals also consume an operation ID durably. Attribute the first
         // decision, but never attribute a retry or a reused operation ID.

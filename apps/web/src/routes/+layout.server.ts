@@ -51,5 +51,13 @@ export async function _sessionStatus(request: Request): Promise<SessionStatus> {
 export const load: LayoutServerLoad = async ({ request, setHeaders }) => {
 	setHeaders({ 'cache-control': 'private, no-store' });
 
-	return _sessionStatus(request);
+	const status = await _sessionStatus(request);
+	const operators = process.env.MOTET_ADMIN_DIDS?.split(',').map((did) => did.trim());
+
+	return {
+		...status,
+		canManageInvites: status.session !== null && operators?.includes(status.session.did) === true,
+		playerDomain: process.env.MOTET_WEB_PLAYER_HANDLE_DOMAIN ?? null,
+		memberPlayEnabled: process.env.MOTET_WEB_MEMBERS_PLAY === 'true'
+	};
 };

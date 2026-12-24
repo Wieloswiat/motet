@@ -178,10 +178,7 @@
 					<div style="display: flex; flex-direction: column">
 						<a
 							class="m-scene-row__root m-scene-row__root--unread_false"
-							href={resolve('/w/[world]/play/[scene]', {
-								world: 'gilded-reach',
-								scene: 'feast-of-lanterns'
-							})}
+							href={resolve('/design/w/gilded-reach/visitor#h-read')}
 							style="grid-template-columns: 3px minmax(0, 1fr) auto 5ch"
 						>
 							<span class="m-scene-row__marker" aria-hidden="true"></span>
@@ -272,7 +269,7 @@
 					</div>
 					<a
 						class="m-button m-button--variant_filled"
-						href={resolve('/w/[world]/apply', { world: 'gilded-reach' })}
+						href={resolve('/design/w/gilded-reach/apply')}
 						style="justify-content: center"
 						><span class="m-icon" aria-hidden="true">person_add</span><span>Apply to join</span></a
 					>

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: motet-player-pds
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: motet-player-pds
+  ports:
+    - name: http
+      port: 4800
+      targetPort: 4800
+    - name: invitations
+      port: 4801
+      targetPort: invitations

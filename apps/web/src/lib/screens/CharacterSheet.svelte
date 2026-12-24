@@ -18,7 +18,7 @@
 	<main id="main-content" tabindex="-1" class="m-world__page" style="padding-top: 24px">
 		<a
 			class="m-button m-button--variant_text m-button--size_sm"
-			href={resolve('/w/[world]/characters', { world: 'gilded-reach' })}
+			href={resolve('/design/w/gilded-reach/characters')}
 			style="margin-inline-start: -8px; margin-bottom: 16px"
 			><span class="m-icon" aria-hidden="true">arrow_back</span><span>Characters</span></a
 		>

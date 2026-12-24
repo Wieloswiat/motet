@@ -7,6 +7,7 @@ use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{SecondsFormat, Utc};
+use motet_lexicons::at_motet_pilot_dicedefs::Request as RollRequest;
 use motet_xrpc::{Caller, XrpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use crate::auth::{
 };
 use crate::private_spaces::credential::{ReaderError, SceneSelection};
 use crate::writes::client::Target;
+use crate::writes::post::{Register, content, decode_roll};
 
 use self::store::{Attempt, Claim, Journal};
 
@@ -41,19 +43,14 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(60);
 pub struct Draft {
     body: String,
     register: Register,
+    #[serde(default, deserialize_with = "decode_roll")]
+    roll: Option<RollRequest>,
 }
 
 impl std::fmt::Debug for Draft {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.debug_struct("Draft").finish_non_exhaustive()
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum Register {
-    InCharacter,
-    OutOfCharacter,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -104,8 +101,16 @@ fn validate_body(body: &str) -> Result<(), XrpcError> {
 
 impl Draft {
     fn record(&self, space: &SpaceUri, created_at: &str) -> Value {
-        json!({"$type": POST, "world":space.space_did, "scene":space.space_key.as_str(),
-               "body":self.body, "register":self.register, "createdAt":created_at})
+        let mut record = content(
+            &space.space_did,
+            space.space_key.as_str(),
+            &self.body,
+            self.register,
+            self.roll.as_ref(),
+        );
+        record.insert("$type".into(), json!(POST));
+        record.insert("createdAt".into(), json!(created_at));
+        Value::Object(record)
     }
 }
 
@@ -218,10 +223,10 @@ pub async fn retry(state: &State, caller: &Caller, headers: &HeaderMap, id: Uuid
 
 /// Read an attempt's current coarse status without doing any remote work.
 pub async fn status(state: &State, caller: &Caller, headers: &HeaderMap, id: Uuid) -> Result<Progress, XrpcError> {
-    bounded(async {
+    bounded(Box::pin(async {
         let request = Request::new(state, caller, headers, id).await?;
         request.load().await.map(|row| row.progress)
-    })
+    }))
     .await
 }
 

@@ -10,7 +10,11 @@
 				"type": "object",
 				"required": ["world", "scene", "body", "register", "createdAt"],
 				"properties": {
-					"world": { "type": "string", "format": "did", "description": "The World, by its DID." },
+					"world": {
+						"type": "string",
+						"format": "did",
+						"description": "The World, by its DID."
+					},
 					"scene": {
 						"type": "string",
 						"format": "record-key",
@@ -30,7 +34,10 @@
 						"maxLength": 65536,
 						"description": "Typst source. Never rendered output."
 					},
-					"lang": { "type": "string", "format": "language" },
+					"lang": {
+						"type": "string",
+						"format": "language"
+					},
 					"reply": {
 						"type": "ref",
 						"ref": "com.atproto.repo.strongRef",
@@ -44,6 +51,10 @@
 						"type": "string",
 						"format": "datetime",
 						"description": "When it was written. Shown, never used for order."
+					},
+					"roll": {
+						"type": "ref",
+						"ref": "at.motet.pilot.diceDefs#request"
 					}
 				}
 			}

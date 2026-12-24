@@ -22,6 +22,9 @@
 			</p>
 			<div class="error-actions">
 				<a class="m-button m-button--variant_filled" href={resolve('/')}>Home</a>
+				{#if page.status === 404 && page.data.memberPlayEnabled && page.data.session}
+					<a class="m-button" href={resolve('/play/continue')}>Your Worlds and invitations</a>
+				{/if}
 			</div>
 		</section>
 	</main>
@@ -66,6 +69,7 @@
 	}
 	.error-actions {
 		display: flex;
+		flex-wrap: wrap;
 		gap: 8px;
 		margin-top: 6px;
 	}

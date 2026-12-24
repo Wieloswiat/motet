@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use atproto_space::{RecordUri, SpaceUri};
 use motet_lexicons::Record as _;
+use motet_lexicons::at_motet_pilot_dicedefs::Result as Roll;
 use motet_lexicons::{
     at_motet_pilot_admission::Admission, at_motet_pilot_closing::Closing, at_motet_pilot_post::Post,
     at_motet_pilot_scene::Scene,
@@ -15,6 +16,7 @@ use crate::archive::private::evidence::WorldDecision;
 use crate::archive::private::selective::Admission as AdmissionPin;
 use crate::archive::private::{Locator, RecordAddress, RecordPin, RepoScope, SnapshotHead};
 use crate::private_spaces::access::SpaceGeneration;
+use crate::private_spaces::snapshot::VerifiedSceneRepo;
 
 // A ceiling on World decision history examined, not just on replies returned.
 const DECISION_LIMIT: i64 = 512;
@@ -102,6 +104,26 @@ pub(crate) struct RefreshPlan {
     scene: BodyRef,
     // Includes at most one continuation candidate, which is not hydrated.
     candidates: Vec<Candidate>,
+}
+
+impl RefreshPlan {
+    // Use this read's verified World bytes, not a second archive fetch or
+    // additional permanent facts about the roll. Never hydrate the lookahead.
+    pub(crate) fn rolls(&self, world: &VerifiedSceneRepo) -> Result<BTreeMap<Place, Roll>, RefreshError> {
+        RepoScope::for_job(&self.audience, &self.audience.space.authority)
+            .check(world)
+            .map_err(|_| RefreshError::Unavailable)?;
+        if SnapshotHead::verified(world).as_ref().ok() != Some(&self.world_head) {
+            return Err(RefreshError::Stale);
+        }
+        Ok(self
+            .candidates
+            .iter()
+            .take(PAGE_SIZE)
+            .filter(|candidate| !candidate.closed)
+            .filter_map(|candidate| candidate.roll(world).map(|roll| (candidate.admission.place, roll)))
+            .collect())
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -609,6 +631,27 @@ impl PostObservation {
 }
 
 impl Candidate {
+    fn roll(&self, world: &VerifiedSceneRepo) -> Option<Roll> {
+        let (_, key) = self.admission.uri.rsplit_once('/')?;
+        let records = world.records();
+        let index = records
+            .binary_search_by(|record| (record.collection.as_str(), record.rkey.as_str()).cmp(&(Admission::NSID, key)))
+            .ok()?;
+        let record = records.get(index)?;
+        if record.cid.to_string() != self.admission.cid {
+            return None;
+        }
+        let decision: Admission = atproto_dasl::from_slice(&record.value).ok()?;
+        let roll = decision.roll?;
+        (roll.is_simple()
+            && decision.post.cid == self.cid
+            && decision.post.uri == self.post.to_string()
+            && decision.author == self.post.author_did
+            && decision.place.epoch == i64::from(self.admission.place.epoch)
+            && u64::try_from(decision.place.seq) == Ok(self.admission.place.seq))
+        .then_some(roll)
+    }
+
     fn exact_post(&self) -> ExactPost {
         ExactPost {
             author: self.post.author_did.clone(),

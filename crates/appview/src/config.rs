@@ -78,6 +78,10 @@ pub struct Serve {
     #[arg(long, env = "MOTET_MEMBERS_PLAY")]
     pub members_play: bool,
 
+    /// Run invited play with this HTTPS origin as both signup host and consent provider.
+    #[arg(long, env = "MOTET_INVITED_PLAYER_PDS")]
+    pub invited_player_pds: Option<String>,
+
     /// The DID this AppView answers service auth for, with its fragment.
     #[arg(
         long,
@@ -113,6 +117,14 @@ pub struct Serve {
     #[arg(long, env = "MOTET_APPVIEW_SESSION_KEY_FILE")]
     pub session_key_file: PathBuf,
 
+    /// Exact PLC DIDs allowed to manage player signup invitations.
+    #[arg(long, env = "MOTET_ADMIN_DIDS", default_value = "")]
+    pub admin_dids: String,
+
+    /// Dedicated invitation credential. Never set the PDS master password here.
+    #[arg(long, env = "MOTET_INVITE_PASSWORD", hide_env_values = true)]
+    pub invite_password: Option<String>,
+
     /// Tap HTTP(S) URL. Without it, only the API runs.
     #[arg(long, env = "MOTET_APPVIEW_TAP_URL")]
     pub tap_url: Option<String>,
@@ -123,8 +135,31 @@ pub struct Serve {
 }
 
 impl Serve {
-    pub fn validate_members_play(&self) -> anyhow::Result<()> {
-        if self.members_play {
+    /// Return whether to install the private routes, before touching the database or archive.
+    pub fn validate_members_play(&self) -> anyhow::Result<bool> {
+        if let Some(provider) = &self.invited_player_pds {
+            ensure!(
+                !self.members_play && self.private_consent_pds.is_none() && !self.config.allow_private_network,
+                "invited play cannot use development networking or controlled play settings"
+            );
+            ensure!(provider == &self.default_pds, "invited play must use the signup PDS");
+            for origin in [
+                provider,
+                &self.public_origin,
+                &self.tenor_url,
+                &self.config.plc_directory,
+            ] {
+                let parsed = Url::parse(origin).context("invalid invited play origin")?;
+                ensure!(
+                    parsed.scheme() == "https"
+                        && parsed.port().is_none()
+                        && parsed.origin().ascii_serialization() == *origin,
+                    "invited play requires canonical HTTPS origins"
+                );
+                atproto_identity::validation::validate_service_endpoint(origin)
+                    .context("invited play requires public DNS hostnames")?;
+            }
+        } else if self.members_play {
             ensure!(
                 self.listen.ip().is_loopback(),
                 "members play requires a loopback AppView listener"
@@ -133,16 +168,18 @@ impl Serve {
                 self.private_consent_pds.is_some(),
                 "members play requires a configured private consent provider"
             );
-            ensure!(
-                self.config.private_archive_file.is_some(),
-                "members play requires protected archive configuration"
-            );
-            ensure!(
-                self.request_timeout_secs >= 45,
-                "members play requires an AppView request timeout of at least 45 seconds"
-            );
+        } else {
+            return Ok(false);
         }
-        Ok(())
+        ensure!(
+            self.config.private_archive_file.is_some(),
+            "members play requires protected archive configuration"
+        );
+        ensure!(
+            self.request_timeout_secs >= 45,
+            "members play requires an AppView request timeout of at least 45 seconds"
+        );
+        Ok(true)
     }
 }
 
@@ -350,6 +387,7 @@ mod tests {
             config: public_config(),
             listen: "0.0.0.0:2583".parse().expect("ordinary listener"),
             members_play: false,
+            invited_player_pds: None,
             service_did: "did:web:app.example.test#motet_appview".into(),
             public_origin: "https://app.example.test".into(),
             default_pds: "https://pds.example.test".into(),
@@ -360,8 +398,10 @@ mod tests {
             session_key_file: "session".into(),
             tap_url: None,
             tap_admin_password: None,
+            admin_dids: String::new(),
+            invite_password: None,
         };
-        assert!(args.validate_members_play().is_ok());
+        assert!(!args.validate_members_play().expect("ordinary server"));
         args.members_play = true;
         assert!(args.validate_members_play().is_err());
         args.listen = "127.0.0.1:2583".parse().expect("loopback listener");
@@ -370,6 +410,22 @@ mod tests {
         args.config.private_archive_file = Some("protected.json".into());
         assert!(args.validate_members_play().is_err());
         args.request_timeout_secs = 45;
-        assert!(args.validate_members_play().is_ok());
+        assert!(args.validate_members_play().expect("controlled play"));
+
+        // A non-loopback listener must never inherit development consent or network access.
+        args.listen = "0.0.0.0:2583".parse().expect("pod listener");
+        assert!(args.validate_members_play().is_err());
+        args.invited_player_pds = Some(args.default_pds.clone());
+        assert!(args.validate_members_play().is_err());
+        args.members_play = false;
+        args.private_consent_pds = None;
+        assert!(args.validate_members_play().is_err());
+        args.config.allow_private_network = false;
+        assert!(args.validate_members_play().expect("invited play"));
+        args.invited_player_pds = Some("https://other.example.test".into());
+        assert!(args.validate_members_play().is_err());
+        args.default_pds = "http://pds.example.test".into();
+        args.invited_player_pds = Some(args.default_pds.clone());
+        assert!(args.validate_members_play().is_err());
     }
 }

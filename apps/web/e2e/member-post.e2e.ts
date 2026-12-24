@@ -1,4 +1,6 @@
 import { expect, test, type Page, type Response } from '@playwright/test';
+import type { at_motet_pilot_dicedefs as dice } from '@motet/lexicons';
+import { attachRoll, expectWorldRoll } from './roll-support.js';
 import { app, interactionTimeout, signUp, uniqueLabel, type Account } from './journey-support.js';
 import { consent } from './members-world-support.js';
 import {
@@ -16,18 +18,16 @@ const enabled = process.env.MOTET_E2E_MEMBERS_POST === 'enabled';
 const play = `${app}/play/continue`;
 const postMethod = '/xrpc/at.motet.pilot.submitMembersPost';
 const readMethod = '/xrpc/at.motet.pilot.readMemberScene';
-const postAttemptStorage = 'motet.membersPostAttempt.v1';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
 
 async function findSceneThroughRoster(page: Page, account: Account, world: string): Promise<void> {
 	await page.goto('/');
-	await page.getByRole('button', { name: 'Find a World' }).click();
-	await page.getByRole('link', { name: 'Open with member access' }).click();
-	await checkKnownWorld(page, world, 'consent-required');
+	await page.getByRole('link', { name: 'Your Worlds and invitations' }).click();
+	await checkKnownWorld(page, world, 'consent-required', account);
 	await page.getByRole('button', { name: 'Allow member access check' }).click();
 	await consent(page, account, true, '/play/continue');
-	await checkKnownWorld(page, world, 'authorized');
+	await checkKnownWorld(page, world, 'authorized', account);
 }
 
 async function viewScene(page: Page, title: string): Promise<Response> {
@@ -103,7 +103,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		});
 
 		memberPlayStage(info, 'Invite a player and accept with their own account');
-		await joinByInvitation(alice, bob, world, bobAccount.did);
+		await joinByInvitation(alice, bob, world, bobAccount);
 		await reviewScene(alice, title, bobAccount.did);
 		await alice.getByRole('button', { name: 'Open scene', exact: true }).click();
 		await alice
@@ -114,7 +114,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		const alicePosts = alice.getByRole('region', { name: 'Admitted posts' });
 
 		await expect(alicePosts.getByRole('article')).toHaveCount(0);
-		memberPlayStage(info, 'Discover the scene from the known World and approve reading');
+		memberPlayStage(info, 'Discover the scene through the World list and approve reading');
 		await findSceneThroughRoster(bob, bobAccount, world);
 		await approveSceneRead(bob, bobAccount);
 		await viewScene(bob, title);
@@ -128,16 +128,27 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		const editor = bob.getByRole('textbox', { name: 'Write a post' });
 
 		await editor.fill('A draft that must disappear on reload');
+		await editor.press('End');
+
+		const leave = bob.waitForEvent('dialog').then(async (dialog) => {
+			await dialog.accept();
+
+			return dialog.type();
+		});
+
 		await bob.reload();
+		expect(await leave).toBe('beforeunload');
 		await viewScene(bob, title);
 		await expect(editor).toHaveValue('');
 		expect(actions).toEqual([]);
 		await bob.getByLabel('Posting as').selectOption('out-of-character');
 		await editor.fill(text);
+		const request = { count: 3, sides: 8, modifier: -2 };
+		await attachRoll(bob, request);
 		memberPlayStage(info, 'Send once and require a durable admission receipt');
 		const submitted = waitForPost(bob, 'send');
 
-		await bob.getByRole('button', { name: 'Post', exact: true }).click();
+		await editor.press('Control+Enter');
 		const response = await submitted;
 
 		expect(response.status()).toBe(200);
@@ -147,6 +158,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 			await response.json();
 
 		const attempt: string = response.request().postDataJSON().attempt;
+		expect(response.request().postDataJSON().roll).toEqual(request);
 
 		expect(receipt.status).toBe('admitted');
 		expect(receipt.published, 'World admission must be durably published before reading').toBe(
@@ -171,19 +183,34 @@ test('a cast member explicitly posts and a different member reads the exact admi
 				place: { epoch: number; seq: number };
 				body?: string;
 				register?: string;
+				author?: string;
+				createdAt?: string;
+				roll?: dice.Result;
 			}[];
 		} = await readable.json();
 
+		const createdAt = page.places[0]?.createdAt ?? '';
+		expect(Number.isFinite(Date.parse(createdAt))).toBe(true);
 		expect(page.places).toEqual([
 			{
 				kind: 'post',
 				place: { epoch: receipt.epoch, seq: receipt.seq },
 				body: text,
-				register: 'out-of-character'
+				register: 'out-of-character',
+				author: bobAccount.did,
+				createdAt,
+				roll: page.places[0].roll
 			}
 		]);
-		await expect(alicePosts.getByRole('article')).toHaveCount(1);
-		await expect(alicePosts.getByText(text, { exact: true })).toBeVisible();
+		const article = alicePosts.getByRole('article');
+		await expect(article).toHaveCount(1);
+		await expect(article.getByText(text, { exact: true })).toBeVisible();
+		await expectWorldRoll(article, request, page.places[0].roll);
+		await expect(article.getByText('3d8-2', { exact: true })).toBeVisible();
+		await expect(article.locator('time')).toBeVisible();
+		await expect(article.locator('time')).toHaveAttribute('datetime', createdAt);
+		await article.locator('summary').click();
+		await expect(article.getByText(bobAccount.did, { exact: true })).toBeVisible();
 
 		memberPlayStage(info, 'Reload and check the same attempt explicitly');
 		await bob.reload();
@@ -210,7 +237,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		}));
 
 		expect(saved.tab.filter(([key]) => key.startsWith('motet.members'))).toEqual([
-			[postAttemptStorage, attempt]
+			[`motet.membersPostAttempt.v2:${bobAccount.did}`, attempt]
 		]);
 
 		for (const value of [text, title, world]) {
