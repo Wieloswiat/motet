@@ -46,6 +46,39 @@ def account(pds, handle, password):
     )
 
 
+def check_reserved_handle(pds, handle, password, token):
+    """A name blocked at signup must not be claimable by renaming an account."""
+    if pds != "https://pds.motet.test":
+        raise ValueError("handle reservation checks require the local test PDS")
+    admin = "http://127.0.0.1:4800/xrpc/com.atproto-crates.pds.admin."
+    auth = basic(os.environ["MOTET_TEST_PDS_ADMIN_PASSWORD"])
+    entry = {"kind": "handle", "value": handle}
+    if not request(admin + "addDenylistEntry", entry, auth)["added"]:
+        raise AssertionError("expected a fresh disposable name")
+    try:
+        try:
+            account(pds, handle, password)
+        except XrpcError as error:
+            if error.status != 400 or error.body["error"] != "BlockedHandle":
+                raise
+        else:
+            raise AssertionError("reserved handle was assigned at signup")
+        try:
+            request(
+                f"{pds}/xrpc/com.atproto.identity.updateHandle",
+                {"handle": handle},
+                "Bearer " + token,
+            )
+        except XrpcError as error:
+            if error.status != 400 or error.body["error"] != "HandleNotAvailable":
+                raise
+        else:
+            raise AssertionError("existing player claimed a reserved handle")
+    finally:
+        request(admin + "removeDenylistEntry", entry, auth)
+    print("PASS: a reserved name cannot be taken by signup or rename.")
+
+
 def main():
     relay = os.environ["MOTET_RELAY_URL"].rstrip("/")
     pds = os.environ["MOTET_PDS_RS_URL"].rstrip("/")
@@ -61,6 +94,9 @@ def main():
         handle = f"{name[0]}{run_id[:12]}.pds.motet.test"
         session = account(pds, handle, password)
         did = session["did"]
+        if name == "alice":
+            reserved = f"former{run_id[:12]}.pds.motet.test"
+            check_reserved_handle(pds, reserved, password, session["accessJwt"])
         record = {
             "$type": collection,
             "displayName": f"{handle} {run_id}",

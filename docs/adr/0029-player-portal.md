@@ -2,7 +2,8 @@
 
 Status: Accepted. Extends the patch scope of [0017](0017-rust-pds-local-network.md)
 for presentation only. The network and origin rules in
-[0019](0019-local-tls-for-oauth.md) still apply.
+[0019](0019-local-tls-for-oauth.md) still apply. The separate handle check
+is covered by [0030](0030-reserved-handles.md).
 
 ## Context
 

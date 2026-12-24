@@ -7,4 +7,4 @@ resources:
 images:
   - name: motet-pds-rs
     newName: localhost:5000/motet-pds-rs
-    digest: sha256:80ec069551c7a9ee5bd6713e879a9b7619806698ccb099110aee004ae5a825f2
+    digest: sha256:70de02aa57e16e405ef5e160c1caa4a09c98d15bbd7a520d3da1048ca1737241

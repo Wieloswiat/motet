@@ -1,0 +1,23 @@
+--- a/crates/atproto-pds/src/http/identity_handlers.rs
++++ b/crates/atproto-pds/src/http/identity_handlers.rs
+@@ -222,6 +222,20 @@
+         .await
+         .map_err(XrpcError::from)?
+         && row.did != did
++    {
++        return Err(crate::errors::PdsError::HandleNotAvailable { handle }.into());
++    }
++
++    // A name reserved against signup must not be claimable by renaming
++    // an existing account. Check before the PLC update, just like uniqueness.
++    if let Some(manager) = &state.account_manager
++        && crate::denylist::contains(
++            &manager.account_pool(),
++            crate::denylist::KIND_HANDLE,
++            &handle,
++        )
++        .await
++        .map_err(XrpcError::from)?
+     {
+         return Err(crate::errors::PdsError::HandleNotAvailable { handle }.into());
+     }

@@ -265,6 +265,7 @@ in
       PDS_INVITE_REQUIRED = "false";
       PDS_SIGNUP_EMAIL_VERIFICATION = "false";
       PDS_ALLOW_DEV_DEFAULTS = "true";
+      PDS_ADMIN_PASSWORD = networkPassword;
       PDS_SERVICE_HANDLE_DOMAINS = ".pds.motet.test";
       PDS_DATA_DIRECTORY = "${networkState}/pds-rs";
       PDS_LEXICON_DIR = "${../lexicons}";
@@ -404,6 +405,7 @@ in
     MOTET_ALLOW_PRIVATE_NETWORK = "true";
     MOTET_RELAY_ADMIN_PASSWORD = networkPassword;
     MOTET_TAP_ADMIN_PASSWORD = networkPassword;
+    MOTET_TEST_PDS_ADMIN_PASSWORD = networkPassword;
     MOTET_TLS_DIR = tlsDir;
     MOTET_TLS_CERT = "${tlsDir}/server.crt";
     MOTET_TLS_KEY = "${tlsDir}/server.key";

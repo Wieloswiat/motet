@@ -2,6 +2,7 @@
 
 Status: Accepted. Supersedes [0016](0016-local-atproto-network.md)'s two-PDS
 requirement and its patch scope; the rest of 0016 stands.
+[0030](0030-reserved-handles.md) adds a check on player handle changes.
 
 ## Context
 

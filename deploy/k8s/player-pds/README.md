@@ -61,6 +61,29 @@ check. `kubectl port-forward` is sufficient; do not expose port 4800. Check
 A green readiness check does not verify mail delivery. Return to zero when
 the check is complete.
 
+## Moving a player to a different handle
+
+Keep signup under `.player.motet.at`. For a player who controls another
+name, verify its `_atproto` TXT record points to their existing DID.
+Never grant operator rights to a handle.
+
+1. Run `network-smoke` on the candidate. A reserved name must be unavailable
+   both at signup and when another player changes handles.
+2. From the private PDS admin interface, reserve the old handle with
+   `com.atproto-crates.pds.admin.addDenylistEntry` (`kind: handle`). Check
+   `checkDenylist` before moving the account. Keep admin credentials in the
+   PDS pod. Never expose the admin routes through the public edge.
+3. Use `com.atproto.admin.updateAccountHandle` with the original DID. On an
+   uncertain result, check the PDS and PLC directory before doing anything
+   else. The new name must resolve to the DID and the DID must claim that
+   name. Check that the old name is still reserved.
+
+The PDS uses `PDS_JWT_SECRET` to look up reservations. If that secret must
+change, re-add and verify the reserved names before reopening the service.
+Keep a private operator list: the database cannot reconstruct the names.
+Do not roll back to an image that ignores reservations on rename. A local
+restore cannot undo a public PLC change.
+
 ## Recovering account data
 
 Run `recovery.py` on a trusted Linux operator host **off the node**. Use

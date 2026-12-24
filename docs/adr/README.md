@@ -43,3 +43,4 @@ prefer concrete actions and examples to new jargon.
 | [0027](0027-typst-rendering.md)                | Compile Typst on the server into sanitized HTML and vector artifacts  | Accepted; supersedes output roadmap of 0008                        |
 | [0028](0028-atmosphere-groups-beta.md)         | Read public Atmosphere Groups metadata without changing hosted Worlds | Accepted for public reads                                          |
 | [0029](0029-player-portal.md)                  | Style the hosted player account pages in the Rust PDS                 | Accepted; extends 0017 for presentation only                       |
+| [0030](0030-reserved-handles.md)               | Check reserved player handles on rename                               | Accepted; extends 0017 and 0029                                    |
