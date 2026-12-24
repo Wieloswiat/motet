@@ -16,11 +16,11 @@ use super::{
 
 const METHOD: &str = "at.motet.pilot.play.membership";
 
-fn invite(op: &str) -> Value {
+pub(super) fn invite(op: &str) -> Value {
     json!({"world":WORLD,"action":"invite","member":STRANGER,"op":op})
 }
 
-fn respond(revision: &Value, action: &str) -> Value {
+pub(super) fn respond(revision: &Value, action: &str) -> Value {
     json!({"world":WORLD,"action":action,"revision":revision,"op":action})
 }
 

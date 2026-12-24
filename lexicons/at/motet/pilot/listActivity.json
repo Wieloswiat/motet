@@ -1,0 +1,62 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.listActivity",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check the signed-in player’s current activity in public Worlds on the configured tenor. Requires X-Motet-Account. Items can be absent while the public index catches up.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 1024,
+							"description": "Opaque continuation for this player. An empty page can have a continuation."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "items"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"items": {
+							"type": "array",
+							"maxLength": 12,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.play.listActivity#item"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 1024,
+							"description": "Opaque continuation for this player. An empty page can have a continuation."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

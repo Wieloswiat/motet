@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: motet-appview
+  namespace: motet
+spec:
+  template:
+    spec:
+      # fsGroup adds group permissions to projected Secrets. Stage just the two
+      # mail fields as AppView's own files. Neither sidecar needs these credentials.
+      initContainers:
+        - name: stage-inbox-email
+          image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command:
+            - sh
+            - -eu
+            - -c
+            - |
+              umask 077
+              for field in smtp-url sender; do
+                test -s "/input/$field"
+                cat "/input/$field" > "/client/$field"
+                chmod 0600 "/client/$field"
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: inbox-email-input
+              mountPath: /input
+              readOnly: true
+            - name: inbox-email
+              mountPath: /client
+      containers:
+        - name: appview
+          env:
+            - name: MOTET_APPVIEW_INBOX_EMAIL_CONFIG
+              value: /run/motet-mail
+          volumeMounts:
+            - name: inbox-email
+              mountPath: /run/motet-mail
+              readOnly: true
+      volumes:
+        - name: inbox-email-input
+          secret:
+            secretName: motet-player-pds-mail
+            defaultMode: 0440
+            items:
+              - key: PDS_EMAIL_SMTP_URL
+                path: smtp-url
+              - key: PDS_EMAIL_FROM_ADDRESS
+                path: sender
+        - name: inbox-email
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi

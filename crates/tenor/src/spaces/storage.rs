@@ -111,18 +111,7 @@ impl View<'_, '_> {
 
     async fn scan(self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> SpaceResult<Vec<(Bytes, Bytes)>> {
         match self {
-            Self::Txn(txn) => {
-                // Txn::scan merges the overlay but has no seek cursor.
-                let mut rows = txn
-                    .scan(prefix, if after.is_some() { usize::MAX } else { limit })
-                    .await
-                    .map_err(storage_error)?;
-                if let Some(after) = after {
-                    rows.retain(|(key, _)| key.as_ref() > after);
-                    rows.truncate(limit);
-                }
-                Ok(rows)
-            }
+            Self::Txn(txn) => txn.scan_after(prefix, after, limit).await.map_err(storage_error),
             Self::Reader(reader) => reader.scan(prefix, after, limit).await.map_err(storage_error),
         }
     }

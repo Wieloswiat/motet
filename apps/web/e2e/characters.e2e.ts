@@ -171,6 +171,28 @@ test('a speaker chosen on a new card survives reload and links readers to the pu
 			}
 		]);
 
+	// A stale cursor could hide the card, and a bare key could open another account’s
+	// editor. Returning through the public sheet must start an empty post as this card.
+	const settings = await page.context().newPage();
+	await settings.setViewportSize(viewport);
+	await settings.goto(`/w/${encodeURIComponent(world.did)}/settings?cursor=unrelated`);
+	const pin = new URLSearchParams({ author: owner.did, world: world.did });
+	await expect(settings.getByRole('link', { name: /Manage card/ })).toHaveAttribute(
+		'href',
+		`/characters/${card.rkey}?${pin}`
+	);
+	const sheet = settings.getByRole('link', { name: /^Rowan/ });
+	await sheet.scrollIntoViewIfNeeded();
+	await expect(sheet.locator('img')).toHaveJSProperty('naturalWidth', 48);
+	await sheet.click();
+	await settings.getByRole('button', { name: 'Scenes', exact: true }).click();
+	await settings.getByRole('link', { name: /^Write as Rowan/ }).click();
+	await expect(settings.getByRole('combobox', { name: 'Character', exact: true })).toHaveValue(
+		card.uri
+	);
+	await expect(settings.getByRole('textbox', { name: 'Write a post' })).toHaveValue('');
+	await settings.close();
+
 	const reader = await browser.newContext({ baseURL: app, viewport });
 
 	try {
@@ -191,6 +213,7 @@ test('a speaker chosen on a new card survives reload and links readers to the pu
 		await expect(visitor.getByText(card.cid, { exact: true })).toBeVisible();
 		await visitor.getByRole('button', { name: 'Scenes', exact: true }).click();
 		await expect(visitor.getByRole('link', { name: title })).toBeVisible();
+		await expect(visitor.getByRole('link', { name: /Write as/ })).toHaveCount(0);
 	} finally {
 		await reader.close();
 	}

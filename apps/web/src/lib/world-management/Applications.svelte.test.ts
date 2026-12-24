@@ -273,7 +273,8 @@ it('offers the existing invitation instead of collecting answers', async () => {
 	expect(requests).toEqual([{ action: 'status', actor, world }]);
 });
 
-// An open join must neither bypass consent nor send answers left on the previous approval form.
+// A join must neither bypass consent nor send old answers. A global character link
+// would lose the World the player just joined.
 it('joins only against the reviewed open revision without sending old answers', async () => {
 	const open = { ...status, joinPolicy: 'open', details: { ...details, joinPolicy: 'open' } };
 	const requests = replies(Response.json(open), Response.json({ ...open, member: true }));
@@ -283,6 +284,9 @@ it('joins only against the reviewed open revision without sending old answers', 
 	await screen.getByRole('checkbox').click();
 	await join.click();
 	await expect.element(screen.getByRole('link', { name: 'Go to scenes' })).toBeVisible();
+	await expect
+		.element(screen.getByRole('link', { name: 'Your characters here' }))
+		.toHaveAttribute('href', `/w/${encodeURIComponent(world)}/characters?show=mine`);
 	expect(requests[1]).toEqual({
 		actor,
 		world,

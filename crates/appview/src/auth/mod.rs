@@ -5,6 +5,8 @@
 
 mod accounts;
 pub(crate) use accounts::matches_account;
+mod inbox_email;
+pub use inbox_email::check_inbox_email;
 pub mod login;
 pub mod pds;
 mod players;
@@ -59,6 +61,7 @@ pub struct Server {
     private_consent: Option<private_consent::Config>,
     member_scene_continuation: bool,
     players: players::Directory,
+    mail: Option<Arc<dyn inbox_email::Mailer>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -129,6 +132,7 @@ impl Server {
             private_consent: None,
             member_scene_continuation: false,
             players: players::Directory::default(),
+            mail: None,
         }))
     }
 
@@ -247,6 +251,34 @@ impl Server {
         })
     }
 
+    /// Recheck the selected account and permission before returning personal
+    /// activity. The PDS can narrow the grant while refreshing its token.
+    pub(crate) async fn check_browser_rpc(
+        &self,
+        headers: &HeaderMap,
+        did: &str,
+        audience: &str,
+        method: &str,
+    ) -> Result<(), XrpcError> {
+        let cookie = accounts::browser_cookie(headers)
+            .map_err(|_| XrpcError::AuthRequired)?
+            .ok_or(XrpcError::AuthRequired)?;
+        let session = accounts::authenticate(&self.store, cookie, false)
+            .await
+            .map_err(|_| XrpcError::Internal)?
+            .ok_or(XrpcError::AuthRequired)?;
+        let grant = session.grant;
+        if grant.did != did || !matches_account(headers, did, true) {
+            return Err(XrpcError::AuthRequired);
+        }
+        if grant.expires_at <= Utc::now().timestamp()
+            || !atproto_oauth::scopes::ScopesSet::from_scope_string_for(&grant.scope, did).allows_rpc(method, audience)
+        {
+            return Err(oauth_session_required());
+        }
+        Ok(())
+    }
+
     /// Authorizes an AppView PDS or tenor delegation for either a browser
     /// session cookie or a single-use `Caller::Service` token backed by an
     /// active unrevoked AppView OAuth grant.
@@ -317,6 +349,7 @@ impl Server {
             .route("/oauth/sign-up", post(sign_up))
             .route("/oauth/callback", get(callback))
             .route("/oauth/players", post(players::search))
+            .route("/oauth/inbox-email", post(inbox_email::handle))
             .route("/oauth/accounts", get(accounts::list))
             .route("/oauth/switch", post(accounts::switch))
             .route("/oauth/sign-out", post(accounts::sign_out))

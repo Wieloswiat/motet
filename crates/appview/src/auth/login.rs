@@ -46,6 +46,7 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.manageWorld?aud=* ",
     "rpc:at.motet.pilot.play.editLore?aud=* ",
     "rpc:at.motet.pilot.play.applications?aud=* ",
+    "rpc:at.motet.pilot.play.listActivity?aud=* ",
     "rpc:at.motet.pilot.play.listMemberWorlds?aud=* ",
     "rpc:at.motet.pilot.play.submitAdmission?aud=*",
 );

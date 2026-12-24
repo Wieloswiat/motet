@@ -34,7 +34,7 @@ pub(crate) mod private_scene;
 pub(crate) use private::selective::{RetentionPermit, RetentionPlan};
 
 /// Bump with any change to `schema.sql` or to what [`apply`] writes.
-pub const PROJECTION_VERSION: i32 = 11;
+pub const PROJECTION_VERSION: i32 = 12;
 
 /// The schema the API reads.
 pub const LIVE: &str = "projection";
@@ -259,7 +259,7 @@ pub(crate) async fn apply_batch(
         return Err(bad_order());
     }
     match batch {
-        ApplyBatch::Public(events) => apply_public(&mut tx, seq, events).await?,
+        ApplyBatch::Public(events) => apply_public(&mut tx, seq, position, events).await?,
         ApplyBatch::Private(scope, evidence, locator) => {
             private::apply(&mut tx, position, scope, evidence, locator).await?;
         }
@@ -275,10 +275,15 @@ pub(crate) async fn apply_batch(
     Ok(())
 }
 
-async fn apply_public(conn: &mut PgConnection, seq: Seq, events: &[Event]) -> Result<(), ProjectionError> {
+async fn apply_public(
+    conn: &mut PgConnection,
+    seq: Seq,
+    position: i64,
+    events: &[Event],
+) -> Result<(), ProjectionError> {
     for event in events {
         match event {
-            Event::Record(record) => apply_record(conn, seq, record).await?,
+            Event::Record(record) => apply_record(conn, seq, position, record).await?,
             Event::SpaceRecord(record) => apply_space_record(conn, seq, record).await?,
             // Account and identity events carry no repo revision. Ordering
             // them against a redelivery is open (Tap's event IDs are the
@@ -309,7 +314,12 @@ async fn apply_public(conn: &mut PgConnection, seq: Seq, events: &[Event]) -> Re
     Ok(())
 }
 
-async fn apply_record(conn: &mut PgConnection, seq: Seq, e: &RecordEvent) -> Result<(), ProjectionError> {
+async fn apply_record(
+    conn: &mut PgConnection,
+    seq: Seq,
+    position: i64,
+    e: &RecordEvent,
+) -> Result<(), ProjectionError> {
     let uri = e.uri();
     let (cid, record) = match e.action {
         Action::Delete => {
@@ -335,13 +345,15 @@ async fn apply_record(conn: &mut PgConnection, seq: Seq, e: &RecordEvent) -> Res
             let cid = e.cid.as_deref().ok_or_else(|| malformed("a CID"))?;
             let record = e.record.as_ref().ok_or_else(|| malformed("a record"))?;
             sqlx::query(
-                "INSERT INTO observed_versions AS v (uri, cid, rev, record) VALUES ($1, $2, $3, $4) \
+                "INSERT INTO observed_versions AS v (uri, cid, rev, record, first_seq) \
+                 VALUES ($1, $2, $3, $4, $5) \
                  ON CONFLICT (uri, cid) DO UPDATE SET rev = excluded.rev WHERE v.rev < excluded.rev",
             )
             .bind(&uri)
             .bind(cid)
             .bind(&e.rev)
             .bind(record)
+            .bind(position)
             .execute(&mut *conn)
             .await?;
             (Some(cid), Some(record))

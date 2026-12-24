@@ -357,6 +357,33 @@ it.each([
 	}
 );
 
+// A GM can edit a cast but cannot read the roster. A stale public page
+// must not offer private or archived members either, even if DIDs arrived.
+it.each([{ status: 'member' }, { membersOnly: true }, { archived: true }])(
+	'keeps manual cast edits available without disclosing members for %j',
+	async (change) => {
+		const did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+
+		const requests = replies(
+			Response.json({
+				status: 'owner',
+				membersOnly: false,
+				members: [{ member: did, revision: 'active' }],
+				...change
+			})
+		);
+
+		const screen = await render(ScenePage, props({ setCast: true, close: false }));
+		await screen.getByRole('button', { name: 'Edit cast' }).click();
+		expect(requests).toHaveLength(0);
+		await screen.getByRole('button', { name: 'Choose from members' }).click();
+		await expect.element(screen.getByRole('alert')).toBeVisible();
+		await expect.element(screen.getByText(did)).not.toBeInTheDocument();
+		await expect.element(screen.getByRole('combobox', { name: 'Add cast member' })).toBeEnabled();
+		expect(requests).toEqual([{ action: 'status', world: world.did, actor: member.did }]);
+	}
+);
+
 // The World keeps the existing order on edits. Move buttons would promise a change it ignores.
 it('allows changes to an ordered cast without promising to reorder it', async () => {
 	vi.stubGlobal('fetch', async (url: string) =>

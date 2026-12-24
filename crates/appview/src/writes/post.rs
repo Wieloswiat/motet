@@ -399,7 +399,7 @@ async fn enqueue_public(
         .ok_or(XrpcError::Internal)?;
     record.insert("$type".into(), json!(POST));
     record.insert("createdAt".into(), json!(Datetime::now().to_string()));
-    let tx = state.auth.lock_post_session(caller, headers, *session).await?;
+    let tx = state.auth.lock_write_session(caller, headers, *session).await?;
     match outbox::enqueue_public_post(tx, author, &request.op, &payload, identity, session, &request.world)
         .await
         .map_err(internal)?

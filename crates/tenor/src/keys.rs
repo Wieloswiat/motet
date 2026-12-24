@@ -151,6 +151,14 @@ impl MasterKey {
         String::from_utf8(bytes).map(Did::new).map_err(|_| KeyError::Unseal)
     }
 
+    pub(crate) fn seal_activity_cursor(&self, actor: &Did, position: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.seal_secret(activity_cursor_domain(actor).as_bytes(), position)
+    }
+
+    pub(crate) fn open_activity_cursor(&self, actor: &Did, cursor: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.unseal_secret(activity_cursor_domain(actor).as_bytes(), cursor)
+    }
+
     // Bind each application and receipt to its exact World, account and row.
     pub(crate) fn seal_application(&self, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, KeyError> {
         self.seal_secret(&application_domain(key), plaintext)
@@ -255,6 +263,10 @@ fn application_domain(key: &[u8]) -> Vec<u8> {
 
 fn world_cursor_domain(actor: &Did) -> String {
     format!("motet-member-worlds/1/{actor}")
+}
+
+fn activity_cursor_domain(actor: &Did) -> String {
+    format!("motet-activity/1/{actor}")
 }
 
 fn associated_data(subject: &str, purpose: Purpose) -> Vec<u8> {

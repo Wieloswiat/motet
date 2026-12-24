@@ -115,7 +115,7 @@ impl Op for EarlierWorlds {
     }
 }
 
-async fn earlier_worlds(f: &Fixture, count: usize) {
+pub(super) async fn earlier_worlds(f: &Fixture, count: usize) {
     f.handle()
         .run(EarlierWorlds(count))
         .await

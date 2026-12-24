@@ -88,6 +88,7 @@ export async function change(actor: string, signal: AbortSignal, patch: Change) 
 	const response = await fetch(`/xrpc/${method}`, {
 		...init,
 		method: 'POST',
+		referrerPolicy: 'origin',
 		headers: { ...init.headers, 'content-type': 'application/json' },
 		body: JSON.stringify(input)
 	});

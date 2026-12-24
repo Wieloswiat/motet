@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 import '../../../../../app.css';
 import type { at_motet_pilot_createpost as posts } from '@motet/lexicons';
+import { notifyAccounts } from '#lib/components/accounts.js';
 import { DEFAULT_PREFERENCES } from '#lib/motet/preferences.js';
 import { nextTid } from '#lib/tid.js';
 import { changeDraft, readDraft } from '../[scene]/public-draft.js';
@@ -203,6 +204,113 @@ it('opens once with active places and the selected author, then waits for a sepa
 	});
 	expect(writes).toEqual([]);
 	expect(JSON.stringify(localStorage)).not.toContain(prose);
+});
+
+const unpicked = 'did:plc:dddddddddddddddddddddddd';
+const invited = 'did:plc:eeeeeeeeeeeeeeeeeeeeeeee';
+
+const roster = {
+	status: 'owner',
+	membersOnly: false,
+	members: [guest.did, unpicked].map((member) => ({ member, revision: 'active' })),
+	invitations: [{ member: invited, revision: 'pending' }]
+};
+
+// A lookup must not publish the whole roster, send invitations for labeling, or
+// overwrite a manual entry. Only the chosen DIDs become part of the opening.
+it('opens with just the selected members and the manual player in the chosen order', async () => {
+	const requests: Request[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		requests.push(new Request(new URL(url, window.location.origin), init));
+
+		if (url.endsWith('membership')) return Response.json(roster);
+
+		if (url === '/oauth/players') return Response.json([guest]);
+
+		return Response.error();
+	});
+	const screen = await draft();
+	const manual = 'did:plc:ffffffffffffffffffffffff';
+	await screen.getByRole('combobox', { name: 'Add cast member' }).fill(manual);
+	expect(requests).toHaveLength(0);
+	await screen.getByRole('button', { name: 'Choose from members' }).click();
+	const members = screen.getByRole('group', { name: 'World members' });
+	const pick = members.getByRole('button', { name: /bea\.test/ });
+	await expect.element(pick).toBeVisible();
+	await expect.element(members).not.toHaveTextContent(invited);
+	await pick.click();
+	await expect.element(members).not.toHaveTextContent(guest.did);
+	await screen.getByRole('button', { name: 'Move @bea.test up' }).click();
+	await screen.getByRole('button', { name: 'Open scene' }).click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent('Retry');
+	await expect.element(members).not.toBeInTheDocument();
+	expect(requests.map(({ url }) => url)).toEqual([
+		`${window.location.origin}/xrpc/at.motet.pilot.membership`,
+		`${window.location.origin}/oauth/players`,
+		`${window.location.origin}/xrpc/at.motet.pilot.openScene`
+	]);
+
+	for (const request of requests.slice(0, 2)) {
+		expect(request.headers.get('X-Motet-Account')).toBe(owner.did);
+	}
+
+	expect(await requests[0].json()).toEqual({ actor: owner.did, world, action: 'status' });
+	expect(await requests[1].json()).toEqual({ action: 'labels', dids: [guest.did, unpicked] });
+	expect(await requests[2].json()).toEqual({
+		world,
+		op: expect.any(String),
+		title: 'Night watch',
+		cast: [guest.did, owner.did, manual],
+		arc: arc.id,
+		turnDays: 7
+	});
+	expect(JSON.stringify([localStorage, sessionStorage])).not.toContain(unpicked);
+});
+
+// Returning to a tab must not restore old membership. The next account must
+// not see a delayed roster, even if the browser receives it after cancellation.
+it('clears members on hide and fences late replies without discarding the opening post', async () => {
+	const pending = Promise.withResolvers<Response>();
+	let lookups = 0;
+	let labels = 0;
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url === '/oauth/players') {
+			labels++;
+
+			return Response.json([]);
+		}
+
+		return ++lookups === 2 ? pending.promise : Response.json(roster);
+	});
+	const screen = await draft();
+	const show = screen.getByRole('button', { name: 'Choose from members' });
+	const candidate = screen.getByText(unpicked);
+	await show.click();
+	await expect.element(candidate).toBeVisible();
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	hidden.mockRestore();
+	document.dispatchEvent(new Event('visibilitychange'));
+	await expect.element(candidate).not.toBeInTheDocument();
+	await expect.element(show).not.toBeInTheDocument();
+	notifyAccounts([owner]);
+	await show.click();
+	await expect.element(screen.getByText('Loading members…')).toBeVisible();
+	window.dispatchEvent(new Event('motet:stale-account'));
+	notifyAccounts([guest, owner]);
+	await expect.element(show).not.toBeInTheDocument();
+	notifyAccounts([owner, guest]);
+	await expect.element(show).toBeVisible();
+	pending.resolve(Response.json(roster));
+	await new Promise<number>(requestAnimationFrame);
+	await expect.element(candidate).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('textbox', { name: 'Opening post' })).toHaveValue(prose);
+	expect(labels).toBe(1);
+	expect(lookups).toBe(2);
+	await show.click();
+	await expect.element(candidate).toBeVisible();
+	window.dispatchEvent(new Event('pagehide'));
+	expect(document.body.textContent).not.toContain(unpicked);
 });
 
 // Falling back automatically would publish a different scene than the player chose.

@@ -164,6 +164,7 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
             || nsid == motet_lexicons::at_motet_pilot_play_sceneturn::NSID
             || nsid == crate::management::METHOD.nsid
             || nsid == crate::applications::METHOD.nsid
+            || nsid == crate::activity::METHOD.nsid
             || nsid == crate::member_worlds::METHOD.nsid
             || crate::reader_access::is_credential_method(&nsid);
         crate::spaces::http::apply_read_headers(&nsid, private, response.headers_mut());
@@ -204,6 +205,7 @@ fn routes<R: Records + 'static>(
         .method(CREATE_WORLD, |state, caller, input| {
             create_world::<R>(state, caller, input, SceneRead::Public)
         })
+        .method(crate::activity::METHOD, crate::activity::handle::<R>)
         .method(crate::member_worlds::METHOD, move |state, caller, input| {
             let include_private = members_play && (!invited || input.auth.get::<ActivePlayer>().is_some());
             crate::member_worlds::handle::<R>(state, caller, input, include_private)

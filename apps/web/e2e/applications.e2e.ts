@@ -5,6 +5,7 @@ import {
 	at_motet_pilot_applications as applications,
 	at_motet_pilot_getworld as getWorld
 } from '@motet/lexicons';
+import { expectActivity } from './activity-support.js';
 import {
 	app,
 	createWorld,
@@ -243,6 +244,7 @@ async function expectPrivate(
 // review, or approval could record a decision without adding the member. Storing answers
 // in either repository would publish them permanently. An appointment alone must neither
 // reveal private answers nor authorize a stale decision after revocation.
+// A shared review queue must not put an applicant's decisions in the reviewer's Inbox.
 test('an applicant shares only a revision with a reviewer and joins after owner approval', async ({
 	page: owner,
 	browser,
@@ -388,6 +390,32 @@ test('an applicant shares only a revision with a reviewer and joins after owner 
 			timeout: interactionTimeout
 		});
 
+		// Keep the original application and review tabs open across the decisions.
+		const [inbox, reviewerInbox] = await Promise.all([
+			playerContext.newPage(),
+			reviewerContext.newPage()
+		]);
+
+		async function openDecision(label: string) {
+			const [link] = await Promise.all([
+				expectActivity(inbox, '/inbox', applicant.did, label, secrets),
+				expectActivity(reviewerInbox, '/inbox', reviewerAccount.did, null, [
+					applicant.did,
+					...secrets
+				])
+			]);
+
+			await expect(link).toContainText(world.name);
+			await link.click();
+			await expect(inbox).toHaveURL(`${app}/w/${encodeURIComponent(world.did)}/apply`);
+		}
+
+		await openDecision('Changes requested');
+		await expect(inbox.getByRole('heading', { name: 'Application feedback' })).toBeVisible({
+			timeout: interactionTimeout
+		});
+		const details = inbox.getByRole('region', { name: 'Your application' });
+		expect((await details.innerText()).includes(feedback), 'the linked feedback').toBe(true);
 		await player.getByRole('button', { name: 'Refresh status' }).click();
 		await expect(player.getByRole('heading', { name: 'Changes requested' })).toBeVisible({
 			timeout: interactionTimeout
@@ -429,6 +457,10 @@ test('an applicant shares only a revision with a reviewer and joins after owner 
 			timeout: interactionTimeout
 		});
 		await expect(owner.getByText(applicant.did, { exact: true })).toBeVisible();
+		await openDecision('Application accepted');
+		await expect(
+			inbox.getByRole('heading', { name: 'You’re a member of this World.' })
+		).toBeVisible({ timeout: interactionTimeout });
 		await player.getByRole('button', { name: 'Refresh status' }).click();
 		await expect(
 			player.getByRole('heading', { name: 'You’re a member of this World.' })

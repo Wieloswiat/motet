@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use axum::response::Response;
+use chrono::{DateTime, Utc};
 use motet_lexicons::at_motet_pilot_inbox::{self as feed, InboxOutput};
 use motet_lexicons::at_motet_pilot_inboxread::{self as mark, InboxReadInput};
 use motet_lexicons::{at_motet_pilot_inboxsettings, at_motet_pilot_inboxupdate};
@@ -11,7 +12,7 @@ use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::Serialize;
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 use crate::api::{State, invalid, limit, optional_param, scene_response, validate_params};
 use crate::auth;
@@ -97,6 +98,45 @@ macro_rules! with_feed {
     };
 }
 
+const READ_SQL: &str = with_feed!("inbox/read.sql");
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct DailyWindow {
+    pub(crate) frontier: i64,
+    pub(crate) settings: Vec<u8>,
+    pub(crate) unread_id: Option<String>,
+    pub(crate) world: Option<String>,
+}
+
+/// During quiet hours or without a reliable position, leave the baseline alone.
+/// A known inactive reader consumes the window without a reminder.
+pub(crate) async fn daily_window(
+    conn: &mut PgConnection,
+    actor: &str,
+    after_seq: i64,
+    now: Option<DateTime<Utc>>,
+) -> Result<Option<DailyWindow>, sqlx::Error> {
+    // Filter only after ranking the Inbox's 500 events. A redelivery can change
+    // the revision of an admission but not when we first observed that exact pin.
+    sqlx::query_as(concat!(
+        with_feed!("inbox/daily.sql"),
+        r#"SELECT s.archive_seq AS frontier, s.settings, candidate.id AS unread_id, candidate.world
+           FROM ready s LEFT JOIN LATERAL (
+               SELECT e.id, e.world FROM events e
+               JOIN projection.observed_versions v ON v.uri = e.admission_uri AND v.cid = e.admission_cid
+               WHERE s.active AND s.archive_seq > $2 AND v.first_seq > $2 AND v.first_seq <= s.archive_seq
+                 AND NOT EXISTS (SELECT FROM service.inbox_reads r WHERE r.actor = $1 AND r.id = e.id)
+               ORDER BY e.rev DESC, e.admission_uri COLLATE "C" DESC LIMIT 1
+           ) candidate ON true"#
+    ))
+    .bind(actor)
+    .bind(after_seq)
+    .bind(crate::projection::PROJECTION_VERSION)
+    .bind(now)
+    .fetch_optional(conn)
+    .await
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -142,7 +182,7 @@ async fn read(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
         return Err(invalid("read request"));
     }
     let mut tx = transaction(&state.pool).await?;
-    let found: bool = sqlx::query_scalar(with_feed!("inbox/read.sql"))
+    let found: bool = sqlx::query_scalar(READ_SQL)
         .bind(actor)
         .bind(request.id)
         .bind(request.read)
@@ -155,3 +195,6 @@ async fn read(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
     }
     Ok(scene_response(Saved { actor, ok: true }))
 }
+
+#[cfg(test)]
+pub(crate) mod daily_tests;

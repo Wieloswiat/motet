@@ -47,6 +47,7 @@ const RECEIPT_PROOF_SECONDS: i64 = 120;
 const MEMBERS_WORLD_PURPOSE: &[u8; 28] = b"motet/members-world-attempt\0";
 const MEMBERS_SCENE_OPEN_PURPOSE: &[u8; 28] = b"motet/members-scene-attempt\0";
 const MEMBERS_POST_PURPOSE: &[u8; 28] = b"motet/members-post-attempt1\0";
+const CONTACT_PURPOSE: &[u8; 28] = b"motet/appview/inbox/contact\0";
 const MAX_WAITERS_PER_SESSION: usize = 32;
 
 fn members_post_id(session: SessionRef, attempt: uuid::Uuid) -> RowId {
@@ -249,12 +250,20 @@ pub struct SessionStore {
     locks: PgPool,
     waiters: Arc<Mutex<HashMap<RowId, usize>>>,
     cipher: XChaCha20Poly1305,
+    contact_limit: hmac::Hmac<Sha256>,
 }
 
 impl fmt::Debug for SessionStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SessionStore([redacted])")
     }
+}
+
+fn contact_limiter(key: &[u8; 32]) -> hmac::Hmac<Sha256> {
+    use hmac::Mac as _;
+    let mut mac = <hmac::Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(b"motet/appview/inbox/rate-limit\0");
+    mac
 }
 
 impl SessionStore {
@@ -272,6 +281,7 @@ impl SessionStore {
             locks,
             waiters: Arc::new(Mutex::new(HashMap::new())),
             cipher: XChaCha20Poly1305::new((&key).into()),
+            contact_limit: contact_limiter(&key),
         }
     }
 
@@ -1002,6 +1012,33 @@ impl SessionStore {
         .map_err(|_| StoreError::Busy)?;
         drop(waiter);
         result
+    }
+
+    // A canceled enrollment still counts towards request limits, but must not
+    // leave a table of addresses that can be read or matched without the key.
+    pub(super) fn contact_bucket(&self, domain: &str, value: &str) -> Vec<u8> {
+        use hmac::Mac as _;
+        let mut mac = self.contact_limit.clone();
+        mac.update(domain.as_bytes());
+        mac.update(&[0]);
+        mac.update(value.as_bytes());
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    pub(super) fn seal_contact(
+        &self,
+        revision: uuid::Uuid,
+        contact: &super::inbox_email::Contact,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.seal(CONTACT_PURPOSE, &Sha256::digest(revision.as_bytes()).into(), contact)
+    }
+
+    pub(super) fn open_contact(
+        &self,
+        revision: uuid::Uuid,
+        sealed: Vec<u8>,
+    ) -> Result<super::inbox_email::Contact, StoreError> {
+        self.open(CONTACT_PURPOSE, &Sha256::digest(revision.as_bytes()).into(), sealed)
     }
 
     pub(crate) fn seal_members_world<T: Serialize>(&self, id: uuid::Uuid, value: &T) -> Result<Vec<u8>, StoreError> {

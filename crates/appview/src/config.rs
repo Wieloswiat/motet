@@ -117,6 +117,10 @@ pub struct Serve {
     #[arg(long, env = "MOTET_APPVIEW_SESSION_KEY_FILE")]
     pub session_key_file: PathBuf,
 
+    /// Directory with private `smtp-url` and `sender` files for opt-in Inbox reminders.
+    #[arg(long, env = "MOTET_APPVIEW_INBOX_EMAIL_CONFIG")]
+    pub inbox_email_config: Option<PathBuf>,
+
     /// Exact PLC DIDs allowed to manage player signup invitations.
     #[arg(long, env = "MOTET_ADMIN_DIDS", default_value = "")]
     pub admin_dids: String,
@@ -220,16 +224,7 @@ impl Config {
 
 impl ProtectedArchive {
     async fn load(path: &Path, public: &Config) -> anyhow::Result<Arc<PrivateStore>> {
-        const FILE_LIMIT: u64 = 8192;
-        let mut bytes = Zeroizing::new(Vec::new());
-        protected_file(path)?
-            .take(FILE_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .context("read protected archive configuration")?;
-        ensure!(
-            u64::try_from(bytes.len())? <= FILE_LIMIT,
-            "protected archive configuration exceeded its size limit"
-        );
+        let bytes = read_protected_config(path).context("protected archive configuration")?;
         let config: Self =
             serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid protected archive configuration"))?;
         let endpoint = config.endpoint(public)?;
@@ -297,6 +292,20 @@ fn zeroized_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
     String::deserialize(deserializer).map(Zeroizing::new)
 }
 
+pub(crate) fn read_protected_config(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    const FILE_LIMIT: u64 = 8192;
+    let mut bytes = Zeroizing::new(Vec::new());
+    protected_file(path)?
+        .take(FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .context("read protected configuration")?;
+    ensure!(
+        u64::try_from(bytes.len())? <= FILE_LIMIT,
+        "protected configuration exceeded its size limit"
+    );
+    Ok(bytes)
+}
+
 #[cfg_attr(
     unix,
     expect(
@@ -306,20 +315,18 @@ fn zeroized_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
 )]
 fn protected_file(path: &Path) -> anyhow::Result<File> {
     ensure!(
-        std::fs::metadata(path)
-            .context("inspect protected archive input")?
-            .is_file(),
-        "protected archive input must be a regular file"
+        std::fs::metadata(path).context("inspect protected input")?.is_file(),
+        "protected input must be a regular file"
     );
-    let file = File::open(path).context("open protected archive input")?;
-    let metadata = file.metadata().context("inspect protected archive input")?;
-    ensure!(metadata.is_file(), "protected archive input must be a regular file");
+    let file = File::open(path).context("open protected input")?;
+    let metadata = file.metadata().context("inspect protected input")?;
+    ensure!(metadata.is_file(), "protected input must be a regular file");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         ensure!(
             metadata.permissions().mode() & 0o077 == 0,
-            "protected archive input must not be accessible to group or others"
+            "protected input must not be accessible to group or others"
         );
     }
     Ok(file)
@@ -405,6 +412,7 @@ mod tests {
             tenor_did: "did:web:tenor.example.test".into(),
             oauth_signing_key_file: "oauth".into(),
             session_key_file: "session".into(),
+            inbox_email_config: None,
             tap_url: None,
             tap_admin_password: None,
             admin_dids: String::new(),

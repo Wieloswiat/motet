@@ -1,11 +1,11 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import LocalChoice from '#lib/components/LocalChoice.svelte';
-	import LocalSwitch from '#lib/components/LocalSwitch.svelte';
 	import SettingsForm from '#lib/inbox/SettingsForm.svelte';
 	import Subscriptions from '#lib/inbox/Subscriptions.svelte';
 	import { levels, type Save } from '#lib/inbox/client.js';
 	import { timeZones } from '#lib/motet/local-preferences.svelte.js';
+	import InboxEmail from './InboxEmail.svelte';
 
 	let { did }: { did: string } = $props();
 	let issue = $state('');
@@ -72,32 +72,8 @@
 				<a href={resolve('/inbox')}>Inbox</a>
 				<span class="m-field__help">Always on</span>
 			</div>
-			<p>
-				Email and push delivery aren’t available yet. Saving quiet hours doesn’t turn either on.
-			</p>
-			{#if ['now', 'daily', 'weekly'].includes(settings.email)}
-				<div class="row">
-					<span class="m-icon" aria-hidden="true">mail</span>
-					<LocalChoice
-						label="Email preference"
-						value={settings.email}
-						options={[
-							['now', 'Right away'],
-							['daily', 'Daily'],
-							['weekly', 'Weekly'],
-							['off', 'Off']
-						]}
-						choose={(email) => save({ email })}
-					/>
-				</div>
-			{/if}
-			{#if settings.push}
-				<LocalSwitch
-					label="Push preference"
-					checked={settings.push}
-					change={() => save({ push: false })}
-				/>
-			{/if}
+			<InboxEmail {did} />
+			<p>Push notifications aren’t available yet.</p>
 			<details>
 				<summary
 					><span class="m-icon" aria-hidden="true">bedtime</span> <span>Quiet hours</span>

@@ -314,8 +314,28 @@ impl Txn<'_> {
     /// Up to `limit` entries under `prefix`, in key order, as this operation
     /// sees them.
     pub async fn scan(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>, TxnError> {
+        self.scan_after(prefix, None, limit).await
+    }
+
+    /// Seek past a full key, including when a previous operation in this batch
+    /// replaced or deleted it. SlateDB takes bounds relative to the prefix.
+    pub(crate) async fn scan_after(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>, TxnError> {
+        let (start, suffix) = match after {
+            Some(key) if key >= prefix => {
+                let Some(rest) = key.strip_prefix(prefix) else {
+                    return Ok(Vec::new());
+                };
+                (Bound::Excluded(key), Bound::Excluded(rest))
+            }
+            _ => (Bound::Included(prefix), Bound::Unbounded),
+        };
         let in_prefix = |map: &'_ BTreeMap<Vec<u8>, Option<Bytes>>| {
-            map.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+            map.range::<[u8], _>((start, Bound::Unbounded))
                 .take_while(|(k, _)| k.starts_with(prefix))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect::<Vec<_>>()
@@ -325,7 +345,7 @@ impl Txn<'_> {
         overlay.extend(in_prefix(&self.scope.writes));
         let mut overlay = overlay.into_iter().peekable();
 
-        let mut db = self.read_db(self.db.scan_prefix(prefix, ..).await)?;
+        let mut db = self.read_db(self.db.scan_prefix(prefix, (suffix, Bound::Unbounded)).await)?;
         let mut pending = self.read_db(db.next().await)?;
         let mut out = Vec::new();
         loop {
@@ -402,6 +422,14 @@ impl Txn<'_> {
 
     pub(crate) fn open_world_cursor(&self, actor: &Did, cursor: &[u8]) -> Result<Did, KeyError> {
         self.master.open_world_cursor(actor, cursor)
+    }
+
+    pub(crate) fn seal_activity_cursor(&self, actor: &Did, position: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.master.seal_activity_cursor(actor, position)
+    }
+
+    pub(crate) fn open_activity_cursor(&self, actor: &Did, cursor: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.master.open_activity_cursor(actor, cursor)
     }
 
     /// Operation IDs used by admission are unique to an author across Worlds.
@@ -1242,6 +1270,57 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
+
+    /// A page must start after the last scene even if the queue changed in
+    /// this batch. Seeking only in the database could repeat a staged turn;
+    /// applying the limit before deletions could hide the next open scene.
+    #[tokio::test]
+    async fn turn_pages_seek_in_the_same_order_as_the_writer() {
+        let master = Arc::new(MasterKey::from_bytes(&[7; 32]));
+        let mut shard = Shard::open(Arc::new(InMemory::new()), "seek", master).await.unwrap();
+        let world = Did::new("did:plc:world");
+        let key = |scene| store::keys::scene_turn(&world, scene);
+        let mutations = ["a", "b", "c", "d", "f", "g"]
+            .into_iter()
+            .map(|scene| Mutation {
+                key: key(scene).into(),
+                value: Some(Bytes::from_static(b"old")),
+            })
+            .collect();
+        let write = Write {
+            mutations,
+            events: Vec::new(),
+        };
+        let results = shard.commit(&[Entry::Write(write)]).await.unwrap();
+        assert!(matches!(results.as_slice(), [Ok(_)]));
+        let mut batch = Staged::default();
+        let new = Bytes::from_static(b"new");
+        batch.writes.insert(key("b"), Some(new.clone()));
+        batch.writes.insert(key("c"), None);
+        batch.writes.insert(key("e"), Some(new.clone()));
+        let mut txn = shard.txn(&batch);
+        txn.put(key("a"), new.clone());
+        txn.put(key("d"), new.clone());
+        let prefix = key("");
+        let first = txn.scan_after(&prefix, Some(b"t/"), 2).await.unwrap();
+        assert_eq!(
+            first,
+            [
+                (Bytes::from(key("a")), new.clone()),
+                (Bytes::from(key("b")), new.clone())
+            ]
+        );
+        let next = txn.scan_after(&prefix, Some(&key("b")), 3).await.unwrap();
+        assert_eq!(
+            next,
+            [
+                (Bytes::from(key("d")), new.clone()),
+                (Bytes::from(key("e")), new),
+                (Bytes::from(key("f")), Bytes::from_static(b"old")),
+            ]
+        );
+        assert_eq!(txn.scan_after(&prefix, Some(b"v/"), 1).await.unwrap(), []);
+    }
 
     /// Reading the committed database instead of the writer overlay would let
     /// a later admission in the same batch slip past the archive, or block it

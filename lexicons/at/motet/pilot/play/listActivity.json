@@ -1,0 +1,92 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.listActivity",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check the token issuer’s activity in public Worlds on this tenor. Use a single-use token for the tenor’s own DID.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 1024,
+							"description": "Opaque continuation for this player. An empty page can have a continuation."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "items"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"items": {
+							"type": "array",
+							"maxLength": 12,
+							"items": {
+								"type": "ref",
+								"ref": "#item"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 1024,
+							"description": "Opaque continuation for this player. An empty page can have a continuation."
+						}
+					}
+				}
+			}
+		},
+		"item": {
+			"type": "object",
+			"description": "The player’s current turn, invitation or own application. Only turns carry scene details. Only applications carry updatedAt.",
+			"required": ["kind", "world"],
+			"properties": {
+				"kind": {
+					"type": "string",
+					"enum": ["turn", "invited", "revise", "accepted", "declined", "pending"]
+				},
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"worldName": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 640
+				},
+				"scene": {
+					"type": "string",
+					"format": "record-key"
+				},
+				"sceneCid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"title": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 1200
+				},
+				"dueAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"updatedAt": {
+					"type": "string",
+					"format": "datetime"
+				}
+			}
+		}
+	}
+}

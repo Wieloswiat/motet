@@ -4,6 +4,7 @@
 	import { resolve } from '$app/paths';
 	import { at_motet_pilot_getscene as api } from '@motet/lexicons';
 	import { query } from '#lib/api.js';
+	import Activity from '#lib/activity/Activity.svelte';
 	import SafePost from '#lib/moderation/SafePost.svelte';
 	import { validWorldHandle, worldLabel } from '#lib/motet/world-name.js';
 	import type { StoredPreferences } from '#lib/motet/preferences.js';
@@ -186,6 +187,7 @@
 		{:else}
 			<a
 				class="m-scene-row__root"
+				data-sveltekit-preload-data="false"
 				href={resolve(...sceneRoute(item.world, item.scene, item.place))}
 			>
 				<span
@@ -216,44 +218,61 @@
 	</SafePost>
 {/snippet}
 
-{#if rows.length}
-	<section aria-labelledby="continue-heading">
-		<h2 class="m-visually-hidden" id="continue-heading">Continue</h2>
-		<div class="shelf">
-			{#each rows as { item, summary }, i (summary)}
-				<div class:featured={i === 0} class="row">
-					{#await summary}
-						<p>Loading scene…</p>
-					{:then result}
-						{#if result}
-							{@render sceneLink(item, result, i === 0)}
-						{:else}<p>Scene unavailable.</p>{/if}
-					{/await}
-					{#if item.place}
-						<button
-							class="m-icon-button m-icon-button--variant_standard"
-							type="button"
-							title="Remove saved place"
-							aria-label="Remove saved place"
-							onclick={() => remove(item)}
-							><span class="m-icon" aria-hidden="true">close</span></button
-						>
-					{/if}
-				</div>
-			{/each}
-		</div>
-		{#if remaining.length}<button
-				class="m-button m-button--variant_text"
-				type="button"
-				onclick={more}>More saved scenes</button
-			>{/if}
-		{#if removeFailed}<p role="alert">
-				Couldn’t remove the saved place. Reload and check it again.
-			</p>{/if}
-	</section>
-{/if}
+<div class="play">
+	{#if rows.length}
+		<section aria-labelledby="continue-heading">
+			<h2 class="m-visually-hidden" id="continue-heading">Continue</h2>
+			<div class="shelf">
+				{#each rows as { item, summary }, i (summary)}
+					<div class:featured={i === 0} class="row">
+						{#await summary}
+							<p>Loading scene…</p>
+						{:then result}
+							{#if result}
+								{@render sceneLink(item, result, i === 0)}
+							{:else}<p>Scene unavailable.</p>{/if}
+						{/await}
+						{#if item.place}
+							<button
+								class="m-icon-button m-icon-button--variant_standard"
+								type="button"
+								title="Remove saved place"
+								aria-label="Remove saved place"
+								onclick={() => remove(item)}
+								><span class="m-icon" aria-hidden="true">close</span></button
+							>
+						{/if}
+					</div>
+				{/each}
+			</div>
+			{#if remaining.length}<button
+					class="m-button m-button--variant_text"
+					type="button"
+					onclick={more}>More saved scenes</button
+				>{/if}
+			{#if removeFailed}<p role="alert">
+					Couldn’t remove the saved place. Reload and check it again.
+				</p>{/if}
+		</section>
+	{/if}
+	<Activity actor={account} surface="home" />
+</div>
 
 <style>
+	.play {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 1.5rem 2rem;
+		align-items: start;
+	}
+	.play:not(:has(> :global(section))) {
+		display: none;
+	}
+	section {
+		flex: 1.45 1 32rem;
+		min-width: 0;
+		container-type: inline-size;
+	}
 	.shelf {
 		display: grid;
 		grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
@@ -356,7 +375,7 @@
 		margin: 0;
 		color: var(--ink-muted);
 	}
-	@media (max-width: 960px) {
+	@container (max-width: 60rem) {
 		.shelf {
 			display: block;
 		}

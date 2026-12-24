@@ -14,7 +14,8 @@
 	}: { world: PublicWorld; ready?: boolean; nextSteps?: boolean } = $props();
 
 	const params = $derived({ world: encodeURIComponent(world.did) });
-	let visible = $state(false);
+	let projected = $state.raw<getWorld.GetWorldOutput>();
+	const visible = $derived(projected?.did === world.did);
 	let checking = $state(false);
 	let issue = $state('');
 	let timer: number;
@@ -29,17 +30,15 @@
 		};
 	});
 
-	async function projectedDid(actor: string): Promise<string | null> {
+	async function projectedWorld(actor: string) {
 		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]);
 
 		try {
-			const result = await query<getWorld.GetWorldOutput>(
+			return await query<getWorld.GetWorldOutput>(
 				(input, init) => fetch(input, { ...init, signal }),
 				getWorld.GetWorldNsid,
 				{ actor }
 			);
-
-			return result.did;
 		} catch (error) {
 			if (error instanceof XrpcError && error.status === 404) return null;
 
@@ -55,14 +54,15 @@
 
 		try {
 			// The DID can be ready before the handle. Never follow a reassigned handle.
-			let did = await projectedDid(world.did);
+			let page = await projectedWorld(world.did);
 
-			if (did === null && validWorldHandle(world.handle)) did = await projectedDid(world.handle);
+			if (page === null && validWorldHandle(world.handle))
+				page = await projectedWorld(world.handle);
 
 			if (controller.signal.aborted) return;
 
-			if (did !== null) {
-				visible = did === world.did;
+			if (page !== null) {
+				projected = page;
 
 				if (!visible) issue = 'The page belongs to a different World. Check again later.';
 
@@ -108,7 +108,7 @@
 	</p>
 {/if}
 
-{#if nextSteps && visible && ready}
+{#if nextSteps && visible && ready && !projected?.config?.archived}
 	<nav aria-label="Next steps">
 		<h2 class="cw-h">Before anyone plays</h2>
 		<a href={resolve('/w/[world]/play/new', params)}
@@ -116,6 +116,9 @@
 		>
 		<a href={resolve('/w/[world]/manage', params)}
 			><span class="m-icon" aria-hidden="true">gavel</span>Manage rules and recruiting</a
+		>
+		<a href={resolve('/w/[world]/characters/new', params)}
+			><span class="m-icon" aria-hidden="true">person_add</span>Create a character</a
 		>
 		<a href={resolve('/w/[world]/members', params)}
 			><span class="m-icon" aria-hidden="true">group_add</span>Invite players</a

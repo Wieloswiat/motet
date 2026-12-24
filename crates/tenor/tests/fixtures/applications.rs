@@ -30,7 +30,7 @@ async fn configure(f: &Fixture, edit: impl FnOnce(&mut Value)) {
     call(f, MANAGE, save, OWNER).await;
 }
 
-async fn recruit(f: &Fixture, policy: &str, label: &str, deadline: Option<&str>) -> Value {
+pub(super) async fn recruit(f: &Fixture, policy: &str, label: &str, deadline: Option<&str>) -> Value {
     let mut recruiting = json!({"seats":1,"fields":[
         {"id":"name","label":label,"kind":"short","required":true},
         {"id":"pace","label":"Posting pace","kind":"choice","options":["Daily","Weekly"],"required":true}
@@ -52,13 +52,13 @@ async fn recruit(f: &Fixture, policy: &str, label: &str, deadline: Option<&str>)
         .take()
 }
 
-fn submit(revision: &Value) -> Value {
+pub(super) fn submit(revision: &Value) -> Value {
     json!({"world":WORLD,"action":"submit","op":"apply","revision":revision,"answers":[
         {"id":"name","value":[CHARACTER]}, {"id":"pace","value":["Weekly"]}
     ]})
 }
 
-fn accept(revision: &Value, version: &Value) -> Value {
+pub(super) fn accept(revision: &Value, version: &Value) -> Value {
     json!({"world":WORLD,"action":"accept","op":"approve","revision":revision,"version":version,"member":STRANGER})
 }
 

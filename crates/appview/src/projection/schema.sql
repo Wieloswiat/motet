@@ -33,6 +33,8 @@ CREATE TABLE observed_versions (
     cid text NOT NULL,
     rev text COLLATE "C" NOT NULL,
     record jsonb NOT NULL,
+    -- A redelivery or byte-identical recreation must not count as a new pin.
+    first_seq bigint NOT NULL,
     PRIMARY KEY (uri, cid)
 );
 

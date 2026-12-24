@@ -16,6 +16,7 @@ use crate::api::State;
 use crate::auth::{pds::PdsError, store::SessionRef};
 use crate::writes::client::{ClientError, Target};
 
+mod activity;
 mod creation;
 mod creation_capability;
 pub(crate) mod management;
@@ -80,6 +81,7 @@ pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service
     };
     let service = turns::register(management::register(service));
     creation_capability::register(service)
+        .method(activity::METHOD, activity::handle)
         .method(member_worlds::METHOD, member_worlds::handle)
         .method(membership::METHOD, membership::handle)
         .method(BEGIN, begin_world)

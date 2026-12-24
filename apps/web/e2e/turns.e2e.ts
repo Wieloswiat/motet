@@ -1,5 +1,6 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Request } from '@playwright/test';
 import { at_motet_pilot_away as away } from '@motet/lexicons';
+import { expectActivity } from './activity-support.js';
 import {
 	app,
 	collectBrowserErrors,
@@ -23,8 +24,46 @@ async function expectTurn(page: Page, did: string, label: 'Your turn' | 'Up next
 	});
 }
 
+async function followTurn(page: Page, actor: string, worldName: string) {
+	const scene = page.url();
+	const title = await page.getByRole('heading', { level: 1 }).innerText();
+	const due = page.getByRole('region', { name: 'Cast', exact: true }).locator('time');
+	await expect(due).toHaveText(/^Due .+/);
+	const deadline = await due.innerText();
+	const link = await expectActivity(page, '/', actor, 'Your turn');
+	await expect(link).toContainText(worldName);
+	await expect(link).toContainText(title);
+	await expect(link.locator('time')).toBeVisible();
+	await expect(link.locator('time')).toHaveText(deadline);
+
+	// Loading the scene asks its tenor for this player's controls. A hover or
+	// mouse press alone must not trigger the account-bound load.
+	let loads = 0;
+
+	function observe(request: Request) {
+		if (request.url().startsWith(`${scene}/__data.json`)) loads++;
+	}
+
+	page.on('request', observe);
+
+	try {
+		await link.hover();
+		await page.mouse.down();
+		await expect(link).toBeFocused();
+		expect(loads).toBe(0);
+		await page.mouse.up();
+		await expect(page).toHaveURL(scene);
+		expect(loads).toBe(1);
+	} finally {
+		page.off('request', observe);
+	}
+
+	await expectTurn(page, actor, 'Your turn');
+}
+
 // A public cast entry or pending invitation must not reveal a note. Skipping an
 // absent player must not give them the turn back until assigned or reached in order.
+// A reminder inferred from the cast would still show after going Away or passing.
 test('members request Away notes and see a skipped turn reassigned and advanced by an IC post', async ({
 	page: owner,
 	browser
@@ -49,6 +88,7 @@ test('members request Away notes and see a skipped turn reassigned and advanced 
 		});
 		await expectTurn(owner, host.did, 'Your turn');
 
+		await followTurn(owner, host.did, world.name);
 		const settings = owner.getByRole('link', { name: 'Your settings in this World' });
 		await settings.click();
 		const toggle = owner.getByRole('switch', { name: 'Away', exact: true });
@@ -83,7 +123,10 @@ test('members request Away notes and see a skipped turn reassigned and advanced 
 		player.on('request', (request) => {
 			if (request.url() === endpoint) awayRequests++;
 		});
-		await player.goto(owner.url());
+		const invitation = await expectActivity(player, '/inbox', guest.did, 'Invitation', [note]);
+		await expect(invitation).toContainText(world.name);
+		await invitation.click();
+		await expect(player).toHaveURL(owner.url());
 		await player.getByRole('button', { name: 'Accept invitation' }).click();
 		const show = player.getByRole('button', { name: 'Show away players' });
 		await expect(show).toBeVisible({ timeout: interactionTimeout });
@@ -96,6 +139,7 @@ test('members request Away notes and see a skipped turn reassigned and advanced 
 			timeout: interactionTimeout
 		});
 
+		await expectActivity(owner, '/', host.did, null, [note]);
 		await owner.goto(scene);
 		await expectTurn(owner, guest.did, 'Up next');
 		const assign = owner.getByRole('combobox', { name: 'Assign turn to' });
@@ -129,6 +173,12 @@ test('members request Away notes and see a skipped turn reassigned and advanced 
 		await expectTurn(owner, guest.did, 'Up next');
 		await refresh.click();
 		await expectTurn(player, guest.did, 'Your turn');
+		await followTurn(player, guest.did, world.name);
+		await player.getByRole('button', { name: 'Pass this turn' }).click();
+		await expectTurn(player, host.did, 'Up next');
+		await expectActivity(player, '/', guest.did, null);
+		await owner.getByRole('button', { name: 'Refresh turn' }).click();
+		await expectTurn(owner, host.did, 'Your turn');
 		expect(ownerErrors.errors).toEqual([]);
 		expect(playerErrors.errors).toEqual([]);
 	} finally {

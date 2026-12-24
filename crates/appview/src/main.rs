@@ -31,6 +31,13 @@ struct Cli {
 enum Command {
     /// Migrate, catch up projections, ingest from Tap and serve the API.
     Serve(Serve),
+    /// Verify TLS and SMTP authentication without sending email.
+    CheckInboxEmail {
+        #[arg(long, env = "MOTET_APPVIEW_INBOX_EMAIL_CONFIG")]
+        config: std::path::PathBuf,
+        #[arg(long, env = "MOTET_APPVIEW_PUBLIC_ORIGIN")]
+        origin: String,
+    },
     /// Serve only the private invitation endpoint next to the player PDS.
     InviteProxy,
     /// Rebuild every projection from the archive, with no network access
@@ -52,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Serve(serve_args) => serve(serve_args).await,
+        Command::CheckInboxEmail { config, origin } => auth::check_inbox_email(&config, &origin).await,
         Command::InviteProxy => admin::serve_proxy().await,
         Command::Rebuild(config) => {
             let protected = config.protected_store().await?;
@@ -94,6 +102,7 @@ enum Stopped {
     Api,
     Space,
     Outbox,
+    InboxEmail,
     Signal,
 }
 
@@ -189,6 +198,10 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
     } else {
         oauth
     };
+    let oauth = match args.inbox_email_config.as_deref() {
+        Some(config) => oauth.with_inbox_email(config)?,
+        None => oauth,
+    };
     let service_did = args.service_did.clone();
     let service_auth =
         motet_xrpc::service_auth::authenticate(Arc::clone(&resolver), Arc::new(move |aud: &str| aud == service_did));
@@ -230,6 +243,7 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
         space_client,
         input_shutdown.clone(),
     ));
+    let mut reminders = tokio::spawn(Arc::clone(&oauth).run_inbox_email(input_shutdown.clone()));
     let mut outbox = tokio::spawn(outbox::run(pool, Arc::clone(&oauth), client, input_shutdown.clone()));
     let mut input = tokio::spawn(ingest_tap(
         Arc::clone(&indexer),
@@ -256,6 +270,10 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
         result = &mut outbox => (
             result.context("outbox task").and_then(|()| Err(anyhow::anyhow!("outbox stopped unexpectedly"))),
             Stopped::Outbox,
+        ),
+        result = &mut reminders => (
+            result.context("Inbox email task").and_then(|()| Err(anyhow::anyhow!("Inbox email stopped unexpectedly"))),
+            Stopped::InboxEmail,
         ),
         result = shutdown_signal() => (result, Stopped::Signal),
     };
@@ -287,6 +305,11 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
     } else {
         outbox.await.context("outbox task")
     };
+    let mail_result = if stopped == Stopped::InboxEmail {
+        Ok(())
+    } else {
+        reminders.await.context("Inbox email task")
+    };
     if members_play {
         // A request timeout may have detached an append. No new request can
         // start now; take the same guard before dropping the runtime.
@@ -297,6 +320,7 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
         .and(api_result)
         .and(space_result)
         .and(outbox_result)
+        .and(mail_result)
 }
 
 async fn shutdown_signal() -> anyhow::Result<()> {

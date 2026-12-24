@@ -80,16 +80,7 @@ impl Op for List {
             .map(|bytes| txn.open_world_cursor(actor, bytes))
             .transpose()
             .map_err(|_| invalid())?;
-        self.token.consume(txn).await.map_err(|error| match error {
-            SpaceError::NotAuthorized => XrpcError::AuthRequired,
-            _ => XrpcError::Internal,
-        })?;
-        // A hosted World's signing key is not a player identity.
-        for key in [keys::world_info(actor), keys::sealed_key(actor, Purpose::Signing)] {
-            if txn.get(&key).await.map_err(|_| XrpcError::Internal)?.is_some() {
-                return Err(XrpcError::AuthRequired);
-            }
-        }
+        consume_player(txn, &self.token).await?;
         let mut ids = txn.world_ids(after.as_ref(), PAGE + 1);
         let mut worlds = Vec::new();
         let mut last = None;
@@ -117,6 +108,32 @@ impl Op for List {
     }
 }
 
+pub(crate) async fn consume_player(txn: &mut Txn<'_>, token: &ServiceToken) -> Result<(), XrpcError> {
+    let actor = &token.issuer;
+    token.consume(txn).await.map_err(|error| match error {
+        SpaceError::NotAuthorized => XrpcError::AuthRequired,
+        _ => XrpcError::Internal,
+    })?;
+    // A hosted World's signing key is not a player identity.
+    for key in [keys::world_info(actor), keys::sealed_key(actor, Purpose::Signing)] {
+        if txn.get(&key).await.map_err(|_| XrpcError::Internal)?.is_some() {
+            return Err(XrpcError::AuthRequired);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn invited(txn: &Txn<'_>, did: &Did, actor: &Did) -> Result<bool, SpaceError> {
+    let Some(raw) = txn.get(&keys::invitation(did, actor.as_str())).await? else {
+        return Ok(false);
+    };
+    let invitation: Entry = spaces::decode(&raw)?;
+    if invitation.member != actor.as_str() {
+        return Err(SpaceError::Conflict);
+    }
+    Ok(true)
+}
+
 async fn relationship(txn: &Txn<'_>, actor: &Did, did: &Did, members_play: bool) -> Result<Option<World>, SpaceError> {
     let members_only = match world::scene_read_policy(txn, did).await? {
         SceneReadPolicy::Public => false,
@@ -126,12 +143,8 @@ async fn relationship(txn: &Txn<'_>, actor: &Did, did: &Did, members_play: bool)
     let info = require_active_world(txn, did).await?;
     let roles = spaces::access::roles_txn(txn, did, actor.as_str()).await?;
     let status = if roles.is_empty() {
-        let Some(raw) = txn.get(&keys::invitation(did, actor.as_str())).await? else {
+        if !invited(txn, did, actor).await? {
             return Ok(None);
-        };
-        let invitation: Entry = spaces::decode(&raw)?;
-        if invitation.member != actor.as_str() {
-            return Err(SpaceError::Conflict);
         }
         "invited"
     } else if members_only && !roles.iter().any(|r| r == spaces::WORLD_MEMBER_ROLE) {
@@ -152,7 +165,7 @@ async fn relationship(txn: &Txn<'_>, actor: &Did, did: &Did, members_play: bool)
 }
 
 // Neither an invitation nor membership alone authorizes private profile reads.
-async fn public_name(txn: &Txn<'_>, did: &Did) -> Result<Option<String>, SpaceError> {
+pub(crate) async fn public_name(txn: &Txn<'_>, did: &Did) -> Result<Option<String>, SpaceError> {
     let meta = spaces::world_space(did, spaces::META)?;
     let info = spaces::info_txn(txn, &meta).await?;
     if info.deleted

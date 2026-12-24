@@ -115,8 +115,8 @@ Each implementation contract has one home in the workspace:
   leaves the others signed in. For multi-account writes, `X-Motet-Account`
   must match the active DID; a stale tab cannot select the writer by header.
   The hosted World directory, private scene reader and composer, signup
-  codes, World management, applications, turns, Away, Inbox and moderation
-  require a browser session at the AppView, not a service token.
+  codes, World management, applications, turns, Away, player activity, Inbox
+  and moderation require a browser session at the AppView, not a service token.
 - **Sign out everywhere** ends one account’s Motet sessions across browsers,
   including saved sessions. It does not sign out at the PDS. Migration
   `0017_remote_sign_out.sql` gives each login attempt a sequence number.
@@ -127,7 +127,8 @@ Each implementation contract has one home in the workspace:
   fresh sign-in as the same DID. This does not cancel posts in flight or
   transfer private retries to a new session.
 - **Renewing permissions**: an older session may lack an RPC permission for
-  membership, World discovery, management, applications, turns, Away or lore.
+  membership, World discovery, management, applications, player activity,
+  turns, Away or lore.
   Refreshing cannot add it. `auth::pds` checks the grant for the exact method and
   audience. A missing grant or PDS refusal to issue the token (403) yields
   `OAuthSessionRequired`, distinct from a World refusing the action.
@@ -291,8 +292,8 @@ public settings with the tenor. The revision must match the request and the
 public projection must agree with the settings. The AppView checks up to 32
 earlier configuration versions observed since the last deletion. It returns
 distinct, valid themes for the same profile CID, excluding the current theme.
-Projection version 11 indexes versions by revision and tracks World settings
-deletions even if they arrive after a new record. Older projections rebuild
+Version 11 added an index by revision and tracking for World settings
+deletions, even if they arrive after a new record. Older projections rebuild
 from the archive ([ADR 0007](../adr/0007-projections.md)). Restoring a theme
 changes the draft, not the revision used to save it.
 
@@ -344,6 +345,9 @@ Bylines show the author's handle when available and let readers inspect the DID.
 open scenes, change casts and close scenes. The overview and Play use the
 published cast to identify the player's scenes, not to infer membership.
 Choosing a public character for the cast adds its player, not the card.
+In a public, unarchived World, the owner can request the list of ordinary
+members while choosing the cast. Permission to edit the cast alone does not
+grant roster access.
 
 Opening a scene and publishing its opening post are separate operations.
 The browser keeps the optional prose in the tab until the scene opens and
@@ -436,6 +440,38 @@ public firehose.
   before publishing public `at.motet.pilot.page` records. The AppView serves
   history only for a live page. Restoring content writes a new revision.
   A reader’s suggested edit is a local copy to share, not a submitted change.
+- **Player activity.** Home and Inbox ask `at.motet.pilot.listActivity` for
+  the player’s turns, outstanding invitations and their own application
+  status in public Worlds. This is separate from the hosted World directory
+  and does not require members-only play. The AppView derives the player
+  from the browser session and requires the same DID in `X-Motet-Account`.
+  It requests a single-use `play.listActivity` token for the configured
+  tenor’s DID, not a World. Both responses use `private, no-store`.
+
+  On the shard writer, `tenor::activity` consumes the token and checks up to
+  four Worlds and four ordered scene queues **in total** per page. It skips
+  archived and members-only Worlds, even those with public profiles. It
+  checks membership and Away status and can advance past ineligible players.
+  Only the applicant gets an application status here. No Away notes, answers
+  or reviewer feedback appear. A cursor sealed for that player resumes after
+  a World or within its turns. Each page checks current state again.
+
+  `appview::writes::world::activity` rejects a mismatched player, unexpected
+  fields or conflicting entries. It requires a visible public profile and,
+  for a turn, the exact open scene version, title and cast entry. A cutoff
+  in progress, an inactive World, a mute or a block can hide items. Muted
+  words apply to World names and scene titles. Filtering can leave an empty
+  page with a cursor. The AppView rechecks the selected account and RPC
+  grant before returning each page.
+
+  The browser waits for safety settings and applies them again. If a page
+  has no visible matches, it follows the cursor automatically, up to three
+  pages per load. **More activity** continues from there. A safety change
+  resets paging. A hidden tab clears activity and waits for account
+  verification before reloading. Activity and Inbox post links disable
+  hover preloads so pointing at a link does not request the destination’s
+  account data.
+
 - **Inbox.** `appview::inbox` derives recent public posts and direct replies
   from current admissions. Word mutes compare scene titles and full posts
   after Unicode normalization (NFC) and lowercasing. Following is independent
@@ -445,7 +481,38 @@ public firehose.
   across projection rebuilds. Settings shows the count of unavailable watches
   and overrides, not their names. Readers can clear them all. The AppView
   rechecks the count before clearing them and leaves visible choices alone.
-  There is no email or push delivery, or feed of private decisions.
+  Player activity is separate from watches, notification levels, quiet hours
+  and read marks. Only unread public replies count towards the Inbox badge.
+  There is no members-only activity feed or push delivery.
+- **Daily email** ([ADR 0033](../adr/0033-inbox-reminders.md)). The AppView
+  accepts same-origin browser requests at `POST /oauth/inbox-email` for
+  the selected account. Migration `0018_inbox_email.sql` stores enrollment
+  and request limits separately from Inbox preferences. The AppView seals
+  the address and pending code with the account DID using the session key.
+  The DID also identifies the row in plain text. Status can return a masked
+  hint, not the address or code. Five wrong guesses or 15 minutes invalidate
+  the code. Verification seals the contact again without the code and
+  changes the revision required for removal.
+
+  Projection version 12 adds `observed_versions.first_seq`. Rebuilding
+  from the archive restores the first batch number for each URI and CID,
+  not consent. Verification records the current projection position, or `-1`
+  for an initialized empty archive so batch zero counts. `inbox::daily_window`
+  uses the same 500 recent events as Inbox. Only an unread public admission
+  first seen after the saved position can trigger a reminder.
+
+  The worker in `auth::inbox_email` rechecks the enrollment, projection
+  position, account status, notification choices, safety settings, read
+  mark, public read cutoff and local quiet hours before committing a send.
+  Quiet hours defer the check without advancing the position. A check that
+  finds only muted posts or a known inactive reader advances it silently.
+  The worker commits before SMTP. If the reply is lost, it does not retry.
+
+  Without `MOTET_APPVIEW_INBOX_EMAIL_CONFIG`, delivery pauses and players
+  can still check status or remove the setting. Rebuilds do not send mail.
+  After restoring service state, keep delivery off until you can rule out
+  stale consent and repeated sends. If in doubt, require fresh verification.
+
 - **Reports.** The web app asks the reporter to confirm delivery to Motet,
   including for reports against a World owner. `appview::moderation` stores
   reports in service tables, never on a World’s tenor. A post report pins

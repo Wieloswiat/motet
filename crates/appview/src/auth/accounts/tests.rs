@@ -9,11 +9,13 @@ use tower::ServiceExt as _;
 use super::*;
 use crate::auth::{generate_state, session_cookie};
 
+mod inbox_email;
+
 const APP: &str = "https://app.example.test";
 const ALICE: &str = "did:web:alice.example";
 const BOB: &str = "did:web:bob.example";
 
-async fn setup() -> Arc<Server> {
+pub(in crate::auth) async fn setup() -> Arc<Server> {
     let pool = motet_testkit::services::database().await;
     crate::MIGRATOR.run(&pool).await.unwrap();
     let keys = tempfile::tempdir().unwrap();
@@ -267,6 +269,50 @@ async fn logout_prefers_a_ready_session_and_keeps_the_refreshing_one() {
         Ok::<_, ()>(grant)
     });
     assert!(refresh.await.unwrap().is_some());
+}
+
+/// A queued activity page must not outlive the account or grant that requested
+/// it. A refresh can remove an optional RPC without changing the browser cookie.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn activity_requires_the_selected_players_current_permission() {
+    const METHOD: &str = motet_lexicons::at_motet_pilot_play_listactivity::NSID;
+    const TENOR: &str = "did:web:tenor.example";
+    let server = setup().await;
+    let alice = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    let mut scoped = grant(ALICE);
+    scoped.scope = format!("atproto rpc:{METHOD}?aud=*");
+    let cookie = renew(&server, &bound(headers(&alice, ALICE)), &scoped).await.unwrap();
+    let current = headers(&cookie, ALICE);
+    server.check_browser_rpc(&current, ALICE, TENOR, METHOD).await.unwrap();
+    let mut missing = current.clone();
+    missing.remove(ACCOUNT);
+    let mut duplicate = current.clone();
+    duplicate.append(ACCOUNT, HeaderValue::from_static(ALICE));
+    for wrong in [headers(&alice, ALICE), headers(&cookie, BOB), missing, duplicate] {
+        assert!(matches!(
+            server.check_browser_rpc(&wrong, ALICE, TENOR, METHOD).await,
+            Err(XrpcError::AuthRequired)
+        ));
+    }
+
+    let (_, session) = server.browser_session(&current).await.unwrap();
+    let narrowed = server
+        .store
+        .refresh(active(&cookie), session.generation, |_: Grant| async {
+            Ok::<_, ()>(grant(ALICE))
+        })
+        .await
+        .unwrap();
+    assert!(narrowed.is_some());
+    assert!(write(&server, &current).await.is_ok());
+    assert!(matches!(
+        server.check_browser_rpc(&current, ALICE, TENOR, METHOD).await,
+        Err(XrpcError::Protocol {
+            name: "OAuthSessionRequired",
+            ..
+        })
+    ));
 }
 
 /// A delayed login must not bring a signed-out browser back, even with a copy
@@ -616,10 +662,10 @@ async fn renewal_at_the_account_limit_keeps_every_session_and_fences_old_work() 
     assert!(server.delegated_session(&caller, &old).await.is_err());
     // A scene lookup can return after renewal, with the original session id still live.
     assert!(matches!(
-        server.lock_post_session(&caller, &old, selected).await,
+        server.lock_write_session(&caller, &old, selected).await,
         Err(XrpcError::AuthRequired)
     ));
-    assert!(server.lock_post_session(&caller, &current, selected).await.is_ok());
+    assert!(server.lock_write_session(&caller, &current, selected).await.is_ok());
     assert_eq!(server.delegated_session(&caller, &current).await.unwrap().1, selected);
     assert!(
         !server
@@ -805,7 +851,7 @@ async fn queue_alice_post(server: &Server, cookie: &str) -> SessionRef {
     let (did, session) = server.delegated_session(&caller, &author).await.unwrap();
     let world = "did:web:world.example";
     let payload = json!({"stage": "publish", "world": world, "rkey": "3mabcdefghijk"});
-    let tx = server.lock_post_session(&caller, &author, session).await.unwrap();
+    let tx = server.lock_write_session(&caller, &author, session).await.unwrap();
     crate::outbox::enqueue_public_post(tx, &did, "op", &payload, &json!({}), &session, world)
         .await
         .unwrap();

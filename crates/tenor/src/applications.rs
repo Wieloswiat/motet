@@ -423,6 +423,18 @@ pub(crate) fn supersede(txn: &mut Txn<'_>, world: &Did, target: &str) {
     txn.delete(keys::pending_application(world, target));
 }
 
+// The activity list has no review target and never receives answers or notes.
+pub(crate) async fn own_status(
+    txn: &Txn<'_>,
+    world: &Did,
+    actor: &Did,
+) -> Result<Option<(String, String)>, SpaceError> {
+    Ok(load(txn, world, actor.as_str())
+        .await?
+        .filter(|app| matches!(app.status.as_str(), "pending" | "revise" | "accepted" | "declined"))
+        .map(|app| (app.status, app.updated_at)))
+}
+
 async fn load(txn: &Txn<'_>, world: &Did, target: &str) -> Result<Option<Application>, SpaceError> {
     let key = keys::application(world, target);
     let Some(raw) = txn.get(&key).await? else {

@@ -65,7 +65,7 @@ pub(crate) enum EnqueuePost {
     Closed,
 }
 
-/// Commit with the author session locked by `Server::lock_post_session`.
+/// Commit with the author session locked by `Server::lock_write_session`.
 pub(crate) async fn enqueue_public_post(
     mut tx: Transaction<'_, Postgres>,
     account: &str,

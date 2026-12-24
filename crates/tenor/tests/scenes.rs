@@ -32,6 +32,9 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+#[path = "fixtures/activity.rs"]
+mod activity;
+
 #[path = "fixtures/applications.rs"]
 mod applications;
 

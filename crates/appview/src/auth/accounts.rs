@@ -25,7 +25,7 @@ use super::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(in crate::auth) mod tests;
 
 const LIMIT: usize = 5;
 pub(super) const ACCOUNT: &str = "x-motet-account";
@@ -76,9 +76,9 @@ impl Server {
         Ok((active(cookie), session))
     }
 
-    /// Lock the original delegation after scene and character lookups. Otherwise
-    /// a new login could resume the queue before a revoked browser inserts its post.
-    pub(crate) async fn lock_post_session(
+    /// Lock the original delegation before committing work on its behalf.
+    /// A later login must not authorize work still pending in a revoked tab.
+    pub(crate) async fn lock_write_session(
         &self,
         caller: &Caller,
         headers: &HeaderMap,
@@ -99,6 +99,28 @@ impl Server {
             // delegated_session already spent the service token. Do not select a new grant.
             None
         };
+        self.lock_session(did, reference, cookie).await
+    }
+
+    pub(super) async fn lock_browser_account(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(String, Transaction<'static, Postgres>), XrpcError> {
+        let did = self.browser_account(headers).await?;
+        let cookie = browser_cookie(headers)
+            .map_err(|_| XrpcError::AuthRequired)?
+            .ok_or(XrpcError::AuthRequired)?;
+        let reference = SessionRef::from_cookie(active(cookie)).ok_or(XrpcError::AuthRequired)?;
+        let tx = self.lock_session(&did, reference, Some(cookie)).await?;
+        Ok((did, tx))
+    }
+
+    async fn lock_session(
+        &self,
+        did: &str,
+        reference: SessionRef,
+        cookie: Option<&str>,
+    ) -> Result<Transaction<'static, Postgres>, XrpcError> {
         let mut tx = self.pool.begin().await.map_err(|_| XrpcError::Internal)?;
         // Check expiry after any lock wait. A token refresh keeps the same DID;
         // the worker waits for it before dispatch. Renewal rotates the binding.
@@ -141,7 +163,7 @@ impl Server {
     }
 }
 
-fn browser_cookie(headers: &HeaderMap) -> Result<Option<&str>, Error> {
+pub(super) fn browser_cookie(headers: &HeaderMap) -> Result<Option<&str>, Error> {
     if headers.contains_key(header::AUTHORIZATION) {
         return Err(Error::Invalid);
     }

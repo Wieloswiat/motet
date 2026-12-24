@@ -1,7 +1,7 @@
 import { page as appPage } from '$app/state';
 import { tick } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
-import { page } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import '../../app.css';
 import { notifyAccounts } from '#lib/components/accounts.js';
@@ -68,6 +68,22 @@ const safety = {
 	spoilers: 'warn'
 };
 
+function inboxResponses(
+	feed: (url: string, init: RequestInit) => Response | Promise<Response>,
+	{
+		words = [],
+		activity = () => Response.json({ actor: did, items: [] })
+	}: { words?: string[]; activity?: (init: RequestInit) => Response } = {}
+) {
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url.endsWith('moderationSafety')) return Response.json({ ...safety, words });
+
+		if (url.endsWith('.listActivity')) return activity(init);
+
+		return feed(url, init);
+	});
+}
+
 function replies(unread: number) {
 	return Response.json({
 		actor: did,
@@ -85,9 +101,7 @@ it('hides the old Inbox while rechecking a remote mute and drops the stale page'
 	const checked = Promise.withResolvers<Response>();
 	let muted = false;
 	const writes: string[] = [];
-	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-		if (url.endsWith('moderationSafety')) return Response.json(safety);
-
+	inboxResponses((url, init) => {
 		if (init.method === 'POST') writes.push(String(init.body));
 
 		if (new Headers(init.headers).get('X-Motet-Account') !== did) return Response.error();
@@ -100,7 +114,7 @@ it('hides the old Inbox while rechecking a remote mute and drops the stale page'
 	try {
 		const screen = await render(Inbox, { did });
 		const link = screen.getByRole('link', { name: /Arrival/ });
-		const all = screen.getByRole('button', { name: 'Mark all as read' });
+		const all = screen.getByRole('button', { name: 'Mark all posts as read' });
 		const filters = screen.getByRole('navigation', { name: 'Inbox filters' });
 		await expect.element(link).toHaveTextContent(item.excerpt);
 		await expect.element(filters).toHaveTextContent('2');
@@ -111,7 +125,7 @@ it('hides the old Inbox while rechecking a remote mute and drops the stale page'
 		await expect.element(filters).not.toHaveTextContent('2');
 		await expect.element(all).toBeDisabled();
 		checked.resolve(replies(0));
-		await expect.element(screen.getByText('Nothing here.')).toBeVisible();
+		await expect.element(screen.getByText('No public posts.')).toBeVisible();
 		later.resolve(replies(1));
 		await new Promise(requestAnimationFrame);
 		await expect.element(link).not.toBeInTheDocument();
@@ -127,21 +141,114 @@ it('hides the old Inbox while rechecking a remote mute and drops the stale page'
 it('keeps an uncertain read mark explicit when safety settings change', async () => {
 	const pending = Promise.withResolvers<Response>();
 	const writes: string[] = [];
-	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-		if (url.endsWith('moderationSafety')) return Response.json(safety);
-
+	inboxResponses((_url, init) => {
 		if (init.method !== 'POST') return replies(1);
 		writes.push(String(init.body));
 
 		return pending.promise;
 	});
 	const screen = await render(Inbox, { did });
-	await screen.getByRole('button', { name: 'Mark all as read' }).click();
+	await screen.getByRole('button', { name: 'Mark all posts as read' }).click();
 	window.dispatchEvent(new Event('motet:safety-changed'));
 	await expect.element(screen.getByRole('link', { name: /Arrival/ })).not.toBeInTheDocument();
 	pending.resolve(Response.error());
 	await expect.element(screen.getByRole('alert')).toHaveTextContent(/Could not confirm/);
 	expect(writes.map((body) => JSON.parse(body))).toEqual([{ actor: did, all: true, read: true }]);
+});
+
+// Invitations are current state, not unread posts. Mixing the feeds would count an
+// invitation twice on page two, or let a bulk read hide it from Needs you.
+it('keeps player activity on page one and out of public post read marks', async () => {
+	const writes: string[] = [];
+	inboxResponses(
+		(url, init) => {
+			if (init.method === 'POST') {
+				writes.push(String(init.body));
+
+				return Response.json({ actor: did, ok: true });
+			}
+
+			return replies(writes.length ? 0 : url.includes('cursor=') ? 1 : 2);
+		},
+		{
+			activity: () =>
+				Response.json({
+					actor: did,
+					items: [
+						{ kind: 'invited', world, worldName: 'Harbour' },
+						{
+							kind: 'pending',
+							world: 'did:plc:hill',
+							worldName: 'Hilltop',
+							updatedAt: '2026-12-01T12:30:00Z'
+						}
+					]
+				})
+		}
+	);
+	const screen = await render(Inbox, { did });
+	const invite = screen.getByRole('link', { name: /Invitation.*Harbour/ });
+	const pending = screen.getByRole('link', { name: /Hilltop/ });
+	const all = screen.getByRole('button', { name: 'Mark all posts as read' });
+	await expect.element(invite).toBeVisible();
+	await expect.element(pending).toBeVisible();
+	await screen.getByRole('button', { name: 'Next' }).click();
+	await expect.element(invite).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: /Needs you/ }).click();
+	await expect.element(invite).toBeVisible();
+	await expect.element(pending).not.toBeInTheDocument();
+	await all.click();
+	await expect.element(screen.getByText('Saved.')).toBeVisible();
+	await expect.element(all).toBeDisabled();
+	await expect.element(invite).toBeVisible();
+	await screen.getByRole('button', { name: 'Unread' }).click();
+	await expect.element(invite).not.toBeInTheDocument();
+	expect(writes.map((body) => JSON.parse(body))).toEqual([{ actor: did, all: true, read: true }]);
+});
+
+// Refreshing just the posts would leave a cancelled invitation on screen. A read mark
+// must not have the opposite effect and silently jump back to the first invitation.
+it('rechecks player activity from the start on reselect and Refresh, not mark-all', async () => {
+	let unavailable = false;
+	let first = 'Harbour';
+	inboxResponses(
+		(_url, init) => {
+			if (init.method === 'POST') return Response.json({ actor: did, ok: true });
+
+			return unavailable ? Response.error() : replies(1);
+		},
+		{
+			activity: (init) => {
+				const { cursor }: { cursor?: string } = JSON.parse(String(init.body));
+				const worldName = cursor ? 'Island' : first;
+
+				return Response.json({
+					actor: did,
+					items: [{ kind: 'invited', world, worldName }],
+					cursor: cursor ? undefined : 'next'
+				});
+			}
+		}
+	);
+	const screen = await render(Inbox, { did });
+	const invitation = screen.getByRole('link', { name: /Invitation/ });
+	await expect.element(invitation).toHaveTextContent('Harbour');
+	await screen.getByRole('button', { name: 'More activity' }).click();
+	await expect.element(invitation).toHaveTextContent('Island');
+	await screen.getByRole('button', { name: 'Mark all posts as read' }).click();
+	await expect.element(screen.getByText('Saved.')).toBeVisible();
+	await expect.element(invitation).toHaveTextContent('Island');
+	unavailable = true;
+	first = 'Highlands';
+	await screen
+		.getByRole('navigation', { name: 'Inbox filters' })
+		.getByRole('button', { name: /All/ })
+		.click();
+	await expect.element(invitation).toHaveTextContent('Highlands');
+	unavailable = false;
+	first = 'Mainland';
+	await screen.getByRole('button', { name: 'Refresh' }).click();
+	await expect.element(invitation).toHaveTextContent('Mainland');
 });
 
 // The badge also appears outside the Inbox. A broadcast after sign-out must not
@@ -176,9 +283,7 @@ it('accepts fresh Inbox counts after the same reader returns, not while merely s
 	const reader = { did, handle: 'reader.test' };
 	const other = { did: 'did:plc:other', handle: 'other.test' };
 	let unread = 2;
-	vi.stubGlobal('fetch', async (url: string) =>
-		url.endsWith('moderationSafety') ? Response.json(safety) : replies(unread)
-	);
+	inboxResponses(() => replies(unread));
 	const header = await render(InboxLink, { did });
 	const badge = header.getByRole('link', { name: /^Inbox/ });
 	const feed = await render(Inbox, { did });
@@ -205,26 +310,27 @@ it('opens the exact page and marks only the selected reply, keeping it under Nee
 	await page.viewport(390, 844);
 	const writes: string[] = [];
 
-	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-		if (url.endsWith('moderationSafety')) return Response.json({ ...safety, words: ['shipwreck'] });
+	inboxResponses(
+		(_url, init) => {
+			if (new Headers(init.headers).get('X-Motet-Account') !== did || init.cache !== 'no-store')
+				return new Response(null, { status: 401 });
 
-		if (new Headers(init.headers).get('X-Motet-Account') !== did || init.cache !== 'no-store')
-			return new Response(null, { status: 401 });
+			if (init.method === 'POST') {
+				writes.push(String(init.body));
 
-		if (init.method === 'POST') {
-			writes.push(String(init.body));
+				return Response.json({ actor: did, ok: true });
+			}
 
-			return Response.json({ actor: did, ok: true });
-		}
+			const unread = writes.length ? 0 : 1;
 
-		const unread = writes.length ? 0 : 1;
-
-		return Response.json({
-			actor: did,
-			counts: { all: unread, needs: unread, player: unread, watching: 0, unread },
-			items: [{ ...item, read: !unread }]
-		});
-	});
+			return Response.json({
+				actor: did,
+				counts: { all: unread, needs: unread, player: unread, watching: 0, unread },
+				items: [{ ...item, read: !unread }]
+			});
+		},
+		{ words: ['shipwreck'] }
+	);
 	const screen = await render(Inbox, { did });
 	const link = screen.getByRole('link', { name: /Arrival/ });
 	await expect
@@ -235,9 +341,11 @@ it('opens the exact page and marks only the selected reply, keeping it under Nee
 	await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
 	expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
 	await screen.getByRole('button', { name: /Notifications for Arrival/ }).click();
-	await screen.getByRole('button', { name: 'Mark as read', exact: true }).click();
+	await screen.getByRole('menuitem', { name: 'Mark as read', exact: true }).click();
 	await expect.element(screen.getByText('Saved.')).toBeVisible();
-	await expect.element(screen.getByRole('button', { name: 'Mark all as read' })).toBeDisabled();
+	await expect
+		.element(screen.getByRole('button', { name: 'Mark all posts as read' }))
+		.toBeDisabled();
 	await expect.element(screen.getByRole('heading', { name: 'Needs you' })).toBeVisible();
 	await expect.element(link).toBeVisible();
 	expect(writes.map((body) => JSON.parse(body))).toEqual([{ actor: did, id, read: true }]);
@@ -245,20 +353,59 @@ it('opens the exact page and marks only the selected reply, keeping it under Nee
 	await expect.element(link).not.toBeInTheDocument();
 });
 
+// A matching World default is not an explicit scene choice. Escape must not save,
+// and choosing All posts must pin the level without following or reading the scene.
+it('lets keyboard users override an inherited level without changing the watch or read mark', async () => {
+	const writes: string[] = [];
+	inboxResponses((_url, init) => {
+		if (init.method !== 'POST') return replies(1);
+		writes.push(String(init.body));
+
+		return Response.json({ actor: did, ok: true });
+	});
+	const screen = await render(Inbox, { did });
+	const trigger = screen.getByRole('button', { name: 'Notifications for Arrival: All posts' });
+	await trigger.click();
+	const menu = screen.getByRole('menu');
+	await expect.element(menu).toHaveFocus();
+	await expect
+		.element(menu.getByRole('menuitemradio', { name: /Use World setting/ }))
+		.toHaveAttribute('aria-checked', 'true');
+	await userEvent.keyboard('{Escape}');
+	await expect.element(trigger).toHaveFocus();
+	expect(writes).toHaveLength(0);
+	await userEvent.keyboard('{Enter}');
+	await expect.element(menu).toHaveFocus();
+	await userEvent.keyboard('{Home}');
+	const all = menu.getByRole('menuitemradio', { name: 'All posts', exact: true });
+	await expect.element(menu).toHaveAttribute('aria-activedescendant', all.element().id);
+	await userEvent.keyboard('{Enter}');
+	await expect.element(screen.getByText('Saved.')).toBeVisible();
+	await expect.element(trigger).toHaveFocus();
+	expect(writes.map((body) => JSON.parse(body))).toEqual([
+		{ actor: did, world, scene, level: 'all' }
+	]);
+});
+
 // The active cookie can change while a browser tab still belongs to the old reader.
 it('rejects another reader’s notifications before revealing titles or controls', async () => {
-	vi.stubGlobal('fetch', async () =>
+	inboxResponses(() =>
 		Response.json({ actor: 'did:plc:other', counts: { all: 1 }, items: [item] })
 	);
 	const screen = await render(Inbox, { did });
 	await expect.element(screen.getByRole('alert')).toBeVisible();
 	await expect.element(screen.getByRole('link', { name: /Arrival/ })).not.toBeInTheDocument();
-	await expect.element(screen.getByRole('button', { name: 'Mark all as read' })).toBeDisabled();
+	await expect
+		.element(screen.getByRole('button', { name: 'Mark all posts as read' }))
+		.toBeDisabled();
 });
 
 function captureChanges(unavailable?: number) {
 	const writes: string[] = [];
-	vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url === '/oauth/inbox-email' && init.body === JSON.stringify({ action: 'status' }))
+			return Response.json({ actor: did, state: 'unavailable' });
+
 		if (init.method !== 'POST')
 			return Response.json({ ...settings, unavailable: writes.length ? undefined : unavailable });
 		writes.push(String(init.body));

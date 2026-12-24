@@ -146,7 +146,7 @@
 <a
 	{href}
 	data-sveltekit-reload={membersOnly ? '' : undefined}
-	data-sveltekit-preload-data={membership ? 'off' : undefined}
+	data-sveltekit-preload-data={membership || scene ? 'false' : undefined}
 	class:personal
 	class:feature={!!scene}
 	class:themed={!!theme}

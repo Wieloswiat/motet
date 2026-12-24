@@ -28,6 +28,7 @@
 //! Still to come, each behind its own module: blobs, the labeler and the
 //! owner's encrypted export.
 
+mod activity;
 pub mod admission;
 pub mod api;
 mod applications;

@@ -40,7 +40,7 @@ pub(super) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
     service.method(TURN, scene_turn).method(AWAY, away_status)
 }
 
-fn command<T: DeserializeOwned>(input: &Input, message: &'static str) -> Result<T, XrpcError> {
+pub(super) fn command<T: DeserializeOwned>(input: &Input, message: &'static str) -> Result<T, XrpcError> {
     // Decode the original bytes so duplicate fields fail. Serde treats null
     // as missing, which could turn an invalid return date into indefinite Away.
     let form = decode_input(input, message)?;
@@ -53,7 +53,7 @@ fn command<T: DeserializeOwned>(input: &Input, message: &'static str) -> Result<
     Ok(form)
 }
 
-fn response_body<T: DeserializeOwned>(value: Value) -> Result<T, XrpcError> {
+pub(super) fn response_body<T: DeserializeOwned>(value: Value) -> Result<T, XrpcError> {
     fn contains_null(v: &Value) -> bool {
         match v {
             Value::Null => true,

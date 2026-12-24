@@ -290,6 +290,7 @@
 			</p>
 			<CastPicker
 				actor={player.did}
+				publicWorld={world}
 				reorderable={order === 'ordered'}
 				bind:this={picker}
 				bind:cast

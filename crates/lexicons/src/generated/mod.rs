@@ -39,6 +39,7 @@ pub mod at_motet_pilot_inbox;
 pub mod at_motet_pilot_inboxread;
 pub mod at_motet_pilot_inboxsettings;
 pub mod at_motet_pilot_inboxupdate;
+pub mod at_motet_pilot_listactivity;
 pub mod at_motet_pilot_listcharacters;
 pub mod at_motet_pilot_listmemberworlds;
 pub mod at_motet_pilot_listmyworlds;
@@ -59,6 +60,7 @@ pub mod at_motet_pilot_play_away;
 pub mod at_motet_pilot_play_closescene;
 pub mod at_motet_pilot_play_editlore;
 pub mod at_motet_pilot_play_getscenecontrols;
+pub mod at_motet_pilot_play_listactivity;
 pub mod at_motet_pilot_play_listmemberworlds;
 pub mod at_motet_pilot_play_manageworld;
 pub mod at_motet_pilot_play_membership;
@@ -212,6 +214,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.inboxRead", include_str!("../../../../lexicons/at/motet/pilot/inboxRead.json")),
     ("at.motet.pilot.inboxSettings", include_str!("../../../../lexicons/at/motet/pilot/inboxSettings.json")),
     ("at.motet.pilot.inboxUpdate", include_str!("../../../../lexicons/at/motet/pilot/inboxUpdate.json")),
+    ("at.motet.pilot.listActivity", include_str!("../../../../lexicons/at/motet/pilot/listActivity.json")),
     ("at.motet.pilot.listCharacters", include_str!("../../../../lexicons/at/motet/pilot/listCharacters.json")),
     ("at.motet.pilot.listMemberWorlds", include_str!("../../../../lexicons/at/motet/pilot/listMemberWorlds.json")),
     ("at.motet.pilot.listMyWorlds", include_str!("../../../../lexicons/at/motet/pilot/listMyWorlds.json")),
@@ -232,6 +235,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.play.closeScene", include_str!("../../../../lexicons/at/motet/pilot/play/closeScene.json")),
     ("at.motet.pilot.play.editLore", include_str!("../../../../lexicons/at/motet/pilot/play/editLore.json")),
     ("at.motet.pilot.play.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/play/getSceneControls.json")),
+    ("at.motet.pilot.play.listActivity", include_str!("../../../../lexicons/at/motet/pilot/play/listActivity.json")),
     ("at.motet.pilot.play.listMemberWorlds", include_str!("../../../../lexicons/at/motet/pilot/play/listMemberWorlds.json")),
     ("at.motet.pilot.play.manageWorld", include_str!("../../../../lexicons/at/motet/pilot/play/manageWorld.json")),
     ("at.motet.pilot.play.membership", include_str!("../../../../lexicons/at/motet/pilot/play/membership.json")),

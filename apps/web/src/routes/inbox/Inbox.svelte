@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import Activity from '#lib/activity/Activity.svelte';
 	import { messages, type Filter } from '#lib/inbox/client.js';
-	import { onSafetyChange, resource } from '#lib/inbox/resource.svelte.js';
+	import { onAccountLeave, onSafetyChange, resource } from '#lib/inbox/resource.svelte.js';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import Entry from './Entry.svelte';
@@ -11,7 +12,7 @@
 
 	const filters = [
 		['all', 'All', 'inbox'],
-		['needs', 'Needs you', 'reply'],
+		['needs', 'Needs you', 'front_hand'],
 		['player', 'Playing', 'theater_comedy'],
 		['watching', 'Watching', 'visibility'],
 		['unread', 'Unread', 'mark_chat_unread']
@@ -19,6 +20,7 @@
 
 	let filter = $state<Filter>('all');
 	let cursors = $state<string[]>([]);
+	let activityVersion = $state(0);
 	const heading = $derived(filter === 'all' ? 'Inbox' : filters.find(([id]) => filter === id)?.[1]);
 
 	const inbox = resource(
@@ -34,8 +36,27 @@
 		})
 	);
 
+	// SafetyReader closes permanently on account departure. Reopen it only after
+	// the Inbox has confirmed this same reader on refresh.
+	let left = $state(false);
+
+	$effect(() => onAccountLeave(() => (left = true)));
+
+	let now = $state(Date.now());
+
+	$effect(() => {
+		if (!inbox.data?.items.some((item) => item.createdAt)) return;
+		now = Date.now();
+		const timer = window.setInterval(() => (now = Date.now()), 60_000);
+
+		return () => window.clearInterval(timer);
+	});
+
 	const groups = $derived([
-		{ title: 'Needs you', items: inbox.data?.items.filter((item) => item.kind === 'reply') },
+		{
+			title: filter === 'needs' ? 'Replies to you' : 'Needs you',
+			items: inbox.data?.items.filter((item) => item.kind === 'reply')
+		},
 		{ title: 'New activity', items: inbox.data?.items.filter((item) => item.kind === 'post') }
 	]);
 
@@ -44,7 +65,10 @@
 	async function select(next: Filter, pages: string[] = []) {
 		filter = next;
 		cursors = pages;
+		activityVersion++;
 		await inbox.refresh();
+
+		if (inbox.data) left = false;
 		title?.focus();
 	}
 </script>
@@ -62,7 +86,9 @@
 			>
 				<span class="m-icon" aria-hidden="true">{icon}</span>
 				<span>{label}</span>
-				{#if count}<span class="m-count">{count}</span>{/if}
+				{#if count}<span class="m-count" title={id === 'needs' ? 'Unread replies' : 'Unread posts'}
+						>{count}</span
+					>{/if}
 			</button>
 		{/each}
 		<hr />
@@ -77,29 +103,24 @@
 			<button
 				class="m-button m-button--variant_text"
 				type="button"
+				title="Across all filters"
 				disabled={inbox.busy || !inbox.data?.counts.all}
 				onclick={() => {
 					cursors = [];
 					void inbox.refresh({ all: true, read: true });
 				}}
 			>
-				<span class="m-icon" aria-hidden="true">done_all</span>Mark all as read
+				<span class="m-icon" aria-hidden="true">done_all</span>Mark all posts as read
 			</button>
 		</header>
-		<p class="hint">
-			Latest public posts in Worlds you’ve posted in or watch, and scenes you watch. Marking all as
-			read applies across filters.
-		</p>
-		<p role="status">{inbox.status}</p>
-		{#if inbox.issue}
-			<p role="alert">{inbox.issue}</p>
-			<button
-				class="m-button m-button--variant_outline"
-				type="button"
-				onclick={() => select(filter)}>Refresh</button
-			>
-		{:else if inbox.data}
+		{#if !left}
 			<SafetyReader actor={did}>
+				{#if !cursors.length && (filter === 'all' || filter === 'needs')}
+					{#key activityVersion}
+						<Activity actor={did} surface="inbox" needs={filter === 'needs'} />
+					{/key}
+				{/if}
+				<p role="status">{inbox.status}</p>
 				{#each groups as group (group.title)}
 					{#if group.items?.length}
 						<div>
@@ -107,6 +128,7 @@
 							{#each group.items as item (item.id)}
 								<Entry
 									{item}
+									{now}
 									busy={inbox.busy}
 									save={inbox.refresh}
 									date={item.createdAt ? prefs.dateLabel(item.createdAt) : undefined}
@@ -116,9 +138,24 @@
 					{/if}
 				{/each}
 			</SafetyReader>
-			{#if !inbox.data.items.length}<p>
-					{filter === 'unread' ? 'No unread posts.' : 'Nothing here.'}
-				</p>{/if}
+		{/if}
+		{#if inbox.issue}
+			<p role="alert">{inbox.issue}</p>
+			<button
+				class="m-button m-button--variant_outline"
+				type="button"
+				onclick={() => select(filter)}>Refresh</button
+			>
+		{:else if inbox.data}
+			{#if !inbox.data.items.length}
+				<p class="empty">
+					{filter === 'unread'
+						? 'No unread posts.'
+						: filter === 'needs'
+							? 'No replies.'
+							: 'No public posts.'}
+				</p>
+			{/if}
 			{#if cursors.length || inbox.data.cursor}
 				<nav class="pages" aria-label="Inbox pages">
 					<button
@@ -194,8 +231,8 @@
 	p {
 		font: 400 14px/20px var(--font-ui);
 	}
-	.hint {
-		margin-top: -12px;
+	.empty {
+		padding: 12px 14px;
 	}
 	p:empty {
 		display: none;
@@ -206,6 +243,8 @@
 			flex-direction: row;
 			flex-basis: 100%;
 			overflow-x: auto;
+			overscroll-behavior-inline: contain;
+			scrollbar-width: thin;
 			padding: 4px;
 			gap: 4px;
 		}
@@ -214,6 +253,9 @@
 			width: auto;
 			white-space: nowrap;
 			gap: 8px;
+		}
+		.m-count {
+			margin-inline-start: 4px;
 		}
 		hr {
 			display: none;

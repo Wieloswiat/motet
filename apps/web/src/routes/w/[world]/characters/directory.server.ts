@@ -4,6 +4,27 @@ import { XrpcError } from '#lib/api.js';
 import { serverQuery } from '#lib/server/appview.js';
 import { cardMatches } from '../../../characters/card.js';
 
+// A preview always starts on the first page, even if the host page has its own cursor.
+export async function playedCards<T>(
+	request: Request,
+	world: string,
+	author: string,
+	preview: (entry: directory.Entry) => T
+) {
+	const listing = await characters(request, world, new URL('/', request.url), { author }).catch(
+		() => null
+	);
+
+	if (!listing) return null;
+	const limit = 4;
+
+	return {
+		author,
+		cards: listing.characters.slice(0, limit).map(preview),
+		more: listing.characters.length > limit || listing.cursor !== undefined
+	};
+}
+
 export async function characters(
 	request: Request,
 	world: string,

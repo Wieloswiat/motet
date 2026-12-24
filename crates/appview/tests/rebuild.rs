@@ -102,6 +102,91 @@ proptest! {
     }
 }
 
+async fn admitted_positions(pool: &PgPool) -> Vec<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT a.first_seq, p.first_seq FROM projection.admitted_posts m \
+         JOIN projection.observed_versions a ON a.uri = m.admission_uri AND a.cid = m.admission_cid \
+         JOIN projection.observed_versions p ON p.uri = m.post_uri AND p.cid = m.post_cid",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("first archive positions for the admitted versions")
+}
+
+/// Redelivery and recreation must not turn old pins into new activity. Replacing
+/// the first archive position with the latest revision's position would do so.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL (devenv up)"]
+async fn admitted_pins_keep_their_first_archive_positions_across_rebuilds() {
+    let pool = motet_testkit::services::database().await;
+    let archive = Archive::new(Arc::new(InMemory::new()), "archive");
+    let mut indexer = Indexer::start(pool.clone(), &archive).await.expect("indexer");
+    let record = |did: &str, collection: &str, rev: u32, cid: &str, value| RecordEvent {
+        did: did.into(),
+        rev: format!("3l{rev:011}"),
+        collection: collection.into(),
+        rkey: "room".into(),
+        action: Action::Create,
+        cid: Some(cid.into()),
+        record: Some(value),
+    };
+    let world = "did:plc:world";
+    let author = "did:plc:alice";
+    let scene = record(world, "at.motet.pilot.scene", 1, "scene", serde_json::json!({}));
+    let post = |rev| {
+        record(
+            author,
+            COLLECTION,
+            rev,
+            "post",
+            serde_json::json!({"world": world, "scene": "room"}),
+        )
+    };
+    let post_uri = format!("at://{author}/{COLLECTION}/room");
+    let admission = |rev| {
+        record(
+            world,
+            "at.motet.pilot.admission",
+            rev,
+            "admission",
+            serde_json::json!({
+                "author": author, "scene": "room", "place": {"epoch": 0, "seq": 1},
+                "post": {"uri": post_uri, "cid": "post"}
+            }),
+        )
+    };
+    indexer
+        .ingest(&[Event::Record(scene), Event::Record(admission(2))])
+        .await
+        .expect("admission first");
+    indexer.ingest(&[Event::Record(post(1))]).await.expect("post later");
+    indexer
+        .ingest(&[Event::Record(admission(2)), Event::Record(post(1))])
+        .await
+        .expect("redelivery");
+    assert_eq!(admitted_positions(&pool).await, [(0, 1)]);
+
+    let deletion = RecordEvent {
+        action: Action::Delete,
+        cid: None,
+        record: None,
+        ..post(2)
+    };
+    indexer
+        .ingest(&[Event::Record(deletion), Event::Record(post(1))])
+        .await
+        .expect("stale redelivery after deletion");
+    assert_eq!(admitted_positions(&pool).await, []);
+    indexer
+        .ingest(&[Event::Record(post(3)), Event::Record(admission(3))])
+        .await
+        .expect("same pins at later revisions");
+    assert_eq!(admitted_positions(&pool).await, [(0, 1)]);
+
+    projection::rebuild(&pool, &archive).await.expect("rebuild");
+    assert_eq!(admitted_positions(&pool).await, [(0, 1)]);
+}
+
 /// An indexer that stopped after archiving but before applying catches up
 /// on start, so projections never lag the archive for good.
 #[tokio::test]

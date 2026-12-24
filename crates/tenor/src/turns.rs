@@ -2,7 +2,8 @@
 //! in the public scene. A deadline never suspends posting or passes a turn.
 
 use atproto_dasl::Cid;
-use atproto_lexicon::validation::syntax::{validate_cid, validate_did, validate_record_key};
+use atproto_lexicon::validation::ValidateFlags;
+use atproto_lexicon::validation::syntax::{validate_cid, validate_datetime, validate_did, validate_record_key};
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -11,7 +12,7 @@ use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_play_sceneturn::{NSID, SceneTurnOutput};
 use motet_lexicons::at_motet_pilot_play_setscenecast::NSID as SET_CAST;
 use motet_lexicons::at_motet_pilot_scene::Scene;
-use motet_rules::world::Admission;
+use motet_rules::world::{Admission, World};
 use motet_rules::{Did, SceneId};
 use motet_xrpc::server::Service;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
@@ -107,6 +108,20 @@ impl Queue {
         Ok(())
     }
 
+    async fn reconcile_live<'a>(
+        &mut self,
+        txn: &Txn<'_>,
+        world: &Did,
+        scene: &SceneId,
+        cast: &'a [Did],
+        days: u8,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<&'a Did>, SpaceError> {
+        let eligible = eligible(txn, world, scene, cast, now).await?;
+        self.reconcile(cast, &eligible, days, now)?;
+        Ok(eligible)
+    }
+
     fn pass(&mut self, order: &[Did], eligible: &[&Did], days: u8, now: DateTime<Utc>) -> Result<(), SpaceError> {
         let player = self.current().ok_or(SpaceError::Conflict)?;
         let next = successor(order, player, eligible).ok_or(SpaceError::Conflict)?;
@@ -118,6 +133,20 @@ fn successor<'a>(order: &'a [Did], player: &Did, eligible: &[&Did]) -> Option<&'
     let index = order.iter().position(|did| did == player)?;
     let (before, after) = order.split_at_checked(index + 1)?;
     after.iter().chain(before).find(|did| eligible.contains(did))
+}
+
+async fn can_take_turn(
+    txn: &Txn<'_>,
+    rules: &World,
+    world: &Did,
+    scene: &SceneId,
+    member: &Did,
+    now: DateTime<Utc>,
+) -> Result<bool, SpaceError> {
+    Ok(member != world
+        && rules.check_cast(scene, member).is_ok()
+        && !spaces::access::roles_txn(txn, world, member.as_str()).await?.is_empty()
+        && !crate::away::is_away(txn, world, member, now).await?)
 }
 
 // Use the turn's decision time for the whole cast. Otherwise two players
@@ -132,33 +161,103 @@ async fn eligible<'a>(
     let rules = txn.world(world).ok_or(SpaceError::Conflict)?;
     let mut players = Vec::with_capacity(cast.len());
     for member in cast {
-        if member != world
-            && rules.check_cast(scene, member).is_ok()
-            && !spaces::access::roles_txn(txn, world, member.as_str()).await?.is_empty()
-            && !crate::away::is_away(txn, world, member, now).await?
-        {
+        if can_take_turn(txn, rules, world, scene, member, now).await? {
             players.push(member);
         }
     }
     Ok(players)
 }
 
-async fn schedule(txn: &Txn<'_>, world: &Did, cid: &[u8]) -> Result<Schedule, SpaceError> {
+async fn read_block<T: serde::de::DeserializeOwned>(txn: &Txn<'_>, world: &Did, cid: &[u8]) -> Result<T, SpaceError> {
     let block = txn.get(&keys::block(world, cid)).await?.ok_or(SpaceError::Conflict)?;
     atproto_dasl::from_slice(&block).map_err(|_| SpaceError::Conflict)
 }
 
-async fn open(txn: &Txn<'_>, world: &Did, scene: &SceneId) -> Result<(String, Schedule), SpaceError> {
+async fn current<T: serde::de::DeserializeOwned>(
+    txn: &Txn<'_>,
+    world: &Did,
+    scene: &SceneId,
+) -> Result<(String, T), SpaceError> {
     let index = txn
         .get(&keys::repo_record(world, Scene::NSID, scene.as_str()))
         .await?
         .ok_or(SpaceError::NotFound)?;
-    let record = schedule(txn, world, &index).await?;
+    let cid = Cid::from_bytes(&index).map_err(|_| SpaceError::Conflict)?;
+    Ok((cid.to_string(), read_block(txn, world, &index).await?))
+}
+
+async fn open(txn: &Txn<'_>, world: &Did, scene: &SceneId) -> Result<(String, Schedule), SpaceError> {
+    let (cid, record) = current::<Schedule>(txn, world, scene).await?;
     if record.state != "open" {
         return Err(SpaceError::NotFound);
     }
-    let cid = Cid::from_bytes(&index).map_err(|_| SpaceError::Conflict)?;
-    Ok((cid.to_string(), record))
+    Ok((cid, record))
+}
+
+pub(crate) struct Suggestion {
+    pub(crate) cid: String,
+    pub(crate) title: String,
+    pub(crate) due_at: String,
+}
+
+/// The caller checks public World membership and archive status. Read the
+/// current signed record, never a title or cast from a previous queue CID.
+pub(crate) async fn suggestion(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    scene: &SceneId,
+    actor: &Did,
+    raw: &[u8],
+) -> Result<Option<Suggestion>, SpaceError> {
+    let (cid, record) = match current::<Scene>(txn, world, scene).await {
+        Ok(pair) => pair,
+        Err(SpaceError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(days @ (3 | 7 | 14)) = record.turn_days.and_then(|n| u8::try_from(n).ok()) else {
+        return Ok(None);
+    };
+    if record.state != "open"
+        || record.extra.get("$type").and_then(serde_json::Value::as_str) != Some(Scene::NSID)
+        || record.extra.contains_key("labels")
+        || record.title.trim().is_empty()
+        || record.title.len() > 1200
+        || record.title.chars().any(char::is_control)
+        || record.cast.len() > 100
+        || !record.cast.contains(&record.opened_by)
+        || record.cast.iter().any(|did| validate_did(did).is_err())
+        || record.cast.iter().collect::<std::collections::BTreeSet<_>>().len() != record.cast.len()
+    {
+        return Ok(None);
+    }
+    let mut queue = Queue::load(raw, &cid)?;
+    let now = Utc::now();
+    // Activity needs no assignment choices. Only check the rest of the cast
+    // when the queue needs a new player, even if someone else is asking.
+    let keep = if let Some(player) = queue.current() {
+        let rules = txn.world(world).ok_or(SpaceError::Conflict)?;
+        record.cast.iter().any(|did| did == player.as_str())
+            && can_take_turn(txn, rules, world, scene, player, now).await?
+    } else {
+        false
+    };
+    if !keep {
+        let cast: Vec<_> = record.cast.into_iter().map(Did::new).collect();
+        let before = queue.generation;
+        queue.reconcile_live(txn, world, scene, &cast, days, now).await?;
+        if queue.generation != before {
+            txn.put(keys::scene_turn(world, scene.as_str()), spaces::encode(&queue)?);
+        }
+    }
+    let Some(turn) = queue.turn.filter(|turn| turn.player == *actor) else {
+        return Ok(None);
+    };
+    validate_datetime(&turn.due_at, ValidateFlags::empty()).map_err(|_| SpaceError::Conflict)?;
+    Ok(Some(Suggestion {
+        cid,
+        title: record.title,
+        due_at: turn.due_at,
+    }))
 }
 
 /// Called for ordered public scenes after the rules and signed repo change.
@@ -202,7 +301,7 @@ async fn update(
     let previous;
     let order = if queue.current().is_some_and(|player| !record.cast.contains(player)) {
         let old: Cid = queue.cid.parse().map_err(|_| SpaceError::Conflict)?;
-        previous = schedule(txn, world, &old.to_bytes()).await?;
+        previous = read_block::<Schedule>(txn, world, &old.to_bytes()).await?;
         &previous.cast
     } else {
         &record.cast
@@ -231,9 +330,8 @@ pub(crate) async fn admitted(txn: &mut Txn<'_>, world: &Did, admission: &Admissi
     let mut queue = Queue::load(&raw, &cid)?;
     let days = record.turn_days.ok_or(QueueError::State("Free scene has a queue"))?;
     let now = Utc::now();
-    let eligible = eligible(txn, world, scene, &record.cast, now).await?;
     let before = queue.generation;
-    queue.reconcile(&record.cast, &eligible, days, now)?;
+    let eligible = queue.reconcile_live(txn, world, scene, &record.cast, days, now).await?;
     if queue.current() == Some(&admission.author) {
         queue.pass(&record.cast, &eligible, days, now)?;
     }
@@ -446,9 +544,9 @@ impl Op for Request {
             let eligible = if archived {
                 Vec::new()
             } else {
-                let eligible = eligible(txn, world, &scene, &record.cast, now).await?;
-                queue.reconcile(&record.cast, &eligible, days, now)?;
-                eligible
+                queue
+                    .reconcile_live(txn, world, &scene, &record.cast, days, now)
+                    .await?
             };
             if let Some(edit) = change {
                 if edit.swap_record != queue.cid || edit.revision != queue.revision(world, &scene)? {

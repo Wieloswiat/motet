@@ -1183,6 +1183,7 @@
 									<form class="control-form" bind:this={editForm} onsubmit={saveCast}>
 										<CastPicker
 											actor={data.session.did}
+											publicWorld={focusMode || hideTurns ? undefined : data.world.did}
 											opener={scene.openedBy}
 											bind:cast
 											bind:this={picker}

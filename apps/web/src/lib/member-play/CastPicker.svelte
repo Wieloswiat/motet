@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import AccountPicker from '#lib/components/AccountPicker.svelte';
+	import CastMembers from './CastMembers.svelte';
 
 	let {
 		actor,
+		publicWorld,
 		opener,
 		reorderable = false,
 		label = 'Add cast member',
@@ -12,6 +14,7 @@
 		disabled
 	}: {
 		actor: string;
+		publicWorld?: string;
 		opener?: string;
 		reorderable?: boolean;
 		label?: string;
@@ -42,21 +45,35 @@
 		else button.focus();
 	}
 
+	function add(player: string, playerHandle?: string) {
+		if (disabled) return false;
+		issue = '';
+
+		if (player === (opener ?? actor) || cast.includes(player))
+			issue = 'That player is already in the cast.';
+		else if (cast.length >= 100) issue = 'A scene can have at most 100 cast members.';
+
+		if (issue) return false;
+
+		if (playerHandle) handles[player] = `@${playerHandle}`;
+		cast = [...cast, player];
+
+		return true;
+	}
+
 	// A form submission with a player still in the picker must not silently omit them.
 	export function includePlayer(): boolean {
 		issue = '';
 
 		if (!input.trim()) return true;
 
-		if (!did) issue = 'Choose a player first, or clear the field.';
-		else if (did === (opener ?? actor) || cast.includes(did))
-			issue = 'That player is already in the cast.';
-		else if (cast.length >= 100) issue = 'A scene can have at most 100 cast members.';
+		if (!did) {
+			issue = 'Choose a player first, or clear the field.';
 
-		if (issue) return false;
+			return false;
+		}
 
-		if (handle) handles[did] = `@${handle}`;
-		cast = [...cast, did];
+		if (!add(did, handle)) return false;
 		input = '';
 		did = '';
 		handle = '';
@@ -85,6 +102,7 @@
 					aria-label={`Remove ${player} from cast`}
 					onclick={() => {
 						cast = cast.filter((selected) => selected !== member);
+						delete handles[member];
 						issue = '';
 					}}>Remove</button
 				>
@@ -123,6 +141,12 @@
 	disabled={disabled || !input.trim()}
 	onclick={includePlayer}>Add to cast</button
 >
+
+{#if publicWorld && !disabled && cast.length < 100}
+	{#key `${actor}/${publicWorld}`}
+		<CastMembers {actor} world={publicWorld} {cast} {add} />
+	{/key}
+{/if}
 
 <style>
 	ul {

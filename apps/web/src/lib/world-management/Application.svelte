@@ -193,7 +193,10 @@
 		<a class="m-button m-button--variant_filled" href={resolve('/w/[world]/play', params)}
 			>Go to scenes</a
 		>
-		<a class="m-button m-button--variant_text" href={resolve('/characters')}>My public characters</a
+		<a
+			class="m-button m-button--variant_text"
+			data-sveltekit-preload-data="off"
+			href={resolve('/w/[world]/characters?show=mine', params)}>Your characters here</a
 		>
 	</div>
 {:else if (existing && !editing) || closed || result.invited}

@@ -109,11 +109,12 @@ still refuses anonymous requests. Do not apply every workload at once.
    versions behind the same endpoint. Keep invited play enabled for
    protected Worlds; do not substitute the loopback test switches.
 3. Start only the new AppView. Allow room for the previous projection and
-   its replacement. Check SQLx migrations through 0017, the sign-out table
-   `service.oauth_sign_outs` and projection v11. Its archive sequence must
-   reach at least the previous value. Check that the new index
-   `projection.observed_versions_by_revision` exists and no rebuild is still
-   running. Then start the web adapter. Restart interrupted logins.
+   its replacement. Check SQLx migrations through 0018, the sign-out table
+   `service.oauth_sign_outs`, the contact and limit tables and projection v12.
+   Its archive sequence must reach at least the previous value. Check the
+   `projection.observed_versions.first_seq` column and the revision index,
+   and confirm the rebuild finished before starting the web adapter. Restart
+   interrupted logins.
 
 After migration, fix forward with compatible binaries. An older AppView does
 not honor sign-out across browsers. Older versions can reject World settings
@@ -123,6 +124,30 @@ writes to archived Worlds or lose turn changes. Do not roll back tenor
 with pending admissions that have rolls: older publishers omit the results.
 Never delete migration entries, drop service state or restore just one
 archive. If startup fails, keep writes stopped.
+
+## Inbox reminders on OVH
+
+The `ovh/inbox-email.yaml` patch enables optional reminders. It reuses only
+`PDS_EMAIL_SMTP_URL` and `PDS_EMAIL_FROM_ADDRESS` from the account host’s
+`motet-player-pds-mail` Secret. It does not read player mailboxes. The init
+container copies the two fields to `smtp-url` and `sender` under
+`/run/motet-mail` on a memory volume. AppView runs as 65534 and requires
+private regular files (0600, at most 8 KiB each, no trailing newline).
+Restart the Pod after rotating these credentials.
+
+Before enabling delivery, run the candidate AppView image with that init
+container, mount, `MOTET_APPVIEW_INBOX_EMAIL_CONFIG=/run/motet-mail` and
+`MOTET_APPVIEW_PUBLIC_ORIGIN=https://motet.at`, and `check-inbox-email`
+instead of `serve`. It checks TLS and authentication with an SMTP NOOP.
+It does not send mail, read the database or test arrival in a mailbox.
+Use SMTPS or port 587 with required STARTTLS. Do not copy secret values
+into logs, shell arguments or repository files.
+
+To pause, omit the patch from the overlay and restart AppView without the
+config path. Existing contacts can still be removed. After a restore, keep
+delivery off until you reconcile later removals and delivery attempts.
+When either is uncertain, clear affected contacts and require fresh consent.
+See [ADR 0033](../../docs/adr/0033-inbox-reminders.md).
 
 ## Verify and roll back
 

@@ -40,4 +40,12 @@
 		gap: 8px;
 		align-items: end;
 	}
+	@media (max-width: 540px) {
+		.language {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		button {
+			justify-self: start;
+		}
+	}
 </style>

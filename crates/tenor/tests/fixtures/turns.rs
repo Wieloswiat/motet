@@ -14,27 +14,27 @@ use super::{
     cutoff, invited, membership, private_input, write,
 };
 
-async fn succeed(f: &Fixture, method: &str, body: Value, actor: &str) -> Value {
+pub(super) async fn succeed(f: &Fixture, method: &str, body: Value, actor: &str) -> Value {
     let (status, response) = f.post(method, body, actor).await;
     assert_eq!(status, StatusCode::OK, "{method}: {response}");
     response
 }
 
-async fn open(f: &Fixture, cast: &[&str]) -> Value {
+pub(super) async fn open(f: &Fixture, cast: &[&str]) -> Value {
     let input = json!({"world":WORLD, "op":"open", "title":"Crossing", "cast":cast, "turnDays":7});
     succeed(f, OPEN, input, OWNER).await
 }
 
-fn status(scene: &Value) -> Value {
+pub(super) fn status(scene: &Value) -> Value {
     json!({"world":WORLD, "scene":scene["scene"], "action":"status"})
 }
 
-fn pass(turn: &Value, op: &str) -> Value {
+pub(super) fn pass(turn: &Value, op: &str) -> Value {
     json!({"world":WORLD, "scene":turn["scene"], "action":"pass", "op":op,
         "revision":turn["revision"], "swapRecord":turn["sceneCid"]})
 }
 
-fn assign(turn: &Value, op: &str, target: &str) -> Value {
+pub(super) fn assign(turn: &Value, op: &str, target: &str) -> Value {
     json!({"world":WORLD, "scene":turn["scene"], "action":"assign", "op":op, "target":target,
         "revision":turn["revision"], "swapRecord":turn["sceneCid"]})
 }

@@ -146,7 +146,8 @@ it('keeps the identity available until the exact World can open', async () => {
 
 		return new Response(null, { status: 404 });
 	});
-	const screen = await render(WorldLink, { world });
+	const screen = await render(WorldLink, { world, nextSteps: true });
+	const create = screen.getByRole('link', { name: 'Create a character' });
 	const check = screen.getByRole('button', { name: 'Check again' });
 	const link = screen.getByRole('link', { name: /Go to World/ });
 
@@ -157,9 +158,13 @@ it('keeps the identity available until the exact World can open', async () => {
 	await check.click();
 	await expect.element(screen.getByRole('status')).toHaveTextContent(/different World/);
 	await expect.element(link).not.toBeInTheDocument();
+	await expect.element(create).not.toBeInTheDocument();
 	projected = true;
 	await check.click();
 	await expect.element(link).toHaveAttribute('href', `/w/${encodeURIComponent(world.did)}`);
+	await expect
+		.element(create)
+		.toHaveAttribute('href', `/w/${encodeURIComponent(world.did)}/characters/new`);
 });
 
 // Blocked storage must not force the owner to leave the only page where

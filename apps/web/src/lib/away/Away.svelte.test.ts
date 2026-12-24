@@ -192,25 +192,35 @@ it('ignores a late list reply after the tab reopens', async () => {
 // drop the remaining entries or fetch another copy of their private notes.
 it('removes notes at their own return times without refreshing the list', async () => {
 	vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-	const month = 30 * 86_400_000;
+	const soon = Date.now() + 60_000;
+	const later = Date.now() + 30 * 86_400_000;
 
 	const entries = [
-		{ ...own, until: new Date(Date.now() + 1000).toISOString() },
-		{ did: other, note: 'Travelling', until: new Date(Date.now() + month).toISOString() },
+		{ ...own, until: new Date(soon).toISOString() },
+		{ did: other, note: 'Travelling', until: new Date(later).toISOString() },
 		{ did: 'did:plc:dddddddddddddddddddddddd', note: 'Indefinite' }
 	];
 
+	// Some of the return interval has already elapsed when the list opens.
+	vi.advanceTimersByTime(50);
 	const requests = replies(Response.json({ ...status, entries }));
 	const screen = await render(Away, { world, actor, list: true });
 	await screen.getByRole('button', { name: 'Show away players' }).click();
 	await expect.element(screen.getByText(own.note)).toBeVisible();
-	await vi.advanceTimersByTimeAsync(1000);
-	await expect.element(screen.getByText(own.note)).not.toBeInTheDocument();
-	await vi.advanceTimersByTimeAsync(month - 1001);
-	await expect.element(screen.getByText('Travelling')).toBeVisible();
-	await vi.advanceTimersByTimeAsync(1);
-	await expect.element(screen.getByText('Travelling')).not.toBeInTheDocument();
-	await expect.element(screen.getByText('Indefinite')).toBeVisible();
+
+	// Vitest can advance the fake clock while waiting for the list to render.
+	for (const [note, until] of [
+		[own.note, soon],
+		['Travelling', later]
+	] as const) {
+		const row = screen.getByText(note);
+		await vi.advanceTimersByTimeAsync(until - Date.now() - 1);
+		expect(row.element()).toBeVisible();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(row.elements()).toHaveLength(0);
+	}
+
+	expect(screen.getByText('Indefinite').element()).toBeVisible();
 	expect(requests).toEqual([{ actor, world, action: 'list' }]);
 });
 

@@ -68,7 +68,7 @@ it('pins each save and keeps the unsaved draft and switch guard after a conflict
 // Editing a name must not republish a partial language list from another client.
 it('preserves unlisted languages and only clears them on request', async () => {
 	const writes: string[] = [];
-	const profile = { author, cid: 'first', displayName: 'Mae', languages: ['cy'] };
+	const profile = { author, cid: 'first', displayName: 'Mae', languages: ['cy-GB'] };
 
 	vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
 		if (init.method !== 'POST') return Response.json(profile);
@@ -83,7 +83,7 @@ it('preserves unlisted languages and only clears them on request', async () => {
 	const save = form.getByRole('button', { name: 'Save profile' });
 	await form.getByRole('textbox', { name: 'Display name' }).fill('Mira');
 	await save.click();
-	await form.getByRole('button', { name: 'Remove cy' }).click();
+	await form.getByRole('button', { name: 'Remove cy-GB' }).click();
 	await save.click();
 	await expect.element(form.getByText('Profile saved.', { exact: false })).toBeVisible();
 	expect(writes.map((body) => JSON.parse(body))).toEqual([

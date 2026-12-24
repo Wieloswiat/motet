@@ -5,10 +5,14 @@
 	import WorldNotifications from '#lib/inbox/WorldNotifications.svelte';
 	import Away from '#lib/away/Away.svelte';
 	import Membership from '#lib/components/Membership.svelte';
+	import CharacterMark from '../../../characters/CharacterMark.svelte';
+	import { ownerSheet } from '../../../characters/context.js';
 	import WorldNav from '../WorldNav.svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
+	const world = $derived(encodeURIComponent(data.world.did));
+	const played = $derived(data.played?.author === data.session?.did ? data.played : null);
 	const title = $derived(`Your settings in ${worldLabel(data.world)}`);
 	let selected = $state('');
 	let blocked = $state('');
@@ -39,30 +43,42 @@
 			{#if data.session}
 				{@const key = `${data.world.did}/${data.session.did}`}
 				{#key key}
-					<section>
+					<section data-sveltekit-preload-data="off">
 						<h2>Your characters</h2>
-						{#if data.cards}
-							{#each data.cards as card (card.rkey)}
+						{#if played}
+							{#each played.cards as card (card.rkey)}
 								<div class="card">
-									<span
-										class="m-avatar m-avatar--kind_character m-avatar--size_lg"
-										aria-hidden="true"><span class="m-icon">person</span></span
+									<a
+										class="character"
+										href={resolve('/w/[world]/characters/[author]/[rkey]', {
+											world,
+											author: encodeURIComponent(played.author),
+											rkey: card.rkey
+										})}
 									>
-									<div class="character">
-										<strong dir="auto">{card.name}</strong>
-										<span class="m-field__help"
-											>{card.posts}
-											{card.posts === 1 ? 'post' : 'posts'} in {card.sceneCount} public {card.sceneCount ===
-											1
-												? 'scene'
-												: 'scenes'}</span
-										>
-									</div>
+										<span class="m-avatar m-avatar--kind_character m-avatar--size_lg">
+											<CharacterMark name={card.name} src={card.portrait} />
+										</span>
+										<span>
+											<strong dir="auto">{card.name}</strong>
+											<span class="m-field__help"
+												>{card.posts}
+												{card.posts === 1 ? 'post' : 'posts'} in {card.sceneCount} public {card.sceneCount ===
+												1
+													? 'scene'
+													: 'scenes'}</span
+											>
+										</span>
+									</a>
 									<a
 										class="m-button m-button--variant_outline m-button--size_sm"
-										href={resolve('/characters/[rkey]', { rkey: card.rkey })}
+										href={ownerSheet(played.author, card.rkey, { world: data.world.did })}
 									>
-										<span class="m-icon" aria-hidden="true">edit</span>Manage card
+										<span class="m-icon" aria-hidden="true">edit</span>Manage card<span
+											class="m-visually-hidden"
+										>
+											for {card.name}</span
+										>
 									</a>
 								</div>
 							{:else}
@@ -73,16 +89,23 @@
 						{:else}<p class="m-field__help">Couldn’t load your characters in this World.</p>
 						{/if}
 						<div class="card-links">
+							{#if !data.world.config?.archived && archivedFor !== key}
+								<a
+									class="m-button m-button--variant_tonal m-button--size_sm"
+									href={resolve('/w/[world]/characters/new', { world })}
+									><span class="m-icon" aria-hidden="true">person_add</span>New character</a
+								>
+							{/if}
+							{#if !played || played.more}
+								<a
+									class="m-button m-button--variant_text m-button--size_sm"
+									href={resolve('/w/[world]/characters?show=mine', { world })}
+									>Your characters here</a
+								>
+							{/if}
 							<a
 								class="m-button m-button--variant_text m-button--size_sm"
-								href={resolve('/w/[world]/characters?show=mine', {
-									world: encodeURIComponent(data.world.did)
-								})}>Your characters here</a
-							>
-							<a
-								class="m-button m-button--variant_text m-button--size_sm"
-								href={resolve('/characters')}
-								><span class="m-icon" aria-hidden="true">person_add</span>All your characters</a
+								href={resolve(`/characters?world=${world}#published`)}>All your cards</a
 							>
 						</div>
 					</section>
@@ -160,10 +183,23 @@
 	}
 	.character {
 		display: grid;
+		grid-template-columns: auto minmax(0, 1fr);
+		align-items: center;
+		gap: 14px;
+		flex: 1 1 260px;
 		min-width: 0;
-		flex: 1 1 200px;
+		color: var(--ink);
+		text-decoration: none;
+	}
+	.character:hover strong {
+		text-decoration: underline;
+	}
+	.m-avatar {
+		position: relative;
+		overflow: hidden;
 	}
 	.character strong {
+		display: block;
 		font: var(--text-character-name);
 	}
 	.preferences > a,
