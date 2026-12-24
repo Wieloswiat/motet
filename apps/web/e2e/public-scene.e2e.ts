@@ -256,11 +256,20 @@ test('anonymous readers navigate a public World and reload its exact admitted sc
 			reader.getByRole('heading', { name: fixture.world.name, exact: true })
 		).toBeVisible();
 		await expect(reader.getByText(`@${fixture.world.handle}`, { exact: true })).toBeVisible();
-		await reader.getByText('World ID', { exact: true }).click();
+		await reader.evaluate(() => document.fonts.ready);
+		const tabs = reader.getByRole('navigation', { name: 'World', exact: true });
+		const bounds = await tabs.boundingBox();
+		await reader.getByRole('button', { name: 'World ID', exact: true }).click();
 		await expect(reader.getByText(fixture.world.did, { exact: true })).toBeVisible();
+		await expect(reader.getByRole('button', { name: 'Copy ID' })).toBeVisible();
+		expect(await tabs.boundingBox()).toEqual(bounds);
+		await reader.keyboard.press('Escape');
+		await expect(reader.getByText(fixture.world.did, { exact: true })).not.toBeVisible();
 		await expect(reader.getByRole('link', { name: 'Open scene', exact: true })).toHaveCount(0);
 		await reader.getByRole('link', { name: 'Play', exact: true }).click();
 		await expect(reader.getByRole('heading', { name: 'Scenes', exact: true })).toBeVisible();
+		// A narrower list layout used to move the tabs away from the pointer.
+		expect(await tabs.boundingBox()).toEqual(bounds);
 		await expect(reader.getByRole('link', { name: 'Open scene', exact: true })).toHaveCount(0);
 		await reader.getByRole('link', { name: `${fixture.title} open`, exact: true }).click();
 		await expectScene(reader, fixture, [fixture.first]);

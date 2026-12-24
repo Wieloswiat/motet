@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { at_motet_pilot_getworld as getWorld } from '@motet/lexicons';
 	import { query, XrpcError } from '#lib/api.js';
+	import WorldId from '#lib/components/WorldId.svelte';
 	import { validWorldHandle } from '#lib/motet/world-name.js';
 	import type { PublicWorld } from './receipt.js';
 
@@ -87,10 +88,7 @@
 <div class="receipt">
 	<div>
 		{#if validWorldHandle(world.handle)}<strong>@{world.handle}</strong>{/if}
-		<details>
-			<summary>World ID</summary>
-			<code>{world.did}</code>
-		</details>
+		<WorldId did={world.did} />
 	</div>
 	{#if visible && ready}
 		<a class="m-button m-button--variant_filled" href={resolve('/w/[world]', params)}>Go to World</a
@@ -152,12 +150,10 @@
 		gap: 16px;
 		overflow-wrap: anywhere;
 	}
-	details {
-		margin-top: 4px;
-		font: 400 13px/18px var(--font-ui);
-		color: var(--ink-muted);
-	}
-	summary {
-		cursor: pointer;
+	.receipt > div {
+		display: flex;
+		align-items: center;
+		gap: 4px 12px;
+		flex-wrap: wrap;
 	}
 </style>

@@ -21,6 +21,36 @@ test('guests can return from a phone settings bookmark without operator access',
 	await expect(page.getByRole('button', { name: 'Create invite' })).toHaveCount(0);
 });
 
+// Some engines include UTC in the IANA list. A duplicate key used to crash
+// both the local clock and the account's quiet hours before either could open.
+test('readers can choose UTC for their clock and another zone for quiet hours', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	await signUp(page);
+	await page.addInitScript(() => {
+		const supported = Intl.supportedValuesOf;
+		Intl.supportedValuesOf = (key) => {
+			const values = supported(key);
+
+			return key === 'timeZone' && !values.includes('UTC') ? [...values, 'UTC'] : values;
+		};
+	});
+	await page.goto('/settings#time');
+	const zones = page.getByRole('combobox', { name: 'Time zone' });
+	await zones.selectOption('UTC');
+	await page.reload();
+	await expect(zones).toHaveValue('UTC');
+	await page.getByRole('link', { name: 'Notifications', exact: true }).click();
+	await page.getByText('Quiet hours', { exact: true }).click();
+	await zones.selectOption('Europe/Warsaw');
+	await page.getByRole('button', { name: 'Save quiet hours' }).click();
+	await expect(page.getByText('Saved.', { exact: true })).toBeVisible();
+	await page.reload();
+	await page.getByText('Quiet hours', { exact: true }).click();
+	await expect(zones).toHaveValue('Europe/Warsaw');
+});
+
 async function openMenu(page: Page) {
 	await page.getByRole('button', { name: 'Account menu', exact: true }).click();
 

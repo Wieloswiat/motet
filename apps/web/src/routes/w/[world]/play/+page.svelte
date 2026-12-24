@@ -2,13 +2,11 @@
 	import WorldNav from '../WorldNav.svelte';
 	import SceneRows from './SceneRows.svelte';
 	import { resolve } from '$app/paths';
-	import { world } from '#lib/motet/world.js';
 	import { decodeScene } from './records.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 	let worldParam = $derived(encodeURIComponent(data.world.did));
-	const pageRef = { world: 'motet' };
 	const scenes = $derived(data.listing.scenes.map((record) => decodeScene(record, data.world.did)));
 </script>
 
@@ -16,7 +14,7 @@
 	<title>Scenes · Motet</title>
 </svelte:head>
 
-<div {@attach world(pageRef)} class="m-world__root">
+<div class="m-world__root">
 	<main class="m-world__page scenes-page" id="main-content" tabindex="-1">
 		<WorldNav world={data.world} current="All scenes" />
 		<header class="scene-list-heading">
@@ -62,8 +60,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 24px;
-		padding-top: 28px;
-		max-width: 880px;
+		padding-top: 8px;
 	}
 	.scene-list-heading {
 		display: flex;

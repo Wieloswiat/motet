@@ -2,7 +2,12 @@ import { onMount } from 'svelte';
 import { languages } from '#lib/components/motet/LanguagePicker.svelte';
 
 const key = 'motet.editorAndTime.v1';
-export const timeZones = ['UTC', ...Intl.supportedValuesOf('timeZone')];
+
+// Firefox already lists UTC; other browsers omit it. The menus key each option by zone.
+export const timeZones = [
+	'UTC',
+	...Intl.supportedValuesOf('timeZone').filter((zone) => zone !== 'UTC')
+];
 
 interface Preferences {
 	language: string;
