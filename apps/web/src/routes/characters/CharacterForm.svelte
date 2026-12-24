@@ -11,11 +11,19 @@
 	import { nextTid } from '#lib/tid.js';
 	import { accountLabel } from '#lib/components/accounts.js';
 	import CardFields from './CardFields.svelte';
-	import { cardMatches, checkText } from './card.js';
+	import {
+		cardMatches,
+		changed,
+		checkText,
+		publicSheet,
+		validDraftSheet,
+		type Sheet
+	} from './card.js';
 
 	let { player }: { player: auth.GetSessionOutput } = $props();
 	let name = $state('');
 	let summary = $state('');
+	let sheet = $state<Sheet>({});
 	let pending = $state('');
 	let published = $state('');
 	let sending = $state(false);
@@ -28,7 +36,7 @@
 	let active = $state(false);
 	let locked = $derived(!active || sending || !!pending || !!published);
 
-	guardProse(() => !published && !!(name || summary));
+	guardProse(() => !published && !!(name || summary || changed(sheet)));
 
 	// Only keep explicitly submitted public text. Reloading never sends it.
 	onMount(() => {
@@ -47,12 +55,14 @@
 					typeof draft.op === 'string' &&
 					/^[234567abcdefghij][234567a-z]{12}$/.test(draft.op) &&
 					typeof draft.name === 'string' &&
-					(draft.summary === undefined || typeof draft.summary === 'string')
+					(draft.summary === undefined || typeof draft.summary === 'string') &&
+					(draft.sheet === undefined || validDraftSheet(draft.sheet))
 				) {
 					/* oxlint-enable anti-slop/no-runtime-typeof */
 					pending = draft.op;
 					name = draft.name;
 					summary = draft.summary ?? '';
+					sheet = draft.sheet ?? {};
 					message = unconfirmed;
 				}
 			}
@@ -82,7 +92,7 @@
 		if (sending || published) return;
 		const title = name.trim();
 
-		message = checkText(title, summary);
+		message = checkText(title, summary, sheet);
 
 		if (message) return;
 
@@ -93,7 +103,8 @@
 			author: player.did,
 			op: pending,
 			name: title,
-			summary: summary || undefined
+			summary: summary || undefined,
+			sheet: changed(sheet) ? publicSheet(sheet) : undefined
 		};
 
 		try {
@@ -110,7 +121,7 @@
 
 			if (!active) return;
 
-			if (!cardMatches(result, draft.author, draft.op)) {
+			if (!cardMatches(result, draft.author, draft.op) || changed(sheet, result.sheet)) {
 				throw new Error('Unconfirmed character');
 			}
 
@@ -130,7 +141,7 @@
 				message =
 					cause.error === 'CharacterConflict'
 						? 'Another card already exists at that address. Publish again to create a separate character.'
-						: 'Check your name and summary before publishing again.';
+						: 'Check the card before publishing again.';
 			} else {
 				message = unconfirmed;
 			}
@@ -142,7 +153,7 @@
 
 <form class="m-page__panel" onsubmit={publish} method="post">
 	<h2>New character</h2>
-	<CardFields bind:name bind:summary {locked} />
+	<CardFields bind:name bind:summary bind:sheet {locked} />
 	<p id="public-warning">
 		<strong>This card is public.</strong> Anyone can read and copy it, even outside Motet. It will
 		be linked to {accountLabel(player)}.
@@ -169,6 +180,7 @@
 					forget();
 					name = '';
 					summary = '';
+					sheet = {};
 				}}>Start over</button
 			>
 		{/if}

@@ -4,15 +4,21 @@
 	import { resolve } from '$app/paths';
 	import {
 		at_motet_pilot_beginworld as beginWorld,
-		at_motet_pilot_finishworld as finishWorld
+		at_motet_pilot_finishworld as finishWorld,
+		type at_motet_pilot_worlddefs as defs
 	} from '@motet/lexicons';
-	import { onDestroy, onMount, tick } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { procedure, XrpcError } from '#lib/api.js';
 	import { didKey, generate, sign } from '#lib/owner-key/index.js';
+	import RenewSession from '#lib/components/RenewSession.svelte';
 	import WorldOwnerBackup from '#lib/components/WorldOwnerBackup.svelte';
 	import { signGenesis } from '#lib/plc/index.js';
 	import { world } from '#lib/motet/world.js';
-	import WorldDetails from '#lib/world-creation/WorldDetails.svelte';
+	import { guardProse } from '#lib/member-play/leave.js';
+	import { validWorldHandle } from '#lib/motet/world-name.js';
+	import Setup from '#lib/world-creation/Setup.svelte';
+	import SetupPreview from '#lib/world-creation/SetupPreview.svelte';
+	import SetupPublish from '#lib/world-creation/SetupPublish.svelte';
 	import WorldLink from '#lib/world-creation/WorldLink.svelte';
 	import PendingBackup from '#lib/world-creation/PendingBackup.svelte';
 	import { guardOwnerKey } from '#lib/world-creation/guard.js';
@@ -34,17 +40,31 @@
 
 	let {
 		actor,
+		ownerHandle,
 		worldHandleDomain,
 		membersCapability,
-		memberPlay = 'off'
+		memberPlay = 'off',
+		canManageWorlds
 	}: {
 		actor: string | null;
+		ownerHandle?: string;
 		worldHandleDomain: string | null;
 		membersCapability: 'off' | 'unavailable' | 'available';
 		memberPlay?: 'off' | 'unavailable' | 'available';
+		/** Only `false` is a missing permission. Older AppViews omit it. */
+		canManageWorlds?: boolean;
 	} = $props();
 
 	let audience = $state<'anyone' | 'members'>('anyone');
+
+	// Decide before setup starts. A later session check must not replace a form in use.
+	const startedWithoutPermission = untrack(() => canManageWorlds === false);
+
+	// Members-only setup asks for its own approval.
+	const needsPermission = $derived(
+		startedWithoutPermission && canManageWorlds === false && audience === 'anyone'
+	);
+
 	let members = $state<{ attempt: string | null; hint: ConsentHint } | null>(null);
 	let membersCreated = $state(false);
 	let memberReturn = $state(false);
@@ -53,7 +73,7 @@
 	let paused = $state.raw<string[]>([]);
 
 	async function restoreDraft(attempt?: string): Promise<void> {
-		if (!actor || restoring) return;
+		if (!actor || restoring || !confirmLeave()) return;
 		restoring = true;
 		restoreFailed = false;
 
@@ -115,7 +135,12 @@
 	type Signed = { did: string; expiresAt: number; input: finishWorld.FinishWorldInput };
 
 	let phase = $state<Phase>('details');
-	let name = $state('');
+	let details = $state<defs.Details>({ displayName: '', joinPolicy: 'invite', config: {} });
+	const owner = $derived(validWorldHandle(ownerHandle) ? `@${ownerHandle}` : 'You');
+	const name = $derived(details.displayName);
+	let publication = $state.raw<defs.Details>();
+	let confirmed = $state<boolean>();
+	const pending = $derived(!!publication && confirmed === undefined);
 	let input = $state('');
 	let handle = $state('');
 	let remembered = $state(false);
@@ -130,7 +155,9 @@
 
 	function focusPhaseHeading(): void {
 		void tick().then(() => {
-			(stepCard?.querySelector<HTMLElement>('h2') ?? stepCard?.querySelector('h1'))?.focus();
+			(
+				stepCard?.querySelector<HTMLElement>('h2[tabindex]') ?? stepCard?.querySelector('h1')
+			)?.focus();
 		});
 	}
 
@@ -138,8 +165,21 @@
 		disposed = true;
 	});
 
+	const confirmLeave = guardProse(
+		() =>
+			(phase === 'details' || phase === 'expired') &&
+			!members &&
+			!!(
+				name ||
+				input ||
+				details.description ||
+				details.joinPolicy !== 'invite' ||
+				Object.values(details.config ?? {}).some(Boolean)
+			)
+	);
+
 	guardOwnerKey(
-		() => phase !== 'details' && phase !== 'created' && phase !== 'expired',
+		() => (phase === 'created' ? pending : phase !== 'details' && phase !== 'expired'),
 		'Leaving now can interrupt setup. You won’t be able to retry this request. Leave anyway?'
 	);
 
@@ -290,7 +330,20 @@
 
 <div {@attach world(pageRef)} class="m-page__root">
 	<main class="m-page__main" id="main-content" tabindex="-1">
-		<div class="cw-main" bind:this={stepCard}>
+		<div
+			class="cw-main"
+			class:wide={actor &&
+				phase === 'details' &&
+				!members &&
+				audience === 'anyone' &&
+				!needsPermission}
+			bind:this={stepCard}
+		>
+			{#if phase === 'details' && !members}
+				<a class="m-button m-button--variant_text m-button--size_sm action" href={resolve('/')}
+					><span class="m-icon" aria-hidden="true">arrow_back</span>Home</a
+				>
+			{/if}
 			<h1 tabindex="-1">{title}</h1>
 
 			{#if actor && membersCapability === 'available' && members !== null}
@@ -325,95 +378,120 @@
 							>Return to member scenes</a
 						>
 					{/if}
-					<section class="cw-card m-vt-pane" aria-label="World details">
-						{#if membersCapability === 'available'}
-							<fieldset
-								disabled={restoring}
-								class="cw-audience"
-								aria-describedby="world-audience-help"
-							>
-								<legend class="m-field__label">Who can read scenes?</legend>
-								<div class="m-segmented__root cw-audience-options">
-									<label class="m-segmented__item cw-audience-option">
-										<input
-											class="cw-audience-control"
-											type="radio"
-											name="audience"
-											value="anyone"
-											bind:group={audience}
-										/>
-										<span>Anyone</span>
-									</label>
-									<label class="m-segmented__item cw-audience-option">
-										<input
-											class="cw-audience-control"
-											type="radio"
-											name="audience"
-											value="members"
-											bind:group={audience}
-										/>
-										<span>World members</span>
-									</label>
-								</div>
-								{#if audience === 'members'}
-									<p class="cw-note" id="world-audience-help">
-										The World’s identity is public. Scenes are for members only.
-									</p>
-								{:else}
-									<p class="cw-note" id="world-audience-help">
-										Anyone can read the World’s public scenes.
-									</p>
+					{#if needsPermission && actor}
+						<section class="cw-card" aria-labelledby="permission-heading">
+							<h2 class="cw-h" id="permission-heading" tabindex="-1">Update your permissions</h2>
+							<p>Motet needs your approval to save World settings.</p>
+							<div class="actions">
+								{#if membersCapability === 'available'}
+									<button
+										class="m-button m-button--variant_text"
+										type="button"
+										onclick={() => {
+											audience = 'members';
+											focusPhaseHeading();
+										}}>Set up for World members</button
+									>
 								{/if}
-							</fieldset>
-						{:else if membersCapability === 'unavailable'}
-							<p class="cw-note">Members-only setup is unavailable right now.</p>
-						{/if}
-						{#if membersCapability === 'available' && audience === 'members'}
-							<button
-								class="m-button m-button--variant_filled action"
-								type="button"
-								disabled={restoring}
-								onclick={() => (members = { attempt: null, hint: null })}
-							>
-								Continue with World members
-							</button>
-							<button
-								class="m-button m-button--variant_text action"
-								type="button"
-								disabled={restoring}
-								onclick={() => restoreDraft()}
-							>
-								{restoring ? 'Checking…' : 'Restore an older draft from this tab'}
-							</button>
-							{#each paused as id, i (id)}
+								<RenewSession {actor} />
+							</div>
+						</section>
+					{:else}
+						<Setup
+							domain={worldHandleDomain}
+							bind:details
+							bind:input
+							{owner}
+							privateSetup={membersCapability === 'available' && audience === 'members'}
+							onprepare={(value, settings) => {
+								handle = value;
+								publication = settings ? $state.snapshot(settings) : undefined;
+								void prepareWorld();
+							}}
+						>
+							{#if membersCapability === 'available'}
+								<fieldset
+									disabled={restoring}
+									class="cw-audience"
+									aria-describedby="world-audience-help"
+								>
+									<legend class="m-field__label">Who can read scenes?</legend>
+									<div class="m-segmented__root cw-audience-options">
+										<label class="m-segmented__item cw-audience-option">
+											<input
+												class="cw-audience-control"
+												type="radio"
+												name="audience"
+												value="anyone"
+												bind:group={audience}
+												onchange={() => {
+													if (startedWithoutPermission) focusPhaseHeading();
+												}}
+											/>
+											<span>Anyone</span>
+										</label>
+										<label class="m-segmented__item cw-audience-option">
+											<input
+												class="cw-audience-control"
+												type="radio"
+												name="audience"
+												value="members"
+												bind:group={audience}
+											/>
+											<span>World members</span>
+										</label>
+									</div>
+									{#if audience === 'members'}
+										<p class="cw-note" id="world-audience-help">
+											The World’s identity is public. Only invited players can join. Scenes are for
+											members only.
+										</p>
+									{:else}
+										<p class="cw-note" id="world-audience-help">
+											Anyone can read the World’s public scenes.
+										</p>
+									{/if}
+								</fieldset>
+							{:else if membersCapability === 'unavailable'}
+								<p class="cw-note">Members-only setup is unavailable right now.</p>
+							{/if}
+							{#if membersCapability === 'available' && audience === 'members'}
 								<button
-									class="m-button m-button--variant_outline action"
+									class="m-button m-button--variant_filled action"
 									type="button"
 									disabled={restoring}
-									onclick={() => restoreDraft(id)}>Check saved request {i + 1}</button
+									onclick={() => {
+										if (confirmLeave()) members = { attempt: null, hint: null };
+									}}
 								>
-							{/each}
-							{#if restoreFailed}
-								<p role="alert">
-									We couldn’t restore a draft. Use the same account and tab that started it.
-								</p>
-							{/if}
-						{:else}
-							{#if membersCapability !== 'available'}<p class="cw-note">
+									Continue with World members
+								</button>
+								<button
+									class="m-button m-button--variant_text action"
+									type="button"
+									disabled={restoring}
+									onclick={() => restoreDraft()}
+								>
+									{restoring ? 'Checking…' : 'Restore an older draft from this tab'}
+								</button>
+								{#each paused as id, i (id)}
+									<button
+										class="m-button m-button--variant_outline action"
+										type="button"
+										disabled={restoring}
+										onclick={() => restoreDraft(id)}>Check saved request {i + 1}</button
+									>
+								{/each}
+								{#if restoreFailed}
+									<p role="alert">
+										We couldn’t restore a draft. Use the same account and tab that started it.
+									</p>
+								{/if}
+							{:else if membersCapability !== 'available'}<p class="cw-note">
 									Anyone can read these scenes.
 								</p>{/if}
-							<WorldDetails
-								domain={worldHandleDomain}
-								bind:name
-								bind:input
-								button="Continue to World key"
-								oncreate={(value) => {
-									handle = value;
-									void prepareWorld();
-								}}
-							/>
-						{/if}
-					</section>
+						</Setup>
+					{/if}
 					{#if actor && last && audience === 'anyone'}
 						<section class="cw-card" aria-label="Last public World created here">
 							<p class="cw-note">Last public World created here</p>
@@ -432,6 +510,11 @@
 					<section class="cw-card" aria-labelledby="backup-heading">
 						<h2 class="cw-h" id="backup-heading" tabindex="-1">Save your World key</h2>
 						<p><strong dir="auto">{name.trim()}</strong> · <bdi>@{handle}</bdi></p>
+						<p class="cw-note">
+							When you choose Create World, anyone can read its scenes.
+							{#if publication}Your settings will be published next. Keep this page open for
+								confirmation.{/if}
+						</p>
 						<WorldOwnerBackup
 							key={attempt.key}
 							worldDid={signed.did}
@@ -467,7 +550,22 @@
 					</div>
 				{:else if created && actor}
 					<section class="cw-card" aria-label="Created World">
-						<WorldLink world={created} />
+						{#if !pending && confirmed !== false}<SetupPreview {details} {owner} {handle} />{/if}
+						<WorldLink world={created} ready={!pending} nextSteps />
+						{#if publication && pending}
+							<SetupPublish
+								world={created.did}
+								{actor}
+								details={publication}
+								onsettled={(saved) => {
+									confirmed = saved;
+								}}
+							/>
+						{:else if confirmed === true}
+							<p role="status">World settings saved. Public pages may take a moment to update.</p>
+						{:else if confirmed === false}
+							<p role="status">World settings not confirmed. Check them in Manage.</p>
+						{/if}
 						{#if !remembered}<p class="cw-note">
 								Save the World ID. This browser can’t keep your shortcut.
 							</p>{/if}
@@ -492,12 +590,22 @@
 </div>
 
 <style>
+	.m-page__main {
+		padding-top: 16px;
+	}
+	.cw-main > a:first-child {
+		margin-bottom: -16px;
+		margin-inline-start: -8px;
+	}
 	.cw-main {
 		display: flex;
 		flex-direction: column;
 		gap: 20px;
 		max-width: 620px;
 		margin-inline: auto;
+	}
+	.cw-main.wide {
+		max-width: 1140px;
 	}
 	.cw-main h1 {
 		margin: 0;

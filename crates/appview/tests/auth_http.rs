@@ -150,6 +150,9 @@ async fn login_rejects_foreign_or_ambiguous_return_paths_before_contacting_pds()
         "/\\attacker.example/",
         "/%2fattacker.example/",
         "/%5cattacker.example/",
+        "/%252fattacker.example/",
+        "/%25%32%46attacker.example/",
+        "/.//attacker.example/",
         "/%0d%0aLocation: https://attacker.example/",
     ] {
         let request = form_request("/oauth/sign-up", Some(ORIGIN), &[("returnTo", path)]);
@@ -449,7 +452,10 @@ async fn expired_and_signed_out_sessions_cannot_use_session_methods() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.expect("body")).expect("session JSON");
-    assert_eq!(body, json!({"did": "did:plc:alice", "handle": "alice.example"}));
+    assert_eq!(
+        body,
+        json!({"did": "did:plc:alice", "handle": "alice.example", "canManageWorlds":false})
+    );
 
     let cross_origin = Request::builder()
         .method("POST")

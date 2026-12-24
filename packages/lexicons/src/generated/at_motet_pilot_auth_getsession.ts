@@ -4,6 +4,8 @@
 export const GetSessionNsid = 'at.motet.pilot.auth.getSession' as const;
 
 export interface GetSessionOutput {
+  /** Whether this sign-in lets Motet request settings changes for a new World. Omitted when unknown. */
+  canManageWorlds?: boolean;
   did: string;
   handle: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */

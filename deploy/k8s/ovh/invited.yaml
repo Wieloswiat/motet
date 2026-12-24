@@ -16,6 +16,12 @@ spec:
                 configMapKeyRef:
                   name: motet-player-operators
                   key: invite-issuers
+            - name: MOTET_APPVIEW_MODERATOR_DIDS
+              valueFrom:
+                configMapKeyRef:
+                  name: motet-player-operators
+                  key: report-reviewers
+                  optional: true
             - name: MOTET_INVITE_PASSWORD
               valueFrom:
                 secretKeyRef:

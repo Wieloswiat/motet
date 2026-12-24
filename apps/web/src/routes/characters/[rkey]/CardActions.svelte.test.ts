@@ -52,6 +52,9 @@ it('protects only unsaved changes to an existing character', async () => {
 	await expect.element(name).toHaveValue('Sparrow');
 	await name.fill(card.name);
 	expect(switchAccount()).toBe(true);
+	await view.getByText('Character details').click();
+	await view.getByRole('textbox', { name: 'Traits' }).fill('Seafaring');
+	expect(switchAccount()).toBe(false);
 });
 
 // Retrying against the latest CID would replace the other tab's text without showing it first.
@@ -73,5 +76,36 @@ it('publishes only the reviewed version and keeps unsaved text after a conflict'
 	await expect.element(publish).not.toBeInTheDocument();
 	expect(sent.map((body) => JSON.parse(body))).toEqual([
 		{ author: player.did, rkey: card.rkey, cid: card.cid, name: card.name, summary: 'Navigator' }
+	]);
+});
+
+// A partial sheet would erase the other fields, while omitting it would silently keep a cleared trait.
+it('clearing one public fact preserves the author’s other facts on the reviewed version', async () => {
+	const sent: string[] = [];
+	vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+		sent.push(String(init.body));
+
+		return Promise.reject(new TypeError('response lost'));
+	});
+
+	const view = await render(CardActions, {
+		player,
+		card: { ...card, sheet: { traits: 'Seafaring', affiliation: 'West Quay' } }
+	});
+
+	await view.getByRole('button', { name: 'Edit card' }).click();
+	await view.getByText('Character details').click();
+	await view.getByRole('textbox', { name: 'Traits' }).fill('');
+	await view.getByRole('button', { name: 'Publish changes' }).click();
+	await expect.element(view.getByRole('alert')).toBeVisible();
+	expect(sent.map((body) => JSON.parse(body))).toEqual([
+		{
+			author: player.did,
+			rkey: card.rkey,
+			cid: card.cid,
+			name: card.name,
+			summary: card.summary,
+			sheet: { affiliation: 'West Quay' }
+		}
 	]);
 });

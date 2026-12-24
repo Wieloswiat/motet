@@ -1,0 +1,165 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.moderation",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Report an account or exact public post to Motet only. No World receives a copy. Send recipient motet and a fresh UUID op for each report. A post needs its URI, CID and author DID as subject. Only posts can use rules. History returns your reports without notes. Operators use list, read, resolve or dismiss. Only read shows the reporter and note.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did",
+							"maxLength": 512
+						},
+						"action": {
+							"type": "string",
+							"enum": ["report", "history", "list", "read", "resolve", "dismiss"]
+						},
+						"recipient": {
+							"type": "string",
+							"enum": ["motet"]
+						},
+						"op": {
+							"type": "string",
+							"maxLength": 36
+						},
+						"subject": {
+							"type": "string",
+							"format": "did",
+							"maxLength": 512
+						},
+						"uri": {
+							"type": "string",
+							"format": "at-uri",
+							"maxLength": 1024
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid",
+							"maxLength": 128
+						},
+						"reason": {
+							"type": "string",
+							"enum": ["rules", "harassment", "sexual", "spam", "impersonation", "danger", "other"]
+						},
+						"note": {
+							"type": "string",
+							"maxLength": 8000,
+							"maxGraphemes": 2000
+						},
+						"id": {
+							"type": "string",
+							"maxLength": 36
+						},
+						"status": {
+							"type": "string",
+							"enum": ["open", "resolved", "dismissed"]
+						},
+						"cursor": {
+							"type": "string",
+							"maxLength": 36
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["moderator", "available", "reports"],
+					"properties": {
+						"moderator": {
+							"type": "boolean"
+						},
+						"available": {
+							"type": "boolean",
+							"description": "At least one moderator other than you is configured. A moderator cannot review reports about themselves."
+						},
+						"reports": {
+							"type": "array",
+							"maxLength": 25,
+							"items": {
+								"type": "ref",
+								"ref": "#report"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"maxLength": 36
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "Unavailable"
+				},
+				{
+					"name": "NotFound"
+				}
+			]
+		},
+		"report": {
+			"type": "object",
+			"required": ["id", "subject", "reason", "status", "createdAt"],
+			"properties": {
+				"id": {
+					"type": "string",
+					"maxLength": 36
+				},
+				"subject": {
+					"type": "string",
+					"format": "did",
+					"maxLength": 512
+				},
+				"uri": {
+					"type": "string",
+					"format": "at-uri",
+					"maxLength": 1024
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid",
+					"maxLength": 128
+				},
+				"reason": {
+					"type": "string",
+					"enum": ["rules", "harassment", "sexual", "spam", "impersonation", "danger", "other"]
+				},
+				"note": {
+					"type": "string",
+					"maxLength": 8000,
+					"maxGraphemes": 2000
+				},
+				"status": {
+					"type": "string",
+					"enum": ["open", "resolved", "dismissed"]
+				},
+				"createdAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"closedAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"reporter": {
+					"type": "string",
+					"format": "did",
+					"maxLength": 512
+				}
+			}
+		}
+	}
+}

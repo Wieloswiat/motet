@@ -14,7 +14,7 @@
 //! redelivered event can't roll the display back.
 
 use atproto_space::from_legacy_space_uri;
-use motet_lexicons::{Record as _, at_motet_pilot_post::Post};
+use motet_lexicons::{Record as _, at_motet_pilot_page::Page, at_motet_pilot_post::Post};
 use motet_log::Seq;
 use sqlx::{Connection, PgConnection, PgPool};
 
@@ -32,7 +32,7 @@ pub(crate) mod private_scene;
 pub(crate) use private::selective::{RetentionPermit, RetentionPlan};
 
 /// Bump with any change to `schema.sql` or to what [`apply`] writes.
-pub const PROJECTION_VERSION: i32 = 8;
+pub const PROJECTION_VERSION: i32 = 10;
 
 /// The schema the API reads.
 pub const LIVE: &str = "projection";
@@ -311,10 +311,10 @@ async fn apply_record(conn: &mut PgConnection, seq: Seq, e: &RecordEvent) -> Res
     let uri = e.uri();
     let (cid, record) = match e.action {
         Action::Delete => {
-            // Even a late deletion can withdraw versions older than the current post.
-            if e.collection == Post::NSID {
+            // A deletion can arrive after a newer version has replaced it.
+            if matches!(e.collection.as_str(), Post::NSID | Page::NSID) {
                 sqlx::query(
-                    "INSERT INTO post_deletions AS d (uri, rev) VALUES ($1, $2) \
+                    "INSERT INTO version_deletions AS d (uri, rev) VALUES ($1, $2) \
                      ON CONFLICT (uri) DO UPDATE SET rev = excluded.rev WHERE d.rev < excluded.rev",
                 )
                 .bind(&uri)

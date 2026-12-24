@@ -1,0 +1,50 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getPublicProfile",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Read a published profile and up to 20 recent public characters from the AppView.",
+			"parameters": {
+				"type": "params",
+				"required": ["author"],
+				"properties": {
+					"author": {
+						"type": "string",
+						"format": "did"
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["profile", "characters"],
+					"properties": {
+						"profile": {
+							"type": "ref",
+							"ref": "at.motet.pilot.getProfile#view"
+						},
+						"handle": {
+							"type": "string",
+							"format": "handle"
+						},
+						"characters": {
+							"type": "array",
+							"maxLength": 20,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.listCharacters#card"
+							}
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound"
+				}
+			]
+		}
+	}
+}

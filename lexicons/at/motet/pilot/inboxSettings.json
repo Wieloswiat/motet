@@ -1,0 +1,89 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.inboxSettings",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Notification defaults and current public subscriptions. Following never grants access. Scene overrides take precedence over World and role defaults. Requires X-Motet-Account.",
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "player", "watching", "email", "push", "timeZone", "subscriptions"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"player": {
+							"type": "string",
+							"enum": ["all", "replies", "mute"]
+						},
+						"watching": {
+							"type": "string",
+							"enum": ["all", "replies", "mute"]
+						},
+						"email": {
+							"type": "string",
+							"enum": ["off", "now", "daily", "weekly"]
+						},
+						"push": {
+							"type": "boolean"
+						},
+						"quietStart": {
+							"type": "string",
+							"maxLength": 5
+						},
+						"quietEnd": {
+							"type": "string",
+							"maxLength": 5
+						},
+						"timeZone": {
+							"type": "string",
+							"maxLength": 128
+						},
+						"subscriptions": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "#subscription"
+							},
+							"maxLength": 100
+						}
+					}
+				}
+			}
+		},
+		"subscription": {
+			"type": "object",
+			"required": ["world", "following", "worldName", "role"],
+			"properties": {
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"scene": {
+					"type": "string",
+					"format": "record-key"
+				},
+				"following": {
+					"type": "boolean"
+				},
+				"worldName": {
+					"type": "string"
+				},
+				"title": {
+					"type": "string"
+				},
+				"role": {
+					"type": "string",
+					"enum": ["player", "watching"]
+				},
+				"level": {
+					"type": "string",
+					"enum": ["all", "replies", "mute"]
+				}
+			}
+		}
+	}
+}

@@ -4,7 +4,7 @@
 	"defs": {
 		"main": {
 			"type": "query",
-			"description": "Find public Worlds by name, handle or DID. Omit q to browse.",
+			"description": "Find public Worlds by name, handle, DID, description or recruitment notice. Omit q to browse.",
 			"parameters": {
 				"type": "params",
 				"properties": {
@@ -21,6 +21,25 @@
 					"cursor": {
 						"type": "string",
 						"format": "did"
+					},
+					"world": {
+						"type": "string",
+						"maxLength": 2048,
+						"description": "One World DID or handle."
+					},
+					"genre": {
+						"type": "string",
+						"maxLength": 2048,
+						"description": "One or more comma-separated World genres."
+					},
+					"language": {
+						"type": "string",
+						"maxLength": 512,
+						"description": "One or more comma-separated language tags."
+					},
+					"exact": {
+						"type": "boolean",
+						"default": true
 					}
 				}
 			},

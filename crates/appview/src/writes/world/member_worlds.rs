@@ -10,7 +10,7 @@ use motet_lexicons::at_motet_pilot_play_listmemberworlds as tenor;
 use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 
-use super::{creation::no_store, forbidden, invalid, pds_error, upstream};
+use super::{creation::no_store, forbidden, invalid, service_token_error, upstream};
 use crate::api::State;
 use crate::auth::private_consent::ConsentError;
 use crate::writes::client::ClientError;
@@ -40,9 +40,9 @@ async fn list(state: &State, caller: &Caller, input: &Input) -> Result<Response,
     let token = state
         .auth
         .pds()
-        .service_token_by_ref(&session, target.audience(), tenor::NSID)
+        .scoped_service_token_by_ref(&session, target.audience(), tenor::NSID)
         .await
-        .map_err(pds_error)?;
+        .map_err(service_token_error)?;
     let body = serde_json::to_value(request).map_err(|_| XrpcError::Internal)?;
     let reply = state
         .client
@@ -55,17 +55,26 @@ async fn list(state: &State, caller: &Caller, input: &Input) -> Result<Response,
         })?;
     let page = validated(reply, did)?;
     if page.worlds.iter().any(|world| world.members_only) {
-        state
-            .auth
-            .private_roster_session(&input.headers, did)
-            .await
-            .map_err(|error| match error {
-                ConsentError::Session => XrpcError::AuthRequired,
-                ConsentError::Unsupported => forbidden(),
-                ConsentError::Unavailable => upstream(),
-            })?;
+        require_private_session(state, &input.headers, did).await?;
     }
     Ok(Json(page).into_response())
+}
+
+pub(super) async fn require_private_session(
+    state: &State,
+    headers: &axum::http::HeaderMap,
+    did: &str,
+) -> Result<(), XrpcError> {
+    state
+        .auth
+        .private_roster_session(headers, did)
+        .await
+        .map(|_| ())
+        .map_err(|error| match error {
+            ConsentError::Session => XrpcError::AuthRequired,
+            ConsentError::Unsupported => forbidden(),
+            ConsentError::Unavailable => upstream(),
+        })
 }
 
 fn valid_cursor(cursor: Option<&str>) -> bool {

@@ -1,9 +1,15 @@
 //! Public reads must reflect admitted archive records, independently of delivery order.
 
+#[path = "public_reads/characters.rs"]
+mod characters;
 #[path = "public_reads/cutoff.rs"]
 mod cutoff;
 #[path = "public_reads/directory.rs"]
 mod directory;
+#[path = "public_reads/inbox.rs"]
+mod inbox;
+#[path = "public_reads/lore.rs"]
+mod lore;
 mod support;
 
 use std::sync::Arc;
@@ -457,7 +463,7 @@ proptest! {
                 }
             });
             let expected = json!({
-                "world": {"did": WORLD, "handle": "world.test", "displayName": "The Reach"},
+                "world": {"did": WORLD, "handle": "world.test", "displayName": "The Reach", "joinPolicy": "invite"},
                 "scene": expected_scene, "posts": []
             });
             let before = ok(&router, &scene_path("")).await;
@@ -466,7 +472,7 @@ proptest! {
             prop_assert_eq!(&listing["scenes"], &json!([expected["scene"]]));
             prop_assert_eq!(
                 ok(&router, "/xrpc/at.motet.pilot.getWorld?actor=WORLD.TEST").await,
-                json!({"did": WORLD, "handle": "world.test", "displayName": "The Reach"})
+                json!({"did": WORLD, "handle": "world.test", "displayName": "The Reach", "joinPolicy": "invite"})
             );
             let projected: (Value, String) = sqlx::query_as(
                 "SELECT cast_dids, opened_by FROM projection.scenes WHERE world_did = $1 AND rkey = $2"
@@ -562,7 +568,7 @@ async fn public_name_requires_current_matching_meta_and_respects_profile_tombsto
         .expect("current name and stale redelivery");
     assert_eq!(
         ok(&router, &world_path).await,
-        json!({"did": WORLD, "displayName": "The Reach"})
+        json!({"did": WORLD, "displayName": "The Reach", "joinPolicy": "invite"})
     );
     assert_eq!(ok(&router, &scene_path("")).await["world"]["displayName"], "The Reach");
 

@@ -47,15 +47,21 @@ for (const path of screens) {
 }
 
 // Leaving a second copy in the active router could make a sample look like a real account or World.
-test('sample inbox, profiles and Worlds have no public copies outside the gallery', async ({
+test('an anonymous Inbox offers sign-in, not gallery entries', async ({ page }) => {
+	await page.goto('/inbox');
+	const main = page.getByRole('main');
+	await expect(main.getByRole('link', { name: 'Sign in to view your Inbox' })).toHaveAttribute(
+		'href',
+		'/sign-in?returnTo=/inbox'
+	);
+	await expect(main.getByRole('article')).toHaveCount(0);
+	await expect(main.getByRole('listitem')).toHaveCount(0);
+});
+
+test('sample profiles and Worlds have no public copies outside the gallery', async ({
 	request
 }) => {
-	for (const path of [
-		'/inbox',
-		'/board',
-		'/profile/iga.bsky.social',
-		'/w/gilded-reach/characters'
-	]) {
+	for (const path of ['/board', '/profile/iga.bsky.social', '/w/gilded-reach/characters']) {
 		const response = await request.get(path);
 		expect(response.status(), path).toBe(404);
 	}

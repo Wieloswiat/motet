@@ -7,7 +7,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use motet_lexicons::Record as _;
-use motet_lexicons::at_motet_pilot_character::Character;
+use motet_lexicons::at_motet_pilot_character::{Character, Sheet};
 use motet_lexicons::at_motet_pilot_deletecharacter::{self as remove, DeleteCharacterInput};
 use motet_lexicons::at_motet_pilot_updatecharacter::{self as edit, UpdateCharacterInput};
 use motet_xrpc::server::{Input, Service};
@@ -71,7 +71,12 @@ async fn target(
     Ok((session, record.matching_version(author, rkey, cid)?))
 }
 
-fn replace_text(record: &mut Value, name: String, summary: Option<String>) -> Result<String, XrpcError> {
+fn replace_text(
+    record: &mut Value,
+    name: String,
+    summary: Option<String>,
+    sheet: Option<Sheet>,
+) -> Result<String, XrpcError> {
     // Do not lose createdAt, portraits or fields added by other clients.
     let fields = record.as_object_mut().ok_or_else(upstream)?;
     fields.insert("name".into(), Value::String(name));
@@ -79,6 +84,16 @@ fn replace_text(record: &mut Value, name: String, summary: Option<String>) -> Re
         fields.insert("summary".into(), Value::String(summary));
     } else {
         fields.remove("summary");
+    }
+    if let Some(mut updated) = sheet {
+        if !updated.extra.is_empty() {
+            return Err(invalid());
+        }
+        // Older clients omit the sheet. Newer clients may have stored fields we never show.
+        if let Some(previous) = fields.remove("sheet") {
+            updated.extra = serde_json::from_value::<Sheet>(previous).map_err(|_| upstream())?.extra;
+        }
+        fields.insert("sheet".into(), json!(updated));
     }
     if !valid_character(record)? {
         return Err(invalid());
@@ -93,13 +108,14 @@ async fn update(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
         cid,
         name,
         summary,
+        sheet,
         extra,
     } = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
     if !extra.is_empty() {
         return Err(invalid());
     }
     let (session, mut record) = target(&state, &caller, &input, &author, &rkey, &cid).await?;
-    let expected = replace_text(&mut record, name, summary)?;
+    let expected = replace_text(&mut record, name, summary, sheet)?;
     let pds = state.auth.pds();
     // A timeout can follow a commit. Confirm the result instead of repeating the write.
     let _ = pds
@@ -164,15 +180,31 @@ mod tests {
         assert!(published().matching_version(other, KEY, &cid).is_err());
         assert!(published().matching_version(DID, "3jzfcijpj2z2b", &cid).is_err());
         let mut newer = published();
-        newer.cid = replace_text(&mut newer.value, "Tern".into(), None).unwrap();
+        newer.cid = replace_text(&mut newer.value, "Tern".into(), None, None).unwrap();
         assert_eq!(newer.matching_version(DID, KEY, &cid), Err(conflict()));
+    }
+
+    /// An older editor must not erase the sheet, or an edit expose unrecognized fields on a card.
+    #[test]
+    fn edits_touch_only_the_sheet_fields_the_player_can_review() {
+        let mut record = published();
+        record.value["sheet"] = json!({"epithet":"Wanderer", "extension":42});
+        replace_text(&mut record.value, "Tern".into(), None, None).unwrap();
+        assert_eq!(record.value["sheet"]["epithet"], "Wanderer");
+        let update = serde_json::from_value(json!({"traits":"Keen eyes"})).unwrap();
+        record.cid = replace_text(&mut record.value, "Tern".into(), None, Some(update)).unwrap();
+        assert_eq!(record.value["sheet"]["extension"], 42);
+        let sheet = record.card(DID).unwrap().sheet.unwrap();
+        assert!(sheet.extra.is_empty());
+        assert!(sheet.epithet.is_none());
+        assert_eq!(sheet.traits.as_deref(), Some("Keen eyes"));
     }
 
     /// Rebuilding from the displayed card would silently drop fields authored elsewhere.
     #[test]
     fn clearing_a_summary_preserves_unedited_fields_but_does_not_expose_them_on_cards() {
         let mut sheet = published();
-        sheet.cid = replace_text(&mut sheet.value, "Tern".into(), None).unwrap();
+        sheet.cid = replace_text(&mut sheet.value, "Tern".into(), None, None).unwrap();
         assert_eq!(sheet.value["origin"], json!({"name":"Bergen"}));
         assert!(sheet.value.get("summary").is_none());
         let card = sheet.card(DID).unwrap();

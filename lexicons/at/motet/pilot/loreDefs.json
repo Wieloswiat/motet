@@ -1,0 +1,170 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.loreDefs",
+	"defs": {
+		"fact": {
+			"type": "object",
+			"required": ["label", "value"],
+			"properties": {
+				"label": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 120
+				},
+				"value": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 360
+				}
+			}
+		},
+		"content": {
+			"type": "object",
+			"required": ["title", "links", "body", "info"],
+			"properties": {
+				"title": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 360
+				},
+				"parent": {
+					"type": "string",
+					"format": "tid"
+				},
+				"links": {
+					"type": "array",
+					"maxLength": 16,
+					"items": {
+						"type": "string",
+						"format": "tid"
+					}
+				},
+				"body": {
+					"type": "string",
+					"maxLength": 16384,
+					"description": "Plain text. An empty body marks a stub."
+				},
+				"info": {
+					"type": "array",
+					"maxLength": 8,
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.loreDefs#fact"
+					}
+				}
+			}
+		},
+		"summary": {
+			"type": "object",
+			"required": ["page", "cid", "updatedAt", "title", "links", "stub", "matches"],
+			"properties": {
+				"page": {
+					"type": "string",
+					"format": "tid"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"updatedAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"title": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 360
+				},
+				"parent": {
+					"type": "string",
+					"format": "tid"
+				},
+				"links": {
+					"type": "array",
+					"maxLength": 16,
+					"items": {
+						"type": "string",
+						"format": "tid"
+					}
+				},
+				"stub": {
+					"type": "boolean"
+				},
+				"matches": {
+					"type": "boolean"
+				}
+			}
+		},
+		"entry": {
+			"type": "object",
+			"required": ["page", "cid", "updatedAt", "title", "links", "stub", "matches", "body", "info"],
+			"properties": {
+				"page": {
+					"type": "string",
+					"format": "tid"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"updatedAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"title": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 360
+				},
+				"parent": {
+					"type": "string",
+					"format": "tid"
+				},
+				"links": {
+					"type": "array",
+					"maxLength": 16,
+					"items": {
+						"type": "string",
+						"format": "tid"
+					}
+				},
+				"stub": {
+					"type": "boolean"
+				},
+				"matches": {
+					"type": "boolean"
+				},
+				"body": {
+					"type": "string",
+					"maxLength": 16384,
+					"description": "Plain text. An empty body marks a stub."
+				},
+				"info": {
+					"type": "array",
+					"maxLength": 8,
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.loreDefs#fact"
+					}
+				}
+			}
+		},
+		"changed": {
+			"type": "object",
+			"required": ["canEdit"],
+			"properties": {
+				"canEdit": {
+					"type": "boolean"
+				},
+				"page": {
+					"type": "string",
+					"format": "tid"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				}
+			}
+		}
+	}
+}

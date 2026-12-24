@@ -12,7 +12,11 @@
 					"required": ["did", "handle"],
 					"properties": {
 						"did": { "type": "string", "format": "did" },
-						"handle": { "type": "string", "format": "handle" }
+						"handle": { "type": "string", "format": "handle" },
+						"canManageWorlds": {
+							"type": "boolean",
+							"description": "Whether this sign-in lets Motet request settings changes for a new World. Omitted when unknown."
+						}
 					}
 				}
 			}

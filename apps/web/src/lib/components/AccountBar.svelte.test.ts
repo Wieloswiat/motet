@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { userEvent } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { DEFAULT_PREFERENCES, updatePreferences } from '#lib/motet/preferences.js';
 import '../../app.css';
@@ -36,6 +36,9 @@ it('opens one account panel by keyboard and returns focus on Escape', async () =
 	await userEvent.keyboard('{Enter}');
 	await expect.element(panel.getByText(session.handle, { exact: true })).toBeVisible();
 	await expect.element(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
+	await expect
+		.element(panel.getByRole('link', { name: 'Profile' }))
+		.toHaveAttribute('href', '/settings#profile');
 
 	const dark = panel.getByRole('button', { name: 'Dark', exact: true });
 
@@ -54,14 +57,17 @@ it('reports a failed sign-out even when the saved account list is unavailable', 
 	const screen = await render(AccountBar, { session });
 
 	await screen.getByRole('button', { name: 'Account menu' }).click();
-	const panel = screen.getByRole('dialog', { name: 'Account' });
+	const panel = screen.getByRole('dialog', { name: 'Account', exact: true });
 
 	await panel.getByRole('button', { name: `Sign out of @${session.handle}` }).click();
 	await expect
 		.element(guard.getByRole('alert'))
 		.toHaveTextContent('Could not sign out. Please try again.');
 	await guard.getByRole('button', { name: 'Close', exact: true }).click();
-	await expect.element(guard.getByRole('dialog')).not.toBeInTheDocument();
+	await expect.element(panel).not.toBeInTheDocument();
+	await expect
+		.element(guard.getByRole('dialog', { name: 'Check your account' }))
+		.not.toBeInTheDocument();
 });
 
 // A switch can take longer than closing the menu and starting a new draft.
@@ -145,6 +151,7 @@ it('pins switches to the visible account and protects work when a tab becomes st
 // A switch back to the same DID can leave Settings mounted with a new second account.
 // A stale count hides both the switch to that account and the option to sign out of all.
 it('refreshes the saved accounts in open Settings when the original player returns', async () => {
+	await page.viewport(1200, 800);
 	let accounts = [session];
 	vi.stubGlobal('fetch', () => Promise.resolve(Response.json({ accounts })));
 	const guard = await render(AccountGuard, { active: session.did });

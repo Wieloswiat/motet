@@ -1,0 +1,50 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.inboxRead",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Change read state for a visible item by id, or pass all=true and read=true for the current inbox across filters. Requires X-Motet-Account.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "read"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"id": {
+							"type": "string",
+							"minLength": 64,
+							"maxLength": 64
+						},
+						"all": {
+							"type": "boolean"
+						},
+						"read": {
+							"type": "boolean"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "ok"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"ok": {
+							"type": "boolean"
+						}
+					}
+				}
+			}
+		}
+	}
+}

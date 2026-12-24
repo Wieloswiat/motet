@@ -39,6 +39,8 @@ it('restores a pending public card only for its player and only retries on reque
 	const form = await render(CharacterForm, { player });
 	await userEvent.fill(form.getByRole('textbox', { name: 'Name' }), 'Tern');
 	await userEvent.fill(form.getByRole('textbox', { name: 'Summary (optional)' }), 'Navigator');
+	await form.getByText('Character details').click();
+	await userEvent.fill(form.getByRole('textbox', { name: 'Epithet' }), 'Wanderer');
 	await form.getByRole('button', { name: 'Publish character' }).click();
 	await expect.element(form.getByRole('alert')).toBeVisible();
 	await form.unmount();
@@ -55,6 +57,7 @@ it('restores a pending public card only for its player and only retries on reque
 	await expect
 		.element(retry.getByRole('textbox', { name: 'Summary (optional)' }))
 		.toHaveValue('Navigator');
+	await expect.element(retry.getByRole('textbox', { name: 'Epithet' })).toHaveValue('Wanderer');
 	expect(attempts).toHaveLength(1);
 	await retry.getByRole('button', { name: 'Retry publication' }).click();
 	expect(attempts).toHaveLength(2);

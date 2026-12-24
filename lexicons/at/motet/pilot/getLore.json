@@ -1,0 +1,61 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getLore",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Read a public lore tree and an optional page version. Without a page, select the first matching page. History includes the latest 50 observed versions, newest first.",
+			"parameters": {
+				"type": "params",
+				"required": ["world"],
+				"properties": {
+					"world": {
+						"type": "string",
+						"format": "did"
+					},
+					"page": {
+						"type": "string",
+						"format": "tid"
+					},
+					"version": {
+						"type": "string",
+						"format": "cid"
+					},
+					"q": {
+						"type": "string",
+						"maxLength": 240
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["pages", "history"],
+					"properties": {
+						"pages": {
+							"type": "array",
+							"maxLength": 256,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.loreDefs#summary"
+							}
+						},
+						"current": {
+							"type": "ref",
+							"ref": "at.motet.pilot.loreDefs#entry"
+						},
+						"history": {
+							"type": "array",
+							"maxLength": 50,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.loreDefs#summary"
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

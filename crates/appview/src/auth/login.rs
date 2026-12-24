@@ -40,6 +40,9 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.closeScene?aud=* ",
     "rpc:at.motet.pilot.play.getSceneControls?aud=* ",
     "rpc:at.motet.pilot.play.membership?aud=* ",
+    "rpc:at.motet.pilot.play.manageWorld?aud=* ",
+    "rpc:at.motet.pilot.play.editLore?aud=* ",
+    "rpc:at.motet.pilot.play.applications?aud=* ",
     "rpc:at.motet.pilot.play.listMemberWorlds?aud=* ",
     "rpc:at.motet.pilot.play.submitAdmission?aud=*",
 );
@@ -123,6 +126,7 @@ struct Metadata {
 
 pub(super) enum Start<'a> {
     SignIn(&'a str),
+    Renew(&'a str),
     SignUp(&'a str),
     Reconsent {
         did: &'a str,
@@ -158,7 +162,7 @@ impl Client {
     /// Sign in against an account or PDS, or sign up at the configured provider.
     pub(super) async fn start(&self, target: Start<'_>) -> Result<Started, Error> {
         let (expected_did, handle, pds, metadata) = match target {
-            Start::SignIn(identifier) => {
+            Start::SignIn(identifier) | Start::Renew(identifier) => {
                 let (did, handle, pds) = self.sign_in_pds(identifier.trim()).await?;
                 let metadata = self.discover(&pds).await?;
                 (did, handle, Some(pds), metadata)
@@ -175,14 +179,14 @@ impl Client {
         let (pkce_verifier, code_challenge) = atproto_oauth::pkce::generate();
         let state = match target {
             Start::Reconsent { state_prefix, .. } => format!("{state_prefix}{}", generate_state()),
-            Start::SignIn(_) | Start::SignUp(_) => generate_state(),
+            Start::SignIn(_) | Start::SignUp(_) | Start::Renew(_) => generate_state(),
         };
         let private_dpop_key = generate_key(KeyType::P256Private).map_err(|_| Error::Internal)?;
         let (scope, redirect_uri) = match target {
             Start::Reconsent {
                 scope, redirect_uri, ..
             } => (scope, redirect_uri),
-            Start::SignIn(_) | Start::SignUp(_) => (SCOPE, &*self.oauth.redirect_uri),
+            Start::SignIn(_) | Start::SignUp(_) | Start::Renew(_) => (SCOPE, &*self.oauth.redirect_uri),
         };
         let form = {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
@@ -201,7 +205,7 @@ impl Client {
                 Start::SignUp(_) => {
                     form.append_pair("prompt", "create");
                 }
-                Start::Reconsent { .. } => {
+                Start::Reconsent { .. } | Start::Renew(_) => {
                     form.append_pair("prompt", "consent");
                 }
             }
@@ -578,7 +582,7 @@ pub(super) fn has_required_scope(scope: &str) -> bool {
         "at.motet.pilot.profile",
         "at.motet.pilot.character",
     ];
-    // Discovery and invitations are optional for older sessions; the PDS checks them on use.
+    // Check optional methods on use: refreshing an older grant cannot add permissions.
     let methods = [
         "at.motet.pilot.tenor.reserveWorld",
         "at.motet.pilot.tenor.createWorld",

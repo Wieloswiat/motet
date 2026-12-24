@@ -8,8 +8,10 @@
 {#key data.session?.did}
 	<StartWorld
 		actor={data.session?.did ?? null}
+		ownerHandle={data.session?.handle}
 		worldHandleDomain={data.worldHandleDomain}
 		membersCapability={data.membersCapability}
 		memberPlay={data.memberPlay}
+		canManageWorlds={data.session?.canManageWorlds}
 	/>
 {/key}

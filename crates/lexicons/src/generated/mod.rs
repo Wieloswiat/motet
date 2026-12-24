@@ -4,6 +4,7 @@ pub mod at_motet_pilot_admin_createinvite;
 pub mod at_motet_pilot_admin_listinvites;
 pub mod at_motet_pilot_admin_revokeinvite;
 pub mod at_motet_pilot_admission;
+pub mod at_motet_pilot_applications;
 pub mod at_motet_pilot_audit;
 pub mod at_motet_pilot_auth_getsession;
 pub mod at_motet_pilot_beginworld;
@@ -15,31 +16,48 @@ pub mod at_motet_pilot_createpost;
 pub mod at_motet_pilot_deletecharacter;
 pub mod at_motet_pilot_deletepost;
 pub mod at_motet_pilot_dicedefs;
+pub mod at_motet_pilot_editlore;
 pub mod at_motet_pilot_finishmembersworld;
 pub mod at_motet_pilot_finishworld;
 pub mod at_motet_pilot_getcharacter;
+pub mod at_motet_pilot_getlore;
 pub mod at_motet_pilot_getmemberscenecontinuation;
 pub mod at_motet_pilot_getmemberscenes;
 pub mod at_motet_pilot_getmembersworldattempt;
 pub mod at_motet_pilot_getmembersworldcreationcapability;
 pub mod at_motet_pilot_getpoststatus;
+pub mod at_motet_pilot_getprofile;
 pub mod at_motet_pilot_getpubliccharacter;
+pub mod at_motet_pilot_getpublicprofile;
 pub mod at_motet_pilot_getrecordversion;
 pub mod at_motet_pilot_getscene;
 pub mod at_motet_pilot_getscenecontrols;
 pub mod at_motet_pilot_getworld;
+pub mod at_motet_pilot_inbox;
+pub mod at_motet_pilot_inboxread;
+pub mod at_motet_pilot_inboxsettings;
+pub mod at_motet_pilot_inboxupdate;
 pub mod at_motet_pilot_listcharacters;
 pub mod at_motet_pilot_listmemberworlds;
 pub mod at_motet_pilot_listmyworlds;
 pub mod at_motet_pilot_listscenes;
+pub mod at_motet_pilot_listworldcharacters;
+pub mod at_motet_pilot_loredefs;
+pub mod at_motet_pilot_manageworld;
 pub mod at_motet_pilot_memberscenecontinuation;
 pub mod at_motet_pilot_membership;
+pub mod at_motet_pilot_moderation;
+pub mod at_motet_pilot_moderationsafety;
 pub mod at_motet_pilot_openandselectmemberscene;
 pub mod at_motet_pilot_openmembersscene;
 pub mod at_motet_pilot_openscene;
+pub mod at_motet_pilot_page;
+pub mod at_motet_pilot_play_applications;
 pub mod at_motet_pilot_play_closescene;
+pub mod at_motet_pilot_play_editlore;
 pub mod at_motet_pilot_play_getscenecontrols;
 pub mod at_motet_pilot_play_listmemberworlds;
+pub mod at_motet_pilot_play_manageworld;
 pub mod at_motet_pilot_play_membership;
 pub mod at_motet_pilot_play_openmembersscene;
 pub mod at_motet_pilot_play_openscene;
@@ -54,6 +72,7 @@ pub mod at_motet_pilot_reentermembersworld;
 pub mod at_motet_pilot_roll_request;
 pub mod at_motet_pilot_roll_result;
 pub mod at_motet_pilot_scene;
+pub mod at_motet_pilot_search;
 pub mod at_motet_pilot_searchworlds;
 pub mod at_motet_pilot_setscenecast;
 pub mod at_motet_pilot_space_gms;
@@ -69,6 +88,9 @@ pub mod at_motet_pilot_tenor_getmembersworldcreationreceipt;
 pub mod at_motet_pilot_tenor_reservemembersworld;
 pub mod at_motet_pilot_tenor_reserveworld;
 pub mod at_motet_pilot_updatecharacter;
+pub mod at_motet_pilot_updateprofile;
+pub mod at_motet_pilot_worldconfig;
+pub mod at_motet_pilot_worlddefs;
 pub mod com_atproto_label_defs;
 pub mod com_atproto_label_label;
 pub mod com_atproto_label_record;
@@ -148,6 +170,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.admin.listInvites", include_str!("../../../../lexicons/at/motet/pilot/admin/listInvites.json")),
     ("at.motet.pilot.admin.revokeInvite", include_str!("../../../../lexicons/at/motet/pilot/admin/revokeInvite.json")),
     ("at.motet.pilot.admission", include_str!("../../../../lexicons/at/motet/pilot/admission.json")),
+    ("at.motet.pilot.applications", include_str!("../../../../lexicons/at/motet/pilot/applications.json")),
     ("at.motet.pilot.audit", include_str!("../../../../lexicons/at/motet/pilot/audit.json")),
     ("at.motet.pilot.auth.getSession", include_str!("../../../../lexicons/at/motet/pilot/auth/getSession.json")),
     ("at.motet.pilot.beginWorld", include_str!("../../../../lexicons/at/motet/pilot/beginWorld.json")),
@@ -159,31 +182,48 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.deleteCharacter", include_str!("../../../../lexicons/at/motet/pilot/deleteCharacter.json")),
     ("at.motet.pilot.deletePost", include_str!("../../../../lexicons/at/motet/pilot/deletePost.json")),
     ("at.motet.pilot.diceDefs", include_str!("../../../../lexicons/at/motet/pilot/diceDefs.json")),
+    ("at.motet.pilot.editLore", include_str!("../../../../lexicons/at/motet/pilot/editLore.json")),
     ("at.motet.pilot.finishMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/finishMembersWorld.json")),
     ("at.motet.pilot.finishWorld", include_str!("../../../../lexicons/at/motet/pilot/finishWorld.json")),
     ("at.motet.pilot.getCharacter", include_str!("../../../../lexicons/at/motet/pilot/getCharacter.json")),
+    ("at.motet.pilot.getLore", include_str!("../../../../lexicons/at/motet/pilot/getLore.json")),
     ("at.motet.pilot.getMemberSceneContinuation", include_str!("../../../../lexicons/at/motet/pilot/getMemberSceneContinuation.json")),
     ("at.motet.pilot.getMemberScenes", include_str!("../../../../lexicons/at/motet/pilot/getMemberScenes.json")),
     ("at.motet.pilot.getMembersWorldAttempt", include_str!("../../../../lexicons/at/motet/pilot/getMembersWorldAttempt.json")),
     ("at.motet.pilot.getMembersWorldCreationCapability", include_str!("../../../../lexicons/at/motet/pilot/getMembersWorldCreationCapability.json")),
     ("at.motet.pilot.getPostStatus", include_str!("../../../../lexicons/at/motet/pilot/getPostStatus.json")),
+    ("at.motet.pilot.getProfile", include_str!("../../../../lexicons/at/motet/pilot/getProfile.json")),
     ("at.motet.pilot.getPublicCharacter", include_str!("../../../../lexicons/at/motet/pilot/getPublicCharacter.json")),
+    ("at.motet.pilot.getPublicProfile", include_str!("../../../../lexicons/at/motet/pilot/getPublicProfile.json")),
     ("at.motet.pilot.getRecordVersion", include_str!("../../../../lexicons/at/motet/pilot/getRecordVersion.json")),
     ("at.motet.pilot.getScene", include_str!("../../../../lexicons/at/motet/pilot/getScene.json")),
     ("at.motet.pilot.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/getSceneControls.json")),
     ("at.motet.pilot.getWorld", include_str!("../../../../lexicons/at/motet/pilot/getWorld.json")),
+    ("at.motet.pilot.inbox", include_str!("../../../../lexicons/at/motet/pilot/inbox.json")),
+    ("at.motet.pilot.inboxRead", include_str!("../../../../lexicons/at/motet/pilot/inboxRead.json")),
+    ("at.motet.pilot.inboxSettings", include_str!("../../../../lexicons/at/motet/pilot/inboxSettings.json")),
+    ("at.motet.pilot.inboxUpdate", include_str!("../../../../lexicons/at/motet/pilot/inboxUpdate.json")),
     ("at.motet.pilot.listCharacters", include_str!("../../../../lexicons/at/motet/pilot/listCharacters.json")),
     ("at.motet.pilot.listMemberWorlds", include_str!("../../../../lexicons/at/motet/pilot/listMemberWorlds.json")),
     ("at.motet.pilot.listMyWorlds", include_str!("../../../../lexicons/at/motet/pilot/listMyWorlds.json")),
     ("at.motet.pilot.listScenes", include_str!("../../../../lexicons/at/motet/pilot/listScenes.json")),
+    ("at.motet.pilot.listWorldCharacters", include_str!("../../../../lexicons/at/motet/pilot/listWorldCharacters.json")),
+    ("at.motet.pilot.loreDefs", include_str!("../../../../lexicons/at/motet/pilot/loreDefs.json")),
+    ("at.motet.pilot.manageWorld", include_str!("../../../../lexicons/at/motet/pilot/manageWorld.json")),
     ("at.motet.pilot.memberSceneContinuation", include_str!("../../../../lexicons/at/motet/pilot/memberSceneContinuation.json")),
     ("at.motet.pilot.membership", include_str!("../../../../lexicons/at/motet/pilot/membership.json")),
+    ("at.motet.pilot.moderation", include_str!("../../../../lexicons/at/motet/pilot/moderation.json")),
+    ("at.motet.pilot.moderationSafety", include_str!("../../../../lexicons/at/motet/pilot/moderationSafety.json")),
     ("at.motet.pilot.openAndSelectMemberScene", include_str!("../../../../lexicons/at/motet/pilot/openAndSelectMemberScene.json")),
     ("at.motet.pilot.openMembersScene", include_str!("../../../../lexicons/at/motet/pilot/openMembersScene.json")),
     ("at.motet.pilot.openScene", include_str!("../../../../lexicons/at/motet/pilot/openScene.json")),
+    ("at.motet.pilot.page", include_str!("../../../../lexicons/at/motet/pilot/page.json")),
+    ("at.motet.pilot.play.applications", include_str!("../../../../lexicons/at/motet/pilot/play/applications.json")),
     ("at.motet.pilot.play.closeScene", include_str!("../../../../lexicons/at/motet/pilot/play/closeScene.json")),
+    ("at.motet.pilot.play.editLore", include_str!("../../../../lexicons/at/motet/pilot/play/editLore.json")),
     ("at.motet.pilot.play.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/play/getSceneControls.json")),
     ("at.motet.pilot.play.listMemberWorlds", include_str!("../../../../lexicons/at/motet/pilot/play/listMemberWorlds.json")),
+    ("at.motet.pilot.play.manageWorld", include_str!("../../../../lexicons/at/motet/pilot/play/manageWorld.json")),
     ("at.motet.pilot.play.membership", include_str!("../../../../lexicons/at/motet/pilot/play/membership.json")),
     ("at.motet.pilot.play.openMembersScene", include_str!("../../../../lexicons/at/motet/pilot/play/openMembersScene.json")),
     ("at.motet.pilot.play.openScene", include_str!("../../../../lexicons/at/motet/pilot/play/openScene.json")),
@@ -198,6 +238,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.roll.request", include_str!("../../../../lexicons/at/motet/pilot/roll/request.json")),
     ("at.motet.pilot.roll.result", include_str!("../../../../lexicons/at/motet/pilot/roll/result.json")),
     ("at.motet.pilot.scene", include_str!("../../../../lexicons/at/motet/pilot/scene.json")),
+    ("at.motet.pilot.search", include_str!("../../../../lexicons/at/motet/pilot/search.json")),
     ("at.motet.pilot.searchWorlds", include_str!("../../../../lexicons/at/motet/pilot/searchWorlds.json")),
     ("at.motet.pilot.setSceneCast", include_str!("../../../../lexicons/at/motet/pilot/setSceneCast.json")),
     ("at.motet.pilot.space.gms", include_str!("../../../../lexicons/at/motet/pilot/space/gms.json")),
@@ -213,6 +254,9 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.tenor.reserveMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/reserveMembersWorld.json")),
     ("at.motet.pilot.tenor.reserveWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/reserveWorld.json")),
     ("at.motet.pilot.updateCharacter", include_str!("../../../../lexicons/at/motet/pilot/updateCharacter.json")),
+    ("at.motet.pilot.updateProfile", include_str!("../../../../lexicons/at/motet/pilot/updateProfile.json")),
+    ("at.motet.pilot.worldConfig", include_str!("../../../../lexicons/at/motet/pilot/worldConfig.json")),
+    ("at.motet.pilot.worldDefs", include_str!("../../../../lexicons/at/motet/pilot/worldDefs.json")),
     ("com.atproto.label.defs", include_str!("../../../../lexicons/com/atproto/label/defs.json")),
     ("com.atproto.label.label", include_str!("../../../../lexicons/com/atproto/label/label.json")),
     ("com.atproto.label.record", include_str!("../../../../lexicons/com/atproto/label/record.json")),

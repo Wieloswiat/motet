@@ -160,6 +160,8 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
     if let Ok(Path(nsid)) = path {
         let private = nsid == receipt::METHOD.nsid
             || nsid == crate::membership::METHOD.nsid
+            || nsid == crate::management::METHOD.nsid
+            || nsid == crate::applications::METHOD.nsid
             || nsid == crate::member_worlds::METHOD.nsid
             || crate::reader_access::is_credential_method(&nsid);
         crate::spaces::http::apply_read_headers(&nsid, private, response.headers_mut());
@@ -217,6 +219,9 @@ fn routes<R: Records + 'static>(
         None => crate::spaces::http::register(service, &spaces),
     };
     let service = crate::repo_writes::register(service, &state.shard);
+    let service = crate::lore::register(service, &state.shard);
+    let service = crate::management::register(service, &state.shard, members_play);
+    let service = crate::applications::register(service, &state.shard);
     let service = crate::scenes::register(service, &state.shard);
     let service = crate::membership::register(service, &state.shard, members_play, players.cloned());
     let service = crate::reader_access::register(service, &state.shard);

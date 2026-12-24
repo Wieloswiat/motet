@@ -9,6 +9,7 @@ export interface RecentWorld {
 }
 
 const STORAGE_KEY = 'motet.recentWorlds.v1';
+const PAUSED = 'motet.recentWorlds.paused.v1';
 const MAX_RECENT = 6;
 const MAX_STORED = 32_768;
 
@@ -23,10 +24,35 @@ function validVisit(entry: Partial<RecentWorld> | null): entry is RecentWorld {
 	);
 }
 
+export function historyEnabled(): boolean {
+	return window.localStorage.getItem(PAUSED) === null;
+}
+
+export function setHistoryEnabled(enabled: boolean): void {
+	if (enabled) window.localStorage.removeItem(PAUSED);
+	else window.localStorage.setItem(PAUSED, 'true');
+}
+
+export function clearHistory(): void {
+	window.localStorage.removeItem(STORAGE_KEY);
+}
+
+export function watchHistory(refresh: () => void): () => void {
+	function onChange(event: StorageEvent) {
+		if (!event.key || event.key === STORAGE_KEY || event.key === PAUSED) refresh();
+	}
+
+	refresh();
+	window.addEventListener('storage', onChange);
+
+	return () => window.removeEventListener('storage', onChange);
+}
+
 export function readRecentWorlds(): RecentWorld[] {
 	if (typeof window === 'undefined') return [];
 
 	try {
+		if (!historyEnabled()) return [];
 		const raw = window.localStorage.getItem(STORAGE_KEY);
 
 		if (!raw || raw.length > MAX_STORED) return [];
@@ -75,7 +101,7 @@ export function recordRecentWorld(world: defs.World): void {
 	try {
 		const raw = JSON.stringify(next);
 
-		if (raw.length <= MAX_STORED) window.localStorage.setItem(STORAGE_KEY, raw);
+		if (raw.length <= MAX_STORED && historyEnabled()) window.localStorage.setItem(STORAGE_KEY, raw);
 	} catch {
 		// Ignore private-browsing or quota failures; recent Worlds are a convenience aid.
 	}

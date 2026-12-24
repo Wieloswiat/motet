@@ -1,6 +1,9 @@
 <script lang="ts">
+	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import { playerLabels } from '#lib/components/players.js';
 	import WorldRoll from '#lib/components/WorldRoll.svelte';
+	import SafePost from '#lib/moderation/SafePost.svelte';
+	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import LaneFilter from './LaneFilter.svelte';
 	import type { MemberScenePage, Place } from './api.js';
 
@@ -22,7 +25,7 @@
 		onpage: (after?: Place) => Promise<void>;
 	} = $props();
 
-	const dates = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+	const prefs = localPreferences();
 	let handles = $state.raw<Map<string, string>>();
 
 	$effect(() => {
@@ -49,39 +52,53 @@
 		{#if scene.places.length}<LaneFilter bind:lane />{/if}
 	</div>
 </header>
-<div class="m-world__stream" data-show={lane}>
+<div class="m-world__stream">
 	<section aria-labelledby="member-posts" class="posts-section">
 		<h2 class="m-visually-hidden" id="member-posts">Admitted posts</h2>
 		{#if scene.places.length === 0}
 			<p>{laterPage ? 'No posts on this page.' : 'No posts have been admitted yet.'}</p>
+		{:else}
+			<SafetyReader {actor}>
+				{#each scene.places as entry (`${entry.place.epoch}:${entry.place.seq}`)}
+					{#if entry.kind === 'post'}
+						{@const ooc = entry.register === 'out-of-character'}
+						{@const handle = handles?.get(entry.author)}
+						<div class="place" hidden={lane !== 'both' && ooc !== (lane === 'ooc')}>
+							<SafePost author={entry.author} text={`${handle ?? ''} ${entry.body}`}>
+								<article
+									class={`m-post__root ${ooc ? 'm-post__root--lane_ooc' : 'm-post__root--lane_ic'} admitted-post`}
+								>
+									<header class="post-register">
+										<details>
+											<summary
+												><bdi>{handle ? `@${handle}` : `Player …${entry.author.slice(-6)}`}</bdi
+												></summary
+											>
+											<bdi>{entry.author}</bdi>
+										</details>
+										<span
+											>Place {entry.place.seq + 1} · {ooc
+												? 'Out of character'
+												: 'In character'}</span
+										>
+										{#if entry.createdAt}
+											<time datetime={entry.createdAt}>{prefs.dateLabel(entry.createdAt)}</time>
+										{/if}
+									</header>
+									<pre
+										class={ooc
+											? 'm-prose m-prose--ui post-body'
+											: 'm-prose post-body'}>{entry.body}</pre>
+									{#if entry.roll}<WorldRoll roll={entry.roll} />{/if}
+								</article>
+							</SafePost>
+						</div>
+					{:else}
+						<p class="unavailable-post">Post unavailable.</p>
+					{/if}
+				{/each}
+			</SafetyReader>
 		{/if}
-		{#each scene.places as entry (`${entry.place.epoch}:${entry.place.seq}`)}
-			{#if entry.kind === 'post'}
-				{@const ooc = entry.register === 'out-of-character'}
-				{@const handle = handles?.get(entry.author)}
-				<article
-					class={`m-post__root ${ooc ? 'm-post__root--lane_ooc' : 'm-post__root--lane_ic'} admitted-post`}
-				>
-					<header class="post-register">
-						<details>
-							<summary
-								><bdi>{handle ? `@${handle}` : `Player …${entry.author.slice(-6)}`}</bdi></summary
-							>
-							<bdi>{entry.author}</bdi>
-						</details>
-						<span>Place {entry.place.seq + 1} · {ooc ? 'Out of character' : 'In character'}</span>
-						{#if entry.createdAt}
-							<time datetime={entry.createdAt}>{dates.format(new Date(entry.createdAt))}</time>
-						{/if}
-					</header>
-					<pre
-						class={ooc ? 'm-prose m-prose--ui post-body' : 'm-prose post-body'}>{entry.body}</pre>
-					{#if entry.roll}<WorldRoll roll={entry.roll} />{/if}
-				</article>
-			{:else}
-				<p class="unavailable-post">Post unavailable.</p>
-			{/if}
-		{/each}
 		{#if scene.next !== undefined || laterPage}
 			<div class="pages">
 				{#if laterPage}
@@ -124,12 +141,15 @@
 		display: grid;
 		gap: var(--post-gap, 28px);
 	}
+	.place:empty {
+		display: none;
+	}
 	.admitted-post {
 		gap: 10px;
 		padding-block: 16px;
 		border-top: 1px solid var(--line);
 	}
-	.admitted-post:first-of-type {
+	.place:first-of-type > .admitted-post {
 		border-top: 0;
 		padding-top: 0;
 	}

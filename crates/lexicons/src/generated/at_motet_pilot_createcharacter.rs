@@ -15,6 +15,8 @@ pub struct CreateCharacterInput {
     pub name: String,
     /// Record key. Its timestamp supplies createdAt so retries produce the same record.
     pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<super::at_motet_pilot_character::Sheet>,
     /// Typst source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,

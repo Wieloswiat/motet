@@ -1,0 +1,110 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.moderationSafety",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Get or change your private filters in Motet. Every change needs the current revision. Account actions need a subject DID. Save replaces words, content and spoilers, not account filters. This does not change public access or membership.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did",
+							"maxLength": 512
+						},
+						"action": {
+							"type": "string",
+							"enum": ["get", "mute", "unmute", "block", "unblock", "save"]
+						},
+						"revision": {
+							"type": "string",
+							"maxLength": 36
+						},
+						"subject": {
+							"type": "string",
+							"format": "did",
+							"maxLength": 512
+						},
+						"words": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 128
+							}
+						},
+						"content": {
+							"type": "string",
+							"enum": ["show", "warn", "hide"]
+						},
+						"spoilers": {
+							"type": "string",
+							"enum": ["warn", "hide"]
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["revision", "muted", "blocked", "words", "content", "spoilers"],
+					"properties": {
+						"revision": {
+							"type": "string",
+							"maxLength": 36
+						},
+						"muted": {
+							"type": "array",
+							"maxLength": 500,
+							"items": {
+								"type": "string",
+								"format": "did",
+								"maxLength": 512
+							}
+						},
+						"blocked": {
+							"type": "array",
+							"maxLength": 500,
+							"items": {
+								"type": "string",
+								"format": "did",
+								"maxLength": 512
+							}
+						},
+						"words": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 128
+							}
+						},
+						"content": {
+							"type": "string",
+							"enum": ["show", "warn", "hide"]
+						},
+						"spoilers": {
+							"type": "string",
+							"enum": ["warn", "hide"]
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "Forbidden"
+				}
+			]
+		}
+	}
+}

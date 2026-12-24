@@ -2,36 +2,26 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { onMount, type Snippet } from 'svelte';
+	import { accountReturn } from './account-return.js';
 	import { accountLabel, browserAccounts, subscribeAccounts, type Account } from './accounts.js';
 
-	let { session, children, onadd }: { session: Account; children?: Snippet; onadd?: () => void } =
-		$props();
+	let {
+		session,
+		children,
+		ondismiss,
+		details
+	}: {
+		session: Account;
+		children?: Snippet;
+		ondismiss?: () => void;
+		details?: Snippet<[Account]>;
+	} = $props();
 
 	let accounts = $state<Account[]>();
 	let busy = $state(false);
 	let loadFailed = $state(false);
 
-	// Never carry consent attempts, search terms or login URLs to another account.
-	const publicPages = [
-		'/search',
-		'/new-world',
-		'/settings',
-		'/characters',
-		'/characters/public/[author]/[rkey]',
-		'/w/[world]',
-		'/w/[world]/members',
-		'/w/[world]/play',
-		'/w/[world]/play/new',
-		'/w/[world]/play/[scene]'
-	];
-
-	let returnTo = $derived(
-		page.status === 200 &&
-			publicPages.includes(page.route.id ?? '') &&
-			/^\/(?!\/)(?:[\w./:~-]|%3a)+$/i.test(page.url.pathname)
-			? page.url.pathname
-			: '/'
-	);
+	let returnTo = $derived(accountReturn(page));
 
 	let identity = $derived(
 		session.handle === 'handle.invalid' ? 'this account' : `@${session.handle}`
@@ -77,6 +67,8 @@
 		if (!window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))) return;
 		busy = true;
 		window.dispatchEvent(new Event('motet:changing-account'));
+		// The native guard can take focus before the popover detects an outside interaction.
+		ondismiss?.();
 		let issue = '';
 
 		try {
@@ -119,13 +111,19 @@
 </script>
 
 <div class="accounts" aria-busy={busy}>
-	<div class="current">
-		<span class="m-avatar m-avatar--kind_account m-avatar--size_sm" aria-hidden="true"
-			>{accountLabel(session)[0]?.toUpperCase()}</span
-		>
-		<strong>{accountLabel(session)}</strong>
-		<span class="m-icon" aria-label="Current account" role="img">check</span>
-	</div>
+	{#if details}
+		{@render details(accounts?.[0] ?? session)}
+		<h3>Accounts in this browser</h3>
+		<p>Switching changes the active account in all Motet tabs.</p>
+	{:else}
+		<div class="current">
+			<span class="m-avatar m-avatar--kind_account m-avatar--size_sm" aria-hidden="true"
+				>{accountLabel(session)[0]?.toUpperCase()}</span
+			>
+			<strong>{accountLabel(session)}</strong>
+			<span class="m-icon" aria-label="Current account" role="img">check</span>
+		</div>
+	{/if}
 	{#if accounts}
 		{#each accounts.slice(1) as account (account.did)}
 			<button
@@ -139,13 +137,14 @@
 					>{accountLabel(account)[0]?.toUpperCase()}</span
 				>
 				<span>{accountLabel(account)}</span>
+				{#if details}<span class="switch">Switch</span>{/if}
 			</button>
 		{/each}
 		{#if accounts.length < 5}
 			<a
 				class="m-page__navItem"
 				href={resolve(`/sign-in?add=true&returnTo=${encodeURIComponent(returnTo)}`)}
-				onclick={onadd}
+				onclick={ondismiss}
 			>
 				<span class="m-icon" aria-hidden="true">person_add</span> Add account
 			</a>
@@ -161,19 +160,28 @@
 
 {@render children?.()}
 
-<div class="logout">
-	<button type="button" class="m-page__navItem" onclick={() => change('sign-out')} disabled={busy}>
+<div class="logout" class:expanded={details !== undefined}>
+	{#if details}
+		<p>Saved public drafts and reading places stay in this browser after sign-out.</p>
+	{/if}
+	<button
+		type="button"
+		class={details ? 'm-button m-button--variant_outline' : 'm-page__navItem'}
+		onclick={() => change('sign-out')}
+		disabled={busy}
+	>
 		<span class="m-icon" aria-hidden="true">logout</span>
 		{signOutLabel}
 	</button>
 	{#if loadFailed || (accounts && accounts.length > 1)}
 		<button
 			type="button"
-			class="m-page__navItem"
+			class={details ? 'm-button m-button--variant_text' : 'm-page__navItem'}
 			onclick={() => change('sign-out-all')}
 			disabled={busy}
 		>
-			<span class="m-icon" aria-hidden="true">devices_off</span> Sign out all accounts in this browser
+			{#if !details}<span class="m-icon" aria-hidden="true">logout</span>{/if}
+			Sign out all accounts in this browser
 		</button>
 	{/if}
 </div>
@@ -196,6 +204,27 @@
 	p {
 		margin: 8px 10px;
 		color: var(--ink-muted);
+	}
+	h3 {
+		margin: 24px 0 0;
+		font: 600 16px/24px var(--font-ui);
+	}
+	h3 + p,
+	.expanded p {
+		margin: 4px 0 8px;
+		flex-basis: 100%;
+	}
+	.switch {
+		margin-inline-start: auto;
+		color: var(--accent-ink);
+	}
+	.logout.expanded {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 0;
+		padding-top: 16px;
 	}
 	.logout {
 		padding-top: 6px;

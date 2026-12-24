@@ -43,6 +43,11 @@
 							"type": "string",
 							"knownValues": ["in-character", "out-of-character"]
 						},
+						"reply": {
+							"type": "ref",
+							"ref": "com.atproto.repo.strongRef",
+							"description": "The exact version of an admitted public post in this scene."
+						},
 						"roll": {
 							"type": "ref",
 							"ref": "at.motet.pilot.diceDefs#request"

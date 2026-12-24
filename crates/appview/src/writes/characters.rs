@@ -1,6 +1,7 @@
 //! Public characters live in the player's own repo. A card names one exact version.
 
 mod changes;
+mod directory;
 
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ const CREATE: Method = Method {
     kind: Kind::Procedure,
     access: Access::AppviewSession,
     // Leave room for JSON escapes, including six bytes per ASCII character.
-    max_body: 64 * 1024,
+    max_body: 160 * 1024,
 };
 const LIST: Method = Method {
     nsid: list_characters::NSID,
@@ -54,6 +55,7 @@ pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
         .method(LIST, list)
         .method(GET, get)
         .method(PUBLIC, public)
+        .method(directory::LIST, directory::list)
 }
 
 fn upstream() -> XrpcError {
@@ -83,7 +85,7 @@ fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value), XrpcError> {
     if input.author != did {
         return Err(XrpcError::AuthRequired);
     }
-    if !input.extra.is_empty() {
+    if !input.extra.is_empty() || input.sheet.as_ref().is_some_and(|sheet| !sheet.extra.is_empty()) {
         return Err(invalid());
     }
     // A retry after a lost response must produce the original CID, including createdAt.
@@ -93,11 +95,12 @@ fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value), XrpcError> {
         .ok_or_else(invalid)?
         .to_rfc3339_opts(SecondsFormat::Micros, true);
     let mut record = json!({"$type": Character::NSID, "name": input.name, "createdAt": created_at});
+    let fields = record.as_object_mut().ok_or(XrpcError::Internal)?;
     if let Some(summary) = &input.summary {
-        record
-            .as_object_mut()
-            .ok_or(XrpcError::Internal)?
-            .insert("summary".into(), json!(summary));
+        fields.insert("summary".into(), json!(summary));
+    }
+    if let Some(sheet) = &input.sheet {
+        fields.insert("sheet".into(), json!(sheet));
     }
     if !valid_character(&record)? {
         return Err(invalid());
@@ -109,6 +112,7 @@ fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value), XrpcError> {
         rkey: input.op,
         name: input.name,
         summary: input.summary,
+        sheet: input.sheet,
         extra: input.extra,
     };
     Ok((card, record))
@@ -142,7 +146,7 @@ async fn create(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
 }
 
 #[derive(Deserialize, sqlx::FromRow)]
-struct Published {
+pub(super) struct Published {
     uri: String,
     cid: String,
     value: Value,
@@ -165,7 +169,14 @@ impl Published {
         Ok(rkey)
     }
 
-    fn card(self, did: &str) -> Result<Card, XrpcError> {
+    pub(super) fn card(self, did: &str) -> Result<Card, XrpcError> {
+        if self.value.get("labels").is_some() {
+            return Err(XrpcError::NotFound);
+        }
+        self.own_card(did)
+    }
+
+    fn own_card(self, did: &str) -> Result<Card, XrpcError> {
         let rkey = self.checked_key(did)?.to_owned();
         let Self { uri, cid, value } = self;
         let record: Character = serde_json::from_value(value).map_err(|_| upstream())?;
@@ -176,6 +187,10 @@ impl Published {
             created_at: record.created_at,
             name: record.name,
             summary: record.summary,
+            sheet: record.sheet.map(|mut sheet| {
+                sheet.extra.clear();
+                sheet
+            }),
             extra: Map::new(),
         })
     }
@@ -193,7 +208,7 @@ async fn current(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -
 
 /// Resolve the player's own current record before referencing it in a post.
 pub(super) async fn read(pds: &PdsClient, session: &SessionRef, did: &str, rkey: &str) -> Result<Card, XrpcError> {
-    let card = current(pds, session, did, rkey).await?.card(did)?;
+    let card = current(pds, session, did, rkey).await?.own_card(did)?;
     if card.rkey != rkey {
         return Err(upstream());
     }
@@ -266,7 +281,7 @@ async fn list(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
     }
     let mut characters = Vec::with_capacity(page.records.len());
     for record in page.records {
-        let card = record.card(&did)?;
+        let card = record.own_card(&did)?;
         if characters.iter().any(|other: &Card| other.uri == card.uri) {
             return Err(upstream());
         }
@@ -309,6 +324,21 @@ mod tests {
         let mut changed = published();
         changed.value["summary"] = json!("Pilot");
         assert!(changed.card(DID).is_err());
+    }
+
+    /// Accepting arbitrary nested fields would let a client publish undisplayed notes by accident.
+    #[test]
+    fn only_known_public_details_are_part_of_a_new_character() {
+        let publish = |sheet| {
+            let mut input: Value = serde_json::from_slice(&draft("Tern", "Navigator")).unwrap();
+            input["sheet"] = sheet;
+            prepare(DID, &serde_json::to_vec(&input).unwrap())
+        };
+        assert!(publish(json!({"secret":"notes"})).is_err());
+        assert!(publish(json!({"epithet":"🌊".repeat(81)})).is_err());
+        let (card, record) = publish(json!({"epithet":"Wanderer"})).unwrap();
+        assert_eq!(record["sheet"]["epithet"], "Wanderer");
+        assert_eq!(card.sheet.unwrap().epithet.as_deref(), Some("Wanderer"));
     }
 
     /// Counting code points would reject combining accents and undercount summary bytes.

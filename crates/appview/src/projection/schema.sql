@@ -36,9 +36,8 @@ CREATE TABLE observed_versions (
     PRIMARY KEY (uri, cid)
 );
 
--- A post deletion withdraws every earlier version, even if the author
--- later writes a different post at the same address.
-CREATE TABLE post_deletions (
+-- A deleted post or Lore page must not regain its history when the key is reused.
+CREATE TABLE version_deletions (
     uri text PRIMARY KEY,
     rev text COLLATE "C" NOT NULL
 );
@@ -47,7 +46,7 @@ CREATE TABLE post_deletions (
 CREATE VIEW record_versions AS
 SELECT v.* FROM observed_versions v
 WHERE NOT EXISTS (
-    SELECT 1 FROM post_deletions d WHERE d.uri = v.uri AND d.rev >= v.rev
+    SELECT 1 FROM version_deletions d WHERE d.uri = v.uri AND d.rev >= v.rev
 );
 
 -- A Space repository has its own revision history, separate from the
@@ -134,7 +133,7 @@ SELECT p.did AS world_did, p.uri, p.cid, p.rev,
        p.record#>>'{post,uri}' AS post_uri,
        p.record#>>'{post,cid}' AS post_cid,
        p.record->>'author' AS author,
-       p.epoch, p.place_seq
+       p.epoch, p.place_seq, p.record ? 'labels' AS labeled
 FROM (
     SELECT r.*,
            CASE WHEN jsonb_typeof(r.record#>'{place,epoch}') = 'number' THEN
@@ -179,7 +178,10 @@ WITH ranked AS (
 )
 SELECT a.world_did, a.scene, a.uri AS admission_uri, a.cid AS admission_cid,
        p.uri AS post_uri, p.cid AS post_cid, p.author,
-       a.epoch, a.place_seq, p.record
+       a.epoch, a.place_seq, p.record,
+       -- Keep labeled placements for the author's withdrawal and duplicate-roll
+       -- checks. Filtering before ranking could revive a superseded admission.
+       a.labeled OR s.record ? 'labels' AS withheld
 FROM ranked a
 JOIN scenes s ON s.world_did = a.world_did AND s.rkey = a.scene
 JOIN posts p ON p.uri = a.post_uri AND p.cid = a.post_cid AND p.author = a.author

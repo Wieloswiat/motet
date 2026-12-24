@@ -4,12 +4,19 @@
 	"defs": {
 		"main": {
 			"type": "procedure",
-			"description": "Create one single-use signup code. After a lost response check recent codes before creating another.",
+			"description": "Create one signup code. It permits one account unless the operator chooses more. Check recent codes after a lost response.",
 			"input": {
 				"encoding": "application/json",
 				"schema": {
 					"type": "object",
-					"properties": {}
+					"properties": {
+						"useCount": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 100,
+							"default": 1
+						}
+					}
 				}
 			},
 			"output": {

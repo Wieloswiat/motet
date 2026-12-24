@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Find public Worlds by name, handle or DID. Omit q to browse.
+/// Find public Worlds by name, handle, DID, description or recruitment notice. Omit q to browse.
 pub const NSID: &str = "at.motet.pilot.searchWorlds";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,9 +13,20 @@ pub struct SearchWorldsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
+    /// One or more comma-separated World genres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    /// One or more comma-separated language tags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,
+    /// One World DID or handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

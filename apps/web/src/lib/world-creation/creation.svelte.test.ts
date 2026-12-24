@@ -5,6 +5,9 @@ import { render } from 'vitest-browser-svelte';
 import { didKey, exportBackup, generate } from '#lib/owner-key/index.js';
 import '../../app.css';
 import StartWorld from '#lib/screens/StartWorld.svelte';
+import type { at_motet_pilot_manageworld as management } from '@motet/lexicons';
+import { didOfSignedGenesis } from '#lib/plc/index.js';
+import SetupPublish from './SetupPublish.svelte';
 import {
 	forgetAttempt,
 	keepAttempt,
@@ -222,6 +225,27 @@ const setup = {
 	membersCapability: 'available'
 } as const;
 
+function publicReservation(rotationKey: string, handle: string, expiresAt: number) {
+	const tenorUrl = 'https://tenor.example';
+
+	const operation = {
+		type: 'plc_operation',
+		prev: null,
+		rotationKeys: [rotationKey],
+		alsoKnownAs: [`at://${handle}`],
+		verificationMethods: { atproto: rotationKey },
+		services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: tenorUrl } }
+	};
+
+	return Response.json({
+		reservation: crypto.randomUUID(),
+		expiresAt,
+		tenorUrl,
+		operation,
+		signingBytes: base64url.baseEncode(encode(operation))
+	});
+}
+
 async function savedPublicBackup() {
 	const expiresAt = Math.floor(Date.now() / 1000) + 3600;
 	const submissions: string[] = [];
@@ -239,24 +263,8 @@ async function savedPublicBackup() {
 
 		const { rotationKey, handle } = await request.json();
 		reservations.push(rotationKey);
-		const tenorUrl = 'https://tenor.example';
 
-		const operation = {
-			type: 'plc_operation',
-			prev: null,
-			rotationKeys: [rotationKey],
-			alsoKnownAs: [`at://${handle}`],
-			verificationMethods: { atproto: rotationKey },
-			services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: tenorUrl } }
-		};
-
-		return Response.json({
-			reservation: crypto.randomUUID(),
-			expiresAt,
-			tenorUrl,
-			operation,
-			signingBytes: base64url.baseEncode(encode(operation))
-		});
+		return publicReservation(rotationKey, handle, expiresAt);
 	});
 
 	const screen = await render(StartWorld, setup);
@@ -369,4 +377,237 @@ it('lets an owner abandon a staged World but keeps its reference after a failed 
 	} finally {
 		forgetAttempt(actor, attempt);
 	}
+});
+
+// The review step must retain each editor's draft without reserving or publishing.
+it('keeps table, theme and recruiting edits local through review', async () => {
+	const network = vi.fn();
+	vi.stubGlobal('fetch', network);
+	const screen = await render(StartWorld, setup);
+	const form = screen.getByRole('region', { name: 'World details' });
+	await form.getByLabelText('World name').fill('Ember');
+	await form.getByLabelText('In a few lines').fill('A public story.');
+	await form.getByRole('button', { name: /Table/ }).click();
+	await form.getByRole('button', { name: 'Mystery' }).click();
+	await form.getByRole('button', { name: 'Look', exact: true }).click();
+	await form.getByRole('radio', { name: /court/i }).click();
+	await form.getByRole('button', { name: 'People' }).click();
+	await form.getByRole('radio', { name: /Applications/ }).click();
+	await form.getByLabelText('Public notice').fill('Two players');
+	await form.getByRole('button', { name: 'Review', exact: true }).click();
+	await expect.element(form.getByText('Two players')).toBeVisible();
+	await expect.element(form.getByText('Court', { exact: true })).toBeVisible();
+	await expect.element(form.getByText('Mystery', { exact: true })).toBeVisible();
+	await expect.element(form.getByText('Applications', { exact: true })).toBeVisible();
+	expect(network).not.toHaveBeenCalled();
+});
+
+async function editPace() {
+	const screen = await render(StartWorld, setup);
+	const form = screen.getByRole('region', { name: 'World details' });
+	const pace = form.getByRole('group', { name: 'Posting pace' });
+	const table = screen.getByRole('button', { name: 'Step 2: Table' });
+	await form.getByLabelText('World name').fill('Ember');
+	await table.click();
+
+	return {
+		form,
+		table,
+		review: screen.getByRole('button', { name: 'Step 5: Review' }),
+		custom: pace.getByRole('button', { name: 'Custom' }),
+		weekly: pace.getByRole('button', { name: 'Weekly' }),
+		input: pace.getByRole('textbox')
+	};
+}
+
+// Exploring Custom must not discard a preset or restore it after a deliberate edit.
+it('restores a preset only when the owner closes Custom without typing', async () => {
+	const { form, weekly, custom, input, review } = await editPace();
+	await weekly.click();
+	await expect.element(input).not.toBeInTheDocument();
+	await custom.click();
+	await custom.click();
+	await expect.element(weekly).toHaveAttribute('aria-pressed', 'true');
+	await custom.click();
+	await input.fill('On weekends');
+	await custom.click();
+	await review.click();
+	await expect.element(form.getByRole('button', { name: 'Change pace' })).not.toBeInTheDocument();
+});
+
+// Leaving Table must not turn a custom draft into a preset or forget it behind one.
+it('keeps custom pace drafts across steps and only reviews the selected pace', async () => {
+	const { form, table, weekly, custom, input, review } = await editPace();
+	await custom.click();
+	await input.fill('Daily');
+	await review.click();
+	await table.click();
+	await expect.element(input).toHaveValue('Daily');
+	await weekly.click();
+	await review.click();
+	await expect.element(form.getByText('Weekly')).toBeVisible();
+	await table.click();
+	await custom.click();
+	await expect.element(input).toHaveValue('Daily');
+});
+
+// A lost settings reply must not publish the World twice or let a successful
+// public projection hide an unconfirmed save.
+it('publishes the reviewed settings only after backup, retrying just the pinned change', async () => {
+	let did = '';
+	const saves: management.ManageWorldInput[] = [];
+	const requests: string[] = [];
+	vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+	vi.stubGlobal('localStorage', undefined);
+	vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+		const request = new Request(new URL(input, location.origin), init);
+
+		if (request.method === 'GET') return Response.json({ did });
+		requests.push(input);
+		const body = await request.json();
+
+		if (input.endsWith('.beginWorld'))
+			return publicReservation(body.rotationKey, body.handle, Math.floor(Date.now() / 1000) + 3600);
+
+		if (input.endsWith('.finishWorld')) {
+			did = await didOfSignedGenesis(body.signedOperation);
+
+			return Response.json({ did, handle: world.handle });
+		}
+
+		if (body.action === 'save') {
+			saves.push(body);
+
+			if (saves.length === 1) return Response.error();
+		}
+
+		return Response.json({
+			world: did,
+			public: true,
+			membersOnly: false,
+			revision: saves.length ? 'changed' : 'fresh',
+			details: saves[0]?.details ?? { displayName: 'Ember', joinPolicy: 'invite' }
+		});
+	});
+	const screen = await render(StartWorld, setup);
+	const form = screen.getByRole('region', { name: 'World details' });
+	await form.getByLabelText('World name').fill('Ember');
+	await form.getByLabelText('In a few lines').fill('A public story.');
+	await form.getByRole('button', { name: 'Review settings' }).click();
+	expect(requests).toEqual([]);
+	await form.getByRole('button', { name: 'Continue to World key' }).click();
+	await screen.getByLabelText('Choose a backup passphrase').fill('local test only');
+	await screen.getByRole('button', { name: 'Download World key' }).click();
+	await screen.getByRole('checkbox').click();
+	expect(requests).toHaveLength(1);
+	await screen.getByRole('button', { name: 'Create World' }).click();
+	const retry = screen.getByRole('button', { name: 'Retry settings' });
+	const go = screen.getByRole('link', { name: 'Go to World' });
+	await expect.element(retry).toBeVisible();
+	await expect.element(go).not.toBeInTheDocument();
+	await retry.click();
+	await expect.element(go).toHaveAttribute('href', `/w/${encodeURIComponent(did)}`);
+	expect(requests.filter((method) => method.endsWith('.finishWorld'))).toHaveLength(1);
+	expect(saves).toHaveLength(2);
+	expect(saves[1]).toEqual(saves[0]);
+	expect(saves[0]).toMatchObject({
+		actor,
+		world: did,
+		revision: 'fresh',
+		op: expect.any(String),
+		details: {
+			description: 'A public story.',
+			joinPolicy: 'invite'
+		}
+	});
+});
+
+// A delayed finish can outlive an edit elsewhere. Its public settings must never
+// replace someone’s work or be sent to a different audience.
+it('refuses to publish over another World, a private audience or a changed profile', async () => {
+	const details = { displayName: 'Ember', joinPolicy: 'invite' };
+	const fresh = { world: world.did, revision: 'first', details, public: true, membersOnly: false };
+
+	for (const override of [
+		{ world: actor },
+		{ public: false },
+		{ membersOnly: true },
+		{ details: { ...details, config: {} } },
+		{ details: { ...details, description: 'Changed' } }
+	]) {
+		const calls: string[] = [];
+		vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+			const request = new Request(new URL(input, location.origin), init);
+			calls.push((await request.json()).action);
+
+			return Response.json({ ...fresh, ...override });
+		});
+
+		const screen = await render(SetupPublish, {
+			world: world.did,
+			actor,
+			details: { ...details, joinPolicy: 'open' },
+			onsettled: vi.fn()
+		});
+
+		await expect.element(screen.getByRole('alert')).toBeVisible();
+		expect(calls).toEqual(['get']);
+		await screen.unmount();
+	}
+});
+
+// Consent redirects leave the current document. Cancelling must keep public
+// prose editable, without starting either a reservation or a consent request.
+it('keeps an edited public draft when the owner declines to leave for private consent', async () => {
+	const network = vi.fn();
+	vi.stubGlobal('fetch', network);
+	vi.spyOn(window, 'confirm').mockReturnValue(false);
+	const screen = await render(StartWorld, setup);
+	await screen.getByLabelText('World name').fill('Ember');
+	await screen.getByLabelText('In a few lines').fill('Keep this draft');
+	await screen.getByRole('radio', { name: 'World members' }).click();
+	await screen.getByRole('button', { name: 'Continue with World members' }).click();
+	await screen.getByRole('radio', { name: 'Anyone' }).click();
+	await expect.element(screen.getByLabelText('In a few lines')).toHaveValue('Keep this draft');
+	expect(network).not.toHaveBeenCalled();
+});
+
+// A replay may return the saved revision after a second tab has replaced it.
+it('does not confirm a stale settings receipt even if the public name is unchanged', async () => {
+	const fresh = {
+		world: world.did,
+		public: true,
+		membersOnly: false,
+		revision: 'initial',
+		details: { displayName: 'Ember', joinPolicy: 'invite' }
+	};
+
+	const details = { ...fresh.details, config: { genre: 'Mystery' } };
+	const settled = vi.fn();
+	vi.stubGlobal(
+		'fetch',
+		vi
+			.fn()
+			.mockResolvedValueOnce(Response.json(fresh))
+			.mockResolvedValueOnce(Response.json({ ...fresh, revision: 'saved', details }))
+			.mockResolvedValueOnce(
+				Response.json({
+					...fresh,
+					revision: 'later',
+					details: { ...details, config: { genre: 'Fantasy' } }
+				})
+			)
+	);
+
+	const screen = await render(SetupPublish, {
+		world: world.did,
+		actor,
+		details,
+		onsettled: settled
+	});
+
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	expect(settled).not.toHaveBeenCalled();
+	await screen.getByRole('button', { name: 'Continue without confirmation' }).click();
+	expect(settled).toHaveBeenCalledWith(false);
 });

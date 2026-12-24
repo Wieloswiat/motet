@@ -13,6 +13,7 @@ export default defineConfig(({ command }) => ({
 	optimizeDeps: {
 		include: [
 			'@ark-ui/svelte/dialog',
+			'@ark-ui/svelte/menu',
 			'@ark-ui/svelte/popover',
 			'@ark-ui/svelte/segment-group',
 			'multiformats/bases/base64'

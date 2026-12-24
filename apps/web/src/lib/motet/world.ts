@@ -13,7 +13,8 @@ export interface WorldRef {
  */
 export function world(ref: WorldRef | null): Attachment<HTMLElement> {
 	return (element) => {
-		if (ref === null) {
+		// The public World layout already supplies the projected theme and reader settings.
+		if (ref === null || element.closest('[data-live-world]')) {
 			return;
 		}
 
@@ -21,7 +22,12 @@ export function world(ref: WorldRef | null): Attachment<HTMLElement> {
 		let handle: ReturnType<Window['Motet']['mountWorld']> | null = null;
 		let unsubscribe: (() => void) | null = null;
 
-		void loadEngine().then((motet) => {
+		const engine =
+			ref.world === 'motet'
+				? import('@motet/design/engine').then(() => window.Motet)
+				: loadEngine();
+
+		void engine.then((motet) => {
 			const record =
 				ref.world === 'motet' ? motet.defaultRecord : window.MotetDemo.byKey(ref.world)?.record;
 

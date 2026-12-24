@@ -1,8 +1,9 @@
+import { parsePreferencesCookie, PREFS_COOKIE } from '#lib/motet/preferences.js';
 import { signupHost } from '#lib/server/appview.js';
 import { listWorlds } from './worlds.server.js';
 import type { PageServerLoad } from './$types';
 
-export const load: PageServerLoad = async ({ parent, request }) => {
+export const load: PageServerLoad = async ({ parent, request, cookies }) => {
 	const { session, sessionUnavailable, playerDomain } = await parent();
 
 	const [yours, discover] = await Promise.all([
@@ -11,6 +12,8 @@ export const load: PageServerLoad = async ({ parent, request }) => {
 	]);
 
 	return {
+		reader: parsePreferencesCookie(cookies.get(PREFS_COOKIE)),
+		now: Date.now(),
 		offerSignup: !session && !sessionUnavailable && !!playerDomain && !!signupHost(),
 		yours: yours === 'invalid' ? null : yours,
 		discover: discover === 'invalid' ? null : discover

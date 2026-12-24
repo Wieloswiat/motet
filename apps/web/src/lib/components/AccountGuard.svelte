@@ -18,6 +18,12 @@
 		if (!dialog.open) dialog.showModal();
 	}
 
+	// Clear sensitive views as well as locking input. A modal alone leaves
+	// the previous account's messages visible behind it.
+	function accountChanged() {
+		window.dispatchEvent(new Event('motet:stale-account'));
+	}
+
 	function unlock() {
 		locked = false;
 
@@ -40,7 +46,7 @@
 
 			if (accounts[0]?.did !== active) {
 				if (dialog.open) issue = 'This tab still belongs to another account.';
-				lock();
+				accountChanged();
 			} else {
 				notifyAccounts(accounts);
 				unlock();
@@ -65,7 +71,7 @@
 		// OAuth returns to a new document without going through the switch button.
 		const channel = new BroadcastChannel('motet:account');
 		channel.onmessage = ({ data }) => {
-			if (data === 'changed') lock();
+			if (data === 'changed') accountChanged();
 			void check();
 		};
 

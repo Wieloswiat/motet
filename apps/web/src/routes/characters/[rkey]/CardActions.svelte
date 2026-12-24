@@ -10,13 +10,14 @@
 	import { procedure, XrpcError } from '#lib/api.js';
 	import { guardProse } from '#lib/member-play/leave.js';
 	import { accountLabel, type Account } from '#lib/components/accounts.js';
-	import { cardMatches, checkText } from '../card.js';
+	import { cardMatches, changed, checkText, publicSheet, type Sheet } from '../card.js';
 	import CardFields from '../CardFields.svelte';
 
 	let { card, player }: { card: list.Card; player: Account } = $props();
 	let mode = $state<'edit' | 'delete' | null>(null);
 	let name = $state('');
 	let summary = $state('');
+	let sheet = $state<Sheet>({});
 	let busy = $state(false);
 	let message = $state('');
 	let confirmed = $state(false);
@@ -24,9 +25,11 @@
 	let panel = $state<HTMLElement>();
 	let active = $state(false);
 
-	guardProse(
-		() => mode === 'edit' && !confirmed && (name !== card.name || summary !== (card.summary ?? ''))
+	const unsaved = $derived(
+		name !== card.name || summary !== (card.summary ?? '') || changed(sheet, card.sheet)
 	);
+
+	guardProse(() => mode === 'edit' && !confirmed && unsaved);
 
 	onMount(() => {
 		active = true;
@@ -39,6 +42,7 @@
 	async function start(action: 'edit' | 'delete') {
 		name = card.name;
 		summary = card.summary ?? '';
+		sheet = publicSheet(card.sheet ?? {});
 		message = '';
 		mode = action;
 		await tick();
@@ -48,11 +52,16 @@
 	async function change() {
 		if (!mode || busy || confirmed || stale) return;
 		const title = name.trim();
-		message = mode === 'edit' ? checkText(title, summary) : '';
+		message = mode === 'edit' ? checkText(title, summary, sheet) : '';
 
 		if (message) return;
 
-		if (mode === 'edit' && title === card.name && summary === (card.summary ?? '')) {
+		if (
+			mode === 'edit' &&
+			title === card.name &&
+			summary === (card.summary ?? '') &&
+			!changed(sheet, card.sheet)
+		) {
 			mode = null;
 
 			return;
@@ -68,7 +77,8 @@
 					{
 						...version,
 						name: title,
-						summary: summary || undefined
+						summary: summary || undefined,
+						sheet: changed(sheet, card.sheet) ? publicSheet(sheet) : undefined
 					},
 					AbortSignal.timeout(35_000)
 				);
@@ -76,7 +86,8 @@
 				if (
 					!cardMatches(result, version.author, version.rkey) ||
 					result.name !== title ||
-					(result.summary ?? '') !== summary
+					(result.summary ?? '') !== summary ||
+					changed(sheet, result.sheet)
 				) {
 					throw new Error('Unconfirmed edit');
 				}
@@ -151,7 +162,7 @@
 	<section class="m-page__panel" bind:this={panel} tabindex="-1" aria-labelledby="card-change">
 		<h2 id="card-change">{mode === 'edit' ? 'Edit card' : 'Delete this public card?'}</h2>
 		{#if mode === 'edit'}
-			<CardFields bind:name bind:summary locked={busy} />
+			<CardFields bind:name bind:summary bind:sheet locked={busy} />
 			<p id="effect">
 				<strong>Changes are public.</strong> Anyone can copy them. The new name will also appear on
 				earlier posts by {accountLabel(player)} as this character.

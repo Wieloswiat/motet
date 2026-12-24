@@ -18,6 +18,7 @@ use crate::writes::client::{ClientError, Target};
 
 mod creation;
 mod creation_capability;
+pub(crate) mod management;
 mod member_worlds;
 pub(crate) mod members_scene;
 mod membership;
@@ -76,6 +77,7 @@ pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service
     } else {
         service
     };
+    let service = management::register(service);
     creation_capability::register(service)
         .method(member_worlds::METHOD, member_worlds::handle)
         .method(membership::METHOD, membership::handle)
@@ -406,11 +408,24 @@ fn forbidden() -> XrpcError {
     }
 }
 
-fn upstream() -> XrpcError {
+pub(crate) fn upstream() -> XrpcError {
     XrpcError::Protocol {
         status: StatusCode::BAD_GATEWAY,
         name: "UpstreamFailure",
         message: "the PDS or tenor could not complete the request".into(),
+    }
+}
+
+// A refusal to mint the method token happens before contacting the World. A
+// World refusing a valid token must not send a player through consent again.
+fn service_token_error(error: PdsError) -> XrpcError {
+    match error {
+        PdsError::Status(StatusCode::FORBIDDEN) => XrpcError::Protocol {
+            status: StatusCode::FORBIDDEN,
+            name: "OAuthSessionRequired",
+            message: "Ask your account host to approve this action for Motet.".into(),
+        },
+        other => pds_error(other),
     }
 }
 

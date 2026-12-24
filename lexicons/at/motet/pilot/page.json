@@ -1,0 +1,29 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.page",
+	"description": "A published lore page in the public World repo. Parent and related page keys refer to live pages in the same World.",
+	"defs": {
+		"main": {
+			"type": "record",
+			"key": "tid",
+			"record": {
+				"type": "object",
+				"required": ["content", "revision", "updatedAt"],
+				"properties": {
+					"content": {
+						"type": "ref",
+						"ref": "at.motet.pilot.loreDefs#content"
+					},
+					"revision": {
+						"type": "string",
+						"format": "tid"
+					},
+					"updatedAt": {
+						"type": "string",
+						"format": "datetime"
+					}
+				}
+			}
+		}
+	}
+}

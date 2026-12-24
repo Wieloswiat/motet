@@ -32,13 +32,18 @@ pub mod auth;
 pub mod config;
 mod directory;
 pub mod event;
+mod inbox;
 pub mod indexer;
+mod lore;
+pub mod moderation;
 pub mod outbox;
 mod preview;
 pub mod private_spaces;
 pub mod projection;
 pub mod public_space;
+mod search;
 pub mod tap;
+mod world_details;
 pub mod writes;
 
 /// Service-state migrations (`migrations/`). Projections are not migrated;

@@ -81,7 +81,16 @@ async fn exchange(server: &Server, (pending, slot): (Login, store::LoginSlot)) -
 }
 
 async fn login(server: &Server, headers: &HeaderMap, did: &str) -> Result<String, Error> {
-    let pending = Login::start(server, headers, headers.contains_key(ACCOUNT), false).await?;
+    let pending = Login::start(
+        server,
+        headers,
+        if headers.contains_key(ACCOUNT) {
+            Mode::Add
+        } else {
+            Mode::SignIn
+        },
+    )
+    .await?;
     let (state, claimed) = exchange(server, pending).await;
     claimed.finish(server, headers, &grant(did), &state).await
 }
@@ -149,10 +158,19 @@ async fn switches_fence_old_tabs_and_preserve_the_original_session() {
     let elsewhere = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
     let both = login(&server, &headers(&alice, ALICE), BOB).await.unwrap();
     let listing = call(&server, "accounts", headers(&both, BOB), "").await;
-    let body = response_body(listing).await;
+    let mut body = response_body(listing).await;
+    let since = body["accounts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("signedInAt")
+        .unwrap();
+    assert!(since.as_str().unwrap().parse::<DateTime<Utc>>().unwrap() <= Utc::now());
     assert_eq!(
         body,
-        json!({"accounts":[{"did":BOB,"handle":"bob.example"},{"did":ALICE,"handle":"alice.example"}]})
+        json!({"accounts":[
+            {"did":BOB,"handle":"bob.example","accountHost":"pds.example"},
+            {"did":ALICE,"handle":"alice.example"}
+        ]})
     );
     let mut missing = headers(&both, BOB);
     missing.remove(ACCOUNT);
@@ -264,7 +282,7 @@ async fn only_one_change_wins_and_sign_out_all_fences_in_flight_adds() {
     let (won, lost) = if a.status().is_success() { (a, b) } else { (b, a) };
     assert_eq!(lost.status(), StatusCode::CONFLICT);
     let current = headers(changed(&won), ALICE);
-    let pending = Login::start(&server, &current, true, false).await.unwrap();
+    let pending = Login::start(&server, &current, Mode::Add).await.unwrap();
     let (state, pending) = exchange(&server, pending).await;
     let cleared = call(&server, "sign-out-all", current.clone(), "").await;
     assert_eq!(changed(&cleared), "");
@@ -292,9 +310,9 @@ async fn only_one_change_wins_and_sign_out_all_fences_in_flight_adds() {
 async fn a_superseded_exchange_cannot_create_a_session_after_logout() {
     let server = setup().await;
     let anonymous = bound(HeaderMap::new());
-    let first = Login::start(&server, &anonymous, false, false).await.unwrap();
+    let first = Login::start(&server, &anonymous, Mode::SignIn).await.unwrap();
     let (old_state, first) = exchange(&server, first).await;
-    let second = Login::start(&server, &anonymous, false, false).await.unwrap();
+    let second = Login::start(&server, &anonymous, Mode::SignIn).await.unwrap();
     let (state, second) = exchange(&server, second).await;
     let bob = second.finish(&server, &anonymous, &grant(BOB), &state).await.unwrap();
     let cleared = call(&server, "sign-out-all", headers(&bob, BOB), "").await;
@@ -320,7 +338,7 @@ async fn a_superseded_exchange_cannot_create_a_session_after_logout() {
 async fn late_provider_starts_cannot_replace_or_reopen_the_browser_login() {
     let server = setup().await;
     let anonymous = bound(HeaderMap::new());
-    let start = || Login::start(&server, &anonymous, false, false);
+    let start = || Login::start(&server, &anonymous, Mode::SignIn);
     let (old, slow) = start().await.unwrap();
     let current = start().await.unwrap();
     assert!(!slow.activate(&server.store, &generate_state(), &old).await.unwrap());
@@ -346,7 +364,7 @@ async fn late_provider_starts_cannot_replace_or_reopen_the_browser_login() {
 async fn a_fresh_login_can_replace_an_expired_exchange() {
     let server = setup().await;
     let anonymous = bound(HeaderMap::new());
-    let pending = Login::start(&server, &anonymous, false, false).await.unwrap();
+    let pending = Login::start(&server, &anonymous, Mode::SignIn).await.unwrap();
     let (state, pending) = exchange(&server, pending).await;
     let expire = || sqlx::query("UPDATE service.oauth_pending_logins SET expires_at = now()").execute(&server.pool);
     expire().await.unwrap();
@@ -354,10 +372,10 @@ async fn a_fresh_login_can_replace_an_expired_exchange() {
         pending.finish(&server, &anonymous, &grant(ALICE), &state).await,
         Err(Error::Changed)
     ));
-    let (late, slot) = Login::start(&server, &anonymous, false, false).await.unwrap();
+    let (late, slot) = Login::start(&server, &anonymous, Mode::SignIn).await.unwrap();
     expire().await.unwrap();
     assert!(!slot.activate(&server.store, &generate_state(), &late).await.unwrap());
-    let fresh = Login::start(&server, &anonymous, false, false).await.unwrap();
+    let fresh = Login::start(&server, &anonymous, Mode::SignIn).await.unwrap();
     let (state, fresh) = exchange(&server, fresh).await;
     let cookie = fresh.finish(&server, &anonymous, &grant(BOB), &state).await.unwrap();
     assert!(write(&server, &headers(&cookie, BOB)).await.is_ok());
@@ -421,7 +439,7 @@ async fn an_expired_selection_never_authorizes_a_saved_account() {
             .unwrap()
             .is_some()
     );
-    let replacement = Login::start(&server, &stale, false, true).await.unwrap();
+    let replacement = Login::start(&server, &stale, Mode::ReplaceExpired).await.unwrap();
     let (login_state, replacement) = exchange(&server, replacement).await;
     let fresh = replacement
         .finish(&server, &stale, &grant(ALICE), &login_state)
@@ -442,4 +460,369 @@ async fn an_expired_selection_never_authorizes_a_saved_account() {
     let forged = call(&server, "sign-out-all", sibling, "").await;
     assert_eq!(forged.status(), StatusCode::FORBIDDEN);
     assert!(write(&server, &headers(&fresh, ALICE)).await.is_ok());
+}
+
+/// Adding a permission must replace only the selected grant. A delayed or
+/// wrong-account callback cannot sign out a different player in the same browser.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn renewal_replaces_only_the_pinned_current_account() {
+    let server = setup().await;
+    let alice = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    let both = login(&server, &headers(&alice, ALICE), BOB).await.unwrap();
+    let current = bound(headers(&both, BOB));
+    assert_eq!(server.can_manage_worlds(&current, BOB).await, Some(false));
+    assert_eq!(server.can_manage_worlds(&current, ALICE).await, None);
+    let renew = || Login::start(&server, &current, Mode::Renew(BOB));
+    assert!(matches!(
+        Login::start(&server, &current, Mode::Renew(ALICE)).await,
+        Err(Error::Changed)
+    ));
+    let (state, wrong) = exchange(&server, renew().await.unwrap()).await;
+    assert!(matches!(
+        wrong.finish(&server, &current, &grant(ALICE), &state).await,
+        Err(Error::Changed)
+    ));
+    assert!(write(&server, &current).await.is_ok());
+
+    let (state, renewal) = exchange(&server, renew().await.unwrap()).await;
+    let mut updated = grant(BOB);
+    updated.scope = super::super::login::SCOPE.into();
+    let cookie = renewal.finish(&server, &current, &updated, &state).await.unwrap();
+    let bob = headers(&cookie, BOB);
+    assert_eq!(server.can_manage_worlds(&bob, BOB).await, Some(true));
+    assert_eq!(server.can_manage_worlds(&current, BOB).await, None);
+    assert!(write(&server, &current).await.is_err());
+    assert!(write(&server, &bob).await.is_ok());
+    let session = authenticate(&server.store, &cookie, true).await.unwrap().unwrap();
+    assert_eq!(session.grant.scope, updated.scope);
+
+    let (state, late) = exchange(&server, Login::start(&server, &bob, Mode::Renew(BOB)).await.unwrap()).await;
+    let switched = call(&server, "switch", bob.clone(), "did=did:web:alice.example").await;
+    let back = headers(changed(&switched), ALICE);
+    assert!(matches!(
+        late.finish(&server, &bob, &updated, &state).await,
+        Err(Error::Changed)
+    ));
+    assert!(write(&server, &back).await.is_ok());
+    assert_eq!(session_cookie(&back).unwrap(), alice);
+}
+
+/// The first update from a legacy single-session cookie must not require adding
+/// the same account twice, or smuggle an unrelated action through the callback.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn legacy_renewal_needs_explicit_account_and_carries_only_a_path() {
+    let server = setup().await;
+    let original = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    let current = headers(&original, ALICE);
+    let mut unpinned = current.clone();
+    unpinned.remove(ACCOUNT);
+    let renew = "renew=true&identifier=did:web:alice.example";
+    let missing = call(&server, "sign-in", unpinned, renew).await;
+    assert_eq!(missing.status(), StatusCode::CONFLICT);
+    for suffix in [
+        "&add=true",
+        "&replace=true",
+        "&returnTo=/play/continue%3Fattempt=private",
+    ] {
+        let response = call(&server, "sign-in", current.clone(), &format!("{renew}{suffix}")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let pending = Login::start(&server, &current, Mode::Renew(ALICE)).await.unwrap();
+    let (state, renewal) = exchange(&server, pending).await;
+    let replacement = renewal.finish(&server, &current, &grant(ALICE), &state).await.unwrap();
+    assert_ne!(replacement, original);
+    assert_eq!(active(&replacement), original);
+    assert!(write(&server, &headers(&replacement, ALICE)).await.is_ok());
+    // The bare secret did not change, but it must no longer sign anyone in.
+    let mut unpinned = current.clone();
+    unpinned.remove(ACCOUNT);
+    for stale in [current, unpinned] {
+        assert!(write(&server, &stale).await.is_err());
+        assert!(server.browser_session(&stale).await.is_err());
+    }
+}
+
+async fn renew(server: &Server, headers: &HeaderMap, updated: &Grant) -> Result<String, Error> {
+    let pending = Login::start(server, headers, Mode::Renew(&updated.did)).await?;
+    let (state, claimed) = exchange(server, pending).await;
+    claimed.finish(server, headers, updated, &state).await
+}
+
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct Saved {
+    id: Vec<u8>,
+    sealed: Vec<u8>,
+    generation: i64,
+    expires_at: DateTime<Utc>,
+}
+
+async fn saved(server: &Server, reference: &SessionRef) -> Saved {
+    sqlx::query_as("SELECT id, sealed, generation, expires_at FROM service.oauth_sessions WHERE id = $1")
+        .bind(reference.as_bytes())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// A full browser must be able to renew one account without touching the other
+/// four. Work authorized before the renewal cannot use or replace the new grant.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn renewal_at_the_account_limit_keeps_every_session_and_fences_old_work() {
+    let server = setup().await;
+    let mut cookie = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    let mut did = ALICE;
+    for next in [
+        BOB,
+        "did:web:chris.example",
+        "did:web:dee.example",
+        "did:web:eli.example",
+    ] {
+        cookie = login(&server, &headers(&cookie, did), next).await.unwrap();
+        did = next;
+    }
+    let old = headers(&cookie, did);
+    let secrets = cookie.rsplit_once('.').unwrap().0;
+    let references: Vec<_> = secrets
+        .split('.')
+        .map(|secret| SessionRef::from_cookie(secret).unwrap())
+        .collect();
+    assert_eq!(references.len(), LIMIT);
+    let mut before = Vec::new();
+    for reference in &references {
+        before.push(saved(&server, reference).await);
+    }
+
+    let mut updated = grant(did);
+    updated.scope = super::super::login::SCOPE.into();
+    let renewed = renew(&server, &old, &updated).await.unwrap();
+    assert_eq!(renewed.rsplit_once('.').unwrap().0, secrets);
+    assert_ne!(renewed, cookie);
+    let current = headers(&renewed, did);
+    let selected = references[0];
+    let after = saved(&server, &selected).await;
+    assert_eq!(after.expires_at, before[0].expires_at);
+    assert!(after.generation > before[0].generation);
+    for (reference, before) in references.iter().zip(&before).skip(1) {
+        assert_eq!(&saved(&server, reference).await, before);
+    }
+
+    let caller = Caller::AppviewSession {
+        did: did.into(),
+        handle: updated.handle.clone(),
+    };
+    assert!(write(&server, &old).await.is_err());
+    assert!(server.delegated_session(&caller, &old).await.is_err());
+    assert_eq!(server.delegated_session(&caller, &current).await.unwrap().1, selected);
+    assert!(
+        !server
+            .store
+            .install_consent(&selected, before[0].generation, &grant(did))
+            .await
+            .unwrap()
+    );
+    let live = authenticate(&server.store, &renewed, true).await.unwrap().unwrap();
+    assert_eq!(live.grant.scope, updated.scope);
+}
+
+/// Updating permissions must not strand a private post whose outcome is
+/// unknown. The scene choice survives too, but needs its exact consent again.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn renewal_keeps_private_attempts_without_keeping_scene_consent() {
+    let server = setup().await;
+    let cookie = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    let session = SessionRef::from_cookie(&cookie).unwrap();
+    let attempt = Uuid::new_v4();
+    let sealed = server
+        .store
+        .seal_members_post(session, attempt, &"pinned record")
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO service.members_post_attempts (session_id, id, expires_at, sealed, outcome) \
+         SELECT id, $2, expires_at, $3, '{}' FROM service.oauth_sessions WHERE id = $1",
+    )
+    .bind(session.as_bytes())
+    .bind(attempt)
+    .bind(sealed)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let choice = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO service.members_scene_continuations \
+             (session_id, id, expires_at, purpose, status, authorization_nonce, sealed) \
+         SELECT id, $2, expires_at, 'read', 'authorizing', $2, '' FROM service.oauth_sessions WHERE id = $1",
+    )
+    .bind(session.as_bytes())
+    .bind(choice)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+
+    let mut current = headers(&cookie, ALICE);
+    for from in ["authorizing", "ready"] {
+        sqlx::query(
+            "UPDATE service.members_scene_continuations SET status = $2, \
+             authorization_nonce = CASE WHEN $2 = 'authorizing' THEN id END WHERE id = $1",
+        )
+        .bind(choice)
+        .bind(from)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        current = headers(&renew(&server, &current, &grant(ALICE)).await.unwrap(), ALICE);
+        let slot: (String, Option<Uuid>) = sqlx::query_as(
+            "SELECT status, authorization_nonce FROM service.members_scene_continuations \
+             WHERE session_id = $1 AND id = $2",
+        )
+        .bind(session.as_bytes())
+        .bind(choice)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        assert_eq!(slot, ("selected".into(), None));
+    }
+
+    let kept = SessionRef::from_cookie(session_cookie(&current).unwrap()).unwrap();
+    let sealed: Vec<u8> = sqlx::query_scalar(
+        "SELECT sealed FROM service.members_post_attempts \
+         WHERE session_id = $1 AND id = $2 AND expires_at > clock_timestamp()",
+    )
+    .bind(kept.as_bytes())
+    .bind(attempt)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    let pinned: String = server.store.open_members_post(kept, attempt, sealed).unwrap();
+    assert_eq!(pinned, "pinned record");
+}
+
+/// Declining an update returns to the page that asked, not to a form for
+/// adding another account, and leaves the original session as it was.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn an_unfinished_renewal_returns_to_its_page_and_changes_nothing() {
+    let server = setup().await;
+    let cookie = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    let current = headers(&cookie, ALICE);
+    let session = SessionRef::from_cookie(&cookie).unwrap();
+    let before = saved(&server, &session).await;
+    // A World DID with a port is legitimately encoded twice.
+    let page = "/worlds/did%3Aweb%3Aworld.example%253A8443/manage";
+    let elsewhere = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    for (presented, error, reason) in [
+        (&cookie, "access_denied", "cancelled"),
+        (&cookie, "server_error&return_to=//attacker.example", "failed"),
+        (&elsewhere, "access_denied", "changed"),
+    ] {
+        let (browser, slot) = Login::start(&server, &current, Mode::Renew(ALICE)).await.unwrap();
+        let state = generate_state();
+        let pending = json!({
+            "pending": {
+                "expected_did": ALICE,
+                "handle": "alice.example",
+                "pds": "https://pds.example",
+                "issuer": "https://pds.example",
+                "authorization_endpoint": "https://pds.example/oauth/authorize",
+                "token_endpoint": "https://pds.example/oauth/token",
+                "pushed_authorization_request_endpoint": "https://pds.example/oauth/par",
+                "revocation_endpoint": null,
+                "state": state,
+                "pkce_verifier": "private-verifier",
+                "dpop_private_key": [3, 4, 5],
+                "created_at": Utc::now().timestamp()
+            },
+            "browser": browser,
+            "return_to": super::super::safe_return_path(APP, page).unwrap()
+        });
+        assert!(slot.activate(&server.store, &state, &pending).await.unwrap());
+        let request = Request::get(format!(
+            "/oauth/callback?state={state}&iss=https://pds.example&error={error}"
+        ))
+        .header(
+            header::COOKIE,
+            format!("{LOGIN_COOKIE}={}; {SESSION_COOKIE}={presented}", slot.binding),
+        )
+        .body(Body::empty())
+        .unwrap();
+        let response = server.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], format!("{page}?renewal={reason}"));
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(saved(&server, &session).await, before);
+    }
+    assert!(write(&server, &current).await.is_ok());
+}
+
+/// A provider reply cannot extend a login that ended while the user was away,
+/// or overwrite a grant whose refresh token may already be spent.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn renewal_refuses_an_expired_or_refreshing_session() {
+    let server = setup().await;
+    let cookie = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    let current = headers(&cookie, ALICE);
+    let session = SessionRef::from_cookie(&cookie).unwrap();
+    let pending = Login::start(&server, &current, Mode::Renew(ALICE)).await.unwrap();
+    let (state, renewal) = exchange(&server, pending).await;
+    let before = saved(&server, &session).await;
+    for change in [
+        "UPDATE service.oauth_sessions SET refreshing = true WHERE id = $1",
+        "UPDATE service.oauth_sessions SET refreshing = false, expires_at = clock_timestamp() WHERE id = $1",
+    ] {
+        sqlx::query(change)
+            .bind(session.as_bytes())
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            renewal.finish(&server, &current, &grant(ALICE), &state).await,
+            Err(Error::Changed)
+        ));
+        let after = saved(&server, &session).await;
+        assert_eq!(
+            (after.sealed, after.generation),
+            (before.sealed.clone(), before.generation)
+        );
+    }
+    assert!(matches!(
+        Login::start(&server, &current, Mode::Renew(ALICE)).await,
+        Err(Error::Changed)
+    ));
+}
+
+/// A worker refused under the old permissions must not pause the post after
+/// renewal resumed it. The session id is the same, so only the lease can tell.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_late_failure_cannot_pause_a_post_resumed_by_renewal() {
+    let server = setup().await;
+    let cookie = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
+    let session = SessionRef::from_cookie(&cookie).unwrap();
+    let world = "did:web:world.example";
+    let payload = json!({"stage": "publish", "world": world, "rkey": "3mabcdefghijk"});
+    crate::outbox::enqueue_public_post(&server.pool, ALICE, "op", &payload, &json!({}), &session, world)
+        .await
+        .unwrap();
+    let old = crate::outbox::claim_post(&server.pool, "worker", None)
+        .await
+        .unwrap()
+        .unwrap();
+    renew(&server, &headers(&cookie, ALICE), &grant(ALICE)).await.unwrap();
+    let refused = json!({"error": "forbidden"});
+    assert!(
+        !crate::outbox::pause(&server.pool, &old, "worker", &refused)
+            .await
+            .unwrap()
+    );
+    let resumed = crate::outbox::claim_post(&server.pool, "worker", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.id, old.id);
+    assert_eq!(resumed.session_id.as_deref(), Some(session.as_bytes()));
+    assert!(resumed.attempts > old.attempts);
 }

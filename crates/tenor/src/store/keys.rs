@@ -15,8 +15,9 @@
 //! | `o/`        | owner-scoped reservation operations                     |
 //! | `s/`        | Spaces (the spaces module)                             |
 //! | `p/`        | admission publication queue and receipts               |
-//! | `c/`        | typed scene and membership operation receipts          |
+//! | `c/`        | scene, membership and settings operation receipts      |
 //! | `d/`        | public rolls, their operation aliases and result TIDs  |
+//! | `a/`        | private applications, pending index and receipts       |
 //! | `m/`        | pending World invitations by recipient                 |
 //! | `t/`        | spent member service tokens and their expiry order     |
 //!
@@ -199,8 +200,36 @@ pub(crate) fn membership_operation(world: &Did, actor: &Did, operation: &str) ->
     format!("c/membership/{world}/{actor}/{operation}").into_bytes()
 }
 
+pub(crate) fn management_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
+    format!("c/management/{world}/{actor}/{operation}").into_bytes()
+}
+
+pub(crate) fn lore_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
+    format!("c/lore/{world}/{actor}/{operation}").into_bytes()
+}
+
 pub(crate) fn invitation(world: &Did, member: &str) -> Vec<u8> {
     format!("m/{world}/{member}").into_bytes()
+}
+
+pub(crate) fn application(world: &Did, member: &str) -> Vec<u8> {
+    format!("a/{world}/current/{member}").into_bytes()
+}
+
+pub(crate) fn pending_application(world: &Did, member: &str) -> Vec<u8> {
+    format!("a/{world}/pending/{member}").into_bytes()
+}
+
+pub(crate) fn application_operation(world: &Did, actor: &Did, operation: &str) -> Vec<u8> {
+    use sha2::{Digest as _, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(world.as_str());
+    digest.update(b"/");
+    digest.update(actor.as_str());
+    digest.update(b"/");
+    digest.update(operation);
+    join(&[b"a/operation/", &digest.finalize()])
 }
 
 /// The last publication decision for a post, including closings.

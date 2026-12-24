@@ -415,6 +415,11 @@ impl Policy {
         if protected(collection) {
             return Err(SpaceError::NotAuthorized);
         }
+        self.typed_repo(collection, action)
+    }
+
+    // Typed operations validate the additional invariants of protected collections.
+    pub(crate) fn typed_repo(&self, collection: &str, action: RepoAction) -> Result<(), SpaceError> {
         self.require(Scope::Repo(atproto_oauth::scopes::RepoScope {
             collections: BTreeSet::from([RepoCollection::Nsid(collection.into())]),
             actions: BTreeSet::from([action]),
@@ -432,6 +437,15 @@ impl Policy {
         {
             return Err(SpaceError::NotAuthorized);
         }
+        self.typed_space(space, collection, action)
+    }
+
+    pub(crate) fn typed_space(
+        &self,
+        space: &SpaceUri,
+        collection: Option<&str>,
+        action: SpaceAction,
+    ) -> Result<(), SpaceError> {
         self.require(Scope::Space(SpacePermission {
             space_type: SpaceType::Nsid(space.space_type.to_string()),
             did: SpaceDid::Did(space.space_did.clone()),
@@ -474,6 +488,9 @@ impl Policy {
             self.space(space, Some(&write.collection), action)?;
             let previous = spaces::record_txn(txn, space, &write.collection, &write.rkey).await?;
             match write.collection.as_str() {
+                motet_lexicons::group_opensocial_profile::Profile::NSID => {
+                    crate::management::check_profile_write(txn, space).await?;
+                }
                 Membership::NSID => {
                     let old: Option<Membership> = previous.as_ref().map(spaces::record_value).transpose()?;
                     let new: Option<Membership> = write.value.as_deref().map(decode).transpose()?;
@@ -651,6 +668,9 @@ fn protected(collection: &str) -> bool {
         || matches!(
             collection,
             AUDIT
+                | motet_lexicons::at_motet_pilot_worldconfig::WorldConfig::NSID
+                | motet_lexicons::at_motet_pilot_page::Page::NSID
+                | motet_lexicons::group_opensocial_declaration::Declaration::NSID
                 | "com.atproto.space.policy"
                 | "at.motet.pilot.scene"
                 | "at.motet.pilot.admission"

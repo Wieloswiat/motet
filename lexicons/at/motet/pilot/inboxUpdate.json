@@ -1,0 +1,81 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.inboxUpdate",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Patch account defaults or change one public World or scene subscription. Set level to inherit to clear an override. Give both quiet times as HH:MM or both as empty strings to clear. Email and push also require a verified destination. Requires X-Motet-Account.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"player": {
+							"type": "string",
+							"enum": ["all", "replies", "mute"]
+						},
+						"watching": {
+							"type": "string",
+							"enum": ["all", "replies", "mute"]
+						},
+						"email": {
+							"type": "string",
+							"enum": ["off", "now", "daily", "weekly"]
+						},
+						"push": {
+							"type": "boolean"
+						},
+						"quietStart": {
+							"type": "string",
+							"maxLength": 5
+						},
+						"quietEnd": {
+							"type": "string",
+							"maxLength": 5
+						},
+						"timeZone": {
+							"type": "string",
+							"maxLength": 128
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"following": {
+							"type": "boolean"
+						},
+						"level": {
+							"type": "string",
+							"enum": ["all", "replies", "mute", "inherit"]
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "ok"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"ok": {
+							"type": "boolean"
+						}
+					}
+				}
+			}
+		}
+	}
+}

@@ -121,6 +121,15 @@ pub struct Serve {
     #[arg(long, env = "MOTET_ADMIN_DIDS", default_value = "")]
     pub admin_dids: String,
 
+    /// Comma-separated player DIDs allowed to review reports made to Motet.
+    #[arg(
+        long,
+        env = "MOTET_APPVIEW_MODERATOR_DIDS",
+        default_value = "",
+        hide_env_values = true
+    )]
+    pub moderator_dids: String,
+
     /// Dedicated invitation credential. Never set the PDS master password here.
     #[arg(long, env = "MOTET_INVITE_PASSWORD", hide_env_values = true)]
     pub invite_password: Option<String>,
@@ -399,6 +408,7 @@ mod tests {
             tap_url: None,
             tap_admin_password: None,
             admin_dids: String::new(),
+            moderator_dids: String::new(),
             invite_password: None,
         };
         assert!(!args.validate_members_play().expect("ordinary server"));

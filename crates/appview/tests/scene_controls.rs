@@ -53,6 +53,7 @@ const SCENE: &str = "room";
 const SCENE_COLLECTION: &str = "at.motet.pilot.scene";
 const POST_COLLECTION: &str = "at.motet.pilot.post";
 const SUBMIT: &str = "at.motet.pilot.play.submitAdmission";
+const MEMBERSHIP: &str = "at.motet.pilot.play.membership";
 const LEGACY_SCOPE: &str = concat!(
     "atproto repo:at.motet.pilot.post repo:at.motet.pilot.profile repo:at.motet.pilot.character ",
     "rpc:at.motet.pilot.tenor.reserveWorld?aud=* rpc:at.motet.pilot.tenor.createWorld?aud=* ",
@@ -157,6 +158,7 @@ async fn service_token(
     assert!(
         [
             SUBMIT,
+            MEMBERSHIP,
             "at.motet.pilot.play.setSceneCast",
             "at.motet.pilot.play.closeScene",
             "at.motet.pilot.play.getSceneControls"
@@ -169,7 +171,9 @@ async fn service_token(
         .to_str()
         .expect("authorization is text");
     let access = authorization.strip_prefix("DPoP ").expect("authenticated PDS request");
-    if access == "legacy-author" && method == "at.motet.pilot.play.getSceneControls" {
+    if (access == "legacy-author" && method == "at.motet.pilot.play.getSceneControls")
+        || (access == "narrowed-owner" && method == MEMBERSHIP)
+    {
         let mut response = (StatusCode::FORBIDDEN, Json(json!({"error":"InsufficientScope"}))).into_response();
         response
             .headers_mut()
@@ -433,7 +437,7 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
         access_token: AUTHOR.into(),
         refresh_token: "test-refresh-token".into(),
         expires_at: Utc::now().timestamp() + 600,
-        scope: "atproto".into(),
+        scope: auth::login::SCOPE.into(),
         dpop_private_key: vec![3; 32],
     };
     let cookie = SessionStore::new(pool.clone(), [2; 32])
@@ -444,6 +448,11 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
     grant.access_token = OWNER.into();
     grant.handle = "owner.motet.test".into();
     let other_cookie = SessionStore::new(pool.clone(), [2; 32])
+        .create_session(&grant, Utc::now() + ChronoDuration::hours(1))
+        .await
+        .unwrap();
+    grant.access_token = "narrowed-owner".into();
+    let narrowed_cookie = SessionStore::new(pool.clone(), [2; 32])
         .create_session(&grant, Utc::now() + ChronoDuration::hours(1))
         .await
         .unwrap();
@@ -517,6 +526,7 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
         1,
         "the expired legacy grant really refreshed"
     );
+    check_membership(&app, &legacy_cookie, &narrowed_cookie, &cookie, &other_cookie).await;
     let legacy_post = create_post(&app, &legacy_cookie).await;
     assert_eq!(
         legacy_post["status"], "admitted",
@@ -590,6 +600,30 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
     tenor_task.abort();
 }
 
+// An older grant or a provider refusal must offer renewal without revoking posting rights.
+// A World denial must not send a player back to their provider for owner privileges.
+async fn check_membership(app: &axum::Router, legacy: &str, narrowed: &str, player: &str, owner: &str) {
+    let member = json!({"world":WORLD, "action":"status", "actor":AUTHOR});
+    let roster = json!({"world":WORLD, "action":"status", "actor":OWNER});
+    for (cookie, method, input) in [
+        (legacy, "listMemberWorlds", &json!({})),
+        (legacy, "membership", &member),
+        (narrowed, "membership", &roster),
+    ] {
+        let (status, reply) = procedure(app, cookie, method, input).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {reply}");
+        assert_eq!(reply.get("error"), Some(&json!("OAuthSessionRequired")));
+    }
+    let invite = json!({"world":WORLD, "action":"invite", "actor":AUTHOR, "op":"not-owner",
+        "member":"did:plc:cccccccccccccccccccccccc"});
+    let (status, reply) = procedure(app, player, "membership", &invite).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.get("error"), Some(&json!("Forbidden")));
+    let current = successful_procedure(app, owner, "membership", &roster).await;
+    assert_eq!(current.get("status"), Some(&json!("owner")));
+    assert_eq!(current.get("invitations"), Some(&json!([])));
+}
+
 async fn procedure(app: &axum::Router, cookie: &str, method: &str, input: &Value) -> (StatusCode, Value) {
     let request = Request::post(format!("/xrpc/at.motet.pilot.{method}"))
         .header(header::ORIGIN, ORIGIN)
@@ -597,13 +631,15 @@ async fn procedure(app: &axum::Router, cookie: &str, method: &str, input: &Value
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(input.to_string()))
         .expect("fixture procedure request is valid");
-    json_response(
-        app.clone()
-            .oneshot(request)
-            .await
-            .expect("fixture router is infallible"),
-    )
-    .await
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("fixture router is infallible");
+    if matches!(method, "membership" | "listMemberWorlds") {
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+    }
+    json_response(response).await
 }
 
 async fn successful_procedure(app: &axum::Router, cookie: &str, method: &str, input: &Value) -> Value {

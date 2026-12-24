@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { Snippet } from 'svelte';
 	import { nameTooLong } from '#lib/text.js';
 	import { worldHandle } from './handle.js';
 
@@ -7,14 +8,20 @@
 		name = $bindable(''),
 		input = $bindable(''),
 		busy = false,
+		blocked = false,
 		button,
+		children,
+		secondary,
 		oncreate
 	}: {
 		domain: string | null;
 		name?: string;
 		input?: string;
 		busy?: boolean;
+		blocked?: boolean;
 		button: string;
+		children?: Snippet;
+		secondary?: Snippet<[boolean]>;
 		oncreate: (handle: string, name: string) => void;
 	} = $props();
 
@@ -22,6 +29,7 @@
 	const handle = $derived(worldHandle(input, domain));
 	const longName = $derived(nameTooLong(name.trim()));
 	const invalid = $derived(!!input && !handle);
+	const disabled = $derived(busy || blocked || !handle || !name.trim() || longName);
 
 	function suggestHandle(event: Event & { currentTarget: HTMLInputElement }): void {
 		if (!domain || input !== suggestion) return;
@@ -38,7 +46,7 @@
 <form
 	onsubmit={(event) => {
 		event.preventDefault();
-		if (handle && name.trim() && !longName && !busy) oncreate(handle, name.trim());
+		if (handle && !disabled) oncreate(handle, name.trim());
 	}}
 >
 	<div class="m-field__root">
@@ -47,6 +55,7 @@
 			<input
 				class="m-input__control"
 				id="world-name"
+				placeholder="The name players will see"
 				bind:value={name}
 				oninput={suggestHandle}
 				aria-invalid={longName}
@@ -63,6 +72,9 @@
 	<div class="m-field__root">
 		<label class="m-field__label" for="world-handle">World handle</label>
 		<div class="m-input__root">
+			<span class="m-input__addon" data-side="start" aria-hidden="true"
+				><span class="m-icon" aria-hidden="true">alternate_email</span></span
+			>
 			<input
 				class="m-input__control"
 				id="world-handle"
@@ -92,12 +104,10 @@
 			{/if}
 		</p>
 	</div>
+	{@render children?.()}
 	<div class="actions">
-		<button
-			class="m-button m-button--variant_filled"
-			type="submit"
-			disabled={busy || !handle || !name.trim() || longName}>{button}</button
-		>
+		{@render secondary?.(disabled)}
+		<button class="m-button m-button--variant_filled" type="submit" {disabled}>{button}</button>
 	</div>
 </form>
 

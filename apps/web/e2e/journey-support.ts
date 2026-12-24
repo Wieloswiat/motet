@@ -653,26 +653,15 @@ export async function openPublicScene(
 			timeout: interactionTimeout
 		}
 	);
-	const params = new URLSearchParams({ actor: world.did, scene: opened.scene });
-	await expect
-		.poll(
-			async () => {
-				const projected = await page.request.get(`${app}/xrpc/${getScene.GetSceneNsid}?${params}`);
-
-				if (projected.status() === 404) return '';
-				expect(projected.status(), 'getScene must return 200 or 404 while indexing').toBe(200);
-				browserErrors?.provisioningComplete();
-				const body: getScene.GetSceneOutput = await projected.json();
-
-				return body.scene.uri;
-			},
-			{ message: `Scene ${opened.scene} must reach the AppView`, timeout: projectionTimeout }
-		)
-		.toBe(opened.uri);
+	// A separate API probe can see a newly indexed scene while the browser's
+	// first 404 is still in flight. Let the reader finish before checking its pin.
+	const heading = page.getByRole('heading', { name: title });
+	await expect(heading).toBeVisible({ timeout: projectionTimeout });
+	browserErrors?.provisioningComplete();
+	const projected = await sceneProjection(page, world, opened.scene);
+	expect(projected.scene.uri).toBe(opened.uri);
 	await page.reload();
-	await expect(page.getByRole('heading', { name: title })).toBeVisible({
-		timeout: interactionTimeout
-	});
+	await expect(heading).toBeVisible({ timeout: interactionTimeout });
 	await expect(
 		page.getByRole('region', { name: 'Cast' }).getByText(`@${owner.handle}`, { exact: true })
 	).toBeVisible();

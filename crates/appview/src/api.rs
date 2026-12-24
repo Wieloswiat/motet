@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use motet_lexicons::at_motet_pilot_dicedefs::{Request as RollRequest, Result as Roll};
+use motet_lexicons::at_motet_pilot_querydefs::World;
 use motet_xrpc::server::{Authenticate, Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, RegistryError, XrpcError};
 use serde::{Deserialize as _, Serialize};
@@ -18,6 +19,7 @@ use sqlx::PgPool;
 use crate::auth::scene_continuation::Posting;
 use crate::private_spaces::credential::SceneRuntime;
 use crate::private_spaces::{continuation_wire, entry, read_wire};
+use crate::world_details::{WorldRow, with_worlds};
 use crate::{auth, writes};
 
 #[derive(Debug)]
@@ -80,6 +82,7 @@ pub fn served_router(
     runtime: Option<Arc<SceneRuntime>>,
     worker: std::path::PathBuf,
     invitations: Option<Arc<crate::admin::Invitations>>,
+    moderators: Arc<crate::moderation::Moderators>,
 ) -> anyhow::Result<axum::Router> {
     anyhow::ensure!(
         runtime.is_none() || state.auth.member_scene_continuation_enabled(),
@@ -90,6 +93,7 @@ pub fn served_router(
         None => service,
         Some(admin) => crate::admin::register(service, admin),
     };
+    let service = crate::moderation::register(service, moderators);
     let service = crate::preview::register(service, worker);
     let oauth = state.auth.router_with_scene_posting(posting);
     Ok(service
@@ -123,7 +127,10 @@ fn register(
         .method(GET_SESSION, get_session)
         .method(GET_POST_STATUS, get_post_status);
     let service = crate::directory::register(service);
+    let service = crate::inbox::register(service);
+    let service = crate::lore::register(service);
     let service = writes::characters::register(service);
+    let service = writes::profile::register(service);
     let service = writes::delete_post::register(service);
     let controlled = state.auth.private_consent_enabled();
     let service = if controlled { entry::register(service) } else { service };
@@ -142,13 +149,16 @@ fn register(
     )
 }
 
-async fn get_session(state: Arc<State>, caller: Caller, _input: Input) -> Result<Response, XrpcError> {
-    let (did, handle) = match caller {
-        Caller::AppviewSession { did, handle } => (did, handle),
+async fn get_session(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let (did, handle, can_manage_worlds) = match caller {
+        Caller::AppviewSession { did, handle } => {
+            let can_manage = state.auth.can_manage_worlds(&input.headers, &did).await;
+            (did, handle, can_manage)
+        }
         caller @ Caller::Service { .. } => {
             let did = auth::account_did(&caller)?.to_owned();
             let handle = state.auth.account_handle(&did).await?;
-            (did, handle)
+            (did, handle, None)
         }
         Caller::Anonymous | Caller::Account { .. } | Caller::SpaceCredential { .. } => {
             return Err(XrpcError::AuthRequired);
@@ -156,7 +166,12 @@ async fn get_session(state: Arc<State>, caller: Caller, _input: Input) -> Result
     };
     Ok((
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-        Json(serde_json::json!({ "did": did, "handle": handle })),
+        Json(motet_lexicons::at_motet_pilot_auth_getsession::GetSessionOutput {
+            did,
+            handle,
+            can_manage_worlds,
+            extra: serde_json::Map::new(),
+        }),
     )
         .into_response())
 }
@@ -238,16 +253,23 @@ async fn get_record_version(state: Arc<State>, _caller: Caller, input: Input) ->
     // A personal record can change Worlds between edits. Check this version,
     // not the latest record or an admission that might never arrive. A roll
     // requires this exact admission to be the pin's only visible placement.
+    // World config is served only with its matching public Space profile.
+    // Profiles and characters appear by current URI, never by historical CID.
     let row: Option<(serde_json::Value, bool)> = sqlx::query_as(
         "SELECT v.record, r.cid IS NOT DISTINCT FROM v.cid \
          FROM projection.record_versions v JOIN projection.records r USING (uri) \
-         WHERE v.uri = $1 AND v.cid = $2 \
+         WHERE v.uri = $1 AND v.cid = $2 AND r.collection NOT IN ('at.motet.pilot.worldConfig', 'at.motet.pilot.page') \
+           AND (r.collection NOT IN ('at.motet.pilot.scene', 'at.motet.pilot.admission') OR \
+                NOT (v.record ? 'labels' OR coalesce(r.record ? 'labels', false))) \
            AND (r.collection <> 'at.motet.pilot.admission' OR NOT (v.record ? 'roll') OR EXISTS ( \
                 SELECT 1 FROM projection.admitted_posts p JOIN projection.world_dids w ON w.did = p.world_did \
                 WHERE p.world_did = r.did AND p.scene = v.record->>'scene' \
                   AND p.post_uri = v.record#>>'{post,uri}' AND p.post_cid = v.record#>>'{post,cid}' \
-                HAVING count(*) = 1 AND bool_and(p.admission_uri = v.uri AND p.admission_cid = v.cid))) \
+                HAVING count(*) = 1 AND bool_and(NOT p.withheld AND p.admission_uri = v.uri AND p.admission_cid = v.cid))) \
            AND CASE \
+           WHEN r.collection IN ('at.motet.pilot.profile', 'at.motet.pilot.character') THEN \
+               r.cid = v.cid AND v.record->>'$type' = r.collection AND NOT (v.record ? 'labels') \
+               AND NOT EXISTS (SELECT 1 FROM projection.accounts WHERE did = r.did AND NOT active) \
            WHEN r.collection IN ('at.motet.pilot.post', 'at.motet.pilot.roll.request') THEN \
                jsonb_typeof(v.record->'world') = 'string' AND NOT EXISTS ( \
                    SELECT 1 FROM service.public_post_cutoff WHERE world = v.record->>'world' AND reads_restricted) \
@@ -272,16 +294,6 @@ async fn get_record_version(state: Arc<State>, _caller: Caller, input: Input) ->
         current,
         value,
     }))
-}
-
-#[derive(Serialize, sqlx::FromRow)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct World {
-    pub(crate) did: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    handle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    display_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -414,7 +426,7 @@ pub(crate) fn valid_did(value: &str) -> bool {
     true
 }
 
-fn valid_handle(value: &str) -> bool {
+pub(crate) fn valid_handle(value: &str) -> bool {
     if value.len() > 253 || !value.contains('.') {
         return false;
     }
@@ -435,7 +447,7 @@ fn valid_handle(value: &str) -> bool {
         .is_some_and(|b| b.is_ascii_alphabetic())
 }
 
-fn valid_rkey(value: &str) -> bool {
+pub(crate) fn valid_rkey(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 512
         && value != "."
@@ -462,33 +474,28 @@ pub(crate) fn database_error(error: &sqlx::Error) -> XrpcError {
 }
 
 async fn world(pool: &PgPool, actor: &str) -> Result<World, XrpcError> {
-    if valid_did(actor) {
-        return sqlx::query_as("SELECT did, handle, display_name FROM projection.worlds WHERE did = $1")
-            .bind(actor)
-            .fetch_optional(pool)
-            .await
-            .map_err(|error| database_error(&error))?
-            .ok_or(XrpcError::NotFound);
-    }
-    if !valid_handle(actor) {
+    let by_did = valid_did(actor);
+    if !by_did && !valid_handle(actor) {
         return Err(invalid("actor"));
     }
     // A conflicting handle must not select an arbitrary World.
-    let rows: Vec<World> = sqlx::query_as(
-        "SELECT did, handle, display_name FROM projection.worlds \
-         WHERE lower(handle COLLATE \"C\") = lower($1 COLLATE \"C\") ORDER BY did COLLATE \"C\" LIMIT 2",
-    )
+    let rows: Vec<WorldRow> = sqlx::query_as(with_worlds!(
+        r#"SELECT did, handle, display_name, description, join_policy, config::text AS config FROM worlds
+           WHERE ($2 AND did = $1) OR (NOT $2 AND lower(handle COLLATE "C") = lower($1 COLLATE "C"))
+           LIMIT 2"#
+    ))
     .bind(actor)
+    .bind(by_did)
     .fetch_all(pool)
     .await
     .map_err(|error| database_error(&error))?;
     let [world] = <Vec<_> as TryInto<[_; 1]>>::try_into(rows).map_err(|_| XrpcError::NotFound)?;
-    Ok(world)
+    Ok(world.into())
 }
 
 async fn get_world(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
     validate_params(&input, &["actor"])?;
-    Ok(Json(world(&state.pool, param(&input, "actor")?).await?).into_response())
+    Ok(scene_response(world(&state.pool, param(&input, "actor")?).await?))
 }
 
 async fn list_scenes(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
@@ -501,7 +508,7 @@ async fn list_scenes(state: Arc<State>, _caller: Caller, input: Input) -> Result
     let world = world(&state.pool, param(&input, "actor")?).await?;
     let mut rows: Vec<(String, String, String, serde_json::Value)> = sqlx::query_as(
         "SELECT rkey, uri, cid, record FROM projection.scenes \
-         WHERE world_did = $1 AND ($2::text IS NULL OR rkey COLLATE \"C\" > $2 COLLATE \"C\") \
+         WHERE world_did = $1 AND NOT (record ? 'labels') AND ($2::text IS NULL OR rkey COLLATE \"C\" > $2 COLLATE \"C\") \
            AND NOT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world = $1 AND reads_restricted) \
          ORDER BY rkey COLLATE \"C\" LIMIT $3",
     )
@@ -588,6 +595,7 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
         .map_err(|error| database_error(&error))?;
     let row: Option<(String, String, serde_json::Value)> = sqlx::query_as(
         "SELECT uri, cid, record FROM projection.scenes WHERE world_did = $1 AND rkey = $2 \
+           AND NOT (record ? 'labels') \
            AND NOT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world = $1 AND reads_restricted)",
     )
     .bind(&world.did)
@@ -604,7 +612,7 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
              SELECT p.*, count(*) OVER (PARTITION BY post_uri, post_cid) AS placements \
              FROM projection.admitted_posts p WHERE world_did = $1 AND scene = $2 \
          ), page AS ( \
-             SELECT * FROM placed WHERE $3::bigint IS NULL OR (epoch, place_seq) > ($3, $4) \
+             SELECT * FROM placed WHERE NOT withheld AND ($3::bigint IS NULL OR (epoch, place_seq) > ($3, $4)) \
              ORDER BY epoch, place_seq LIMIT $5 \
          ) \
          SELECT admission_uri, admission_cid, post_uri, post_cid, author, epoch, place_seq, p.record, \
@@ -622,9 +630,11 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
          LEFT JOIN projection.accounts a ON a.did = p.author \
          LEFT JOIN projection.records f ON f.uri = 'at://' || p.author || '/at.motet.pilot.profile/self' \
             AND a.active IS DISTINCT FROM false AND f.cid IS NOT NULL AND f.record->>'$type' = 'at.motet.pilot.profile' \
+            AND NOT (f.record ? 'labels') \
          LEFT JOIN projection.records c ON c.uri = p.record->>'character' \
             AND a.active IS DISTINCT FROM false AND p.record->>'register' = 'in-character' AND c.did = p.author \
             AND c.collection = 'at.motet.pilot.character' AND c.record->>'$type' = c.collection AND c.cid IS NOT NULL \
+            AND NOT (c.record ? 'labels') \
          ORDER BY epoch, place_seq",
     )
     .bind(&world.did)

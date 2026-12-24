@@ -322,6 +322,44 @@
   --font-icons: "Material Symbols Outlined";
   --font-dice: Dicefont;
 }
+/* Keep the OS light/dark choice when the reader requests higher contrast. */
+:root[data-contrast="high"]:not([data-theme]) {
+  --ink: light-dark(#0d161c, #e8f6fe);
+  --ink-muted: light-dark(#384952, #a0b3be);
+  --line: light-dark(#839098, #616e75);
+  --line-strong: light-dark(#5f6e78, #7a8a94);
+  --accent: light-dark(#1a5c7b, #7bbadc);
+  --accent-ink: light-dark(#05506d, #7bbadc);
+  --ornament: light-dark(#547789, #688c9e);
+  --danger: light-dark(#a51f1e, #fd7468);
+  --danger-ink: light-dark(#911c1b, #ff9e93);
+  --caution: light-dark(#734f00, #d49824);
+  --caution-ink: light-dark(#654500, #e7b054);
+  --positive: light-dark(#006058, #3dbbae);
+  --positive-ink: light-dark(#00544d, #64ccc0);
+  --info: light-dark(#025894, #63aaec);
+  --info-ink: light-dark(#044d81, #80bffb);
+  --chrome-bg: light-dark(#fdfeffe6, #191f23eb);
+  --chrome-ink: light-dark(#0d161c, #e8f6fe);
+  --chrome-ink-muted: light-dark(#384952, #afc3ce);
+  --chrome-line: light-dark(#839098bf, #616e75e6);
+  --chrome-accent: light-dark(#05506d, #88c7ea);
+}
+/* Reader overrides also apply before the World engine mounts. */
+:root[data-reading-font="sans"] {
+  --font-reading: var(--font-ui);
+}
+:root[data-reading-font="system"] {
+  --font-reading: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+:root[data-density="comfortable"] {
+  --post-gap: 40px;
+  --control-h: 44px;
+}
+:root[data-density="compact"] {
+  --post-gap: 24px;
+  --control-h: 36px;
+}
 /* Follow OS high-contrast preference when the reader has not pinned a specific theme. */
 @media (prefers-contrast: more) {
   :root:not([data-theme]) {
@@ -367,7 +405,7 @@
   }
 }
 @media (pointer: coarse) {
-  :root {
+  :root, :root[data-density] {
     --control-h: 44px;
   }
 }

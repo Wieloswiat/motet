@@ -55,6 +55,15 @@ export function readPlaces(account: string): SavedPlace[] {
 	}
 }
 
+// Do not discard places another tab added after the reader reviewed this list.
+export function clearPlaces(account: string, expected: SavedPlace[]): boolean {
+	if (JSON.stringify(readPlaces(account)) !== JSON.stringify(expected)) return false;
+
+	window.localStorage.removeItem(storageKey(account));
+
+	return true;
+}
+
 export function setPlace(
 	account: string,
 	world: string,

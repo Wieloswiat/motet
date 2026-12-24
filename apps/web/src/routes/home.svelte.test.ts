@@ -1,7 +1,12 @@
+import type { at_motet_pilot_getscene as api } from '@motet/lexicons';
+import type { Subscription } from '#lib/inbox/client.js';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
+import { rememberWorld } from '#lib/world-creation/receipt.js';
+import { changeDraft, draftKey, readDraft } from './w/[world]/play/[scene]/public-draft.js';
+import { setPlace } from './w/[world]/play/reading.js';
 import '../app.css';
 import HomePage from './+page.svelte';
 import WorldSearch from './WorldSearch.svelte';
@@ -14,7 +19,44 @@ const empty = {
 	discover: { worlds: [] }
 };
 
+const session = { did: 'did:plc:reader', handle: 'reader.example.net' };
+const origin = { author: session.did, world: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa', scene: 'winter' };
+
+const safety = {
+	revision: 'v1',
+	muted: [],
+	blocked: [],
+	words: [],
+	content: 'warn',
+	spoilers: 'warn'
+};
+
+function signedIn(
+	subscriptions: Pick<Subscription, 'world' | 'worldName' | 'following'>[] = [],
+	scene?: api.GetSceneOutput
+) {
+	const requests: Request[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		const request = new Request(new URL(url, location.origin), init);
+		requests.push(request);
+
+		if (url.endsWith('.moderationSafety')) return Response.json(safety);
+
+		if (url.endsWith('.inboxSettings')) return Response.json({ actor: session.did, subscriptions });
+
+		if (scene && url.includes('.getScene?')) return Response.json(scene);
+
+		return Response.error();
+	});
+
+	return requests;
+}
+
 afterEach(() => {
+	vi.unstubAllGlobals();
+	localStorage.removeItem(draftKey(origin));
+	localStorage.removeItem(`motet.publicPlaces.v1:${session.did}`);
+	localStorage.removeItem(`motet.created.v1:${session.did}`);
 	localStorage.removeItem('motet.recentWorlds.v1');
 });
 
@@ -41,6 +83,7 @@ describe('Motet home page', () => {
 
 	// Device history isn't membership. A directory outage must not remove recent or member navigation.
 	it('keeps visited Worlds in visit order and offers a separate member entry during a directory outage', async () => {
+		signedIn();
 		recordRecentWorld({
 			did: 'did:plc:amber',
 			handle: 'amber.example.net',
@@ -54,7 +97,7 @@ describe('Motet home page', () => {
 
 		const screen = await render(HomePage, {
 			data: {
-				session: { did: 'did:plc:reader', handle: 'reader.example.net' },
+				session,
 				memberPlayEnabled: true,
 				offerSignup: false,
 				discover: null,
@@ -125,6 +168,8 @@ describe('Motet home page', () => {
 
 	// The relay uses the same sentinel for every unresolved handle, including unrelated groups.
 	it('keeps unlabelled groups out of Discover but leaves admitted Worlds reachable by ID', async () => {
+		signedIn();
+
 		const groups = [
 			{ did: 'did:plc:spring', handle: 'handle.invalid' },
 			{ did: 'did:plc:autumn', handle: 'HANDLE.INVALID', displayName: '  ' }
@@ -139,7 +184,7 @@ describe('Motet home page', () => {
 		const screen = await render(HomePage, {
 			data: {
 				...empty,
-				session: { did: 'did:plc:reader', handle: 'reader.example.net' },
+				session,
 				discover: { worlds },
 				yours: { worlds: groups }
 			}
@@ -183,4 +228,159 @@ it('focuses World search from the keyboard without stealing slashes while typing
 	await expect.element(input).toHaveFocus();
 	await userEvent.keyboard('Night/Day');
 	await expect.element(input).toHaveValue('Night/Day');
+});
+
+// A recruitment notice alone cannot override invitation-only policy, expiry or a zero player limit.
+it('intersects genre, language and active recruitment and restores all cards after clearing', async () => {
+	const worlds = [
+		{
+			did: 'did:plc:first',
+			displayName: 'North',
+			joinPolicy: 'approval',
+			config: { genre: 'Fantasy', language: 'pl', recruiting: { notice: 'Find a route home.' } }
+		},
+		{
+			did: 'did:plc:second',
+			displayName: 'South',
+			joinPolicy: 'open',
+			config: { genre: 'Mystery', language: 'en' }
+		},
+		{
+			did: 'did:plc:third',
+			displayName: 'East',
+			joinPolicy: 'invite',
+			config: { genre: 'Fantasy', language: 'en', recruiting: { notice: 'Old notice' } }
+		},
+		{
+			did: 'did:plc:fourth',
+			displayName: 'West',
+			joinPolicy: 'approval',
+			config: {
+				genre: 'Fantasy',
+				language: 'en',
+				recruiting: { closesAt: '2000-01-01T00:00:00Z', notice: 'Expired notice' }
+			}
+		},
+		{
+			did: 'did:plc:fifth',
+			displayName: 'Southwest',
+			joinPolicy: 'open',
+			config: {
+				genre: 'Fantasy',
+				language: 'en',
+				recruiting: { seats: 0, notice: 'No seats notice' }
+			}
+		}
+	];
+
+	const screen = await render(HomePage, { data: { ...empty, discover: { worlds } } });
+	await screen.getByRole('button', { name: 'Recruiting' }).click();
+
+	const cards = screen
+		.getByRole('region', { name: 'Discover' })
+		.getByRole('link', { name: /North|South|West|East/ });
+
+	expect(cards.elements()).toHaveLength(2);
+	await screen.getByRole('button', { name: 'Fantasy' }).click();
+	await expect.element(screen.getByText('Find a route home.')).toBeVisible();
+	await screen.getByRole('combobox', { name: 'Languages' }).click();
+	await screen.getByRole('option', { name: 'English' }).click();
+	await screen.getByRole('heading', { name: 'Discover' }).click();
+	await expect.element(screen.getByText('No Worlds match these filters.')).toBeVisible();
+	await screen.getByRole('button', { name: 'Clear filters' }).click();
+	expect(cards.elements()).toHaveLength(worlds.length);
+	await expect
+		.element(screen.getByText(/Old notice|Expired notice|No seats notice/))
+		.not.toBeInTheDocument();
+});
+
+// A saved public place can coincide with a local draft. Neither the draft nor a spoiler belongs on Home.
+it('keeps the draft and the scene link after removing the saved place, without sending prose', async () => {
+	const { world, scene } = origin;
+	const place = { seq: 7, epoch: 3 };
+	setPlace(session.did, world, scene, place);
+	const draft = { op: '3lmw35fjjxx2j', body: 'Private until sent', register: 'in-character' };
+	await changeDraft(origin, null, draft, new AbortController().signal);
+
+	const requests = signedIn([], {
+		world: { did: world, displayName: 'North' },
+		scene: {
+			uri: `at://${world}/at.motet.pilot.scene/${scene}`,
+			cid: 'version',
+			value: {
+				$type: 'at.motet.pilot.scene',
+				title: 'Nightfall',
+				state: 'open',
+				cast: [],
+				openedBy: session.did
+			}
+		},
+		posts: [
+			{
+				author: 'did:plc:writer',
+				uri: 'at://did:plc:writer/at.motet.pilot.post/post',
+				cid: 'postversion',
+				admission: { uri: `at://${world}/at.motet.pilot.admission/place`, cid: 'admissionversion' },
+				place,
+				value: {
+					$type: 'at.motet.pilot.post',
+					world,
+					scene,
+					body: 'The answer',
+					register: 'in-character',
+					createdAt: '2026-01-01T00:00:00Z',
+					labels: { values: [{ val: 'spoiler' }] }
+				}
+			}
+		]
+	});
+
+	const screen = await render(HomePage, { data: { ...empty, session, yours: { worlds: [] } } });
+	const link = screen.getByRole('link', { name: /Nightfall/ });
+	const path = `/w/${encodeURIComponent(world)}/play/${scene}`;
+	await expect.element(link).toHaveAttribute('href', `${path}?from=3:7`);
+	await expect.element(link).toHaveTextContent('Draft');
+	expect(document.body.textContent).not.toMatch(/The answer|Private until sent/);
+	const publicRequests = requests.filter((r) => r.url.includes('.getScene?'));
+	expect(publicRequests.map((r) => r.credentials)).toEqual(['omit']);
+
+	for (const request of requests) {
+		expect(request.url).not.toContain('Private');
+		expect(await request.text()).not.toContain(draft.body);
+	}
+
+	await screen.getByRole('button', { name: 'Remove saved place' }).click();
+	await expect.element(link).toHaveAttribute('href', path);
+	expect(readDraft(origin)?.draft.body).toBe(draft.body);
+});
+
+// A saved handle can move; a watch override, a post and starting the World do not imply membership.
+it('merges personal cards by DID, ignores notification overrides and clears them on account change', async () => {
+	const did = origin.world;
+	rememberWorld(session.did, { did, handle: 'old.example.net' });
+
+	const requests = signedIn([
+		{ world: did, following: true, worldName: 'North' },
+		{ world: 'did:plc:ignored', following: false, worldName: 'Hidden' }
+	]);
+
+	const screen = await render(HomePage, {
+		data: {
+			...empty,
+			session,
+			yours: { worlds: [{ did, displayName: 'North', handle: 'new.example.net' }] }
+		}
+	});
+
+	const personal = screen.getByRole('region', { name: 'Your Worlds', exact: true });
+	const card = personal.getByRole('link', { name: /Watching/ });
+	await expect.element(card).toHaveAttribute('href', `/w/${encodeURIComponent(did)}`);
+	await expect.element(card).toHaveTextContent('Started here');
+	await expect.element(card).toHaveTextContent('Public posts');
+	expect(document.body.textContent).not.toMatch(/old.example.net|Hidden/);
+	expect(
+		requests.find((r) => r.url.endsWith('.inboxSettings'))?.headers.get('X-Motet-Account')
+	).toBe(session.did);
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await expect.element(card).not.toBeInTheDocument();
 });

@@ -151,6 +151,15 @@ impl MasterKey {
         String::from_utf8(bytes).map(Did::new).map_err(|_| KeyError::Unseal)
     }
 
+    // Bind each application and receipt to its exact World, account and row.
+    pub(crate) fn seal_application(&self, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.seal_secret(&application_domain(key), plaintext)
+    }
+
+    pub(crate) fn open_application(&self, key: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.unseal_secret(&application_domain(key), sealed)
+    }
+
     pub(crate) fn seal_reserved(
         &self,
         reservation: &str,
@@ -238,6 +247,10 @@ impl MasterKey {
 /// A new private key for `purpose`.
 pub fn generate(purpose: Purpose) -> Result<KeyData, KeyError> {
     generate_key(purpose.key_type()).map_err(|_| KeyError::Generate)
+}
+
+fn application_domain(key: &[u8]) -> Vec<u8> {
+    [b"motet-application/1/".as_slice(), key].concat()
 }
 
 fn world_cursor_domain(actor: &Did) -> String {

@@ -301,6 +301,25 @@ impl PdsClient {
         self.service_token_from_grant(&grant, audience, method).await
     }
 
+    /// Optional RPCs were added after ordinary sign-in shipped. Check the current grant
+    /// first: some providers return a generic bad request rather than insufficient scope.
+    pub(crate) async fn scoped_service_token_by_ref(
+        &self,
+        session: &SessionRef,
+        audience: &str,
+        method: &str,
+    ) -> Result<String, PdsError> {
+        if !audience.starts_with("did:") || !atproto_record::nsid::is_valid_nsid(method) {
+            return Err(PdsError::InvalidRequest);
+        }
+        let grant = self.fresh_grant(session).await?;
+        let scopes = ScopesSet::from_scope_string_for(&grant.scope, &grant.did);
+        if !scopes.allows_rpc(method, audience) {
+            return Err(PdsError::Status(StatusCode::FORBIDDEN));
+        }
+        self.service_token_from_grant(&grant, audience, method).await
+    }
+
     pub(super) async fn service_token_from_grant(
         &self,
         grant: &Grant,
@@ -547,7 +566,11 @@ impl PdsClient {
         let Some(stored) = self.store.take_session::<Grant>(session).await? else {
             return Ok(Revocation::NoSession);
         };
-        let grant = stored.grant;
+        self.revoke_grant(&stored.grant).await
+    }
+
+    /// Revoke a grant that no session holds any more, without local changes.
+    pub(super) async fn revoke_grant(&self, grant: &Grant) -> Result<Revocation, PdsError> {
         let Some(endpoint) = grant.revocation_endpoint.as_deref() else {
             return Ok(Revocation::LocalOnly);
         };
@@ -559,7 +582,7 @@ impl PdsClient {
             .finish();
         let response = authorization_call(
             &self.fetcher,
-            &dpop_key(&grant),
+            &dpop_key(grant),
             endpoint,
             &self.oauth,
             &grant.issuer,

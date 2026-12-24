@@ -1,21 +1,22 @@
 <script lang="ts">
 	import { Popover } from '@ark-ui/svelte/popover';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import { accountReturn } from './account-return.js';
 	import AccountActions from './AccountActions.svelte';
 	import ReaderMenu from './ReaderMenu.svelte';
 	import { accountLabel, type Account } from './accounts.js';
 
 	let {
 		session,
-		showSignInLink = true,
-		canManageInvites = false
+		showSignInLink = true
 	}: {
 		session: Account | null;
 		showSignInLink?: boolean;
-		canManageInvites?: boolean;
 	} = $props();
 
 	let open = $state(false);
+	const returnTo = $derived(accountReturn(page));
 	let panelTitle = $derived(session ? 'Account' : 'Reading and appearance');
 
 	function close() {
@@ -25,7 +26,12 @@
 
 <div class="account-controls">
 	{#if !session && showSignInLink}
-		<a class="m-button m-button--variant_text m-button--size_sm" href={resolve('/sign-in')}>
+		<a
+			class="m-button m-button--variant_text m-button--size_sm"
+			href={returnTo === '/'
+				? resolve('/sign-in')
+				: resolve(`/sign-in?returnTo=${encodeURIComponent(returnTo)}`)}
+		>
 			Sign in
 		</a>
 	{/if}
@@ -64,24 +70,25 @@
 				<div class="m-popover__body">
 					{#if session}
 						{#key session.did}
-							<AccountActions {session} onadd={close}>
+							<AccountActions {session} ondismiss={close}>
 								<div class="links">
+									<a class="m-page__navItem" href={resolve('/settings#profile')} onclick={close}>
+										<span class="m-icon" aria-hidden="true">person</span> Profile
+									</a>
 									<a class="m-page__navItem" href={resolve('/characters')} onclick={close}>
-										<span class="m-icon" aria-hidden="true">person</span> Characters
+										<span class="m-icon" aria-hidden="true">theater_comedy</span> Characters
 									</a>
 									<a class="m-page__navItem" href={resolve('/settings')} onclick={close}>
 										<span class="m-icon" aria-hidden="true">settings</span> Settings
 									</a>
-									{#if canManageInvites}
-										<a class="m-page__navItem" href={resolve('/admin')} onclick={close}>
-											<span class="m-icon" aria-hidden="true">admin_panel_settings</span> Manage invites
-										</a>
-									{/if}
 								</div>
 								<ReaderMenu compact />
 							</AccountActions>
 						{/key}
 					{:else}
+						<a class="m-page__navItem" href={resolve('/settings')} onclick={close}>
+							<span class="m-icon" aria-hidden="true">settings</span> All settings
+						</a>
 						<ReaderMenu />
 					{/if}
 				</div>
@@ -113,5 +120,14 @@
 		border-top: 1px solid var(--line);
 		margin-block: 4px 12px;
 		padding-top: 4px;
+	}
+	@media (max-width: 360px) {
+		.account-controls {
+			gap: 2px;
+		}
+		.account-controls > a {
+			padding-inline: 6px;
+			white-space: nowrap;
+		}
 	}
 </style>

@@ -32,13 +32,53 @@ build the same CSS from `src/panda/` with Panda.
 
 ## Left out
 
-- **Exported webfonts.** The `fonts/*.woff2` files in the Theme Creator export
-  are not copied. Use system fallbacks until each text or dice font's licence
-  is confirmed (ADR 0009). The Material Symbols below come from Google,
-  not from the export.
+- **Exported webfonts.** We obtain the text and icon fonts from the sources
+  below, not from either design export. We still omit the dice font because
+  we have not confirmed its licence (ADR 0009).
 - **`mglawica-bg.jpg`.** The Mgławica Mocy forum's own header art, included
   in the export only to review the sample with the art's author. It is not
   ours to publish.
+
+## Text fonts
+
+The WOFF2 text files in `src/fonts/` are unmodified Latin and Latin Extended
+subsets from [Fontsource](https://fontsource.org/), not from the design
+export. Each family uses the SIL Open Font License 1.1. See
+[`src/fonts/OFL.txt`](src/fonts/OFL.txt) for the copyright notices and terms.
+The notices include the upstream [Google Fonts](https://github.com/google/fonts/tree/main/ofl)
+`OFL.txt` entries and [Adobe’s Source Serif notice](https://github.com/adobe-fonts/source-serif/blob/release/LICENSE.md).
+
+| Family                | Fontsource package                                                                                                                                          | Font version | Styles                       |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ---------------------------- |
+| IBM Plex Sans         | [@fontsource-variable/ibm-plex-sans@5.3.1](https://registry.npmjs.org/@fontsource-variable/ibm-plex-sans/-/ibm-plex-sans-5.3.1.tgz)                         | v23          | standard-normal, wght-italic |
+| IBM Plex Mono         | [@fontsource/ibm-plex-mono@5.3.2](https://registry.npmjs.org/@fontsource/ibm-plex-mono/-/ibm-plex-mono-5.3.2.tgz)                                           | v23          | 400-normal, 500-normal       |
+| Source Serif 4        | [@fontsource-variable/source-serif-4@5.3.2](https://registry.npmjs.org/@fontsource-variable/source-serif-4/-/source-serif-4-5.3.2.tgz)                      | v15          | wght-normal, wght-italic     |
+| Oxanium               | [@fontsource-variable/oxanium@5.3.1](https://registry.npmjs.org/@fontsource-variable/oxanium/-/oxanium-5.3.1.tgz)                                           | v21          | wght-normal                  |
+| Big Shoulders Stencil | [@fontsource-variable/big-shoulders-stencil@5.3.1](https://registry.npmjs.org/@fontsource-variable/big-shoulders-stencil/-/big-shoulders-stencil-5.3.1.tgz) | v4           | wght-normal                  |
+| Cormorant Garamond    | [@fontsource-variable/cormorant-garamond@5.3.1](https://registry.npmjs.org/@fontsource-variable/cormorant-garamond/-/cormorant-garamond-5.3.1.tgz)          | v21          | wght-normal                  |
+| Grenze Gotisch        | [@fontsource-variable/grenze-gotisch@5.3.1](https://registry.npmjs.org/@fontsource-variable/grenze-gotisch/-/grenze-gotisch-5.3.1.tgz)                      | v20          | wght-normal                  |
+| Archivo               | [@fontsource-variable/archivo@5.3.1](https://registry.npmjs.org/@fontsource-variable/archivo/-/archivo-5.3.1.tgz)                                           | v25          | standard-normal              |
+
+To verify the files, fetch each linked archive. Check its SHA-512 against
+the registry integrity value below, then compare each WOFF2 file byte for
+byte with `package/files/` under the same name. The package’s `metadata.json`
+and `LICENSE` give the family, version and licence.
+
+```text
+ibm-plex-sans sha512-q1+RXYULMId4Bi579nef8g5v1frmpfniMguOQrVzENha/xDrXlwP2WNl6hkZuNm0lLfHKHIaxVpZX85TKnaoyw==
+ibm-plex-mono sha512-FTiS2Eikv25AeMo5qslJhEAV4VWzREQE37VzgXCd3ekccNCGaegEhJdj+rPTvAIxNbshImF1GzOcLFQR9d6T/w==
+source-serif-4 sha512-Ln8jJcT7PsLnzDs2t3VdebJxi6VLGaRdHSpeuKq5rAj3i4hBLloJtC66t087eMi3SolETmmXKEh8XsmdmLopAg==
+oxanium sha512-SyJ4EXDtrR7OMATBOm+mge+P7LfMsm5+99b7kL3KITOmtBtUUJ9x3ResUoDnpdHcvjSdsTPvIYRPzTuF5zMKsQ==
+big-shoulders-stencil sha512-2KRb8t6C7ODpsUGpPUoXCcukJ5rtVVBLqCfXTgp0JCyli7ftbt3eJjeYV4ERtemzPG0FUUs68VCRFL7vU1qyKw==
+cormorant-garamond sha512-mcwrbdrss8zp9pRnunmOWJfzKG5ePN2HCkpe+TWYXT5vGx036wfUskaZn/DNQbqzU/9JLWC2J/3xNSsZNGUFeQ==
+grenze-gotisch sha512-M+HCCjtS06RgJLUYkGDww11ugmLEvAMF5NG8YYkGMO9NQMBmwULd1AiDhbkRI/q/d6qFhowFbot04U8yY7cGNw==
+archivo sha512-kslyKExv7f1/M2puYDcNKh7cqWIBkkjKguP4cX2luuXuAW4Ogzz9DFvm6g8p92sozdTBUaxum0KNyrLvZt+DYg==
+```
+
+`src/fonts.css` uses the package Unicode ranges. The browser requests only
+the subsets and styles it uses. We keep the width axis (`standard`) for the
+condensed IBM Plex Sans and Archivo titles. Reading text has real italic
+faces. Other scripts still use system fallbacks.
 
 ## Material Symbols
 
@@ -103,6 +143,10 @@ Reapply these after a new export:
 - `src/demo/worlds.js`: the Mgławica Mocy World has no art, since the image is
   left out (see above).
 - `src/engine/motet.js` and `src/engine/motet.d.ts`:
+  - Exposes the compiler, palette checks and presets as ES module exports
+    instead of assigning `module.exports`, so SvelteKit can import them on
+    the server. Browser imports still install `window.Motet` before the
+    Theme Creator loads its demo records.
   - Applies authored ground/surface overrides before solving foregrounds (clamping
     grounds for readable headroom), re-verifies `on-accent` contrast against 8-bit
     quantized hex after boundary clamping and `accent` overrides, solves `status-ink`
@@ -119,6 +163,9 @@ Reapply these after a new export:
 - `src/tokens.css`: syncs fixed chrome alpha/muted/accent and `contrast-dark`
   `status-ink` colours, adds `color-scheme` to high-contrast themes, and adds
   `@media (prefers-contrast: more)` and `@media (pointer: coarse)` defaults.
+  Reader font and density overrides apply before World hydration. The
+  `data-contrast="high"` rule pairs high-contrast tokens with `light-dark()`
+  so choosing more contrast need not pin a light or dark theme.
 - `src/panda/` (`global.ts`, `tokens.ts`, `recipes/*`): adds OS dark-mode defaults,
   `.m-skip-link`, reader hooks (`[data-hide-counts=on]`, `[data-focus=on]`), `forced-colors`
   focus/switch/slider rules, `[data-reduce-motion]` / reduced-transparency parity, 44px

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use atproto_dasl::Cid;
 use atproto_identity::resolve::{InputType, parse_input};
 use atproto_record::datetime::Datetime;
 use atproto_record::tid::Tid;
@@ -10,6 +11,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use motet_lexicons::at_motet_pilot_dicedefs::Request as RollRequest;
+use motet_lexicons::com_atproto_repo_strongref::StrongRef;
 use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
@@ -70,11 +72,13 @@ struct CreatePost {
     scene: String,
     body: String,
     register: Register,
+    #[serde(default, deserialize_with = "decode_reply")]
+    reply: Option<StrongRef>,
     #[serde(default, deserialize_with = "decode_roll")]
     roll: Option<RollRequest>,
 }
 
-pub(super) fn decode_input<T: serde::de::DeserializeOwned>(
+pub(crate) fn decode_input<T: serde::de::DeserializeOwned>(
     input: &Input,
     message: &'static str,
 ) -> Result<T, XrpcError> {
@@ -93,6 +97,25 @@ pub(super) fn decode_roll<'de, D: serde::Deserializer<'de>>(deserializer: D) -> 
         return Err(serde::de::Error::custom("invalid roll request"));
     }
     Ok(Some(roll))
+}
+
+fn decode_reply<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<StrongRef>, D::Error> {
+    let reply = StrongRef::deserialize(deserializer)?;
+    let target = reply.uri.strip_prefix("at://").and_then(|path| path.split_once('/'));
+    let valid_post = target.is_some_and(|(author, path)| {
+        auth::valid_player_did(author)
+            && path.split_once('/').is_some_and(|(collection, key)| {
+                collection == POST && Tid::decode(key).is_ok_and(|tid| tid.encode() == key)
+            })
+    });
+    if !valid_post
+        || !reply.extra.is_empty()
+        || reply.cid.len() > 128
+        || !reply.cid.parse::<Cid>().is_ok_and(|cid| cid.to_string() == reply.cid)
+    {
+        return Err(serde::de::Error::custom("invalid reply target"));
+    }
+    Ok(Some(reply))
 }
 
 pub(super) fn content(
@@ -250,6 +273,9 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
         }
         identity.insert("character".into(), json!(character));
     }
+    if let Some(reply) = &request.reply {
+        identity.insert("reply".into(), json!(reply));
+    }
     let identity = Value::Object(identity);
     let id = match outbox::existing_post(&state.pool, &did, &request.op, &identity)
         .await
@@ -305,6 +331,32 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
     }
 }
 
+// Only the currently admitted pin counts, even when a newer edit exists at that URI.
+async fn reply_available(pool: &PgPool, world: &str, scene: &str, record: &Value) -> sqlx::Result<bool> {
+    let Some(reply) = record.get("reply") else {
+        return Ok(true);
+    };
+    let (Some(uri), Some(cid)) = (
+        reply.get("uri").and_then(Value::as_str),
+        reply.get("cid").and_then(Value::as_str),
+    ) else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM projection.admitted_posts p \
+         JOIN projection.world_dids w ON w.did = p.world_did \
+         WHERE p.world_did = $1 AND p.scene = $2 AND p.post_uri = $3 AND p.post_cid = $4 AND NOT p.withheld \
+           AND p.record->>'$type' = 'at.motet.pilot.post' \
+           AND NOT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world = $1 AND reads_restricted))",
+    )
+    .bind(world)
+    .bind(scene)
+    .bind(uri)
+    .bind(cid)
+    .fetch_one(pool)
+    .await
+}
+
 async fn enqueue_public(
     state: &State,
     author: &str,
@@ -313,16 +365,20 @@ async fn enqueue_public(
     identity: &Value,
 ) -> Result<Uuid, XrpcError> {
     let proof = state.client.is_public_scene(&request.world, &request.scene).await;
-    if !matches!(proof, Ok(true)) {
-        // A concurrent request can win insertion while this one checks the host.
+    if !matches!(proof, Ok(true))
+        || !reply_available(&state.pool, &request.world, &request.scene, identity)
+            .await
+            .map_err(internal)?
+    {
+        // A concurrent request can win insertion while this one checks visibility.
         return match outbox::existing_post(&state.pool, author, &request.op, identity)
             .await
             .map_err(internal)?
         {
             Some((id, true)) => Ok(id),
             Some((_, false)) => Err(operation_reused()),
-            None if matches!(proof, Ok(false)) => Err(XrpcError::NotFound),
-            None => Err(scene_unavailable()),
+            None if proof.is_err() => Err(scene_unavailable()),
+            None => Err(XrpcError::NotFound),
         };
     }
     // A retry of an existing post must not depend on the character still being available.
@@ -362,7 +418,7 @@ fn response(outcome: Value) -> Result<Response, XrpcError> {
     if outcome.get("error").is_some() {
         return Err(match outcome.get("error").and_then(Value::as_str) {
             Some("forbidden") => forbidden(),
-            Some("scene_not_public") => XrpcError::NotFound,
+            Some("scene_not_public" | "reply_not_found") => XrpcError::NotFound,
             Some("public_closed") => public_closed(),
             Some("scene_unavailable") => scene_unavailable(),
             Some("publication_uncertain") => publication_uncertain(),
@@ -590,6 +646,15 @@ async fn send_public_record(
     let origin = prepared.pds();
     if send.pds.is_some_and(|pds| pds != origin) {
         uncertain(pool, job, owner).await?;
+        return Ok(None);
+    }
+    // An admission can disappear while the post waits in the queue or refreshes its grant.
+    if !reply_available(pool, send.world, send.scene, send.record).await? {
+        if send.recovering {
+            uncertain(pool, job, owner).await?;
+        } else {
+            outbox::finish(pool, job, owner, true, &json!({"error": "reply_not_found"})).await?;
+        }
         return Ok(None);
     }
     match outbox::mark_publishing(pool, job, owner, send.world, origin).await? {

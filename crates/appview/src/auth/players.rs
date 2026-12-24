@@ -37,7 +37,7 @@ pub(super) struct Player {
     handle: String,
 }
 
-fn valid_did(did: &str) -> bool {
+pub(crate) fn valid_did(did: &str) -> bool {
     did.len() <= 512 && matches!(parse_input(did), Ok(InputType::Plc(id) | InputType::Web(id)) if id == did)
 }
 

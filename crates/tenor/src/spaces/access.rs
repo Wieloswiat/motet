@@ -326,6 +326,12 @@ fn legacy_rpc_method(nsid: &str) -> bool {
                 | "group.opensocial.deleteSpace"
                 | "at.motet.pilot.tenor.reserveWorld"
                 | "at.motet.pilot.tenor.createWorld"
+                | motet_lexicons::at_motet_pilot_play_editlore::NSID
+                | motet_lexicons::at_motet_pilot_editlore::NSID
+                | motet_lexicons::at_motet_pilot_play_manageworld::NSID
+                | motet_lexicons::at_motet_pilot_manageworld::NSID
+                | motet_lexicons::at_motet_pilot_play_applications::NSID
+                | motet_lexicons::at_motet_pilot_applications::NSID
                 | motet_lexicons::at_motet_pilot_play_listmemberworlds::NSID
                 | motet_lexicons::at_motet_pilot_listmemberworlds::NSID
                 | "at.motet.pilot.tenor.reserveMembersWorld"

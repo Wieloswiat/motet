@@ -9,14 +9,15 @@ use axum::Json;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Redirect, Response};
-use chrono::{Duration, Utc};
-use futures::future::join_all;
+use chrono::{DateTime, Duration, Utc};
+use futures::future::{JoinAll, join_all};
 use motet_xrpc::XrpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::pds::{PdsError, Revocation};
 use super::store::hash as fingerprint;
 use super::{
     Error, Grant, LOGIN_COOKIE, SESSION_COOKIE, SESSION_DAYS, Server, SessionRef, SessionStore, no_store, set_cookie,
@@ -38,7 +39,7 @@ fn binding(cookie: &str) -> Option<[u8; 32]> {
 }
 
 // The header asserts the identity the page displayed. It never selects one.
-pub(super) fn matches_account(headers: &HeaderMap, did: &str, required: bool) -> bool {
+pub(crate) fn matches_account(headers: &HeaderMap, did: &str, required: bool) -> bool {
     let mut values = headers.get_all(ACCOUNT).iter();
     values
         .next()
@@ -96,16 +97,29 @@ fn browser_cookie(headers: &HeaderMap) -> Result<Option<&str>, Error> {
     unique_cookie(headers, SESSION_COOKIE).map_err(|()| Error::Invalid)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct Identity {
     did: String,
     handle: String,
+    pds: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserAccount<'a> {
+    did: &'a str,
+    handle: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_in_at: Option<DateTime<Utc>>,
 }
 
 struct Member<'a> {
     secret: &'a str,
     reference: SessionRef,
     identity: Identity,
+    created_at: DateTime<Utc>,
     refreshing: bool,
 }
 
@@ -119,6 +133,7 @@ struct Browser<'a> {
 struct Row {
     id: Vec<u8>,
     sealed: Vec<u8>,
+    created_at: DateTime<Utc>,
     refreshing: bool,
 }
 
@@ -141,7 +156,7 @@ impl<'a> Browser<'a> {
             }
             let ids: Vec<_> = references.iter().map(SessionRef::as_bytes).collect();
             let mut rows: Vec<Row> = sqlx::query_as(
-                "SELECT id, sealed, refreshing FROM service.oauth_sessions \
+                "SELECT id, sealed, created_at, refreshing FROM service.oauth_sessions \
                  WHERE id = ANY($1) AND browser_binding IS NOT DISTINCT FROM $2 \
                    AND NOT revoked AND expires_at > clock_timestamp() ORDER BY id FOR UPDATE",
             )
@@ -162,6 +177,7 @@ impl<'a> Browser<'a> {
                     secret,
                     reference,
                     identity,
+                    created_at: row.created_at,
                     refreshing: row.refreshing,
                 });
             }
@@ -230,37 +246,47 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+pub(super) enum Mode<'a> {
+    SignIn,
+    Add,
+    ReplaceExpired,
+    Renew(&'a str),
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Login {
     previous: Option<[u8; 32]>,
     signed_in: bool,
     add: bool,
+    #[serde(default)]
+    renew: bool,
 }
 
 impl Login {
     pub(super) async fn start(
         server: &Server,
         headers: &HeaderMap,
-        add: bool,
-        replace: bool,
+        mode: Mode<'_>,
     ) -> Result<(Self, store::LoginSlot), Error> {
         let mut browser = Browser::open(server, headers).await?;
         let signed_in = browser.current().is_some();
-        if signed_in || add || headers.contains_key(ACCOUNT) {
+        if signed_in || matches!(mode, Mode::Add | Mode::Renew(_)) || headers.contains_key(ACCOUNT) {
             browser.require(headers, true)?;
-            if replace || (!add && browser.cookie.is_some_and(|c| c.contains('.'))) {
-                return Err(Error::Changed);
+            match mode {
+                Mode::ReplaceExpired => return Err(Error::Changed),
+                Mode::SignIn if browser.cookie.is_some_and(|c| c.contains('.')) => return Err(Error::Changed),
+                Mode::Renew(did) if !matches_account(headers, did, true) => return Err(Error::Changed),
+                Mode::Add if browser.members.len() >= LIMIT => return Err(Error::Limit),
+                _ => {}
             }
-            if add && browser.members.len() >= LIMIT {
-                return Err(Error::Limit);
-            }
-        } else if !replace && !browser.members.is_empty() {
+        } else if !matches!(mode, Mode::ReplaceExpired) && !browser.members.is_empty() {
             return Err(Error::Replace);
         }
         let login = Self {
             previous: browser.cookie.map(fingerprint),
             signed_in,
-            add,
+            add: matches!(mode, Mode::Add),
+            renew: matches!(mode, Mode::Renew(_)),
         };
         let binding = unique_cookie(headers, LOGIN_COOKIE)
             .map_err(|()| Error::Invalid)?
@@ -273,9 +299,16 @@ impl Login {
         Ok((login, slot))
     }
 
-    pub(super) fn recover(&self, reason: &'static str) -> Response {
-        let add = if self.add { "add=true&" } else { "" };
-        no_store(Redirect::to(&format!("/sign-in?{add}error={reason}")).into_response())
+    /// `return_to` was validated and sealed at the start. A renewal also
+    /// refuses a query there, so the marker cannot alter an existing one.
+    pub(super) fn recover(&self, return_to: &str, reason: &'static str) -> Response {
+        let target = if self.renew {
+            format!("{return_to}?renewal={reason}")
+        } else {
+            let add = if self.add { "add=true&" } else { "" };
+            format!("/sign-in?{add}error={reason}")
+        };
+        no_store(Redirect::to(&target).into_response())
     }
 
     pub(super) fn matches_cookie(&self, headers: &HeaderMap) -> Result<bool, Error> {
@@ -293,6 +326,15 @@ impl Login {
         if self.previous != browser.cookie.map(fingerprint) || self.signed_in != browser.current().is_some() {
             return Err(Error::Changed);
         }
+        let renewed = if self.renew {
+            let member = browser
+                .current()
+                .filter(|member| member.identity.did == grant.did && !member.refreshing)
+                .ok_or(Error::Changed)?;
+            Some(member.reference)
+        } else {
+            None
+        };
         let previous: Vec<_> = browser.members.iter().map(|member| member.secret).collect();
         if self.add && (!self.signed_in || previous.len() >= LIMIT) {
             return Err(Error::Changed);
@@ -312,6 +354,21 @@ impl Login {
         if current.rows_affected() != 1 {
             return Err(Error::Changed);
         }
+        if let Some(reference) = renewed {
+            // Private attempts are sealed to this session. Keep its id and
+            // expiry, but always rotate the cookie, even a legacy bare one.
+            let replaced: Grant = server
+                .store
+                .replace_grant(&mut browser.tx, &reference, grant)
+                .await
+                .map_err(|_| Error::Internal)?
+                .ok_or(Error::Changed)?;
+            crate::outbox::resume_account(&mut *browser.tx, &grant.did, &reference).await?;
+            let cookie = browser.commit(&previous, &[]).await?;
+            // Revoke by grant: the session now holds the replacement.
+            revoked_in_time(join_all([server.pds.revoke_grant(&replaced)])).await;
+            return Ok(cookie);
+        }
         let secret = server
             .store
             .insert_session(&mut browser.tx, grant, Utc::now() + Duration::days(SESSION_DAYS))
@@ -320,16 +377,15 @@ impl Login {
         let reference = SessionRef::from_cookie(&secret).ok_or(Error::Internal)?;
         crate::outbox::resume_account(&mut *browser.tx, &grant.did, &reference).await?;
         if self.add {
-            let mut accounts = vec![secret.as_str()];
-            accounts.extend(previous);
-            browser.commit(&accounts, &[]).await
-        } else {
-            browser.commit(&[], &previous).await?;
-            // The replacement is already committed. A failed remote revocation
-            // must not strand the browser with the old, revoked session.
-            revoke_remote(server, &previous).await;
-            Ok(secret)
+            let accounts: Vec<_> = std::iter::once(secret.as_str()).chain(previous).collect();
+            return browser.commit(&accounts, &[]).await;
         }
+        browser.commit(&[], &previous).await?;
+        // Never strand a browser on its revoked cookie if the PDS is slow.
+        if !previous.is_empty() {
+            revoke_remote(server, &previous).await;
+        }
+        Ok(secret)
     }
 }
 
@@ -341,7 +397,26 @@ pub(super) async fn list(State(server): State<Arc<Server>>, headers: HeaderMap) 
     if browser.current().is_none() {
         return Ok(Json(json!({"accounts": []})).into_response());
     }
-    let accounts: Vec<_> = browser.members.into_iter().map(|member| member.identity).collect();
+    let accounts: Vec<_> = browser
+        .members
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            let identity = &member.identity;
+            BrowserAccount {
+                did: &identity.did,
+                handle: &identity.handle,
+                account_host: if index == 0 {
+                    url::Url::parse(&identity.pds)
+                        .ok()
+                        .and_then(|pds| pds.host_str().map(str::to_owned))
+                } else {
+                    None
+                },
+                signed_in_at: (index == 0).then_some(member.created_at),
+            }
+        })
+        .collect();
     Ok(Json(json!({"accounts": accounts})).into_response())
 }
 
@@ -426,9 +501,12 @@ async fn change(server: &Server, headers: &HeaderMap, change: Change<'_>) -> Res
 }
 
 async fn revoke_remote(server: &Server, secrets: &[&str]) -> bool {
-    // Local revocation is durable. A slow provider must not hold up the
+    revoked_in_time(join_all(secrets.iter().map(|secret| server.pds.revoke(secret)))).await
+}
+
+async fn revoked_in_time<F: Future<Output = Result<Revocation, PdsError>> + Send>(revocations: JoinAll<F>) -> bool {
+    // The local change is durable. A slow provider must not hold up the
     // replacement cookie for accounts that are still signed in.
-    let revocations = join_all(secrets.iter().map(|secret| server.pds.revoke(secret)));
     tokio::time::timeout(std::time::Duration::from_secs(1), revocations)
         .await
         .is_ok_and(|results| results.iter().all(Result::is_ok))

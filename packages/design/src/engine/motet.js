@@ -1,5 +1,5 @@
 /* @ds-bundle: {"format":4,"namespace":"Motet","components":[{"name":"ScenePage"},{"name":"WorldGallery"},{"name":"Chrome"},{"name":"Palette"},{"name":"Materials"},{"name":"Shape"},{"name":"Ornaments"},{"name":"Typography"},{"name":"Icons"},{"name":"Motion"},{"name":"Button"},{"name":"IconButton"},{"name":"Chip"},{"name":"Segmented"},{"name":"Switch"},{"name":"TextField"},{"name":"Tabs"},{"name":"Menu"},{"name":"Dialog"},{"name":"Tooltip"},{"name":"Post"},{"name":"DiceRoll"},{"name":"CharacterCard"},{"name":"Masthead"},{"name":"Divider"},{"name":"Composer"},{"name":"SceneList"},{"name":"Inbox"},{"name":"Avatar"},{"name":"Checkbox"},{"name":"RadioGroup"},{"name":"Textarea"},{"name":"PasswordInput"},{"name":"NumberInput"},{"name":"Select"},{"name":"Combobox"},{"name":"TagsInput"},{"name":"DatePicker"},{"name":"Slider"},{"name":"FileUpload"},{"name":"Accordion"},{"name":"Collapsible"},{"name":"TreeView"},{"name":"Pagination"},{"name":"Breadcrumb"},{"name":"Steps"},{"name":"Popover"},{"name":"HoverCard"},{"name":"Drawer"},{"name":"Toast"},{"name":"Alert"},{"name":"Progress"},{"name":"Skeleton"},{"name":"DataList"},{"name":"ColorPicker"},{"name":"LaneFilter"}]} */
-(function () {
+const motet = (function () {
   'use strict';
 
   /* ================================================================
@@ -1744,8 +1744,10 @@
     currentMode: currentMode, currentContrast: currentContrast, transition: transition
   };
   if (typeof window !== 'undefined') { window.Motet = window.Motet || {}; Object.keys(api).forEach(function (k) { window.Motet[k] = api[k]; }); }
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  return api;
 })();
+
+export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLane } = motet;
 
 /* Motet kit: form, disclosure, navigation, overlay and feedback components.
    Each factory returns markup with the recipe classes and wires its behaviour. The same

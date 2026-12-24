@@ -2,15 +2,20 @@
 	import { onDestroy } from 'svelte';
 	import { at_motet_pilot_listmemberworlds as listing } from '@motet/lexicons';
 	import { procedure, XrpcError } from '#lib/api.js';
+	import RenewSession from '#lib/components/RenewSession.svelte';
 	import { worldLabel, worldHandle } from '#lib/motet/world-name.js';
 	import type { HostedWorld } from './api.js';
 
-	let { onselect, disabled }: { onselect: (world: HostedWorld) => void; disabled: boolean } =
-		$props();
+	let {
+		actor,
+		onselect,
+		disabled
+	}: { actor: string; onselect: (world: HostedWorld) => void; disabled: boolean } = $props();
 
 	let worlds = $state.raw<HostedWorld[]>();
 	let cursor = $state<string>();
 	let issue = $state('');
+	let renew = $state(false);
 	let busy = $state(false);
 	const controller = new AbortController();
 
@@ -19,6 +24,7 @@
 	async function load(next?: string): Promise<void> {
 		if (busy || disabled) return;
 		busy = true;
+		renew = false;
 		issue = '';
 		worlds = undefined;
 		cursor = undefined;
@@ -35,10 +41,12 @@
 			cursor = page.cursor;
 		} catch (error) {
 			if (controller.signal.aborted) return;
-			issue =
-				error instanceof XrpcError && error.status === 403
-					? 'Couldn’t check your invitations. Sign out and sign back in to update access.'
-					: 'Couldn’t load your Worlds. Try again or enter a World ID below.';
+
+			if (error instanceof XrpcError && error.error === 'OAuthSessionRequired') {
+				renew = true;
+			} else {
+				issue = 'Couldn’t load your Worlds. Try again or enter a World ID below.';
+			}
 		} finally {
 			if (!controller.signal.aborted) busy = false;
 		}
@@ -78,9 +86,17 @@
 			>
 		{/if}
 	{/if}
+	{#if renew}
+		<p role="status">
+			Motet needs permission from your account provider to list your Worlds and invitations.
+		</p>
+		<RenewSession {actor} {disabled} />
+	{/if}
 	{#if issue}<p role="alert">{issue}</p>{/if}
 	<button
-		class={worlds ? 'm-button m-button--variant_text' : 'm-button m-button--variant_filled'}
+		class={worlds || renew
+			? 'm-button m-button--variant_text'
+			: 'm-button m-button--variant_filled'}
 		type="button"
 		disabled={disabled || busy}
 		onclick={() => load()}

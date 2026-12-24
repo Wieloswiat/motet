@@ -1,0 +1,95 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.applications",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Join a public World, apply, or review a private application. Mutations need an operation key. Join, submit and accept must name the current form revision. Changing an existing application requires its version.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "action", "actor"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": [
+								"status",
+								"list",
+								"join",
+								"submit",
+								"withdraw",
+								"revise",
+								"accept",
+								"decline"
+							]
+						},
+						"revision": {
+							"type": "string",
+							"maxLength": 512,
+							"minLength": 1
+						},
+						"version": {
+							"type": "string",
+							"maxLength": 13
+						},
+						"op": {
+							"type": "string",
+							"maxLength": 128,
+							"format": "record-key"
+						},
+						"member": {
+							"type": "string",
+							"format": "did"
+						},
+						"answers": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.worldDefs#answer"
+							},
+							"maxLength": 12
+						},
+						"note": {
+							"type": "string",
+							"maxLength": 1000
+						},
+						"cursor": {
+							"type": "string",
+							"format": "did"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.play.applications#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

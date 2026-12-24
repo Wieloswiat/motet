@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { flushSync, onDestroy, onMount, tick } from 'svelte';
 	import Membership from '#lib/components/Membership.svelte';
+	import WorldManager from '#lib/world-management/WorldManager.svelte';
 	import MemberWorlds from '#lib/member-play/MemberWorlds.svelte';
 	import MemberSceneOpen from '#lib/member-play/MemberSceneOpen.svelte';
 	import { opening } from '#lib/member-play/attempt.js';
@@ -41,6 +42,8 @@
 	const privatePlay = $derived(data.memberPlayEnabled && data.memberPlay === 'available');
 	let selectedWorld = $state.raw<HostedWorld>();
 	let canOpen = $state(false);
+	let manage = $state(false);
+	let manager = $state<WorldManager>();
 	let openingAttempt = $state<string | null>(null);
 	let labels = $state.raw<DirectoryEntry[]>([]);
 	let rosterApproval = $state('');
@@ -52,6 +55,8 @@
 	let busy = $state(false);
 	let issue = $state('');
 	let hidden = $state(false);
+	let keepDraft = $state(false);
+	let showDraft = $state(false);
 	let notice = $state('');
 	let main = $state<HTMLElement | null>(null);
 	let active = true;
@@ -79,6 +84,7 @@
 		membership = '';
 		membersOnly = undefined;
 		selectedWorld = undefined;
+		manage = false;
 		canOpen = false;
 		labels = [];
 		rosterApproval = '';
@@ -86,6 +92,9 @@
 	}
 
 	$effect(() => {
+		// New page data can belong to the next account. Only a reload opens this view again.
+		if (hidden) return;
+
 		// Fresh AppView status may only prepare a visible choice, never take it.
 		openingAttempt = data.session ? opening.read(data.session.did) : null;
 		choice = data.session && privatePlay ? data.pending : null;
@@ -103,16 +112,31 @@
 			else if (outcome === 'granted' && !data.pending)
 				notice = 'Approval received. Choose your World again.';
 		}
+
+		const controller = new AbortController();
+		const { signal } = controller;
+		window.addEventListener('motet:stale-account', () => hidePrivateView(true), { signal });
+		window.addEventListener('motet:leaving-account', () => hidePrivateView(), { signal });
+
+		return () => controller.abort();
 	});
 
 	onDestroy(() => {
 		active = false;
 	});
 
-	function hidePrivateView(): void {
+	// Another tab can change the account without asking about this draft. Keep the text out
+	// of sight until the account guard confirms the same writer and they ask for it.
+	function hidePrivateView(keep = false): void {
 		active = false;
 		flushSync(() => {
+			if (keep) composer?.recoverText();
+			keepDraft = keep && !!composer;
+			showDraft = false;
 			hidden = true;
+			busy = false;
+			issue = '';
+			notice = '';
 			forgetWorld();
 			choice = null;
 		});
@@ -389,7 +413,7 @@
 
 <svelte:head><title>Member access · Motet</title></svelte:head>
 <svelte:window
-	onpagehide={hidePrivateView}
+	onpagehide={() => hidePrivateView()}
 	onpageshow={(event) => {
 		if (event.persisted) location.reload();
 	}}
@@ -403,7 +427,22 @@
 		bind:this={main}
 		aria-busy={busy}
 	>
-		{#if scene && choice && data.session}
+		{#if hidden}
+			<h1 class="m-world__sceneTitle">Member access</h1>
+			<p role="alert">Reload to check your account.</p>
+			<button
+				class="m-button m-button--variant_outline"
+				type="button"
+				onclick={() => location.reload()}>Reload</button
+			>
+			{#if keepDraft && !showDraft && composer?.recovering()}
+				<button
+					class="m-button m-button--variant_text"
+					type="button"
+					onclick={() => (showDraft = true)}>Show draft text</button
+				>
+			{/if}
+		{:else if scene && choice && data.session}
 			{@const selected = choice}
 			<MemberSceneThread
 				actor={data.session.did}
@@ -425,7 +464,7 @@
 					disabled={busy}>Enable posting</button
 				>
 			{/if}
-		{:else if !hidden}
+		{:else}
 			<header class="m-world__sceneHeader">
 				<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>
 					{directory !== null
@@ -547,6 +586,21 @@
 					}}
 					disabled={busy}>Cancel request</button
 				>
+			{:else if manage && invitationActor === data.session.did && membership === 'owner' && membersOnly && privatePlay}
+				<button
+					class="m-button m-button--variant_text"
+					type="button"
+					onclick={() => {
+						if (manager && !manager.canLeave()) return;
+						manage = false;
+						focusHeading();
+					}}
+				>
+					<span class="m-icon" aria-hidden="true">arrow_back</span> Back to World
+				</button>
+				<div class="private-manager">
+					<WorldManager bind:this={manager} world={worldInput} actor={data.session.did} />
+				</div>
 			{:else if invitationActor === data.session.did}
 				{@const target = worldInput}
 				{@const handle = selectedWorld && worldHandle(selectedWorld)}
@@ -567,6 +621,15 @@
 						onclick={() => run(() => checkWorld(worldInput))}>Find scenes</button
 					>
 					{#if membership === 'owner'}
+						<button
+							class="m-button m-button--variant_outline"
+							type="button"
+							disabled={busy}
+							onclick={() => {
+								manage = true;
+								focusHeading();
+							}}><span class="m-icon" aria-hidden="true">tune</span>Manage World</button
+						>
 						{#if canOpen}
 							<MemberSceneOpen
 								actor={data.session.did}
@@ -617,7 +680,7 @@
 					</p>
 				{/if}
 				{#key `${data.session.did}/${data.memberPlay}`}
-					<MemberWorlds disabled={busy} onselect={selectWorld} />
+					<MemberWorlds actor={data.session.did} disabled={busy} onselect={selectWorld} />
 				{/key}
 				<h2 class="direct">Have a World ID?</h2>
 				<form
@@ -665,19 +728,21 @@
 				</form>
 			{/if}
 		{/if}
-		{#if !hidden && privatePlay && data.postingAvailable && data.session}
+		{#if (!hidden || keepDraft) && privatePlay && data.postingAvailable && data.session}
 			{@const selected =
 				scene && choice?.purpose === 'post' && choice.status === 'ready' ? choice : null}
-			{#key data.session.did}
-				<MemberPostControls
-					bind:this={composer}
-					actor={data.session.did}
-					selection={selected?.id ?? null}
-					{pausedSelection}
-					onsenderror={expireScene}
-					onrefresh={selected ? () => run(() => viewScene(selected)) : undefined}
-				/>
-			{/key}
+			<div class="composer" hidden={hidden && !showDraft}>
+				{#key data.session.did}
+					<MemberPostControls
+						bind:this={composer}
+						actor={data.session.did}
+						selection={selected?.id ?? null}
+						{pausedSelection}
+						onsenderror={expireScene}
+						onrefresh={selected ? () => run(() => viewScene(selected)) : undefined}
+					/>
+				{/key}
+			</div>
 		{/if}
 		{#if notice}<p role="status">{notice}</p>{/if}
 		{#if issue}<p role="alert" class="issue">{issue}</p>{/if}
@@ -695,9 +760,16 @@
 		max-width: 760px;
 		padding-top: 28px;
 	}
+	.member-page:has(.private-manager) {
+		max-width: 1160px;
+	}
+	.private-manager,
 	.member-page > :global(.m-world__stream) {
 		width: 100%;
 		min-width: 0;
+	}
+	.composer:not([hidden]) {
+		display: contents;
 	}
 	.direct {
 		margin-top: 8px;

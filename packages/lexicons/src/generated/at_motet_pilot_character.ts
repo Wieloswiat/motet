@@ -9,8 +9,23 @@ export interface Character {
   createdAt: string;
   name: string;
   portrait?: Blob;
+  sheet?: Sheet;
   /** Typst source. */
   summary?: string;
+  /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
+  [extra: string]: unknown;
+}
+
+/** Optional public details about the fictional character. Relationships are the author’s own notes, not claims about other accounts. */
+export interface Sheet {
+  affiliation?: string;
+  age?: string;
+  appearance?: string;
+  epithet?: string;
+  homeland?: string;
+  motive?: string;
+  relationships?: string;
+  traits?: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }

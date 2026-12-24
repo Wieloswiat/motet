@@ -1,5 +1,8 @@
+import { isString } from '#lib/text.js';
 import { rollRequest, type RollRequest } from '#lib/components/dice.js';
-import { at_motet_pilot_character } from '@motet/lexicons';
+import { at_motet_pilot_character, at_motet_pilot_post } from '@motet/lexicons';
+import { recordObject } from '#lib/moderation/reading.js';
+import { storedWorldDid } from '#lib/motet/world-name.js';
 
 // v1 saved by World and scene only. Never attribute ownerless prose to the next reader.
 const prefix = 'motet.draft.v2:';
@@ -18,6 +21,40 @@ export interface Draft {
 	register: string;
 	character?: string;
 	roll?: RollRequest;
+	reply?: Reply;
+}
+
+export type Reply = { uri: string; cid: string };
+
+// Only the AppView can confirm this version was admitted here. Never use a draft as a URL.
+export function validReply(value: unknown): value is Reply {
+	if (
+		!recordObject(value) ||
+		!('uri' in value) ||
+		!('cid' in value) ||
+		Object.keys(value).length !== 2
+	)
+		return false;
+	const { uri, cid } = value;
+
+	if (!isString(uri) || !isString(cid) || uri.length > 4096 || !/^[a-zA-Z0-9_-]{1,256}$/.test(cid))
+		return false;
+	const [scheme, empty, author, collection, key, extra] = uri.split('/');
+
+	if (
+		scheme !== 'at:' ||
+		empty !== '' ||
+		!storedWorldDid(author) ||
+		collection !== at_motet_pilot_post.PostNsid ||
+		!key ||
+		key === '.' ||
+		key === '..' ||
+		!/^[a-zA-Z0-9._~:-]{1,512}$/.test(key) ||
+		extra !== undefined
+	)
+		return false;
+
+	return true;
 }
 
 export interface SavedDraft {
@@ -27,6 +64,30 @@ export interface SavedDraft {
 
 export function draftKey({ author, world, scene }: Destination): string {
 	return prefix + JSON.stringify([author, world, scene]);
+}
+
+// Never read another player's prose while looking up an account's drafts.
+export function* draftDestinations(author: string): Generator<Destination> {
+	const account = `${prefix}[${JSON.stringify(author)},`;
+
+	for (let index = 0; index < localStorage.length; index++) {
+		const key = localStorage.key(index);
+
+		if (!key?.startsWith(account)) continue;
+
+		let parts: unknown;
+
+		try {
+			parts = JSON.parse(key.slice(prefix.length));
+		} catch {
+			continue;
+		}
+
+		if (!Array.isArray(parts) || !isString(parts[1]) || !isString(parts[2])) continue;
+		const destination = { author, world: parts[1], scene: parts[2] };
+
+		if (draftKey(destination) === key) yield destination;
+	}
 }
 
 export function ownCharacter(author: string, uri: string): boolean {
@@ -81,7 +142,11 @@ export function readDraft(destination: Destination): SavedDraft | null {
 
 	if (roll === null) throw new UnreadableDraft(raw);
 
-	return { raw, draft: { op, body, register, character, roll } };
+	const reply = value.reply;
+
+	if (reply !== undefined && !validReply(reply)) throw new UnreadableDraft(raw);
+
+	return { raw, draft: { op, body, register, character, roll, reply } };
 }
 
 export class DraftConflict extends Error {}

@@ -21,6 +21,9 @@ pub struct CreatePostInput {
     /// An author-chosen TID, reused for retries of the same post and used as its record key.
     pub op: String,
     pub register: String,
+    /// The exact version of an admitted public post in this scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<super::com_atproto_repo_strongref::StrongRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<super::at_motet_pilot_dicedefs::Request>,
     pub scene: String,

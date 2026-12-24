@@ -143,6 +143,7 @@ async fn ingest_tap(
 )]
 async fn serve(args: Serve) -> anyhow::Result<()> {
     let members_play = args.validate_members_play()?;
+    let moderators = Arc::new(motet_appview::moderation::Moderators::new(&args.moderator_dids)?);
     let invitations = if args.admin_dids.trim().is_empty() {
         None
     } else {
@@ -207,7 +208,15 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
     } else {
         None
     };
-    let app = api::served_router(state, authenticate, limits, runtime, args.render_worker, invitations)?;
+    let app = api::served_router(
+        state,
+        authenticate,
+        limits,
+        runtime,
+        args.render_worker,
+        invitations,
+        moderators,
+    )?;
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(listen = %args.listen, "appview serving");

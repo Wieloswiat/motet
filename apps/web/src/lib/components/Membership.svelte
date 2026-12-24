@@ -3,6 +3,7 @@
 	import { flushSync, onDestroy, onMount } from 'svelte';
 	import { procedure, XrpcError } from '#lib/api.js';
 	import AccountPicker from './AccountPicker.svelte';
+	import RenewSession from './RenewSession.svelte';
 	import { playerLabels } from './players.js';
 
 	let {
@@ -25,6 +26,7 @@
 	let removing = $state('');
 	let busy = $state(false);
 	let issue = $state('');
+	let renew = $state(false);
 	let hidden = $state(false);
 	let left = $state(false);
 	let leaveDialog = $state<HTMLDialogElement>();
@@ -74,6 +76,7 @@
 		if (busy || requests.signal.aborted) return;
 
 		busy = true;
+		renew = false;
 		issue = '';
 		removing = '';
 		retry = null;
@@ -100,17 +103,24 @@
 			onstatus?.('');
 			const code = error instanceof XrpcError ? error.error : '';
 
-			if (code === 'AuthRequired' || code === 'OAuthSessionRequired') {
-				issue = 'Sign in again to check membership.';
+			if (code === 'OAuthSessionRequired') {
+				renew = true;
+			} else if (code === 'AuthRequired') {
+				issue = 'Reload this page to check which account is signed in.';
 			} else if (code === 'Conflict') {
-				issue = 'Membership may have changed. Refresh before trying again.';
+				issue =
+					input.action === 'invite'
+						? 'Refresh membership and check for a free seat. Pending invitations reserve seats.'
+						: 'Membership may have changed. Refresh before trying again.';
 			} else if (code === 'InvalidRequest') {
 				issue = 'Check the DID and refresh membership.';
 			} else if (code === 'Forbidden' && input.action === 'invite') {
 				issue =
 					'We couldn’t invite this player. For members-only play, choose an active Motet account.';
-			} else if (code === 'Forbidden' || code === 'NotFound') {
-				issue = 'We couldn’t confirm membership. Check the World DID and your account.';
+			} else if (code === 'Forbidden') {
+				issue = 'This account doesn’t have permission to do that in this World.';
+			} else if (code === 'NotFound') {
+				issue = 'We couldn’t find membership for this World. Check the World ID.';
 			} else if (input.action === 'status') {
 				issue = 'We couldn’t check membership. Try again later.';
 			} else {
@@ -257,7 +267,7 @@
 				>
 					<h2 class="m-dialog__title" id="{id}-leave">Leave this World?</h2>
 					<p class="m-dialog__body" id="{id}-consequences">
-						Your posts will remain, and you’ll need a new invitation to rejoin.
+						Your posts will remain. You’ll lose member access until you rejoin.
 					</p>
 					<div class="m-dialog__actions">
 						<button
@@ -284,8 +294,12 @@
 			<p role="alert">We couldn’t confirm membership.</p>
 		{/if}
 		{#if busy}<p role="status">Checking membership…</p>{/if}
+		{#if renew}
+			<p role="status">Motet needs permission from your account provider to check membership.</p>
+		{/if}
 		{#if issue}<p role="alert">{issue}</p>{/if}
 		<div class="choices">
+			{#if renew}<RenewSession {actor} />{/if}
 			{#if retry}
 				{@const pending = retry}
 				<button

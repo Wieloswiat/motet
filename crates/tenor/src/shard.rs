@@ -388,6 +388,14 @@ impl Txn<'_> {
             .take(limit)
     }
 
+    pub(crate) fn seal_application(&self, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, TxnError> {
+        Ok(self.master.seal_application(key, plaintext)?)
+    }
+
+    pub(crate) fn open_application(&self, key: &[u8], sealed: &[u8]) -> Result<Vec<u8>, TxnError> {
+        Ok(self.master.open_application(key, sealed)?)
+    }
+
     pub(crate) fn seal_world_cursor(&self, actor: &Did, after: &Did) -> Result<Vec<u8>, KeyError> {
         self.master.seal_world_cursor(actor, after)
     }

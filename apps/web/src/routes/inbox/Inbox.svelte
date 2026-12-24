@@ -1,0 +1,214 @@
+<script lang="ts">
+	import { resolve } from '$app/paths';
+	import { messages, type Filter } from '#lib/inbox/client.js';
+	import { resource } from '#lib/inbox/resource.svelte.js';
+	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
+	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
+	import Entry from './Entry.svelte';
+
+	let { did }: { did: string } = $props();
+	const prefs = localPreferences();
+
+	const filters = [
+		['all', 'All', 'inbox'],
+		['needs', 'Needs you', 'reply'],
+		['player', 'Playing', 'theater_comedy'],
+		['watching', 'Watching', 'visibility'],
+		['unread', 'Unread', 'mark_chat_unread']
+	] as const;
+
+	let filter = $state<Filter>('all');
+	let cursors = $state<string[]>([]);
+	const heading = $derived(filter === 'all' ? 'Inbox' : filters.find(([id]) => filter === id)?.[1]);
+
+	const inbox = resource(
+		() => did,
+		(actor, signal) => messages(actor, signal, filter, cursors.at(-1))
+	);
+
+	const groups = $derived([
+		{ title: 'Needs you', items: inbox.data?.items.filter((item) => item.kind === 'reply') },
+		{ title: 'New activity', items: inbox.data?.items.filter((item) => item.kind === 'post') }
+	]);
+
+	let title: HTMLHeadingElement;
+
+	async function select(next: Filter, pages: string[] = []) {
+		filter = next;
+		cursors = pages;
+		await inbox.refresh();
+		title?.focus();
+	}
+</script>
+
+<div class="inbox">
+	<nav class="m-page__panel filters" aria-label="Inbox filters">
+		{#each filters as [id, label, icon] (id)}
+			{@const count = inbox.data?.counts[id]}
+			<button
+				class="m-page__navItem"
+				type="button"
+				disabled={inbox.busy}
+				aria-current={filter === id ? 'true' : undefined}
+				onclick={() => select(id)}
+			>
+				<span class="m-icon" aria-hidden="true">{icon}</span>
+				<span>{label}</span>
+				{#if count}<span class="m-count">{count}</span>{/if}
+			</button>
+		{/each}
+		<hr />
+		<a class="m-page__navItem" href={resolve('/settings#notifications')}>
+			<span class="m-icon" aria-hidden="true">tune</span> Notification settings
+		</a>
+	</nav>
+
+	<section aria-labelledby="inbox-heading">
+		<header>
+			<h1 id="inbox-heading" bind:this={title} tabindex="-1">{heading}</h1>
+			<button
+				class="m-button m-button--variant_text"
+				type="button"
+				disabled={inbox.busy || !inbox.data?.counts.all}
+				onclick={() => {
+					cursors = [];
+					void inbox.refresh({ all: true, read: true });
+				}}
+			>
+				<span class="m-icon" aria-hidden="true">done_all</span>Mark all as read
+			</button>
+		</header>
+		<p class="hint">
+			Latest public posts in Worlds you’ve posted in or watch, and scenes you watch. Marking all as
+			read applies across filters.
+		</p>
+		<p role="status">{inbox.status}</p>
+		{#if inbox.issue}
+			<p role="alert">{inbox.issue}</p>
+			<button
+				class="m-button m-button--variant_outline"
+				type="button"
+				onclick={() => select(filter)}>Refresh</button
+			>
+		{:else if inbox.data}
+			<SafetyReader actor={did}>
+				{#each groups as group (group.title)}
+					{#if group.items?.length}
+						<div>
+							<h2>{group.title}</h2>
+							{#each group.items as item (item.id)}
+								<Entry
+									{item}
+									busy={inbox.busy}
+									save={inbox.refresh}
+									date={item.createdAt ? prefs.dateLabel(item.createdAt) : undefined}
+								/>
+							{/each}
+						</div>
+					{/if}
+				{/each}
+			</SafetyReader>
+			{#if !inbox.data.items.length}<p>
+					{filter === 'unread' ? 'No unread posts.' : 'Nothing here.'}
+				</p>{/if}
+			{#if cursors.length || inbox.data.cursor}
+				<nav class="pages" aria-label="Inbox pages">
+					<button
+						type="button"
+						class="m-button m-button--variant_text"
+						disabled={inbox.busy || !cursors.length}
+						onclick={() => select(filter, cursors.slice(0, -1))}>Previous</button
+					>
+					<span>Page {cursors.length + 1}</span>
+					<button
+						type="button"
+						class="m-button m-button--variant_text"
+						disabled={inbox.busy || !inbox.data.cursor}
+						onclick={() => inbox.data?.cursor && select(filter, [...cursors, inbox.data.cursor])}
+						>Next</button
+					>
+				</nav>
+			{/if}
+		{/if}
+	</section>
+</div>
+
+<style>
+	.inbox {
+		display: flex;
+		gap: 24px 32px;
+		align-items: start;
+		flex-wrap: wrap;
+	}
+	.filters {
+		flex: 1 1 220px;
+		max-width: 280px;
+	}
+	hr {
+		width: 100%;
+		border: 0;
+		border-top: 1px solid var(--line);
+		margin: 6px 0;
+	}
+	section {
+		flex: 999 1 560px;
+		min-width: 0;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 20px;
+	}
+	section > button {
+		justify-self: start;
+	}
+	header,
+	.pages {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	h1 {
+		margin: 0;
+		font: 600 26px/32px var(--font-ui);
+		scroll-margin-top: calc(var(--chrome-offset) + 32px);
+	}
+	h2,
+	p {
+		margin: 0;
+		color: var(--ink-muted);
+	}
+	h2 {
+		padding-inline: 14px;
+		margin-bottom: 4px;
+		font: 600 13px/18px var(--font-ui);
+	}
+	p {
+		font: 400 14px/20px var(--font-ui);
+	}
+	.hint {
+		margin-top: -12px;
+	}
+	p:empty {
+		display: none;
+	}
+	@media (max-width: 899px) {
+		.filters {
+			max-width: 100%;
+			flex-direction: row;
+			flex-basis: 100%;
+			overflow-x: auto;
+			padding: 4px;
+			gap: 4px;
+		}
+		.filters .m-page__navItem {
+			flex: none;
+			width: auto;
+			white-space: nowrap;
+			gap: 8px;
+		}
+		hr {
+			display: none;
+		}
+	}
+</style>

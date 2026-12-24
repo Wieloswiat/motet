@@ -19,6 +19,9 @@ describe('reader appearance preferences', () => {
 				encodeURIComponent(
 					JSON.stringify({
 						theme: '"><script>alert(1)</script>',
+						readingFont: '"><img src=x>',
+						textSize: '1;display:none',
+						highContrast: 'true',
 						paragraphs: 'diagonal',
 						density: 'giant',
 						decoration: 'maybe',
@@ -29,11 +32,42 @@ describe('reader appearance preferences', () => {
 		).toEqual(DEFAULT_PREFERENCES);
 	});
 
+	// A mode/contrast split must not silently lower contrast on an existing browser.
+	it.each(['light', 'dark'])('preserves a pinned high-contrast %s cookie', (mode) => {
+		const restored = parsePreferencesCookie(
+			JSON.stringify({ theme: `contrast-${mode}`, focus: true })
+		);
+
+		expect(htmlAttributesFor(restored)).toContain(`data-theme="contrast-${mode}"`);
+		expect(toCompileOptions(restored)).toMatchObject({
+			mode,
+			contrast: 'high',
+			reader: { focus: true }
+		});
+	});
+
+	// Invalid scale values should not hide prose or erase unrelated reader choices.
+	it.each([-1, 0, 84, 99.5, 151, 900])('ignores a scale outside the slider: %s', (size) => {
+		const restored = parsePreferencesCookie(
+			JSON.stringify({ textSize: size, theme: 'world', highContrast: true })
+		);
+
+		expect(htmlAttributesFor(restored)).not.toContain('style=');
+		expect(toCompileOptions(restored)).toMatchObject({
+			mode: 'world',
+			contrast: 'high',
+			reader: { textScale: 1 }
+		});
+	});
+
 	// Persisted reader settings must round-trip through the cookie and emit the
 	// exact root HTML attributes needed for zero-FOUC first paint.
 	it('round-trips persisted preferences and maps them to SSR html attributes and compile options', () => {
 		const saved: StoredPreferences = {
-			theme: 'contrast-dark',
+			theme: 'dark',
+			highContrast: true,
+			readingFont: 'sans',
+			textSize: 125,
 			plain: false,
 			decoration: 'off',
 			plainDisplay: true,
@@ -50,6 +84,8 @@ describe('reader appearance preferences', () => {
 
 		const attrs = htmlAttributesFor(restored);
 		expect(attrs).toContain('data-theme="contrast-dark"');
+		expect(attrs).toContain('data-reading-font="sans"');
+		expect(attrs).toContain('--text-scale:1.25');
 		expect(attrs).toContain('data-reduce-motion=""');
 		expect(attrs).toContain('data-reduce-transparency=""');
 		expect(attrs).toContain('data-hide-counts="on"');
@@ -59,6 +95,8 @@ describe('reader appearance preferences', () => {
 		const compiled = toCompileOptions(restored);
 		expect(compiled.mode).toBe('dark');
 		expect(compiled.contrast).toBe('high');
+		expect(compiled.reader?.readingFont).toBe('sans');
+		expect(compiled.reader?.textScale).toBe(1.25);
 		expect(compiled.reader?.plainDisplay).toBe(true);
 		expect(compiled.reader?.paragraphs).toBe('spaced');
 		expect(compiled.reader?.hideCounts).toBe(true);

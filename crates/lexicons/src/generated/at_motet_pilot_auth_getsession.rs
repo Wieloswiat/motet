@@ -10,6 +10,9 @@ pub const NSID: &str = "at.motet.pilot.auth.getSession";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetSessionOutput {
+    /// Whether this sign-in lets Motet request settings changes for a new World. Omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_manage_worlds: Option<bool>,
     pub did: String,
     pub handle: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.

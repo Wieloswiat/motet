@@ -10,7 +10,13 @@
 #[rustfmt::skip] // generated: lexgen-check compares it byte for byte
 mod generated;
 
+mod application;
+mod lore;
+mod world;
+
 pub use generated::*;
+
+use world::valid_application_fields;
 
 use std::sync::LazyLock;
 

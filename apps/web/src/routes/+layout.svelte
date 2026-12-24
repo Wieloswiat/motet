@@ -5,6 +5,8 @@
 	import favicon from '#lib/assets/favicon.svg';
 	import AccountBar from '#lib/components/AccountBar.svelte';
 	import AccountGuard from '#lib/components/AccountGuard.svelte';
+	import WorldSwitcher from '#lib/components/WorldSwitcher.svelte';
+	import InboxLink from '#lib/inbox/InboxLink.svelte';
 	import SessionUnavailableNotice from '#lib/components/SessionUnavailableNotice.svelte';
 	import WorldSearch from './WorldSearch.svelte';
 	import type { LayoutProps } from './$types';
@@ -24,6 +26,12 @@
 	<div class="m-chrome__root site-chrome">
 		<nav class="m-chrome__island" aria-label="Motet">
 			<a class="m-chrome__home" href={resolve('/')} aria-label="Motet home">motet</a>
+			{#key page.url.pathname}
+				<WorldSwitcher
+					actor={data.session?.did}
+					current={page.route.id?.startsWith('/w/') ? page.data.world : undefined}
+				/>
+			{/key}
 		</nav>
 		<nav class="m-chrome__island" aria-label="Account">
 			{#key page.url.pathname}
@@ -31,11 +39,8 @@
 					query={page.route.id === '/search' ? (page.url.searchParams.get('q') ?? '') : ''}
 				/>
 			{/key}
-			<AccountBar
-				session={data.session}
-				showSignInLink={!onSignIn}
-				canManageInvites={data.canManageInvites}
-			/>
+			{#if data.session}<InboxLink did={data.session.did} />{/if}
+			<AccountBar session={data.session} showSignInLink={!onSignIn} />
 		</nav>
 	</div>
 </header>

@@ -10,16 +10,69 @@
 				"type": "object",
 				"required": ["name", "createdAt"],
 				"properties": {
-					"name": { "type": "string", "maxGraphemes": 64, "maxLength": 640 },
-					"summary": { "type": "string", "maxLength": 8192, "description": "Typst source." },
+					"name": {
+						"type": "string",
+						"maxGraphemes": 64,
+						"maxLength": 640
+					},
+					"summary": {
+						"type": "string",
+						"maxLength": 8192,
+						"description": "Typst source."
+					},
 					"portrait": {
 						"type": "blob",
 						"accept": ["image/png", "image/jpeg", "image/webp"],
 						"maxSize": 2000000
 					},
-					"createdAt": { "type": "string", "format": "datetime" }
+					"createdAt": {
+						"type": "string",
+						"format": "datetime"
+					},
+					"sheet": {
+						"type": "ref",
+						"ref": "#sheet"
+					}
 				}
 			}
+		},
+		"sheet": {
+			"type": "object",
+			"properties": {
+				"epithet": {
+					"type": "string",
+					"maxLength": 320
+				},
+				"affiliation": {
+					"type": "string",
+					"maxLength": 320
+				},
+				"age": {
+					"type": "string",
+					"maxLength": 64
+				},
+				"homeland": {
+					"type": "string",
+					"maxLength": 320
+				},
+				"traits": {
+					"type": "string",
+					"maxLength": 640
+				},
+				"appearance": {
+					"type": "string",
+					"maxLength": 4096
+				},
+				"motive": {
+					"type": "string",
+					"maxLength": 4096
+				},
+				"relationships": {
+					"type": "string",
+					"maxLength": 4096
+				}
+			},
+			"description": "Optional public details about the fictional character. Relationships are the author’s own notes, not claims about other accounts."
 		}
 	}
 }

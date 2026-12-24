@@ -13,6 +13,8 @@ pub struct Character {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portrait: Option<crate::Blob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<Sheet>,
     /// Typst source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -24,4 +26,29 @@ pub struct Character {
 impl crate::Record for Character {
     const NSID: &'static str = "at.motet.pilot.character";
     const KEY: &'static str = "tid";
+}
+
+/// Optional public details about the fictional character. Relationships are the author’s own notes, not claims about other accounts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sheet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affiliation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epithet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homeland: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationships: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traits: Option<String>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }

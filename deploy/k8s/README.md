@@ -92,11 +92,13 @@ shared public listeners during the router restart. Provision the independent
 invitation password once, then roll out `player-invited`. Confirm the private
 invitation endpoint rejects an unauthenticated request.
 
-Stop AppView and take a local PostgreSQL snapshot before the first migration.
-Roll out the invitation-aware tenor before AppView, then the web adapter.
+Upgrade the invitation sidecar before enabling shared signup codes. It must
+honor the requested number of signups. Stop the web adapter and AppView and
+take a local PostgreSQL snapshot before migrating. Roll out the new tenor,
+then AppView and finally the web adapter.
 A tenor with protected Worlds refuses ordinary startup without invited play.
 Do not substitute the loopback test switches. AppView runs SQLx migrations
-through 0014 and rebuilds projection v8 from the archive when needed.
+through 0016 and rebuilds projection v10 from the archive when needed.
 Once those migrations have run, older binaries can reject the database.
 If startup fails, keep writes stopped and fix forward with a compatible
 build. Do not delete migration entries, drop service state or restore only

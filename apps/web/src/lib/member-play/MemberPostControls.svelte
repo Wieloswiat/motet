@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
+	import WordCount from '#lib/components/WordCount.svelte';
 	import RollPicker from '#lib/components/RollPicker.svelte';
 	import { rollRequest, type RollRequest } from '#lib/components/dice.js';
 	import { onDestroy, onMount, tick } from 'svelte';
@@ -30,6 +32,7 @@
 	} = $props();
 
 	let attempt = $state<string | null>(null);
+	const prefs = localPreferences();
 	let body = $state('');
 	let recovery = $state('');
 	let roll = $state<RollRequest>();
@@ -243,6 +246,7 @@
 			rows="8"
 			autocomplete="off"
 			readonly
+			spellcheck="false"
 			value={recovery}
 			onfocus={(event) => event.currentTarget.select()}></textarea>
 		<button
@@ -275,6 +279,9 @@
 					class="m-composer__editor"
 					bind:this={editor}
 					bind:value={body}
+					lang={prefs.writingLanguage || undefined}
+					style:font-family={prefs.current.mono ? 'var(--font-mono)' : undefined}
+					spellcheck="false"
 					rows="8"
 					maxlength="65536"
 					required
@@ -283,6 +290,7 @@
 					aria-describedby="private-draft-note"></textarea>
 				<RollPicker bind:roll disabled={busy} />
 				<div class="m-composer__foot composer-foot">
+					{#if prefs.current.words}<WordCount {body} language={prefs.writingLanguage} />{/if}
 					<p class="m-field__help" id="private-draft-note">
 						Draft not saved · Ctrl/⌘ + Enter to post
 					</p>

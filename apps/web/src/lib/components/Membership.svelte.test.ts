@@ -13,6 +13,55 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+// Only a missing grant can prompt for consent. A World refusal is final, even with the same HTTP status.
+it('offers renewal only for the missing grant and drops stale member actions', async () => {
+	const requests = replies(
+		Response.json({ status: 'invited', revision: 'original' }),
+		Response.json({ error: 'OAuthSessionRequired' }, { status: 403 }),
+		Response.json({ error: 'Forbidden' }, { status: 403 })
+	);
+
+	const screen = await render(Membership, { world, actor });
+	const accept = screen.getByRole('button', { name: 'Accept invitation' });
+	const renew = screen.getByRole('button', { name: 'Update permissions' });
+	await accept.click();
+	await expect.element(renew).toBeVisible();
+	await expect.element(accept).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Retry change' }))
+		.not.toBeInTheDocument();
+	expect(requests).toHaveLength(2);
+	await screen.getByRole('button', { name: 'Refresh membership' }).click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(renew).not.toBeInTheDocument();
+	expect(requests.at(-1)).toEqual({ actor, world, action: 'status' });
+});
+
+// A slow provider must not pull a player into the previous account's consent after a switch.
+it('respects unsaved changes and abandons a pending renewal when changing accounts', async () => {
+	const requests = replies(Response.json({ error: 'OAuthSessionRequired' }, { status: 403 }));
+	const screen = await render(Membership, { world, actor });
+	const renew = screen.getByRole('button', { name: 'Update permissions' });
+	window.addEventListener('motet:before-sign-out', (event) => event.preventDefault(), {
+		once: true
+	});
+	await renew.click();
+	expect(requests).toEqual([{ actor, world, action: 'status' }]);
+	const pending = Promise.withResolvers<Response>();
+	let signal: AbortSignal | null | undefined;
+	vi.stubGlobal('fetch', (_url: RequestInfo | URL, init?: RequestInit) => {
+		signal = init?.signal;
+
+		return pending.promise;
+	});
+	await renew.click();
+	window.dispatchEvent(new Event('motet:changing-account'));
+	expect(signal?.aborted).toBe(true);
+	pending.resolve(Response.error());
+	await expect.element(renew).toBeEnabled();
+	await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
+});
+
 // A declined invitation may have been replaced in another tab. Never act on its replacement automatically.
 it('pins each decision to the displayed invitation and discards stale actions after conflict', async () => {
 	const requests = replies(

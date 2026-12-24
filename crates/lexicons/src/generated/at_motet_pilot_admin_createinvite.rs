@@ -4,12 +4,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Create one single-use signup code. After a lost response check recent codes before creating another.
+/// Create one signup code. It permits one account unless the operator chooses more. Check recent codes after a lost response.
 pub const NSID: &str = "at.motet.pilot.admin.createInvite";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateInviteInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<i64>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

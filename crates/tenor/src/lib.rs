@@ -30,6 +30,7 @@
 
 pub mod admission;
 pub mod api;
+mod applications;
 mod authorization;
 mod b64;
 pub mod config;
@@ -39,6 +40,8 @@ pub mod event;
 pub mod identity;
 mod invited;
 pub mod keys;
+mod lore;
+mod management;
 mod member_worlds;
 mod membership;
 pub mod pds;

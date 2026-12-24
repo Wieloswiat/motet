@@ -16,8 +16,17 @@ The `motet-player-operators` ConfigMap in `motet` must contain the
 operator, confirm their mailbox and verify their DID against the account and
 the reciprocal handle records. Use the DID, never the handle, in the
 comma-separated list. Operators can list, issue and revoke signup codes in
-**Account → Manage invites**. They have no general PDS administration rights.
+**Settings → Manage invites**. A code allows one signup by default. Choose
+up to 100 signups for a group. Revoking a shared code closes all remaining
+slots without removing accounts. Operators have no general PDS administration rights.
 Keep the PDS invitation and administration XRPCs blocked at the public edge.
+
+Report review is a separate permission. Put verified reviewer DIDs in the
+optional `report-reviewers` key of the same ConfigMap. Restart AppView to
+load changes. Reviewers see who reported whom, the reason and any note.
+A reviewer cannot review their own report or one about their account.
+If nobody else can review it, Motet refuses the report. Leaving this key
+empty or absent disables new reports without removing existing reports.
 
 Set the context below before any command. Both AppView and the invitation
 sidecar need the same independent password. Create it **once**, before either

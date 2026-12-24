@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Replace the name and summary on the specified version of your public character. Omitting the summary clears it.
+/// Replace the name and summary of the specified version. Omitting the summary clears it. Omit sheet to preserve it or send an object to replace its known fields.
 pub const NSID: &str = "at.motet.pilot.updateCharacter";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +16,8 @@ pub struct UpdateCharacterInput {
     pub cid: String,
     pub name: String,
     pub rkey: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<super::at_motet_pilot_character::Sheet>,
     /// Typst source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,

@@ -1,4 +1,5 @@
 import type { at_motet_pilot_createpost } from '@motet/lexicons';
+import { DEFAULT_PREFERENCES } from '#lib/motet/preferences.js';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -41,6 +42,8 @@ function props(
 		params: { world: world.did, scene: 'scene1' },
 		form: null,
 		data: {
+			reader: DEFAULT_PREFERENCES,
+			worldReaders: [],
 			canManageInvites: false,
 			playerDomain: null,
 			memberPlayEnabled: true,
@@ -111,6 +114,16 @@ it('saves against the cast seen when editing began, even after posting', async (
 
 			return Response.json({ uri, cid: 'bafy-post', status: 'admitted' });
 		}
+
+		if (url.includes('moderationSafety'))
+			return Response.json({
+				revision: 'v1',
+				muted: [],
+				blocked: [],
+				words: [],
+				content: 'warn',
+				spoilers: 'warn'
+			});
 
 		if (url.includes('getScene')) {
 			return Response.json({
@@ -536,6 +549,22 @@ it('refuses to restore injected faces or an invalid request from a public draft'
 
 	for (const roll of [null, { ...request, faces: [20], total: 20 }, { ...request, count: 0 }]) {
 		localStorage.setItem(draftKey(destination), JSON.stringify({ ...draft, roll }));
+		expect(() => readDraft(destination)).toThrow(UnreadableDraft);
+	}
+});
+
+// A forged draft must not silently notify a different account or strip the reply while retrying the same op.
+it('rejects injected reply fields and non-post references before restoring a draft', () => {
+	const draft = { ...destination, op: nextTid(), body: savedText, register: 'out-of-character' };
+	const target = { uri: `at://${member.did}/at.motet.pilot.post/${nextTid()}`, cid: 'bafy-post' };
+
+	for (const reply of [
+		null,
+		{ ...target, author: member.did },
+		{ ...target, cid: '' },
+		{ ...target, uri: target.uri.replace('.post/', '.character/') }
+	]) {
+		localStorage.setItem(draftKey(destination), JSON.stringify({ ...draft, reply }));
 		expect(() => readDraft(destination)).toThrow(UnreadableDraft);
 	}
 });

@@ -330,6 +330,45 @@ impl SessionStore {
         Ok(cookie)
     }
 
+    /// Swap the grant of a session whose row the caller holds locked and
+    /// return the old one for revocation. The caller must also advance the
+    /// generation in `tx`, which fences refreshes, consents and private reads
+    /// that started from the old grant.
+    pub(super) async fn replace_grant<T: Serialize + DeserializeOwned + Send + Sync>(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        reference: &SessionRef,
+        grant: &T,
+    ) -> Result<Option<T>, StoreError> {
+        let id = &reference.0;
+        let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT sealed FROM service.oauth_sessions \
+             WHERE id = $1 AND NOT refreshing AND NOT revoked AND expires_at > clock_timestamp() FOR UPDATE",
+        )
+        .bind(id.as_slice())
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(sealed) = sealed else { return Ok(None) };
+        let previous = self.open(SESSION_PURPOSE, id, sealed)?;
+        // The account just signed in again, so service callers prefer this
+        // grant. Private attempts expire with the session: never extend it.
+        sqlx::query("UPDATE service.oauth_sessions SET sealed = $2, created_at = clock_timestamp() WHERE id = $1")
+            .bind(id.as_slice())
+            .bind(self.seal(SESSION_PURPOSE, id, grant)?)
+            .execute(&mut **tx)
+            .await?;
+        // An ordinary grant lacks exact scene consent. Let the user approve
+        // the same choice again and leave its old callback nothing to finish.
+        sqlx::query(
+            "UPDATE service.members_scene_continuations SET status = 'selected', authorization_nonce = NULL \
+             WHERE session_id = $1 AND status IN ('authorizing', 'ready')",
+        )
+        .bind(id.as_slice())
+        .execute(&mut **tx)
+        .await?;
+        Ok(Some(previous))
+    }
+
     /// Browser authentication must reject a single saved secret, even though
     /// internal jobs can still use its original persistent reference.
     pub(super) async fn browser_session<T: DeserializeOwned>(

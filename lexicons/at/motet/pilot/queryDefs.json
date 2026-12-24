@@ -18,6 +18,19 @@
 				"displayName": {
 					"type": "string",
 					"description": "The World's name from its public meta Space."
+				},
+				"description": {
+					"type": "string",
+					"maxLength": 8000,
+					"maxGraphemes": 2000
+				},
+				"joinPolicy": {
+					"type": "string",
+					"enum": ["invite", "open", "approval"]
+				},
+				"config": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#config"
 				}
 			}
 		},

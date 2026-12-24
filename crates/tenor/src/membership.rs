@@ -8,6 +8,7 @@ use atproto_oauth::scopes::SpaceAction;
 use atproto_record::{record_key::check_record_key, tid::Tid};
 use atproto_space::{SpaceUri, space_repo::OpAction};
 use axum::http::StatusCode;
+use bytes::Bytes;
 use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_play_membership::{Entry, NSID};
 use motet_lexicons::group_opensocial_membership::Membership;
@@ -234,13 +235,78 @@ impl Op for Manage {
     }
 }
 
-struct Roster {
+pub(crate) struct Roster {
     info: WorldInfo,
     members: SpaceUri,
     private: bool,
 }
 
 impl Roster {
+    pub(crate) async fn public(txn: &Txn<'_>, info: WorldInfo) -> Result<Self, SpaceError> {
+        if !matches!(world::scene_read_policy(txn, &info.did).await?, SceneReadPolicy::Public) {
+            return Err(SpaceError::NotAuthorized);
+        }
+        let members = spaces::world_space(&info.did, spaces::MEMBERS)?;
+        let roster = Self {
+            info,
+            members,
+            private: false,
+        };
+        roster.require_private_rosters(txn).await?;
+        Ok(roster)
+    }
+
+    pub(crate) async fn authorize(&self, txn: &Txn<'_>, method: &str) -> Result<(), SpaceError> {
+        self.policy(txn).await?.0.rpc(method)
+    }
+
+    pub(crate) async fn available(&self, txn: &Txn<'_>, seats: Option<i64>) -> Result<i64, SpaceError> {
+        // Invitations reserve places even before the recipients accept.
+        let invites = txn.scan(&keys::invitation(&self.info.did, ""), MAX_ENTRIES + 1).await?;
+        let members = self.ordinary_members(txn).await?;
+        let limit = i64::try_from(MAX_ENTRIES).map_err(|_| SpaceError::Conflict)?;
+        let taken = i64::try_from(members.len() + invites.len()).map_err(|_| SpaceError::Conflict)?;
+        Ok((seats.unwrap_or(limit) - taken).max(0))
+    }
+
+    pub(crate) async fn require_outside(&self, txn: &Txn<'_>, target: &str) -> Result<(), SpaceError> {
+        if target == self.info.owner.as_str()
+            || txn.get(&keys::invitation(&self.info.did, target)).await?.is_some()
+            || spaces::record_txn(txn, &self.members, Membership::NSID, target)
+                .await?
+                .is_some()
+        {
+            return Err(SpaceError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn join(&self, txn: &mut Txn<'_>, target: &str) -> Result<(), SpaceError> {
+        self.ensure_role(txn).await?;
+        self.admit(txn, target).await
+    }
+
+    async fn admit(&self, txn: &mut Txn<'_>, target: &str) -> Result<(), SpaceError> {
+        if spaces::record_txn(txn, &self.members, Membership::NSID, target)
+            .await?
+            .is_some()
+        {
+            return Err(SpaceError::Conflict);
+        }
+        let membership = Membership {
+            member: target.into(),
+            // The timestamp distinguishes an immediate rejoin by CID.
+            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            roles: vec![WORLD_MEMBER_ROLE.into()],
+            extra: serde_json::Map::new(),
+        };
+        self.write(txn, SpaceWrite::create(Membership::NSID, target, &membership)?)
+            .await?;
+        // A join must leave the entire ordinary roster manageable.
+        self.ordinary_members(txn).await?;
+        Ok(())
+    }
+
     async fn status(&self, txn: &Txn<'_>, actor: &Did) -> Result<Status, SpaceError> {
         let world = &self.info.did;
         if actor == &self.info.owner {
@@ -348,13 +414,19 @@ impl Roster {
         }
         self.require_private_rosters(txn).await?;
         let key = keys::invitation(world, target);
-        let pending = txn.get(&key).await?;
         match action {
             Action::Invite { .. } => {
-                if pending.is_some()
-                    || spaces::record_txn(txn, &self.members, Membership::NSID, target)
+                self.require_outside(txn, target).await?;
+                // An existing offer already reserved its place. Only consult
+                // recruiting limits for new offers in configured Worlds.
+                if crate::management::configured(txn, world).await?
+                    && let Some(seats) = crate::management::current(txn, world)
                         .await?
-                        .is_some()
+                        .details
+                        .config
+                        .and_then(|config| config.recruiting)
+                        .and_then(|form| form.seats)
+                    && self.available(txn, Some(seats)).await? == 0
                 {
                     return Err(SpaceError::Conflict);
                 }
@@ -394,28 +466,13 @@ impl Roster {
                 .await?;
             }
             Action::Accept { revision } | Action::Decline { revision } | Action::Cancel { revision, .. } => {
-                let invite: Entry = spaces::decode(&pending.ok_or(SpaceError::Conflict)?)?;
+                let pending = txn.get(&key).await?.ok_or(SpaceError::Conflict)?;
+                let invite: Entry = spaces::decode(&pending)?;
                 if invite.member != target || invite.revision != *revision {
                     return Err(SpaceError::Conflict);
                 }
                 if matches!(action, Action::Accept { .. }) {
-                    if spaces::record_txn(txn, &self.members, Membership::NSID, target)
-                        .await?
-                        .is_some()
-                    {
-                        return Err(SpaceError::Conflict);
-                    }
-                    let membership = Membership {
-                        member: target.into(),
-                        // The timestamp distinguishes an immediate rejoin by CID.
-                        created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-                        roles: vec![WORLD_MEMBER_ROLE.into()],
-                        extra: serde_json::Map::new(),
-                    };
-                    self.write(txn, SpaceWrite::create(Membership::NSID, target, &membership)?)
-                        .await?;
-                    // A join must leave the entire ordinary roster manageable.
-                    self.ordinary_members(txn).await?;
+                    self.admit(txn, target).await?;
                 } else {
                     txn.delete(key);
                 }
@@ -438,7 +495,15 @@ impl Roster {
         Ok((policy, grants))
     }
 
-    // Public Worlds predate the ordinary role. On the first invitation only,
+    async fn inventory(&self, txn: &Txn<'_>) -> Result<Vec<(Bytes, Bytes)>, SpaceError> {
+        let rows = txn.scan(&keys::space_inventory(&self.info.did), MAX_SPACES + 1).await?;
+        if rows.len() > MAX_SPACES {
+            return Err(SpaceError::Conflict);
+        }
+        Ok(rows)
+    }
+
+    // Public Worlds predate the ordinary role. On first invitation or join,
     // extend the original bootstrap owner grant, never a customized grant.
     async fn ensure_role(&self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
         if self.private
@@ -460,7 +525,10 @@ impl Roster {
             WORLD_MEMBER_ROLE,
             &spaces::bootstrap_role("World member", true),
         )?;
-        // Also checks for old memberships or grants that would be reactivated.
+        // The generic reactivation check below reads every membership and
+        // Space, including retired ones. Bound both before calling it.
+        self.ordinary_members(txn).await?;
+        self.inventory(txn).await?;
         policy.records(txn, &self.members, std::slice::from_ref(&role)).await?;
         policy.space(&self.members, Some(Permissions::NSID), SpaceAction::Update)?;
         owner.assignable.push(WORLD_MEMBER_ROLE.into());
@@ -481,11 +549,7 @@ impl Roster {
         {
             return Err(SpaceError::NotAuthorized);
         }
-        let inventory = txn.scan(&keys::space_inventory(&self.info.did), MAX_SPACES + 1).await?;
-        if inventory.len() > MAX_SPACES {
-            return Err(SpaceError::Conflict);
-        }
-        for (_, value) in inventory {
+        for (_, value) in self.inventory(txn).await? {
             let info: SpaceInfo = spaces::decode(&value)?;
             if info.deleted {
                 continue;

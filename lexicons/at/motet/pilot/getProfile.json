@@ -1,0 +1,67 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getProfile",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Read your public profile directly from your account host. No CID means you have not published one.",
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "#view"
+				}
+			},
+			"errors": [
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		},
+		"view": {
+			"type": "object",
+			"required": ["author"],
+			"properties": {
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"displayName": {
+					"type": "string",
+					"maxGraphemes": 64,
+					"maxLength": 640
+				},
+				"pronouns": {
+					"type": "string",
+					"maxGraphemes": 64,
+					"maxLength": 640
+				},
+				"description": {
+					"type": "string",
+					"maxGraphemes": 300,
+					"maxLength": 3000
+				},
+				"languages": {
+					"type": "array",
+					"description": "BCP-47 tags the person reads, most preferred first.",
+					"items": {
+						"type": "string",
+						"format": "language"
+					},
+					"maxLength": 8
+				},
+				"createdAt": {
+					"type": "string",
+					"format": "datetime"
+				}
+			}
+		}
+	}
+}

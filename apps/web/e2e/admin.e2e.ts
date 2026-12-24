@@ -23,7 +23,11 @@ function operator(): Account {
 	return { handle, did, password };
 }
 
-async function issue(page: Page) {
+async function issue(page: Page, count = 1) {
+	const uses = page.getByRole('spinbutton', { name: 'Signups per code' });
+	await expect(uses).toHaveValue('1');
+
+	if (count > 1) await uses.fill(String(count));
 	await page.getByRole('button', { name: 'Create invite' }).click();
 	await expect(page.getByRole('status')).toHaveText('Invite created.');
 
@@ -31,7 +35,7 @@ async function issue(page: Page) {
 		.getByRole('listitem')
 		.filter({ has: page.getByRole('button', { name: 'Hide', exact: true }) });
 
-	await expect(entry).toContainText('Available');
+	await expect(entry).toContainText(count === 1 ? '1 use left' : `${count} uses left`);
 	const code = await entry.locator('code').innerText();
 	expect(/^pds-[a-z2-7]{10}$/.test(code)).toBe(true);
 
@@ -57,8 +61,8 @@ async function rejected(page: Page, code: string) {
 	expect(body.error).toBe('InvalidInviteCode');
 }
 
-// A hidden link would not stop a direct request. A UI-only revoke or a
-// multi-use mint would leave a leaked code usable at the actual PDS.
+// A hidden link would not stop direct requests. Two people might also try
+// the final spot on the same code before either sees it marked as spent.
 test('only operators can issue signup codes; neither spent nor revoked codes work', async ({
 	page,
 	browser
@@ -70,8 +74,9 @@ test('only operators can issue signup codes; neither spent nor revoked codes wor
 	await page.goto('/sign-in');
 	await signIn(page, operator());
 	await page.getByRole('button', { name: 'Account menu' }).click();
+	await page.getByRole('link', { name: 'Settings', exact: true }).click();
 	await page.getByRole('link', { name: 'Manage invites' }).click();
-	await expect(page).toHaveURL(`${app}/admin`);
+	await expect(page).toHaveURL(`${app}/settings#invites`);
 	const used = await issue(page);
 	const { response, handle, password } = await redeem(page, used);
 	expect(response.status()).toBe(200);
@@ -81,7 +86,16 @@ test('only operators can issue signup codes; neither spent nor revoked codes wor
 	await expect(page.getByRole('listitem').first()).toContainText('Used');
 
 	await page.setViewportSize({ width: 360, height: 800 });
-	const unused = await issue(page);
+	const shared = await issue(page, 2);
+	expect((await redeem(page, shared)).response.status()).toBe(200);
+	await page.getByRole('button', { name: 'Refresh' }).click();
+	await expect(page.getByRole('listitem').first()).toContainText('1 use left');
+	const last = await Promise.all([redeem(page, shared), redeem(page, shared)]);
+	expect(last.map(({ response }) => response.status()).sort()).toEqual([200, 400]);
+	await rejected(page, shared);
+
+	const unused = await issue(page, 3);
+	expect((await redeem(page, unused)).response.status()).toBe(200);
 	page.once('dialog', (dialog) => dialog.accept());
 	await page.getByRole('button', { name: 'Revoke', exact: true }).click();
 	await expect(page.getByRole('status')).toHaveText('Invite revoked.');
@@ -89,19 +103,26 @@ test('only operators can issue signup codes; neither spent nor revoked codes wor
 	await expect(page.getByRole('listitem').first()).toContainText('Revoked');
 	await rejected(page, unused);
 
+	await page.goto('/admin');
+	await expect(page).toHaveURL(`${app}/settings#invites`);
+	await expect(page.getByRole('listitem').first()).toContainText('Revoked');
+
 	const player = await browser.newPage();
 
 	try {
 		await player.goto(`${app}/sign-in`);
 		await signIn(player, { handle, did, password });
 		expect((await player.goto(`${app}/admin`))?.status()).toBe(404);
+		await player.goto(`${app}/settings#invites`);
+		await expect(player.getByRole('link', { name: 'Manage invites' })).toHaveCount(0);
+		await expect(player.getByRole('button', { name: 'Create invite' })).toHaveCount(0);
 		const headers = { origin: app, 'X-Motet-Account': did };
 		expect(
 			(await player.request.get(`${app}/xrpc/${list.ListInvitesNsid}`, { headers })).status()
 		).toBe(403);
 
 		for (const [nsid, data] of [
-			[create.CreateInviteNsid, {}],
+			[create.CreateInviteNsid, { useCount: 2 }],
 			[revoke.RevokeInviteNsid, { code: unused }]
 		] as const) {
 			const refused = await player.request.post(`${app}/xrpc/${nsid}`, { data, headers });

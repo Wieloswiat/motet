@@ -1,7 +1,11 @@
 [default]
 # Signatures, keys and CIDs in test fixtures are base64, base64url or base32:
 # long runs of those characters aren't words.
-extend-ignore-re = ["[A-Za-z0-9_+/-]{40,}={0,2}"]
+extend-ignore-re = [
+  "[A-Za-z0-9_+/-]{40,}={0,2}",
+  # Font coverage ranges in CSS, e.g. U+0100-02BA.
+  'U\+[0-9A-Fa-f]{1,6}-[0-9A-Fa-f]{1,6}\b',
+]
 
 [default.extend-words]
 # Dice notation: NdM is "N dice of M sides".

@@ -1,6 +1,26 @@
 import { expect, test, type Page } from '@playwright/test';
 import { app, currentSession, interactionTimeout, signIn, signUp } from './journey-support.js';
 
+// A narrow screen hides the menu while a panel is open. Losing the fragment
+// on hydration or Back would strand guests on the wrong side of that drill.
+test('guests can return from a phone settings bookmark without operator access', async ({
+	page
+}) => {
+	await page.setViewportSize({ width: 360, height: 740 });
+	await page.goto('/settings#appearance');
+	const reading = page.getByRole('region', { name: 'Reading and appearance' });
+	await reading.getByRole('link', { name: 'Settings' }).click();
+	const menu = page.getByRole('navigation', { name: 'Settings' });
+	await expect(menu).toBeVisible();
+	await page.goBack();
+	await expect(reading.getByRole('switch', { name: 'Reduce motion' })).toBeVisible();
+
+	await page.goto('/settings#invites');
+	await expect(menu).toBeVisible();
+	await expect(menu.getByRole('link', { name: 'Manage invites' })).toHaveCount(0);
+	await expect(page.getByRole('button', { name: 'Create invite' })).toHaveCount(0);
+});
+
 async function openMenu(page: Page) {
 	await page.getByRole('button', { name: 'Account menu', exact: true }).click();
 
@@ -53,6 +73,7 @@ test('switching keeps the editor with its author and sign-out stays in this brow
 		await second.keyboard.press('Escape');
 		await openMenu(page);
 		await menu.getByRole('link', { name: 'Settings' }).click();
+		await page.getByRole('link', { name: 'Account', exact: true }).click();
 		const account = page.getByRole('region', { name: 'Account', exact: true });
 		await expect(account.getByText(alice.did)).toBeVisible();
 		await account.getByRole('button', { name: 'Sign out all accounts in this browser' }).click();

@@ -6,7 +6,13 @@
 	import { validWorldHandle } from '#lib/motet/world-name.js';
 	import type { PublicWorld } from './receipt.js';
 
-	let { world }: { world: PublicWorld } = $props();
+	let {
+		world,
+		ready = true,
+		nextSteps = false
+	}: { world: PublicWorld; ready?: boolean; nextSteps?: boolean } = $props();
+
+	const params = $derived({ world: encodeURIComponent(world.did) });
 	let visible = $state(false);
 	let checking = $state(false);
 	let issue = $state('');
@@ -86,12 +92,10 @@
 			<code>{world.did}</code>
 		</details>
 	</div>
-	{#if visible}
-		<a
-			class="m-button m-button--variant_filled"
-			href={resolve('/w/[world]', { world: encodeURIComponent(world.did) })}>Go to World</a
+	{#if visible && ready}
+		<a class="m-button m-button--variant_filled" href={resolve('/w/[world]', params)}>Go to World</a
 		>
-	{:else if issue}
+	{:else if !visible && issue}
 		<button
 			class="m-button m-button--variant_outline"
 			type="button"
@@ -106,7 +110,40 @@
 	</p>
 {/if}
 
+{#if nextSteps && visible && ready}
+	<nav aria-label="Next steps">
+		<h2 class="cw-h">Before anyone plays</h2>
+		<a href={resolve('/w/[world]/play/new', params)}
+			><span class="m-icon" aria-hidden="true">location_on</span>Open your first scene</a
+		>
+		<a href={resolve('/w/[world]/manage', params)}
+			><span class="m-icon" aria-hidden="true">gavel</span>Manage rules and recruiting</a
+		>
+		<a href={resolve('/w/[world]/members', params)}
+			><span class="m-icon" aria-hidden="true">group_add</span>Invite players</a
+		>
+	</nav>
+{/if}
+
 <style>
+	nav {
+		display: grid;
+	}
+	h2 {
+		padding-bottom: 8px;
+	}
+	nav a {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		padding: 12px 0;
+		border-top: 1px solid var(--line);
+		font-weight: 600;
+		color: var(--accent-ink);
+	}
+	nav a:hover {
+		text-decoration: underline;
+	}
 	.receipt {
 		display: flex;
 		align-items: center;

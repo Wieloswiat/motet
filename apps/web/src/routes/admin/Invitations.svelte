@@ -6,20 +6,40 @@
 		at_motet_pilot_admin_revokeinvite as revoke
 	} from '@motet/lexicons';
 	import { procedure, query } from '#lib/api.js';
+	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 
 	let { operator }: { operator: string } = $props();
 	let page = $state.raw<list.ListInvitesOutput>();
 	let busy = $state(false);
 	let revealed = $state('');
+	let useCount = $state<number | null>(1);
 	let message = $state('');
+	let copyNotice = $state('');
 	let issue = $state('');
 	let current = $state(true);
-	const dates = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+	const preferences = localPreferences();
+
+	const validCount = $derived(
+		useCount !== null && Number.isInteger(useCount) && useCount >= 1 && useCount <= 100
+	);
+
+	const invalidCount = $derived(useCount !== null && !validCount);
+	const status = $derived(busy ? 'Updating…' : copyNotice || message);
+
+	function conceal() {
+		revealed = '';
+		copyNotice = '';
+	}
+
+	function toggle(code: string) {
+		revealed = revealed === code ? '' : code;
+		copyNotice = '';
+	}
 
 	function clear() {
 		current = false;
 		page = undefined;
-		revealed = '';
+		conceal();
 	}
 
 	onMount(() => {
@@ -28,13 +48,24 @@
 		void update('refresh');
 
 		return () => {
+			clear();
 			window.removeEventListener('motet:leaving-account', clear);
 			window.removeEventListener('motet:stale-account', clear);
 		};
 	});
 
+	async function copyInvite(code: string) {
+		try {
+			await navigator.clipboard.writeText(code);
+
+			if (current && revealed === code) copyNotice = 'Code copied.';
+		} catch {
+			if (current && revealed === code) copyNotice = 'Select the text to copy it manually.';
+		}
+	}
+
 	async function update(action: 'refresh' | 'create' | 'revoke') {
-		if (busy || !current) return;
+		if (busy || !current || (action === 'create' && !validCount)) return;
 
 		if (
 			action === 'revoke' &&
@@ -45,7 +76,7 @@
 		message = '';
 		issue = '';
 		const code = revealed;
-		revealed = '';
+		conceal();
 
 		try {
 			let created = '';
@@ -53,11 +84,12 @@
 			if (action === 'create') {
 				const result = await procedure<create.CreateInviteInput, create.CreateInviteOutput>(
 					create.CreateInviteNsid,
-					{},
+					{ useCount: useCount ?? undefined },
 					AbortSignal.timeout(15000)
 				);
 
 				created = result.code;
+				useCount = 1;
 			} else if (action === 'revoke') {
 				await procedure<revoke.RevokeInviteInput, revoke.RevokeInviteOutput>(
 					revoke.RevokeInviteNsid,
@@ -106,26 +138,43 @@
 
 <svelte:document
 	onvisibilitychange={() => {
-		if (document.hidden) revealed = '';
+		if (document.hidden) conceal();
 	}}
 />
 
-<header>
-	<div>
-		<h1>Signup invites</h1>
-		<p>Share each new code privately with one player.</p>
-	</div>
+<p>One code can admit a whole group. World invitations are separate.</p>
+<form
+	onsubmit={(event) => {
+		event.preventDefault();
+		void update('create');
+	}}
+>
+	<label class="m-field__root">
+		<span class="m-field__label">Signups per code</span>
+		<span class="m-input__root">
+			<input
+				class="m-input__control"
+				type="number"
+				min="1"
+				max="100"
+				inputmode="numeric"
+				required
+				disabled={busy || !page}
+				bind:value={useCount}
+			/>
+		</span>
+	</label>
 	<button
-		type="button"
+		type="submit"
 		class="m-button m-button--variant_filled"
-		disabled={busy || !page}
-		onclick={() => update('create')}
+		disabled={busy || !page || !validCount}
 	>
 		<span class="m-icon" aria-hidden="true">add</span>Create invite
 	</button>
-</header>
+</form>
+{#if invalidCount}<p role="alert">Choose a whole number from 1 to 100.</p>{/if}
 <div class="toolbar">
-	<span role="status">{busy ? 'Updating…' : message}</span>
+	<span role="status">{status}</span>
 	<button
 		type="button"
 		class="m-button m-button--variant_text m-button--size_sm"
@@ -149,7 +198,7 @@
 				<li>
 					<div>
 						<code>{open ? invite.code : '••••••' + invite.code.slice(-4)}</code>
-						<time datetime={invite.createdAt}>{dates.format(new Date(invite.createdAt))}</time>
+						<time datetime={invite.createdAt}>{preferences.dateLabel(invite.createdAt)}</time>
 					</div>
 					<span class:active
 						>{invite.remaining === 0
@@ -157,7 +206,7 @@
 							: invite.disabled
 								? 'Revoked'
 								: invite.remaining === 1
-									? 'Available'
+									? '1 use left'
 									: `${invite.remaining} uses left`}</span
 					>
 					<div class="actions">
@@ -166,16 +215,24 @@
 							type="button"
 							aria-expanded={open}
 							disabled={busy}
-							onclick={() => (revealed = open ? '' : invite.code)}
-							>{open ? 'Hide' : 'Show code'}</button
+							onclick={() => toggle(invite.code)}>{open ? 'Hide' : 'Show code'}</button
 						>
-						{#if open && active}
+						{#if open}
 							<button
-								class="m-button m-button--variant_text m-button--size_sm revoke"
+								class="m-button m-button--variant_text m-button--size_sm"
 								type="button"
 								disabled={busy}
-								onclick={() => update('revoke')}>Revoke</button
+								onclick={() => copyInvite(invite.code)}
+								><span class="m-icon" aria-hidden="true">content_copy</span>Copy code</button
 							>
+							{#if active}
+								<button
+									class="m-button m-button--variant_text m-button--size_sm revoke"
+									type="button"
+									disabled={busy}
+									onclick={() => update('revoke')}>Revoke</button
+								>
+							{/if}
 						{/if}
 					</div>
 				</li>
@@ -187,7 +244,7 @@
 {/if}
 
 <style>
-	header,
+	form,
 	.toolbar,
 	li,
 	.actions {
@@ -197,9 +254,13 @@
 		flex-wrap: wrap;
 		gap: 12px;
 	}
-	h1 {
-		margin: 0;
-		font: 600 22px/28px var(--font-ui);
+	form {
+		justify-content: flex-start;
+		align-items: end;
+		margin-top: 16px;
+	}
+	form label {
+		width: 8rem;
 	}
 	p,
 	time,

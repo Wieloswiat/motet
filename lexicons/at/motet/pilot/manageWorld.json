@@ -1,0 +1,66 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.manageWorld",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read or save current World settings as its owner. Save requires the revision shown and a unique operation key. Repeat the identical request if the response is lost.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "action", "actor"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["get", "save"]
+						},
+						"revision": {
+							"type": "string",
+							"maxLength": 512,
+							"minLength": 1
+						},
+						"op": {
+							"type": "string",
+							"maxLength": 128,
+							"format": "record-key"
+						},
+						"details": {
+							"type": "ref",
+							"ref": "at.motet.pilot.worldDefs#details"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#settings"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

@@ -6,7 +6,12 @@
 	let { data }: PageProps = $props();
 </script>
 
-<CharacterSheet card={data.card} player={data.author}>
+<CharacterSheet
+	card={data.card}
+	player={data.author}
+	author={data.author}
+	actor={data.session?.did}
+>
 	{#if data.session?.did === data.author}
 		<a
 			class="m-button m-button--variant_tonal"

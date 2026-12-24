@@ -5,9 +5,11 @@ export const ProfileNsid = 'at.motet.pilot.profile' as const;
 export interface Profile {
   $type: 'at.motet.pilot.profile';
   createdAt: string;
+  description?: string;
   displayName?: string;
   /** BCP-47 tags the person reads, most preferred first. */
   languages?: string[];
+  pronouns?: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }

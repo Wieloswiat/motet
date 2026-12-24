@@ -138,11 +138,9 @@ impl Invitations {
         let request = match action {
             Action::List => Request::List,
             Action::Create => {
-                let request: create::CreateInviteInput = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
-                if !request.extra.is_empty() {
-                    return Err(invalid());
-                }
-                Request::Create
+                let options: Create = crate::writes::post::decode_input(input, "Invalid invitation request.")?;
+                options.validate()?;
+                Request::Create(options)
             }
             Action::Revoke => {
                 let request: revoke::RevokeInviteInput = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
@@ -180,11 +178,33 @@ impl Invitations {
     }
 }
 
+fn single_use() -> u8 {
+    1
+}
+
+/// The AppView and the invitation sidecar independently enforce the same limit.
+/// Only an omitted count defaults to one. Null or a fractional count is invalid.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Create {
+    #[serde(default = "single_use")]
+    use_count: u8,
+}
+
+impl Create {
+    fn validate(&self) -> Result<(), XrpcError> {
+        if !(1..=100).contains(&self.use_count) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum Request {
     List,
-    Create,
+    Create(Create),
     Revoke { code: String },
 }
 

@@ -37,6 +37,7 @@ fn router(authenticate: Authenticate, timeout: Duration) -> axum::Router {
         None,
         "/unused".into(),
         None,
+        Arc::new(motet_appview::moderation::Moderators::new("").expect("no report reviewers")),
     )
     .expect("served AppView router")
 }

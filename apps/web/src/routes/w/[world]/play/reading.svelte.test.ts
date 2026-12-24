@@ -1,3 +1,6 @@
+import { DEFAULT_PREFERENCES } from '#lib/motet/preferences.js';
+import { page, userEvent } from 'vitest/browser';
+import '../../../../app.css';
 import { render } from 'vitest-browser-svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import Home from '../../../+page.svelte';
@@ -37,7 +40,22 @@ function post(seq: number) {
 	};
 }
 
-const layout = { canManageInvites: false, playerDomain: null, memberPlayEnabled: false };
+const safety = {
+	revision: 'v1',
+	muted: [],
+	blocked: [],
+	words: [],
+	content: 'warn',
+	spoilers: 'warn'
+};
+
+const layout = {
+	reader: DEFAULT_PREFERENCES,
+	worldReaders: [],
+	canManageInvites: false,
+	playerDomain: null,
+	memberPlayEnabled: false
+};
 
 const homeData = {
 	offerSignup: false,
@@ -72,16 +90,18 @@ afterEach(() => {
 // Page indices can skip gaps, and persisting the response leaks scene and post text.
 it('saves an admitted place beyond page one and resumes it from the index and a live Home title', async () => {
 	vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+		if (String(input).includes('moderationSafety')) return Response.json(safety);
+
 		const query = new URL(String(input), location.origin).searchParams;
 		const cursor = query.get('cursor');
 
 		if (cursor === '4:99') return Response.json({ world, scene, posts: [post(203)] });
 
-		if (cursor === '4:203' && query.get('limit') === '1') {
+		if (cursor === '4:202' && query.get('limit') === '2') {
 			return Response.json({
 				world,
 				scene: { ...scene, value: { ...scene.value, title: 'The rebuilt gate' } },
-				posts: [post(250)]
+				posts: [post(203), post(250)]
 			});
 		}
 
@@ -136,7 +156,9 @@ it('saves an admitted place beyond page one and resumes it from the index and a 
 // A stale link must not show a removed title or fall back to another scene's labels.
 it('allows removal of unavailable scenes without rendering an unverified link', async () => {
 	setPlace(alice.did, world.did, 'missing', { epoch: 2, seq: 0 });
-	vi.stubGlobal('fetch', async () => Response.json(props.data.scenePage));
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
+		Response.json(String(input).includes('moderationSafety') ? safety : props.data.scenePage)
+	);
 	const home = await render(Home, { data: { ...homeData, session: alice } });
 	await expect.element(home.getByText('Scene unavailable.'), update).toBeVisible();
 	await expect.element(home.getByRole('link', { name: /gate/ }), update).not.toBeInTheDocument();
@@ -149,6 +171,7 @@ it('allows removal of unavailable scenes without rendering an unverified link', 
 
 // Optimistically moving the saved marker after a quota failure loses the reader's place.
 it('keeps the previous saved place visible when storage fails', async () => {
+	vi.stubGlobal('fetch', async () => Response.json(safety));
 	setPlace(alice.did, world.did, 'gate', { epoch: 3, seq: 0 });
 	const reader = await render(Reader, props);
 	vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
@@ -176,4 +199,124 @@ it('rejects malformed entries and keeps one position per scene in the last six s
 
 	setPlace(alice.did, world.did, 's1', { epoch: 1, seq: 42 });
 	expect(readPlaces(alice.did).map((mark) => mark.seq)).toEqual([42, 6, 5, 4, 3, 2]);
+});
+
+const open = {
+	...props.data,
+	scenePage: {
+		...props.data.scenePage,
+		scene: { ...scene, value: { ...scene.value, state: 'open' } },
+		posts: [post(6), post(7)]
+	}
+};
+
+// A fresh operation after resuming could double-publish. A stale target could notify the wrong player.
+it('preserves prose and the exact quoted version through expansion, saving and retry, not after unlinking', async () => {
+	await page.viewport(390, 844);
+	const attempts: string[] = [];
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+
+		if (url.includes('auth.getSession')) return Response.json(alice);
+
+		if (url.includes('moderationSafety')) return Response.json(safety);
+
+		if (url.includes('createPost')) attempts.push(String(init?.body));
+		throw new Error('Lost response');
+	});
+	const first = await render(Reader, { ...props, data: open });
+	await expect.element(first.getByText('The tide rises 7')).toBeVisible();
+	const editor = first.getByRole('textbox', { name: 'Write a post' });
+	await editor.fill('Ready.');
+	await userEvent.keyboard('{Control>}a{/Control}{Control>}b{/Control}');
+	await expect.element(editor).toHaveValue('*Ready.*');
+	const parent = first.getByRole('article').filter({ hasText: 'The tide rises 7' });
+	await parent.getByRole('button', { name: 'Post actions' }).click();
+	await parent
+		.getByRole('group', { name: 'Post actions' })
+		.getByRole('button', { name: 'Quote' })
+		.click();
+	const text = '“The tide rises 7”\n\n*Ready.*';
+	await expect.element(editor).toHaveValue(text);
+	await first.getByRole('button', { name: 'Full editor', exact: true }).click();
+	await userEvent.keyboard('{Escape}');
+	await expect.element(editor).toHaveValue(text);
+	await expect
+		.element(first.getByRole('button', { name: 'Full editor', exact: true }))
+		.toBeVisible();
+	expect(JSON.stringify(localStorage)).not.toContain('Ready');
+	await first.getByRole('button', { name: 'Save draft' }).click();
+	await first.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.element(first.getByText(/Lost response/)).toBeVisible();
+	await first.unmount();
+	const second = await render(Reader, { ...props, data: open });
+	await second.getByRole('button', { name: 'Resume draft' }).click();
+	const send = second.getByRole('button', { name: 'Post', exact: true });
+	await send.click();
+	await expect.element(second.getByText(/Lost response/)).toBeVisible();
+	expect(JSON.parse(attempts[0])).toMatchObject({
+		body: text,
+		reply: { uri: post(7).uri, cid: 'p7' }
+	});
+	expect(JSON.parse(attempts[1])).toEqual(JSON.parse(attempts[0]));
+	await second.getByRole('button', { name: 'Remove reply' }).click();
+	await send.click();
+	await expect.poll(() => attempts.length).toBe(3);
+	expect(JSON.parse(attempts[2]).reply).toBeUndefined();
+	expect(JSON.parse(attempts[2]).op).not.toBe(JSON.parse(attempts[0]).op);
+});
+
+// Exporting the AppView response would leak a blocked post. Reusing the composer would leak Alice’s text to Bob.
+it('exports only revealed posts and resets the editor and action menu on an account change', async () => {
+	await page.viewport(1280, 920);
+	const item = { ...post(6), author: 'did:plc:hidden' };
+	const muted = { ...post(5), author: 'did:plc:muted' };
+
+	const shared = {
+		...open.scenePage.scene,
+		value: { ...open.scenePage.scene.value, cast: [alice.did, bob.did] }
+	};
+
+	const data = {
+		...open,
+		scenePage: { ...open.scenePage, scene: shared, posts: [muted, item, post(7)] }
+	};
+
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
+		Response.json(
+			String(input).includes('/oauth/players')
+				? [bob, alice]
+				: { ...safety, blocked: [item.author], muted: [muted.author] }
+		)
+	);
+	const reader = await render(Reader, { ...props, data });
+	await expect.element(reader.getByText('The tide rises 7')).toBeVisible();
+	await expect.element(reader.getByText('The tide rises 6')).not.toBeInTheDocument();
+	const hidden = reader.getByText('The tide rises 5');
+	await expect.element(hidden).not.toBeInTheDocument();
+	await reader.getByRole('button', { name: 'Show', exact: true }).click();
+	await expect.element(hidden).toBeVisible();
+	await reader.getByRole('button', { name: 'Hide', exact: true }).click();
+	await expect.element(hidden).not.toBeInTheDocument();
+	const create = vi.spyOn(URL, 'createObjectURL');
+	vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+	await reader.getByRole('button', { name: 'Scene actions' }).click();
+	await reader.getByRole('button', { name: 'Save as a file' }).click();
+	const blob = create.mock.calls[0]?.[0];
+
+	if (!(blob instanceof Blob)) throw new Error('Expected a scene file.');
+	const file = await blob.text();
+	expect(file).toContain('The tide rises 7');
+	expect(file).not.toContain('The tide rises 6');
+	expect(file).not.toContain('The tide rises 5');
+	const editor = reader.getByRole('textbox', { name: 'Write a post' });
+	await editor.fill('Do not share this.');
+	await reader.getByRole('button', { name: 'Post actions' }).click();
+	await reader.getByRole('button', { name: 'Mark unread from here' }).click();
+	expect(readPlaces(alice.did)).toEqual([{ world: world.did, scene: 'gate', epoch: 4, seq: 7 }]);
+	await reader.getByRole('button', { name: 'Post actions' }).click();
+	await reader.rerender({ data: { ...data, session: bob } });
+	await expect.element(reader.getByRole('group', { name: 'Post actions' })).not.toBeInTheDocument();
+	await expect.element(editor).toHaveValue('');
+	expect(readPlaces(bob.did)).toEqual([]);
 });

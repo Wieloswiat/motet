@@ -1,7 +1,14 @@
 <script lang="ts">
-	import { worldLabel } from '#lib/motet/world-name.js';
-	import DeletePost from '#lib/components/DeletePost.svelte';
-	import ProsePreview from '#lib/components/ProsePreview.svelte';
+	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
+	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
+	import SafePost from '#lib/moderation/SafePost.svelte';
+	import Actions from './Actions.svelte';
+	import ScenePost from './ScenePost.svelte';
+	import { recordObject } from '#lib/moderation/reading.js';
+	import { validReply, type Reply } from './public-draft.js';
+	import { nextLane, type Lane } from '@motet/design/engine';
+	import SceneNotifications from '#lib/inbox/SceneNotifications.svelte';
+	import WorldNav from '../../WorldNav.svelte';
 	import { Dialog } from '@ark-ui/svelte/dialog';
 	import { resolve } from '$app/paths';
 	import { onMount, tick, untrack } from 'svelte';
@@ -22,11 +29,8 @@
 		updatePreferences
 	} from '#lib/motet/preferences.js';
 	import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
-	import { world } from '#lib/motet/world.js';
 	import { cursorBefore, readPlaces, setPlace, type Place } from '../reading.js';
 	import { decodePost, decodeScene } from '../records.js';
-	import WorldRoll from '#lib/components/WorldRoll.svelte';
-	import LaneFilter from '#lib/member-play/LaneFilter.svelte';
 	import { playerLabels } from '#lib/components/players.js';
 	import CastPicker from '#lib/member-play/CastPicker.svelte';
 	import PublicComposer from './PublicComposer.svelte';
@@ -34,7 +38,6 @@
 
 	let { data }: PageProps = $props();
 	let worldParam = $derived(encodeURIComponent(data.world.did));
-	const pageRef = { world: 'motet' };
 
 	let scenePage = $state<at_motet_pilot_getscene.GetSceneOutput | null>(
 		untrack(() => data.scenePage)
@@ -53,7 +56,51 @@
 	let moreLoading = $state(false);
 	let moreError = $state('');
 	let composer = $state<PublicComposer>();
-	let laneFilter = $state<'both' | 'ic' | 'ooc'>('both');
+	let laneFilter = $state<Lane>('both');
+
+	const lanes = [
+		{ id: 'ic', label: 'In character', icon: 'theater_comedy' },
+		{ id: 'ooc', label: 'Out of character', icon: 'chat' }
+	] as const;
+
+	const scenePath = $derived(
+		resolve('/w/[world]/play/[scene]', {
+			world: worldParam,
+			scene: encodeURIComponent(data.sceneKey)
+		})
+	);
+
+	let stream = $state<HTMLElement>();
+	let downloadIssue = $state('');
+
+	const placeByVersion = $derived.by(() => {
+		const byVersion = new SvelteMap<string, Place>();
+
+		for (const post of posts) byVersion.set(`${post.uri}/${post.cid}`, post.place);
+
+		return byVersion;
+	});
+
+	function placeOf(target: Reply) {
+		return placeByVersion.get(`${target.uri}/${target.cid}`);
+	}
+
+	function replyPlace({ value }: at_motet_pilot_querydefs.AdmittedPost) {
+		if (!recordObject(value) || !('reply' in value)) return;
+		const reply = value.reply;
+
+		return validReply(reply) ? placeOf(reply) : undefined;
+	}
+
+	const filtered = $derived(
+		posts.flatMap((post) => {
+			const content = decodePost(post);
+			const lane = content?.register === 'out-of-character' ? 'ooc' : 'ic';
+
+			return laneFilter === 'both' || lane === laneFilter ? [{ post, content }] : [];
+		})
+	);
+
 	let focusMode = $state(false);
 	let closeDialogOpen = $state(false);
 	let submitting = $state(false);
@@ -79,6 +126,13 @@
 		| undefined
 	>();
 
+	const writable = $derived(
+		data.session &&
+			scene?.cast.includes(data.session.did) &&
+			!closed &&
+			controlOperation?.kind !== 'close'
+	);
+
 	const pollBudget = 20_000;
 	const pollInterval = 1_000;
 
@@ -102,6 +156,7 @@
 			: undefined;
 		saveFailed = undefined;
 		laneFilter = 'both';
+		downloadIssue = '';
 		scenePage = initialPage;
 		posts = initialPage?.posts ?? [];
 		cursor = initialPage?.cursor;
@@ -133,9 +188,9 @@
 		return mark?.epoch === place.epoch && mark.seq === place.seq;
 	}
 
-	function togglePlace(place: Place): void {
+	function togglePlace(place: Place, unread: boolean): void {
 		if (!data.session) return;
-		const next = atPlace(saved, place) ? null : place;
+		const next = !unread && atPlace(saved, place) ? null : place;
 
 		if (!setPlace(data.session.did, data.world.did, data.sceneKey, next)) {
 			saveFailed = place;
@@ -145,6 +200,39 @@
 
 		saveFailed = undefined;
 		saved = next ?? undefined;
+	}
+
+	function download() {
+		if (!stream || !scene) return;
+		// A muted, unopened or filtered post must not enter the file. Do not fetch extra pages.
+		const lines = [scene.title, new URL(scenePath, location.origin).href];
+
+		for (const article of stream.querySelectorAll('article')) {
+			const prose = article.querySelector('.m-post__body');
+
+			if (!prose || article.closest('details:not([open])') || !article.getClientRects().length)
+				continue;
+			lines.push(
+				'',
+				`${article.getAttribute('aria-label')} · ${article.querySelector('time')?.textContent}`,
+				prose.textContent ?? ''
+			);
+		}
+
+		if (lines.length === 2) {
+			downloadIssue = 'There are no visible posts to save.';
+
+			return;
+		}
+
+		downloadIssue = '';
+		const link = document.createElement('a');
+		link.download = 'motet-scene.txt';
+		link.href = URL.createObjectURL(
+			new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })
+		);
+		link.click();
+		window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 	}
 
 	function pause(ms: number, signal: AbortSignal): Promise<void> {
@@ -397,17 +485,7 @@
 		return handle ? `@${handle}` : `Player · ${did.slice(-8)}`;
 	}
 
-	const timestamp = new Intl.DateTimeFormat('en', {
-		dateStyle: 'medium',
-		timeStyle: 'short',
-		timeZone: 'UTC'
-	});
-
-	function dateLabel(value: string): string {
-		const date = Date.parse(value);
-
-		return Number.isFinite(date) ? `${timestamp.format(date)} UTC` : value;
-	}
+	const prefs = localPreferences();
 
 	function editCast(): void {
 		if (!scene || !scenePage) return;
@@ -652,32 +730,35 @@
 	</details>
 {/snippet}
 
-<div {@attach world(pageRef)} class="m-world__root">
-	<main class="m-world__page scene-page" id="main-content" tabindex="-1">
-		<nav class="scene-nav" aria-label="Scene navigation">
-			<a
-				class="m-button m-button--variant_text m-button--size_sm back-link"
-				href={resolve('/w/[world]/play', { world: worldParam })}>Back to scenes</a
+{#snippet laneButtons()}
+	<div class="m-lanes__root" role="group" aria-label="Filter posts by lane" data-value={laneFilter}>
+		{#each lanes as lane (lane.id)}
+			<button
+				class="m-lanes__item"
+				type="button"
+				data-lane={lane.id}
+				aria-pressed={laneFilter === 'both' || laneFilter === lane.id}
+				aria-label={lane.label}
+				title={lane.label}
+				onclick={() => (laneFilter = nextLane(laneFilter, lane.id))}
 			>
-			{#if scene}
-				<div class="scene-tools">
-					{#if posts.length > 1}
-						<a class="m-button m-button--variant_text m-button--size_sm" href="#latest-post">
-							{cursor ? 'Jump to last loaded post' : 'Jump to latest'}
-						</a>
-					{/if}
-					<button
-						type="button"
-						class="m-button m-button--variant_text m-button--size_sm"
-						aria-pressed={focusMode}
-						onclick={toggleFocusMode}
-					>
-						{focusMode ? 'Exit focus' : 'Focus'}
-					</button>
-				</div>
-			{/if}
-		</nav>
+				<span class="m-icon" aria-hidden="true">{lane.icon}</span>
+			</button>
+		{/each}
+	</div>
+{/snippet}
 
+{#snippet face(member: string)}
+	<span
+		class="m-avatar m-avatar--kind_account m-avatar--size_sm"
+		aria-hidden="true"
+		title={playerName(member)}>{playerName(member).replace(/^@/, '')[0]?.toUpperCase()}</span
+	>
+{/snippet}
+
+<div class="m-world__root">
+	<main class="m-world__page scene-page" id="main-content" tabindex="-1">
+		<WorldNav world={data.world} current="All scenes" />
 		{#if !scenePage}
 			<section class="state-card">
 				<h1>Scene is appearing</h1>
@@ -716,46 +797,78 @@
 			</section>
 		{:else}
 			<header class="m-world__sceneHeader scene-header">
-				<p class="world-crumb">
-					Public · {worldLabel(data.world)}
-				</p>
-				<h1 class="m-world__sceneTitle" style="overflow-wrap:anywhere">{scene.title}</h1>
-				<div class="m-world__sceneFields">
-					<span class="m-chip m-chip--kind_fact">{scene.state}</span>
-					<LaneFilter bind:lane={laneFilter} />
+				<div class="scene-heading">
+					<h1 class="m-world__sceneTitle m-flanked" dir="auto">{scene.title}</h1>
+					{#if data.session}<SceneNotifications
+							did={data.session.did}
+							world={data.world.did}
+							scene={data.sceneKey}
+						/>{/if}
+					<Actions label="Scene actions" path={scenePath}>
+						{#snippet children(close)}
+							<button
+								type="button"
+								class="m-menu__item"
+								onclick={() => {
+									download();
+									close();
+								}}><span class="m-icon" aria-hidden="true">download</span>Save as a file</button
+							>
+							<p class="m-field__help">Only visible posts on this page.</p>
+							<a class="m-menu__item" href={resolve('/w/[world]/play', { world: worldParam })}
+								><span class="m-icon" aria-hidden="true">forum</span>Back to scenes</a
+							>
+						{/snippet}
+					</Actions>
 				</div>
-				{#if data.from || (data.session && posts.length)}
+				<div class="m-world__sceneFields">
+					<span class="m-meta"
+						><span class="m-icon m-icon--sm" aria-hidden="true">public</span>Public · {closed
+							? 'closed'
+							: scene.state}</span
+					>
+					<button
+						class="m-button m-button--variant_text m-button--size_sm"
+						type="button"
+						aria-pressed={focusMode}
+						onclick={toggleFocusMode}>{focusMode ? 'Exit focus' : 'Focus'}</button
+					>
+					{@render laneButtons()}
+				</div>
+				{#if !focusMode}<a class="cast-strip" href="#cast-heading">
+						{#each scene.cast.slice(0, 4) as member, index (index)}{@render face(member)}{/each}
+						Cast · {scene.cast.length}
+					</a>{/if}
+				{#if downloadIssue}<p role="alert" class="m-field__help">{downloadIssue}</p>{/if}
+				{#if data.from || saved || posts.length > 1}
 					<div class="reading-tools">
-						{#if data.from}
-							<a
+						{#if data.from}<a
 								class="m-button m-button--variant_text m-button--size_sm"
 								href={resolve('/w/[world]/play/[scene]', {
 									world: worldParam,
-									scene: encodeURIComponent(scene.key)
+									scene: encodeURIComponent(data.sceneKey)
 								})}>From the beginning</a
-							>
-						{/if}
+							>{/if}
 						{#if data.session && saved && !atPlace(data.from, saved)}
 							<a
 								class="m-button m-button--variant_text m-button--size_sm"
 								href={resolve(`/w/[world]/play/[scene]?from=${saved.epoch}:${saved.seq}`, {
 									world: worldParam,
-									scene: encodeURIComponent(scene.key)
+									scene: encodeURIComponent(data.sceneKey)
 								})}>Resume at place {saved.seq + 1} · epoch {saved.epoch}</a
 							>
 						{/if}
-						{#if data.session && posts.length}
-							<p class="empty-note">
-								Save a place in up to six public scenes for this account on this device only.
-							</p>
-						{/if}
+						{#if filtered.length > 1}<a
+								class="m-button m-button--variant_text m-button--size_sm"
+								href="#latest-post">{cursor ? 'Jump to last loaded post' : 'Jump to latest'}</a
+							>{/if}
 					</div>
 				{/if}
 			</header>
 
 			<div class="m-world__layout scene-layout">
 				<div class="m-world__stream scene-stream" data-show={laneFilter}>
-					<section aria-labelledby="posts-heading" class="posts-section">
+					<section bind:this={stream} aria-labelledby="posts-heading" class="posts-section">
 						<h2 id="posts-heading" class="m-visually-hidden">Admitted posts</h2>
 						{#if data.from && (!posts.length || !atPlace(data.from, posts[0].place))}
 							<p class="empty-note">
@@ -766,82 +879,59 @@
 						{:else if posts.length === 0}
 							<p class="empty-note">No posts have been admitted yet.</p>
 						{/if}
-						{#each posts as post, index (`${post.uri}:${post.cid}:${index}`)}
-							{@const content = decodePost(post)}
-							{@const isOoc = content?.register === 'out-of-character'}
-							<article
-								id={index === posts.length - 1 ? 'latest-post' : undefined}
-								class={`m-post__root ${isOoc ? 'm-post__root--lane_ooc' : 'm-post__root--lane_ic'} admitted-post`}
-								aria-label={`Post by ${playerName(post.author)}`}
-							>
-								<header class="post-head">
-									<div class="post-identity">
-										{#if post.characterName && content?.characterKey}
-											<a
-												class="post-author"
-												href={resolve('/characters/public/[author]/[rkey]', {
-													author: encodeURIComponent(post.author),
-													rkey: content.characterKey
-												})}><bdi>{post.characterName}</bdi></a
-											>
-										{:else if post.authorName}
-											<strong class="post-author"><bdi>{post.authorName}</bdi></strong>
-										{/if}
-										{@render identity(post.author)}
-										{#if content}
-											<span class="post-register">
-												{content.register === 'out-of-character'
-													? 'Out of character'
-													: content.register === 'in-character'
-														? 'In character'
-														: content.register}
-											</span>
-										{/if}
-									</div>
-									<div class="post-meta">
-										<span>Place {post.place.seq + 1}</span>
-										{#if post.place.epoch > 0}<span>Epoch {post.place.epoch}</span>{/if}
-										{#if content}
-											<time datetime={content.createdAt}>{dateLabel(content.createdAt)}</time>
-										{/if}
-									</div>
-								</header>
-								{#if content}
-									<pre
-										class={isOoc
-											? 'm-prose m-prose--ui post-body'
-											: 'm-prose post-body'}>{content.body}</pre>
-									{#if content.roll}<WorldRoll roll={content.roll} />{/if}
-									{#if data.session}
-										<ProsePreview source={content.body} createdAt={content.createdAt} />
-									{/if}
-								{:else}
-									<p class="empty-note">
-										This admitted post cannot be displayed because its record is invalid.
-									</p>
-								{/if}
-								{#if data.session && content}
-									{@const marked = atPlace(saved, post.place)}
-									<div class="post-actions">
-										<button
-											class="m-button m-button--variant_text m-button--size_sm"
-											type="button"
-											aria-pressed={marked}
-											onclick={() => togglePlace(post.place)}
-										>
-											<span class="m-icon" aria-hidden="true"
-												>{marked ? 'bookmark_added' : 'bookmark_add'}</span
-											>
-											{marked ? 'Place saved' : 'Save place'}
-										</button>
-										{#if data.session.did === post.author}<DeletePost {post} />{/if}
-									</div>
-									{#if atPlace(saveFailed, post.place)}<p role="alert" class="status-note">
-											Could not update your saved place on this device.
+						{#if posts.length}
+							{#key data.session?.did}
+								<SafetyReader actor={data.session?.did}>
+									{#if !filtered.length}<p class="empty-note">
+											No posts in this lane on this page.
 										</p>{/if}
-								{/if}
-							</article>
-						{/each}
+									{#each filtered as { post, content }, index (`${post.uri}:${post.cid}:${index}`)}
+										<div
+											class="post-place"
+											id={index === filtered.length - 1 ? 'latest-post' : undefined}
+										>
+											<SafePost
+												author={post.author}
+												text={`${post.authorName ?? ''} ${content?.characterKey && post.characterName ? post.characterName : ''} ${content?.body ?? ''}`}
+												record={post.value}
+											>
+												{#if atPlace(saved, post.place)}
+													<div class="new-line" role="separator">Your saved place</div>
+												{:else if index}
+													<div class="m-divider__root" role="separator">
+														<span class="m-divider__line"></span><span class="m-divider__motif"
+														></span><span class="m-divider__line"></span>
+													</div>
+												{/if}
+												{#if content}
+													<ScenePost
+														{post}
+														{content}
+														actor={data.session?.did}
+														{identity}
+														author={playerName(post.author)}
+														date={prefs.dateLabel(content.createdAt)}
+														marked={atPlace(saved, post.place)}
+														failed={atPlace(saveFailed, post.place)}
+														save={(unread) => togglePlace(post.place, unread)}
+														path={`${scenePath}?from=${post.place.epoch}:${post.place.seq}`}
+														parent={replyPlace(post)}
+														target={{ world: worldParam, scene: encodeURIComponent(data.sceneKey) }}
+														reply={writable
+															? (quote) => composer?.answer(post, quote ? content.body : undefined)
+															: undefined}
+													/>
+												{:else}
+													<p class="empty-note">
+														This admitted post cannot be displayed because its record is invalid.
+													</p>
+												{/if}
+											</SafePost>
+										</div>
+									{/each}
+								</SafetyReader>
+							{/key}
+						{/if}
 						{#if cursor}
 							<div class="more-wrap">
 								<button
@@ -868,7 +958,7 @@
 					</section>
 
 					<section aria-labelledby="compose-heading" class="compose-section">
-						<h2 id="compose-heading" class="section-label">Write a post</h2>
+						<h2 id="compose-heading" class="m-visually-hidden">Write a post</h2>
 						{#if closed}
 							<p class="empty-note" role="status">
 								This scene is closed. New posts are not accepted.
@@ -885,6 +975,8 @@
 							{#key JSON.stringify([data.session.did, data.world.did, data.sceneKey])}
 								<PublicComposer
 									bind:this={composer}
+									{placeOf}
+									player={playerName(data.session.did)}
 									closed={closed || !scene.cast.includes(data.session.did)}
 									author={data.session.did}
 									world={data.world.did}
@@ -908,20 +1000,31 @@
 				</div>
 
 				<aside class="scene-rail" aria-label="Scene details">
-					<section class="m-page__panel rail-card" aria-labelledby="cast-heading">
+					<div class="m-world__railLanes"><span>Posts</span>{@render laneButtons()}</div>
+					<section class="rail-card" aria-labelledby="cast-heading">
 						<h2 id="cast-heading" class="rail-title">Cast</h2>
 						<ul class="cast-list">
 							{#each scene.cast as member, index (`${member}:${index}`)}
 								<li class="cast-member">
+									{@render face(member)}
 									{@render identity(member)}{#if member === scene.openedBy}<span>Opener</span>{/if}
 								</li>
 							{/each}
 						</ul>
 					</section>
 
-					{#if !closed && (data.sceneControls?.setCast || data.sceneControls?.close)}
+					{#if data.session && posts.length}
+						<section class="rail-card" aria-labelledby="reading-heading">
+							<h2 class="rail-title" id="reading-heading">Your place</h2>
+							{#if saved}<p class="empty-note">Place {saved.seq + 1} · epoch {saved.epoch}</p>{/if}
+							<p class="empty-note">
+								Save a place in up to six public scenes for this account on this device only.
+							</p>
+						</section>
+					{/if}
+					{#if data.session && !closed && (data.sceneControls?.setCast || data.sceneControls?.close)}
 						<section
-							class="m-page__panel rail-card"
+							class="rail-card"
 							aria-labelledby="controls-heading"
 							aria-busy={controlPending}
 						>
@@ -1044,94 +1147,67 @@
 
 <style>
 	.scene-page {
-		padding-top: 20px;
+		padding-top: 8px;
 	}
-	.scene-nav {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-	}
-	.back-link {
-		margin-inline-start: -12px;
-	}
-	.scene-tools {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 4px;
-	}
-	.scene-header {
-		padding-block: 16px 20px;
-		border-bottom: 1px solid var(--line);
-		margin-bottom: 24px;
-	}
-	.world-crumb {
-		margin: 0 0 6px;
-		font-size: 13px;
-		color: var(--ink-muted);
-		overflow-wrap: anywhere;
-	}
+	.scene-heading,
+	.cast-strip,
 	.reading-tools {
 		display: flex;
 		align-items: center;
-		flex-wrap: wrap;
-		gap: 4px 12px;
-		margin-block-start: 12px;
+		gap: 4px;
 	}
-	.post-actions {
-		display: flex;
+	.scene-heading {
+		align-items: start;
+	}
+	.scene-heading h1 {
+		flex: 1;
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+	.cast-strip {
+		margin-top: 12px;
+		width: fit-content;
+		font: var(--text-ui-meta);
+		color: var(--ink-muted);
+		text-decoration: none;
+	}
+	.reading-tools {
 		flex-wrap: wrap;
+		margin-inline-start: -12px;
+	}
+	.post-place,
+	#cast-heading {
+		scroll-margin-top: calc(var(--chrome-offset, 72px) + 12px);
+	}
+	:global(:is([data-post='card'], [data-post='dossier'], [data-post='log'])) .m-divider__root {
+		display: none;
+	}
+	.new-line {
+		display: flex;
 		align-items: center;
-		gap: 4px 8px;
+		gap: 12px;
+		color: var(--accent-ink);
+		font: var(--text-ui-label);
+		margin-block: 8px;
+	}
+	.new-line::before,
+	.new-line::after {
+		content: '';
+		flex: 1;
+		height: 1px;
+		background: var(--accent);
 	}
 	.scene-layout {
 		align-items: start;
 		row-gap: 32px;
 	}
-	.scene-stream,
-	.posts-section,
-	.admitted-post,
-	.compose-section,
-	.scene-tools,
 	.control-form,
 	.rail-card {
 		min-width: 0;
 		grid-template-columns: minmax(0, 1fr);
 	}
-	.posts-section {
-		display: grid;
-		gap: var(--post-gap, 28px);
-	}
-	.admitted-post {
-		gap: 10px;
-		padding-block: 16px;
-		border-top: 1px solid var(--line);
-	}
-	.admitted-post:first-of-type {
-		border-top: 0;
-		padding-top: 0;
-	}
-	.m-post__root--lane_ooc.admitted-post {
-		padding: 16px 18px;
-		border-top: 0;
-		border-radius: var(--radius-md);
-		background-color: var(--surface-quiet);
-	}
-	.post-head {
+	:global([data-focus='on']) .m-world__sceneFields .m-lanes__root {
 		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		justify-content: space-between;
-		gap: 4px 16px;
-	}
-	.post-identity {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		gap: 4px 10px;
-		min-width: 0;
 	}
 	.account {
 		min-width: 0;
@@ -1146,39 +1222,11 @@
 		color: var(--ink-muted);
 		user-select: all;
 	}
-	.post-author {
-		font-family: var(--font-ui);
-		font-size: 14px;
-		font-weight: 600;
-		color: var(--ink);
-		overflow-wrap: anywhere;
-	}
-	.post-register {
-		font-size: 12.5px;
-		color: var(--ink-muted);
-	}
-	.post-meta {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 4px 12px;
-		font-size: 12.5px;
-		color: var(--ink-muted);
-		font-variant-numeric: tabular-nums;
-	}
-	.post-body {
-		margin: 0;
-		white-space: pre-wrap;
-		overflow-wrap: anywhere;
-	}
 	.compose-section {
-		margin-top: 32px;
-		display: grid;
-		gap: 12px;
+		display: contents;
 	}
-	.section-label {
-		margin: 0;
-		font: 600 15px/20px var(--font-ui);
-		color: var(--ink);
+	.posts-section {
+		margin-bottom: 20px;
 	}
 	.anon-box {
 		display: flex;
@@ -1194,8 +1242,20 @@
 		gap: 16px;
 		min-width: 0;
 	}
+	@media (max-width: 1059px) {
+		.m-world__railLanes {
+			display: none;
+		}
+	}
 	@media (min-width: 1060px) {
+		.cast-strip {
+			display: none;
+		}
 		.scene-rail {
+			max-height: calc(100dvh - var(--chrome-offset, 72px) - 24px);
+			overflow: auto;
+			padding-inline: 4px;
+
 			position: sticky;
 			top: calc(var(--chrome-offset, 72px) + 8px);
 		}
@@ -1204,8 +1264,9 @@
 		display: none;
 	}
 	.rail-card {
-		gap: 12px;
-		padding: 16px;
+		display: grid;
+		gap: 10px;
+		padding: 4px;
 	}
 	.rail-title {
 		margin: 0;
@@ -1223,9 +1284,9 @@
 		color: var(--ink-muted);
 	}
 	.cast-member {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		align-items: center;
 		gap: 4px 8px;
 		overflow-wrap: anywhere;
 	}

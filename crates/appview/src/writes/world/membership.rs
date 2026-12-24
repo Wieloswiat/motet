@@ -12,7 +12,7 @@ use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
 
-use super::{client_error, forbidden, invalid, pds_error, upstream};
+use super::{client_error, forbidden, invalid, service_token_error, upstream};
 use crate::api::State;
 use crate::writes::client::ClientError;
 
@@ -28,7 +28,7 @@ fn member_key(did: &str) -> bool {
         && atproto_record::record_key::is_valid_record_key(did)
 }
 
-fn valid_revision(value: &str) -> bool {
+pub(super) fn valid_revision(value: &str) -> bool {
     (1..=512).contains(&value.len()) && !value.chars().any(char::is_control)
 }
 
@@ -135,9 +135,9 @@ pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> R
     let token = state
         .auth
         .pds()
-        .service_token_by_ref(&session, target.audience(), tenor::NSID)
+        .scoped_service_token_by_ref(&session, target.audience(), tenor::NSID)
         .await
-        .map_err(pds_error)?;
+        .map_err(service_token_error)?;
     let body = serde_json::to_value(request).map_err(|_| XrpcError::Internal)?;
     let reply = state
         .client

@@ -2,6 +2,9 @@
 //! The PDS is a controllable HTTP boundary so failures and read-back lag can
 //! be induced without replacing either service's admission decisions.
 
+#[path = "post_writes/replies.rs"]
+mod replies;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -684,6 +687,22 @@ impl Fixture {
         }
     }
 
+    async fn expire_access_token(&mut self) {
+        let mut grant = self
+            .store
+            .get_session::<Grant>(&self.cookie)
+            .await
+            .expect("read grant")
+            .expect("grant")
+            .grant;
+        grant.expires_at = Utc::now().timestamp() - 1;
+        self.cookie = self
+            .store
+            .create_session(&grant, Utc::now() + ChronoDuration::hours(1))
+            .await
+            .expect("expired access token session");
+    }
+
     fn post_request_as(cookie: &str, op: &str, body: &str) -> Request {
         Self::scene_post_request(cookie, op, body, SCENE)
     }
@@ -1016,19 +1035,7 @@ async fn cutoff_first_close_rejects_delayed_public_enqueue() {
 #[ignore = "integration: PostgreSQL"]
 async fn cutoff_during_grant_refresh_prevents_dispatch() {
     let mut fixture = Fixture::new(false).await;
-    let mut grant = fixture
-        .store
-        .get_session::<Grant>(&fixture.cookie)
-        .await
-        .expect("read grant")
-        .expect("grant")
-        .grant;
-    grant.expires_at = Utc::now().timestamp() - 1;
-    fixture.cookie = fixture
-        .store
-        .create_session(&grant, Utc::now() + ChronoDuration::hours(1))
-        .await
-        .expect("expired access token session");
+    fixture.expire_access_token().await;
 
     let (refreshing, release) = pause_at(&fixture.network.refresh_pause);
     let router = fixture.router.clone();

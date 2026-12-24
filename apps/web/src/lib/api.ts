@@ -68,6 +68,7 @@ export async function procedure<Input, Output>(
 ): Promise<Output> {
 	const response = await fetch(`/xrpc/${method}`, {
 		method: 'POST',
+		cache: 'no-store',
 		mode: 'same-origin',
 		redirect: 'error',
 		signal,

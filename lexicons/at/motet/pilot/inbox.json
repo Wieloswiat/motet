@@ -1,0 +1,183 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.inbox",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "The latest 500 eligible public admissions in Worlds you follow or have posted in, including followed scenes. A reply is to your exact admitted post in that scene. Player means visible posting history, not membership. Counts are unread across filters. Requires X-Motet-Account.",
+			"parameters": {
+				"type": "params",
+				"properties": {
+					"filter": {
+						"type": "string",
+						"enum": ["all", "needs", "player", "watching", "unread"]
+					},
+					"limit": {
+						"type": "integer",
+						"minimum": 1,
+						"maximum": 100,
+						"default": 50
+					},
+					"cursor": {
+						"type": "string",
+						"minLength": 64,
+						"maxLength": 64
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "items", "counts"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"items": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "#item"
+							},
+							"maxLength": 100
+						},
+						"counts": {
+							"type": "ref",
+							"ref": "#counts"
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 64,
+							"maxLength": 64
+						}
+					}
+				}
+			}
+		},
+		"item": {
+			"type": "object",
+			"required": [
+				"id",
+				"kind",
+				"role",
+				"world",
+				"scene",
+				"worldName",
+				"title",
+				"author",
+				"postUri",
+				"postCid",
+				"epoch",
+				"seq",
+				"excerpt",
+				"read",
+				"level",
+				"following"
+			],
+			"properties": {
+				"id": {
+					"type": "string",
+					"minLength": 64,
+					"maxLength": 64
+				},
+				"kind": {
+					"type": "string",
+					"enum": ["post", "reply"]
+				},
+				"role": {
+					"type": "string",
+					"enum": ["player", "watching"]
+				},
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"scene": {
+					"type": "string",
+					"format": "record-key"
+				},
+				"worldName": {
+					"type": "string"
+				},
+				"title": {
+					"type": "string"
+				},
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"postUri": {
+					"type": "string",
+					"format": "at-uri"
+				},
+				"postCid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"epoch": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"seq": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"excerpt": {
+					"type": "string",
+					"maxLength": 960
+				},
+				"createdAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"read": {
+					"type": "boolean"
+				},
+				"level": {
+					"type": "string",
+					"enum": ["all", "replies", "mute"]
+				},
+				"following": {
+					"type": "boolean"
+				},
+				"levelOverride": {
+					"type": "string",
+					"enum": ["all", "replies", "mute"]
+				}
+			}
+		},
+		"counts": {
+			"type": "object",
+			"required": ["all", "needs", "player", "watching", "unread"],
+			"properties": {
+				"all": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 500
+				},
+				"needs": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 500
+				},
+				"player": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 500
+				},
+				"watching": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 500
+				},
+				"unread": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 500
+				}
+			}
+		}
+	}
+}

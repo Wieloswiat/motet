@@ -33,6 +33,33 @@ afterEach(() => {
 	storePostAttempt(actor, null);
 });
 
+// Renew only the displayed account. Reusing the add-account flow would reject this same DID as a duplicate.
+it('lets a player renew directory access without replacing other accounts or forwarding query parameters', async () => {
+	const requests = replies(Response.json({ error: 'OAuthSessionRequired' }, { status: 403 }));
+	const screen = await render(MemberPage, props);
+	await screen.getByRole('button', { name: 'Show my Worlds and invitations' }).click();
+	const update = screen.getByRole('button', { name: 'Update permissions' });
+	await expect.element(update).toBeVisible();
+	expect(requests).toEqual([{}]);
+
+	const starts: object[] = [];
+	vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+		const request = new Request(new URL(input, location.origin), init);
+		starts.push({
+			path: input,
+			actor: request.headers.get('X-Motet-Account'),
+			...Object.fromEntries(await request.formData())
+		});
+
+		return new Response(null, { status: 409 });
+	});
+	await update.click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	expect(starts).toEqual([
+		{ path: '/oauth/sign-in', actor, identifier: actor, renew: 'true', returnTo: location.pathname }
+	]);
+});
+
 // A default label copied from the title would expose it to every member before scene approval.
 it.each(['', label])(
 	'stages only an explicit directory label (%s), separate from the title',
@@ -339,11 +366,39 @@ function openComposer(id: string) {
 	});
 }
 
+const safety = {
+	revision: 'first',
+	content: 'show',
+	spoilers: 'warn',
+	words: [],
+	muted: [],
+	blocked: []
+};
+
+// Safety settings load beside the scene, so their order says nothing about play.
+function sceneReplies(...responses: Response[]) {
+	const requests = replies(...responses);
+	const play = fetch;
+	vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+		if (input.endsWith('moderationSafety')) return Response.json(safety);
+
+		return input === '/oauth/players' ? Response.json([]) : play(input, init);
+	});
+
+	return requests;
+}
+
 // A network failure must hide the last page, not act like consent to discard an unsaved post.
 it('restores a private draft and roll only after reading the same selection again', async () => {
 	const id = crypto.randomUUID();
 	const text = 'Unpublished private post';
-	const requests = replies(Response.json(firstPage), Response.error(), Response.json(firstPage));
+
+	const requests = sceneReplies(
+		Response.json(firstPage),
+		Response.error(),
+		Response.json(firstPage)
+	);
+
 	const screen = await openComposer(id);
 	const view = screen.getByRole('button', { name: 'View scene' });
 	const editor = screen.getByRole('textbox', { name: 'Write a post' });
@@ -376,7 +431,7 @@ it.each(['paging', 'sending'])(
 		const id = crypto.randomUUID();
 		const text = 'A private draft after a long pause';
 
-		const requests = replies(
+		const requests = sceneReplies(
 			Response.json(firstPage),
 			Response.json({ error: 'NotFound' }, { status: 404 })
 		);
@@ -435,7 +490,7 @@ it.each(['paging', 'sending'])(
 it('keeps the original send frozen while the private scene is unavailable', async () => {
 	const id = crypto.randomUUID();
 
-	const requests = replies(
+	const requests = sceneReplies(
 		Response.json(firstPage),
 		Response.json({ status: 'prepared' }),
 		new Response(null, { status: 503 }),
@@ -460,3 +515,72 @@ it('keeps the original send frozen while the private scene is unavailable', asyn
 	expect(requests[1]).toMatchObject({ action: 'send', selection: id });
 	expect(requests[4]).toEqual(requests[1]);
 });
+
+// The account guard covers the page but does not empty it. A late page or the next
+// account's data must not fill it again. Only a stale tab still owes the writer a draft.
+it.each(['motet:stale-account', 'motet:leaving-account'])(
+	'removes the private scene at once on %s and never reopens it',
+	async (event) => {
+		const id = crypto.randomUUID();
+		const text = 'Unpublished private post';
+		const body = 'An admitted private post';
+		const late = Promise.withResolvers<Response>();
+		const post = { kind: 'post', place: next, body, author: world, register: 'in-character' };
+		const requests: string[] = [];
+		vi.stubGlobal('fetch', async (input: string) => {
+			if (input.endsWith('moderationSafety')) return Response.json(safety);
+
+			if (input === '/oauth/players') return Response.json([]);
+			requests.push(input);
+
+			return requests.length === 1 ? Response.json({ title, places: [post], next }) : late.promise;
+		});
+
+		const screen = await openComposer(id);
+		await screen.getByRole('button', { name: 'View scene' }).click();
+		await expect.element(screen.getByText(body)).toBeVisible();
+		await screen.getByRole('textbox', { name: 'Write a post' }).fill(text);
+
+		vi.stubGlobal('confirm', () => false);
+		expect(window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))).toBe(
+			false
+		);
+		await expect.element(screen.getByText(body)).toBeVisible();
+		await screen.getByRole('button', { name: 'Next page' }).click();
+		expect(requests).toHaveLength(2);
+
+		window.dispatchEvent(new Event(event));
+		expect(document.body.textContent).not.toContain(title);
+		expect(document.body.textContent).not.toContain(body);
+		await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
+
+		late.resolve(Response.json({ title, places: [post] }));
+		await screen.rerender({
+			data: {
+				...props.data,
+				postingAvailable: true,
+				pending: { id: crypto.randomUUID(), purpose: 'read', status: 'ready' }
+			}
+		});
+		await expect.element(screen.getByRole('button', { name: 'Reload' })).toBeVisible();
+		await expect
+			.element(screen.getByRole('button', { name: 'View scene' }))
+			.not.toBeInTheDocument();
+		expect(document.body.textContent).not.toContain(title);
+		const show = screen.getByRole('button', { name: 'Show draft text' });
+		const draft = screen.getByRole('textbox', { name: 'Your draft text' });
+
+		if (event === 'motet:leaving-account') {
+			await expect.element(show).not.toBeInTheDocument();
+
+			return;
+		}
+
+		await show.click();
+		await expect.element(draft).toHaveValue(text);
+		await expect.element(draft).toHaveAttribute('readonly');
+		window.dispatchEvent(new Event(event));
+		await expect.element(draft).not.toBeInTheDocument();
+		await expect.element(show).toBeVisible();
+	}
+);

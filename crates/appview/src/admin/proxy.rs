@@ -75,9 +75,11 @@ async fn invite(
     let request = match &command {
         // The PDS cursor contains the last code. Never put it in a URL.
         Request::List => http.get(format!("{origin}/xrpc/com.atproto.admin.getInviteCodes?limit=500")),
-        Request::Create => http
-            .post(format!("{origin}/xrpc/com.atproto.server.createInviteCode"))
-            .json(&json!({"useCount": 1})),
+        Request::Create(options) => {
+            options.validate()?;
+            http.post(format!("{origin}/xrpc/com.atproto.server.createInviteCode"))
+                .json(options)
+        }
         Request::Revoke { code } => {
             if !valid_code(code) {
                 return Err(invalid());
@@ -94,7 +96,7 @@ async fn invite(
     let body = response_body(response).await?;
     let mut response = match command {
         Request::List => Json(list_invites(&body)?).into_response(),
-        Request::Create => {
+        Request::Create(_) => {
             let issued: Issued = serde_json::from_slice(&body).map_err(|_| unavailable())?;
             if !valid_code(&issued.code) {
                 return Err(unavailable());

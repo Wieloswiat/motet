@@ -29,8 +29,11 @@
 									</div>
 									<div class="m-character__body">
 										<h2 class="m-character__name" dir="auto">{card.name}</h2>
-										{#if card.summary}<p class="m-character__epithet" dir="auto">
-												{card.summary}
+										{#if card.sheet?.epithet || card.summary}<p
+												class="m-character__epithet"
+												dir="auto"
+											>
+												{card.sheet?.epithet || card.summary}
 											</p>{/if}
 										<span class="m-character__owner">Played by {accountLabel(data.session)}</span>
 									</div>

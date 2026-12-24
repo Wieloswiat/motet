@@ -7,7 +7,7 @@
 	let { data }: PageProps = $props();
 </script>
 
-<CharacterSheet card={data.card} player={accountLabel(data.player)} own>
+<CharacterSheet card={data.card} player={accountLabel(data.player)} author={data.player.did} own>
 	{#key `${data.card.uri}#${data.card.cid}`}
 		<CardActions card={data.card} player={data.player} />
 	{/key}

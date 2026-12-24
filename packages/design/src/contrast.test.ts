@@ -1,27 +1,10 @@
 import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { contrast, themes } from './contrast.js';
-import type * as MotetEngine from './engine/motet.js';
+import * as motet from './engine/motet.js';
 
 const css = readFileSync(new URL('./tokens.css', import.meta.url), 'utf8');
-const engineSource = readFileSync(new URL('./engine/motet.js', import.meta.url), 'utf8');
-
-function loadEngine(cssApi?: Pick<typeof CSS, 'supports'>): typeof MotetEngine {
-	const engineModule = { exports: {} };
-
-	vm.runInNewContext(engineSource, {
-		module: engineModule,
-		exports: engineModule.exports,
-		CSS: cssApi
-	});
-
-	// SAFETY: motet.js unconditionally assigns its complete public API to module.exports.
-	return engineModule.exports as typeof MotetEngine;
-}
-
-const motet = loadEngine();
 
 function compositeHex(topHexWithAlpha: string, underHex: string): string {
 	const clean = topHexWithAlpha.replace('#', '');
@@ -43,7 +26,7 @@ const byte = fc.integer({ min: 0, max: 255 });
 const rgb = fc.tuple(byte, byte, byte);
 
 // Generate bytes, not arbitrary CSS: contrast accepts opaque #rrggbb colours.
-function hex(channels: readonly number[]): MotetEngine.Hex {
+function hex(channels: readonly number[]): motet.Hex {
 	return `#${channels.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`;
 }
 
@@ -314,21 +297,23 @@ describe('tokens.css', () => {
 });
 
 describe('World theme engine contrast guarantees', () => {
-	const browserEngine = loadEngine({
-		supports: (property) => property === 'corner-shape' || property === 'backdrop-filter'
-	});
-
 	// Every shipped preset must meet AA (standard) and AAA (high) on every role,
 	// and audit() must enforce high-contrast targets rather than approving AA-only fills.
-	it.each(Object.entries(browserEngine.presets))(
+	it.each(Object.entries(motet.presets))(
 		'preset %s passes standard and high contrast across light and dark modes',
 		(_key, record) => {
 			for (const mode of ['light', 'dark'] as const) {
 				for (const level of ['standard', 'high'] as const) {
-					const compiled = browserEngine.compileWorld(record, { mode, contrast: level });
+					const compiled = motet.compileWorld(record, {
+						mode,
+						contrast: level,
+						// Simulate browsers with native corner and blur support.
+						// oxlint-disable-next-line anti-slop/no-shape-in-symbol-names
+						supports: { cornerShape: true, backdrop: true }
+					});
 
 					const textMin = level === 'high' ? 7 : 4.5;
-					const results = browserEngine.audit(compiled.palette);
+					const results = motet.audit(compiled.palette);
 
 					for (const check of results) {
 						expect(check.pass, `${_key} ${mode}/${level} ${check.role}`).toBe(true);
@@ -382,7 +367,7 @@ describe('World theme engine contrast guarantees', () => {
 				fc.constantFrom<'light' | 'dark'>('light', 'dark'),
 				fc.constantFrom<'standard' | 'high'>('standard', 'high'),
 				(surfaceHex, accentHex, softHex, mode, level) => {
-					const record: MotetEngine.WorldRecord = {
+					const record: motet.WorldRecord = {
 						...motet.defaultRecord,
 						palette: {
 							...motet.defaultRecord.palette,

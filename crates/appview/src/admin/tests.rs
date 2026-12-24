@@ -68,7 +68,7 @@ async fn call(router: &Router, caller: &str, method: &str, body: &'static str) -
 /// Relying on `AppviewSession` alone admits service tokens. Checking a handle
 /// admits a new owner. Passing requests through also permits bulk revocation.
 #[tokio::test]
-async fn only_operator_browser_requests_for_single_codes_reach_the_private_service() {
+async fn only_pinned_operators_can_issue_or_revoke_a_code() {
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&calls);
     let router = setup(Router::new().fallback(move || async move {
@@ -76,7 +76,12 @@ async fn only_operator_browser_requests_for_single_codes_reach_the_private_servi
         StatusCode::OK
     }))
     .await;
-    for (method, body) in [(list::NSID, ""), (create::NSID, "{}"), (revoke::NSID, REVOKE)] {
+    for (method, body) in [
+        (list::NSID, ""),
+        (create::NSID, "{}"),
+        (create::NSID, r#"{"useCount":20}"#),
+        (revoke::NSID, REVOKE),
+    ] {
         for (caller, status) in [
             ("anonymous", StatusCode::UNAUTHORIZED),
             ("service", StatusCode::UNAUTHORIZED),
@@ -87,7 +92,12 @@ async fn only_operator_browser_requests_for_single_codes_reach_the_private_servi
         }
     }
     for (method, body) in [
-        (create::NSID, r#"{"useCount":20}"#),
+        (create::NSID, r#"{"useCount":0}"#),
+        (create::NSID, r#"{"useCount":101}"#),
+        (create::NSID, r#"{"useCount":null}"#),
+        (create::NSID, r#"{"useCount":1.5}"#),
+        (create::NSID, r#"{"useCount":3,"forAccount":"did:plc:other"}"#),
+        (create::NSID, "[2]"),
         (
             revoke::NSID,
             r#"{"code":"pds-abcdefghij","accounts":["did:plc:other"]}"#,
@@ -105,6 +115,26 @@ async fn only_operator_browser_requests_for_single_codes_reach_the_private_servi
         StatusCode::OK
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// One missing field in either forwarding step could turn a shared code
+/// into a single-use code, or silently change the operator's signup limit.
+#[tokio::test]
+async fn sharing_a_code_preserves_the_signup_limit_at_the_pds() {
+    let (observed, mut forwarded) = tokio::sync::mpsc::unbounded_channel();
+    let router = setup(Router::new().route(
+        "/xrpc/com.atproto.server.createInviteCode",
+        axum::routing::post(move |Json(body): Json<serde_json::Value>| async move {
+            observed.send(body).unwrap();
+            Json(json!({"code": "pds-abcdefghij"}))
+        }),
+    ))
+    .await;
+    for (body, limit) in [("{}", 1), (r#"{"useCount":2}"#, 2), (r#"{"useCount":100}"#, 100)] {
+        let response = call(&router, "operator", create::NSID, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(forwarded.try_recv().unwrap(), json!({"useCount":limit}));
+    }
 }
 
 /// A generic JSON proxy would disclose redemption identities, private error
@@ -179,6 +209,24 @@ async fn sidecar_rejects_admin_paths_and_only_mints_one_unassigned_invite() {
             StatusCode::NOT_FOUND,
         ),
         ("/invites?admin", &credential, command, StatusCode::BAD_REQUEST),
+        (
+            "/invites",
+            &credential,
+            r#"{"action":"create","useCount":101}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/invites",
+            &credential,
+            r#"{"action":"create","useCount":0}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/invites",
+            &credential,
+            r#"{"action":"create","useCount":2,"count":10}"#,
+            StatusCode::BAD_REQUEST,
+        ),
         (
             "/invites",
             &credential,

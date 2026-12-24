@@ -30,6 +30,10 @@
 							"type": "string",
 							"maxLength": 8192,
 							"description": "Typst source."
+						},
+						"sheet": {
+							"type": "ref",
+							"ref": "at.motet.pilot.character#sheet"
 						}
 					}
 				}

@@ -4,9 +4,11 @@
 //! PKCE/DPoP state are sealed outside PostgreSQL's trust boundary.
 
 mod accounts;
+pub(crate) use accounts::matches_account;
 pub mod login;
 pub mod pds;
 mod players;
+pub(crate) use players::valid_did as valid_player_did;
 pub mod private_consent;
 pub(crate) mod scene_continuation;
 pub mod store;
@@ -234,6 +236,17 @@ impl Server {
         Ok("handle.invalid".to_owned())
     }
 
+    /// Check before the owner fills out the form. There is no World DID yet,
+    /// so only a permission covering any audience can be relied on here.
+    pub(crate) async fn can_manage_worlds(&self, headers: &HeaderMap, did: &str) -> Option<bool> {
+        let (_, session) = self.browser_session(headers).await.ok()?;
+        let grant = session.grant;
+        (grant.did == did).then(|| {
+            atproto_oauth::scopes::ScopesSet::from_scope_string_for(&grant.scope, &grant.did)
+                .allows_rpc(motet_lexicons::at_motet_pilot_play_manageworld::NSID, "*")
+        })
+    }
+
     /// Authorizes an AppView PDS or tenor delegation for either a browser
     /// session cookie or a single-use `Caller::Service` token backed by an
     /// active unrevoked AppView OAuth grant.
@@ -244,8 +257,17 @@ impl Server {
     ) -> Result<(String, SessionRef), XrpcError> {
         match caller {
             Caller::AppviewSession { did, .. } => {
-                let cookie = session_cookie(headers)?;
-                let reference = SessionRef::from_cookie(cookie).ok_or(XrpcError::AuthRequired)?;
+                // Renewal keeps the session's id. Recheck the whole cookie so
+                // a request it overtook cannot borrow the new grant.
+                let cookie = unique_cookie(headers, SESSION_COOKIE)
+                    .map_err(|()| XrpcError::AuthRequired)?
+                    .ok_or(XrpcError::AuthRequired)?;
+                accounts::authenticate(&self.store, cookie, false)
+                    .await
+                    .map_err(|_| XrpcError::Internal)?
+                    .filter(|session| session.grant.did == *did)
+                    .ok_or(XrpcError::AuthRequired)?;
+                let reference = SessionRef::from_cookie(accounts::active(cookie)).ok_or(XrpcError::AuthRequired)?;
                 Ok((did.clone(), reference))
             }
             Caller::Service {
@@ -410,6 +432,8 @@ struct StartForm {
     add: bool,
     #[serde(default)]
     replace: bool,
+    #[serde(default)]
+    renew: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -432,7 +456,12 @@ async fn sign_in(
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or(Error::Invalid)?;
-    start(&server, &headers, login::Start::SignIn(identifier), &query).await
+    let target = if query.renew {
+        login::Start::Renew(identifier)
+    } else {
+        login::Start::SignIn(identifier)
+    };
+    start(&server, &headers, target, &query).await
 }
 
 async fn sign_up(
@@ -443,7 +472,7 @@ async fn sign_up(
     if !trusted_origin(&headers, &server.origin) {
         return Err(Error::Forbidden);
     }
-    if query.identifier.is_some() {
+    if query.identifier.is_some() || query.renew {
         return Err(Error::Invalid);
     }
     start(&server, &headers, login::Start::SignUp(&server.default_pds), &query).await
@@ -456,7 +485,16 @@ async fn start(
     form: &StartForm,
 ) -> Result<Response, Error> {
     let return_to = safe_return_path(&server.origin, form.return_to.as_deref().unwrap_or("/"))?;
-    let (browser, slot) = accounts::Login::start(server, headers, form.add, form.replace).await?;
+    let mode = match (form.add, form.replace, form.renew) {
+        (true, false, false) => accounts::Mode::Add,
+        (false, true, false) => accounts::Mode::ReplaceExpired,
+        (false, false, true) if !return_to.contains(['?', '#']) => {
+            accounts::Mode::Renew(form.identifier.as_deref().ok_or(Error::Invalid)?)
+        }
+        (false, false, false) => accounts::Mode::SignIn,
+        _ => return Err(Error::Invalid),
+    };
+    let (browser, slot) = accounts::Login::start(server, headers, mode).await?;
     let started = server.client.start(target).await.map_err(|_| Error::Invalid)?;
     let pending = PendingLogin {
         pending: started.pending,
@@ -528,12 +566,12 @@ async fn callback(
         return Err(Error::Invalid);
     }
     if !pending.browser.matches_cookie(&headers)? {
-        return Ok(pending.browser.recover("changed"));
+        return Ok(pending.browser.recover(&pending.return_to, "changed"));
     }
     let code = match (query.code.as_deref(), query.error.as_deref()) {
         (Some(code), None) => code,
-        (None, Some("access_denied")) => return Ok(pending.browser.recover("cancelled")),
-        (None, Some(_)) => return Ok(pending.browser.recover("failed")),
+        (None, Some("access_denied")) => return Ok(pending.browser.recover(&pending.return_to, "cancelled")),
+        (None, Some(_)) => return Ok(pending.browser.recover(&pending.return_to, "failed")),
         _ => return Err(Error::Invalid),
     };
     let Ok(grant) = server
@@ -541,11 +579,11 @@ async fn callback(
         .finish(pending.pending, code, &query.state, &query.iss)
         .await
     else {
-        return Ok(pending.browser.recover("failed"));
+        return Ok(pending.browser.recover(&pending.return_to, "failed"));
     };
     let cookie = match pending.browser.finish(&server, &headers, &grant, &query.state).await {
-        Err(Error::Changed) => return Ok(pending.browser.recover("changed")),
-        Err(Error::Duplicate) => return Ok(pending.browser.recover("duplicate")),
+        Err(Error::Changed) => return Ok(pending.browser.recover(&pending.return_to, "changed")),
+        Err(Error::Duplicate) => return Ok(pending.browser.recover(&pending.return_to, "duplicate")),
         result => result?,
     };
     let mut response = Redirect::to(&pending.return_to).into_response();
@@ -644,20 +682,29 @@ fn safe_return_path(origin: &str, path: &str) -> Result<String, Error> {
         return Err(Error::Invalid);
     }
     // Encoded separators and controls can be reinterpreted by intermediaries.
-    for pair in path.as_bytes().windows(3) {
-        if let [b'%', first, second] = pair {
-            let hex = |byte: u8| char::from(byte).to_digit(16);
-            if let (Some(high), Some(low)) = (hex(*first), hex(*second)) {
-                let decoded = high * 16 + low;
-                if decoded < 32 || decoded == 127 || decoded == u32::from(b'\\') || decoded == u32::from(b'/') {
-                    return Err(Error::Invalid);
-                }
-            }
+    // Read through repeated encoding: `%252F` becomes a slash if decoded twice.
+    for encoded in path.as_bytes().split(|byte| *byte == b'%').skip(1) {
+        let mut encoded = encoded;
+        while let Some(rest) = encoded.strip_prefix(b"25") {
+            encoded = rest;
+        }
+        let [first, second, ..] = encoded else { continue };
+        let hex = |byte: u8| char::from(byte).to_digit(16);
+        let (Some(high), Some(low)) = (hex(*first), hex(*second)) else {
+            continue;
+        };
+        // URL encoders leave letters and digits alone. Encoding one can hide
+        // another escape, as in `%25%32%46`.
+        if char::from_u32(high * 16 + low)
+            .is_some_and(|c| c.is_ascii_control() || c.is_ascii_alphanumeric() || matches!(c, '/' | '\\'))
+        {
+            return Err(Error::Invalid);
         }
     }
     let base = Url::parse(origin).map_err(|_| Error::Internal)?;
     let target = base.join(path).map_err(|_| Error::Invalid)?;
-    if target.origin() != base.origin() {
+    // Dot segments can leave a path that reads as an authority on its own.
+    if target.origin() != base.origin() || target.path().starts_with("//") {
         return Err(Error::Invalid);
     }
     Ok(path.to_owned())

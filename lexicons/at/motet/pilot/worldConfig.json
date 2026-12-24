@@ -1,0 +1,25 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.worldConfig",
+	"description": "World-authored settings. Use only with the matching group profile. A private World stores these in its GM Space, never its public repository.",
+	"defs": {
+		"main": {
+			"type": "record",
+			"key": "literal:self",
+			"record": {
+				"type": "object",
+				"required": ["profileCid", "config"],
+				"properties": {
+					"profileCid": {
+						"type": "string",
+						"format": "cid"
+					},
+					"config": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#config"
+					}
+				}
+			}
+		}
+	}
+}

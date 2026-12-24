@@ -1,0 +1,252 @@
+//! The caller selects a World, not a host. Forward only a validated command
+//! under the active player's grant, then check the audience of the reply.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::response::{IntoResponse as _, Response};
+use motet_lexicons::at_motet_pilot_play_applications::{ApplicationsInput, ApplicationsOutput};
+use motet_lexicons::at_motet_pilot_play_manageworld::{ManageWorldInput, ManageWorldOutput};
+use motet_lexicons::at_motet_pilot_worlddefs::Application;
+use motet_lexicons::{
+    at_motet_pilot_applications as applications, at_motet_pilot_manageworld as management,
+    at_motet_pilot_play_applications as review, at_motet_pilot_play_manageworld as owner,
+};
+use motet_xrpc::server::{Input, Service};
+use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{client_error, forbidden, invalid, service_token_error, upstream};
+use crate::api::State;
+use crate::auth::{self, store::SessionRef};
+use crate::writes::client::{ClientError, Target};
+use crate::writes::post::decode_input;
+
+const MANAGEMENT: Method = Method {
+    nsid: management::NSID,
+    kind: Kind::Procedure,
+    access: Access::AppviewSession,
+    max_body: 128 * 1024,
+};
+const APPLICATIONS: Method = Method {
+    nsid: applications::NSID,
+    max_body: 32 * 1024,
+    ..MANAGEMENT
+};
+
+pub(super) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
+    service.method(MANAGEMENT, manage).method(APPLICATIONS, apply)
+}
+
+pub(crate) async fn session(
+    state: &State,
+    caller: &Caller,
+    input: &Input,
+    actor: &str,
+) -> Result<SessionRef, XrpcError> {
+    let Caller::AppviewSession { did, .. } = caller else {
+        return Err(XrpcError::AuthRequired);
+    };
+    if actor != did || !auth::matches_account(&input.headers, did, true) {
+        return Err(forbidden());
+    }
+    let (_, session) = state.auth.delegated_session(caller, &input.headers).await?;
+    Ok(session)
+}
+
+pub(crate) async fn send(
+    state: &State,
+    session: &SessionRef,
+    world: &str,
+    method: &str,
+    request: &(impl Serialize + Sync),
+) -> Result<Value, XrpcError> {
+    let target = state.client.world_target(world).await.map_err(client_error)?;
+    send_to(state, session, &target, method, request).await
+}
+
+async fn send_to(
+    state: &State,
+    session: &SessionRef,
+    target: &Target,
+    method: &str,
+    request: &(impl Serialize + Sync),
+) -> Result<Value, XrpcError> {
+    let token = state
+        .auth
+        .pds()
+        .scoped_service_token_by_ref(session, target.audience(), method)
+        .await
+        .map_err(service_token_error)?;
+    let body = serde_json::to_value(request).map_err(|_| XrpcError::Internal)?;
+    state
+        .client
+        .post(target, &token, method, &body)
+        .await
+        .map_err(|error| match error {
+            // Never echo a remote validation message that may contain an answer.
+            ClientError::InvalidRequest(_) => invalid("the World refused this request"),
+            other => client_error(other),
+        })
+}
+
+async fn manage(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let form: management::ManageWorldInput = decode_input(&input, "invalid World settings")?;
+    let current_session = session(&state, &caller, &input, &form.actor).await?;
+    let request = ManageWorldInput {
+        world: form.world,
+        action: form.action,
+        op: form.op,
+        revision: form.revision,
+        details: form.details,
+        extra: form.extra,
+    };
+    if !request.valid() {
+        return Err(invalid("invalid World settings"));
+    }
+    let target = state.client.world_target(&request.world).await.map_err(client_error)?;
+    let read = ManageWorldInput {
+        world: request.world.clone(),
+        action: "get".into(),
+        revision: None,
+        op: None,
+        details: None,
+        extra: serde_json::Map::new(),
+    };
+    // Never send an edit first and only then discover that this session
+    // cannot manage a members-only World. The tenor checks visibility in
+    // the revision under its write lock and recognizes completed retries.
+    let current = settings(&state, &current_session, &target, &read).await?;
+    if current.members_only {
+        super::member_worlds::require_private_session(&state, &input.headers, &form.actor).await?;
+    }
+    if request.action == "get" {
+        return Ok(Json(current).into_response());
+    }
+    let session = session(&state, &caller, &input, &form.actor).await?;
+    let saved = settings(&state, &session, &target, &request).await?;
+    if saved.members_only != current.members_only || saved.public != current.public {
+        return Err(upstream());
+    }
+    Ok(Json(saved).into_response())
+}
+
+async fn settings(
+    state: &State,
+    session: &SessionRef,
+    target: &Target,
+    request: &ManageWorldInput,
+) -> Result<ManageWorldOutput, XrpcError> {
+    let reply = send_to(state, session, target, owner::NSID, request).await?;
+    let settings: ManageWorldOutput = serde_json::from_value(reply).map_err(|_| upstream())?;
+    if !matches_settings(request, &settings) {
+        return Err(upstream());
+    }
+    Ok(settings)
+}
+
+fn matches_settings(request: &ManageWorldInput, settings: &ManageWorldOutput) -> bool {
+    if !settings.extra.is_empty()
+        || settings.world != request.world
+        || !super::membership::valid_revision(&settings.revision)
+        || !settings.details.readable()
+        || (settings.members_only && settings.public)
+        || (!settings.public && settings.details.join_policy != "invite")
+    {
+        return false;
+    }
+    let Some(requested) = &request.details else { return true };
+    let saved = &settings.details;
+    // On the first owner edit a legacy profile gets a matching empty configuration.
+    requested.display_name == saved.display_name
+        && requested.description == saved.description
+        && requested.join_policy == saved.join_policy
+        && match (&requested.config, &saved.config) {
+            (Some(expected), Some(actual)) => expected == actual,
+            (None, Some(actual)) => serde_json::to_value(actual).is_ok_and(|v| v == serde_json::json!({})),
+            _ => false,
+        }
+}
+
+async fn apply(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let form: applications::ApplicationsInput = decode_input(&input, "invalid application request")?;
+    let session = session(&state, &caller, &input, &form.actor).await?;
+    let request = ApplicationsInput {
+        world: form.world,
+        action: form.action,
+        op: form.op,
+        revision: form.revision,
+        version: form.version,
+        member: form.member,
+        answers: form.answers,
+        note: form.note,
+        cursor: form.cursor,
+        extra: form.extra,
+    };
+    if !request.valid() {
+        return Err(invalid("invalid application request"));
+    }
+    let response = send(&state, &session, &request.world, review::NSID, &request).await?;
+    let reply: ApplicationsOutput = serde_json::from_value(response).map_err(|_| upstream())?;
+    if !matches_application(&request, &form.actor, &reply) {
+        return Err(upstream());
+    }
+    Ok(Json(reply).into_response())
+}
+
+fn matches_application(request: &ApplicationsInput, actor: &str, reply: &ApplicationsOutput) -> bool {
+    if request.world != reply.world
+        || !reply.extra.is_empty()
+        || !super::membership::valid_revision(&reply.revision)
+        || (reply.member && reply.invited == Some(true))
+        || !reply.details.readable()
+        || reply.join_policy != reply.details.join_policy
+        || (!reply.closed && (reply.join_policy == "invite" || reply.details.config.is_none()))
+        || reply.remaining.is_some_and(|remaining| !(0..=100).contains(&remaining))
+        || !reply.applications.iter().all(Application::valid)
+    {
+        return false;
+    }
+    let entries = &reply.applications;
+    if request.action != "list" {
+        // Even a replay may return no application if the roster superseded it.
+        let subject = request.member.as_deref().unwrap_or(actor);
+        return reply.cursor.is_none()
+            && entries.len() <= 1
+            && entries.first().is_none_or(|entry| entry.member == subject);
+    }
+    let mut previous = request.cursor.as_deref();
+    for entry in entries {
+        if !matches!(entry.status.as_str(), "pending" | "revise")
+            || previous.is_some_and(|did| entry.member.as_str() <= did)
+        {
+            return false;
+        }
+        previous = Some(&entry.member);
+    }
+    entries.len() <= 10 && (reply.cursor.is_none() || (entries.len() == 10 && reply.cursor.as_deref() == previous))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// An owner-only list accidentally returned to a status request would
+    /// disclose another player's application, even on a single-row page.
+    #[test]
+    fn personal_status_cannot_include_another_players_application() {
+        let request = serde_json::from_value(json!({"world":"did:web:game.test","action":"status"})).unwrap();
+        let reply = serde_json::from_value(json!({
+            "world":"did:web:game.test","revision":"current","closed":false,"member":false,"joinPolicy":"open",
+            "details":{"displayName":"The watch","joinPolicy":"open","config":{}},
+            "applications":[{"member":"did:web:player.test","version":"3jzfcijpj2z2a","revision":"old",
+                "status":"declined","updatedAt":"2026-01-02T03:04:05Z","note":"Only for you"}]
+        }))
+        .unwrap();
+        assert!(matches_application(&request, "did:web:player.test", &reply));
+        assert!(!matches_application(&request, "did:web:someone.test", &reply));
+    }
+}

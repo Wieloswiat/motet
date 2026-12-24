@@ -1,0 +1,133 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.listWorldCharacters",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Current public cards used in visible, admitted in-character posts in this World. Filter by author or search name and epithet. Supply both author and rkey to page the scenes for one character instead. Not a roster or approval list.",
+			"parameters": {
+				"type": "params",
+				"required": ["world"],
+				"properties": {
+					"world": {
+						"type": "string",
+						"format": "did"
+					},
+					"author": {
+						"type": "string",
+						"format": "did"
+					},
+					"rkey": {
+						"type": "string",
+						"format": "tid"
+					},
+					"q": {
+						"type": "string",
+						"maxLength": 640
+					},
+					"cursor": {
+						"type": "string",
+						"maxLength": 32
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["characters"],
+					"properties": {
+						"characters": {
+							"type": "array",
+							"maxLength": 24,
+							"items": {
+								"type": "ref",
+								"ref": "#entry"
+							}
+						},
+						"scenes": {
+							"type": "array",
+							"maxLength": 24,
+							"items": {
+								"type": "ref",
+								"ref": "#appearance"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"maxLength": 32
+						}
+					}
+				}
+			}
+		},
+		"entry": {
+			"type": "object",
+			"required": ["author", "card", "posts", "sceneCount", "firstAt", "lastAt"],
+			"properties": {
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"handle": {
+					"type": "string",
+					"format": "handle"
+				},
+				"displayName": {
+					"type": "string",
+					"maxLength": 640
+				},
+				"card": {
+					"type": "ref",
+					"ref": "at.motet.pilot.listCharacters#card"
+				},
+				"posts": {
+					"type": "integer",
+					"minimum": 1
+				},
+				"sceneCount": {
+					"type": "integer",
+					"minimum": 1
+				},
+				"firstAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"lastAt": {
+					"type": "string",
+					"format": "datetime"
+				}
+			}
+		},
+		"appearance": {
+			"type": "object",
+			"required": ["scene", "title", "posts", "lastAt", "place"],
+			"properties": {
+				"scene": {
+					"type": "string",
+					"maxLength": 512
+				},
+				"title": {
+					"type": "string",
+					"maxLength": 1200
+				},
+				"location": {
+					"type": "string",
+					"maxLength": 512
+				},
+				"posts": {
+					"type": "integer",
+					"minimum": 1
+				},
+				"lastAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"place": {
+					"type": "ref",
+					"ref": "at.motet.pilot.queryDefs#place"
+				}
+			}
+		}
+	}
+}

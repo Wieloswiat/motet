@@ -46,7 +46,19 @@ pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request:
     let method = path.ok().map(|Path(nsid)| nsid);
     let read = method.as_deref().is_some_and(read_wire::is_method);
     let private = read
-        || method.as_deref() == Some(motet_lexicons::at_motet_pilot_membership::NSID)
+        || method.as_deref().is_some_and(crate::inbox::is_method)
+        || method.as_deref().is_some_and(crate::moderation::is_method)
+        || matches!(
+            method.as_deref(),
+            Some(
+                motet_lexicons::at_motet_pilot_membership::NSID
+                    | motet_lexicons::at_motet_pilot_manageworld::NSID
+                    | motet_lexicons::at_motet_pilot_editlore::NSID
+                    | motet_lexicons::at_motet_pilot_applications::NSID
+                    | motet_lexicons::at_motet_pilot_getprofile::NSID
+                    | motet_lexicons::at_motet_pilot_updateprofile::NSID
+            )
+        )
         || method.as_deref() == Some(motet_lexicons::at_motet_pilot_listmemberworlds::NSID)
         || method
             .as_deref()

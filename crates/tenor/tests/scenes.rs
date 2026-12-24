@@ -32,6 +32,9 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+#[path = "fixtures/applications.rs"]
+mod applications;
+
 #[path = "fixtures/audit_space.rs"]
 mod audit_space;
 
@@ -42,6 +45,11 @@ mod cutoff;
 
 #[path = "fixtures/invited.rs"]
 mod invited;
+
+#[path = "fixtures/lore.rs"]
+mod lore;
+#[path = "fixtures/management.rs"]
+mod management;
 
 #[path = "fixtures/member_worlds.rs"]
 mod member_worlds;
@@ -57,6 +65,7 @@ const OWNER: &str = "did:plc:oooooooooooooooooooooooo";
 const GM: &str = "did:plc:gm";
 const PLAYER: &str = "did:plc:player";
 const MEMBER: &str = "did:plc:member";
+const LATE_APPLICANT: &str = "did:plc:llllllllllllllllllllllll";
 const STRANGER: &str = "did:plc:ssssssssssssssssssssssss";
 const OPEN: &str = "at.motet.pilot.play.openScene";
 const SET_CAST: &str = "at.motet.pilot.play.setSceneCast";
@@ -217,7 +226,19 @@ impl Fixture {
         Self::with_scene_policy(false).await
     }
 
+    async fn public() -> Self {
+        let profile = ProfileInput {
+            public: true,
+            ..ProfileInput::default()
+        };
+        Self::with_profile(false, profile).await
+    }
+
     async fn with_scene_policy(members_only: bool) -> Self {
+        Self::with_profile(members_only, ProfileInput::default()).await
+    }
+
+    async fn with_profile(members_only: bool, profile: ProfileInput) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let handle = running(
             Shard::open(Arc::clone(&store), "scenes", Arc::new(MasterKey::from_bytes(&[64; 32])))
@@ -225,10 +246,7 @@ impl Fixture {
                 .expect("fresh scene shard opens"),
         );
         handle
-            .run(Setup {
-                members_only,
-                profile: ProfileInput::default(),
-            })
+            .run(Setup { members_only, profile })
             .await
             .expect("setup reaches writer")
             .expect("World bootstrap succeeds");
@@ -247,7 +265,7 @@ impl Fixture {
             .expect("hosting configuration"),
         );
         let signing = generate_key(KeyType::K256Private).expect("PDS signing key");
-        for did in [OWNER, GM, PLAYER, MEMBER, STRANGER] {
+        for did in [OWNER, GM, PLAYER, MEMBER, STRANGER, LATE_APPLICANT] {
             let public = to_public(&signing).expect("public PDS key").to_string();
             let document = Document {
                 context: Vec::new(),

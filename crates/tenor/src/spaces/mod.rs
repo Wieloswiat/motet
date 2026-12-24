@@ -228,7 +228,9 @@ pub async fn write_as_world(
     // pending invitation. Otherwise an ejected member could accept it later.
     for write in &writes {
         if write.collection == Membership::NSID {
-            txn.delete(keys::invitation(&Did::new(&space.space_did), &write.rkey));
+            let world = Did::new(&space.space_did);
+            txn.delete(keys::invitation(&world, &write.rkey));
+            crate::applications::supersede(txn, &world, &write.rkey);
         }
     }
     let access_changes = notify::AccessChanges::from_writes(&writes);
@@ -362,12 +364,11 @@ async fn validate_authority_records(txn: &Txn<'_>, space: &SpaceUri, writes: &[S
             .iter()
             .any(|write| matches!(write.collection.as_str(), Membership::NSID | Role::NSID))
         && crate::world::members_only_scenes(txn, &world).await?;
-    let mut added_roles = BTreeSet::new();
-    for write in writes {
-        if write.collection == Role::NSID && write.action != OpAction::Delete {
-            added_roles.insert(write.rkey.as_str());
-        }
-    }
+    let added_roles = writes
+        .iter()
+        .filter(|write| write.collection == Role::NSID && write.action != OpAction::Delete)
+        .map(|write| write.rkey.as_str())
+        .collect();
     for write in writes {
         if matches!(
             write.collection.as_str(),
@@ -395,6 +396,7 @@ async fn validate_authority_records(txn: &Txn<'_>, space: &SpaceUri, writes: &[S
         if write.collection == AccessRecord::NSID {
             let access: AccessRecord =
                 atproto_dasl::from_slice(value).map_err(|e| SpaceError::Invalid(e.to_string()))?;
+            crate::management::check_meta_access(txn, space, &access).await?;
             if access.public == Some(true)
                 && space.space_key.as_str() == "self"
                 && matches!(space.space_type.as_str(), MEMBERS | GMS)
@@ -698,6 +700,8 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
                     "rpc:at.motet.pilot.play.openScene".into(),
                     "rpc:at.motet.pilot.play.setSceneCast".into(),
                     "rpc:at.motet.pilot.play.closeScene".into(),
+                    "rpc:at.motet.pilot.play.editLore".into(),
+                    "repo:at.motet.pilot.page".into(),
                 ],
                 extra: serde_json::Map::new(),
             },

@@ -399,10 +399,14 @@ pub(crate) async fn pause(pool: &PgPool, job: &Job, owner: &str, outcome: &Value
 /// Binds unfinished work to a newly authenticated session for the same DID.
 ///
 /// The caller must verify the session and DID before invoking this function.
-/// A worker already in flight keeps its lease and is fenced on completion.
+/// A worker already in flight keeps its lease and is fenced on completion by
+/// the new session. If the session itself was renewed, take the lease instead,
+/// or a late failure of the old grant would pause the resumed job.
 pub async fn resume_account<'e>(exec: impl sqlx::PgExecutor<'e>, did: &str, session: &SessionRef) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE service.outbox SET session_id = $2, \
+         lease_owner = CASE WHEN session_id IS DISTINCT FROM $2 THEN lease_owner END, \
+         lease_until = CASE WHEN session_id IS DISTINCT FROM $2 THEN lease_until END, \
          next_attempt_at = CASE WHEN paused THEN clock_timestamp() ELSE next_attempt_at END, paused = false \
          WHERE account = $1 AND kind = $3 AND state = 'queued'",
     )

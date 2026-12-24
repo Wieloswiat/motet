@@ -7,7 +7,11 @@
 			"type": "space",
 			"key": "literal:self",
 			"title": "World GMs",
-			"collections": ["group.opensocial.access", "at.motet.pilot.audit"]
+			"collections": [
+				"group.opensocial.access",
+				"at.motet.pilot.audit",
+				"at.motet.pilot.worldConfig"
+			]
 		}
 	}
 }

@@ -44,6 +44,9 @@
 			},
 			"errors": [
 				{
+					"name": "OAuthSessionRequired"
+				},
+				{
 					"name": "Forbidden"
 				},
 				{

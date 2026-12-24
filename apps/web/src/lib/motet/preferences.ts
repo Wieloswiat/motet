@@ -1,13 +1,20 @@
 import type { CompileOptions, ReaderPrefs } from '@motet/design/engine';
 
-export type ThemeChoice = 'system' | 'light' | 'dark' | 'contrast-light' | 'contrast-dark';
+export type ThemeChoice = 'system' | 'world' | 'light' | 'dark';
+
+export type ReadingFont = NonNullable<ReaderPrefs['readingFont']>;
+
+export const TEXT_SIZE = { min: 85, max: 150, step: 5 } as const;
 
 export type ParagraphChoice = 'world' | 'spaced' | 'indented';
 
-export type DensityChoice = 'comfortable' | 'standard' | 'compact';
+export type DensityChoice = 'world' | 'comfortable' | 'standard' | 'compact';
 
 export interface StoredPreferences {
 	theme: ThemeChoice;
+	highContrast: boolean;
+	readingFont: ReadingFont;
+	textSize: number;
 	plain: boolean;
 	decoration: 'on' | 'off';
 	plainDisplay: boolean;
@@ -23,51 +30,33 @@ export const PREFS_COOKIE = 'motet_reader';
 
 export const DEFAULT_PREFERENCES: StoredPreferences = {
 	theme: 'system',
+	highContrast: false,
+	readingFont: 'world',
+	textSize: 100,
 	plain: false,
 	decoration: 'on',
 	plainDisplay: false,
 	paragraphs: 'world',
-	density: 'standard',
+	density: 'world',
 	reduceMotion: false,
 	reduceTransparency: false,
 	hideCounts: false,
 	focus: false
 };
 
-const VALID_THEMES: readonly ThemeChoice[] = [
-	'system',
-	'light',
-	'dark',
-	'contrast-light',
-	'contrast-dark'
-];
-
+const VALID_THEMES: readonly ThemeChoice[] = ['world', 'system', 'light', 'dark'];
+const VALID_FONTS: readonly ReadingFont[] = ['world', 'serif', 'sans', 'system'];
 const VALID_PARAGRAPHS: readonly ParagraphChoice[] = ['world', 'spaced', 'indented'];
-const VALID_DENSITIES: readonly DensityChoice[] = ['comfortable', 'standard', 'compact'];
+const VALID_DENSITIES: readonly DensityChoice[] = ['world', 'comfortable', 'standard', 'compact'];
 
-function matchTheme(value: string | boolean | undefined): ThemeChoice {
-	return VALID_THEMES.find((entry) => entry === value) ?? DEFAULT_PREFERENCES.theme;
-}
-
-function matchParagraphs(value: string | boolean | undefined): ParagraphChoice {
-	return VALID_PARAGRAPHS.find((entry) => entry === value) ?? DEFAULT_PREFERENCES.paragraphs;
-}
-
-function matchDensity(value: string | boolean | undefined): DensityChoice {
-	return VALID_DENSITIES.find((entry) => entry === value) ?? DEFAULT_PREFERENCES.density;
-}
-
-interface RawPreferences {
-	theme?: string | boolean;
-	plain?: string | boolean;
-	decoration?: string | boolean;
-	plainDisplay?: string | boolean;
-	paragraphs?: string | boolean;
-	density?: string | boolean;
-	reduceMotion?: string | boolean;
-	reduceTransparency?: string | boolean;
-	hideCounts?: string | boolean;
-	focus?: string | boolean;
+function textSize(value?: number): number {
+	return value !== undefined &&
+		Number.isInteger(value) &&
+		value >= TEXT_SIZE.min &&
+		value <= TEXT_SIZE.max &&
+		(value - TEXT_SIZE.min) % TEXT_SIZE.step === 0
+		? value
+		: DEFAULT_PREFERENCES.textSize;
 }
 
 /** Parse a URL-encoded JSON cookie value into validated reader preferences. */
@@ -75,15 +64,36 @@ export function parsePreferencesCookie(raw: string | undefined): StoredPreferenc
 	if (!raw) return { ...DEFAULT_PREFERENCES };
 
 	try {
-		const parsed: RawPreferences = JSON.parse(decodeURIComponent(raw));
+		const parsed: Partial<Omit<StoredPreferences, 'theme'>> & { theme?: string } = JSON.parse(
+			decodeURIComponent(raw)
+		);
+
+		// Earlier cookies pinned contrast and mode together.
+		const theme =
+			parsed.theme === 'contrast-light'
+				? 'light'
+				: parsed.theme === 'contrast-dark'
+					? 'dark'
+					: parsed.theme;
 
 		return {
-			theme: matchTheme(parsed.theme),
+			theme: VALID_THEMES.find((mode) => mode === theme) ?? DEFAULT_PREFERENCES.theme,
+			highContrast:
+				parsed.highContrast === true ||
+				parsed.theme === 'contrast-light' ||
+				parsed.theme === 'contrast-dark',
+			readingFont:
+				VALID_FONTS.find((font) => font === parsed.readingFont) ?? DEFAULT_PREFERENCES.readingFont,
+			textSize: textSize(parsed.textSize),
 			plain: parsed.plain === true,
 			decoration: parsed.decoration === 'off' ? 'off' : 'on',
 			plainDisplay: parsed.plainDisplay === true,
-			paragraphs: matchParagraphs(parsed.paragraphs),
-			density: matchDensity(parsed.density),
+			paragraphs:
+				VALID_PARAGRAPHS.find((style) => style === parsed.paragraphs) ??
+				DEFAULT_PREFERENCES.paragraphs,
+			density:
+				VALID_DENSITIES.find((density) => density === parsed.density) ??
+				DEFAULT_PREFERENCES.density,
 			reduceMotion: parsed.reduceMotion === true,
 			reduceTransparency: parsed.reduceTransparency === true,
 			hideCounts: parsed.hideCounts === true,
@@ -99,44 +109,59 @@ export function serializePreferencesCookie(prefs: StoredPreferences): string {
 	return encodeURIComponent(JSON.stringify(prefs));
 }
 
-/** Render root `<html>` attributes on SSR so first paint matches persisted preferences without flash. */
+function rootAttributes(prefs: StoredPreferences) {
+	const { theme, highContrast } = prefs;
+	const pinned = theme === 'light' || theme === 'dark';
+
+	return {
+		'data-theme': pinned ? (highContrast ? `contrast-${theme}` : theme) : null,
+		'data-contrast': highContrast ? 'high' : null,
+		'data-reading-font': prefs.readingFont === 'world' ? null : prefs.readingFont,
+		'data-density': prefs.density === 'world' ? null : prefs.density,
+		'data-paragraphs': prefs.paragraphs === 'world' ? null : prefs.paragraphs,
+		'data-reduce-motion': prefs.reduceMotion ? '' : null,
+		'data-reduce-transparency': prefs.reduceTransparency ? '' : null,
+		'data-hide-counts': prefs.hideCounts ? 'on' : null,
+		'data-focus': prefs.focus ? 'on' : null
+	};
+}
+
+/** Render the validated cookie on `<html>` before World scopes mount. */
 export function htmlAttributesFor(prefs: StoredPreferences): string {
 	const attrs: string[] = [];
 
-	if (prefs.theme !== 'system') attrs.push(`data-theme="${prefs.theme}"`);
+	for (const [name, value] of Object.entries(rootAttributes(prefs))) {
+		if (value !== null) attrs.push(` ${name}="${value}"`);
+	}
 
-	if (prefs.reduceMotion) attrs.push('data-reduce-motion=""');
+	if (prefs.textSize !== DEFAULT_PREFERENCES.textSize) {
+		attrs.push(` style="--text-scale:${prefs.textSize / 100}"`);
+	}
 
-	if (prefs.reduceTransparency) attrs.push('data-reduce-transparency=""');
-
-	if (prefs.hideCounts) attrs.push('data-hide-counts="on"');
-
-	if (prefs.focus) attrs.push('data-focus="on"');
-
-	return attrs.length > 0 ? ` ${attrs.join(' ')}` : '';
+	return attrs.join('');
 }
 
 /** Convert stored preferences into Motet engine compileWorld() options. */
 export function toCompileOptions(prefs: StoredPreferences): CompileOptions {
-	const reader: ReaderPrefs = {
-		plain: prefs.plain,
-		decoration: prefs.decoration,
-		plainDisplay: prefs.plainDisplay,
-		paragraphs: prefs.paragraphs,
-		density: prefs.density,
-		reduceMotion: prefs.reduceMotion,
-		reduceTransparency: prefs.reduceTransparency,
-		hideCounts: prefs.hideCounts,
-		focus: prefs.focus
+	const { theme, highContrast, textSize, density, ...reader } = prefs;
+
+	const opts: CompileOptions = {
+		reader: {
+			...reader,
+			textScale: textSize / 100,
+			coarse: typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches,
+			density: density === 'world' ? undefined : density
+		}
 	};
 
-	const opts: CompileOptions = { reader };
+	if (theme === 'light' || theme === 'dark') {
+		opts.mode = theme;
+		opts.contrast = 'standard';
+	} else if (theme === 'world' && !prefs.plain) {
+		opts.mode = 'world';
+	}
 
-	if (prefs.theme === 'light' || prefs.theme === 'contrast-light') opts.mode = 'light';
-	else if (prefs.theme === 'dark' || prefs.theme === 'contrast-dark') opts.mode = 'dark';
-
-	if (prefs.theme === 'contrast-light' || prefs.theme === 'contrast-dark') opts.contrast = 'high';
-	else if (prefs.theme === 'light' || prefs.theme === 'dark') opts.contrast = 'standard';
+	if (highContrast) opts.contrast = 'high';
 
 	return opts;
 }
@@ -164,20 +189,16 @@ function applyRootAttributes(prefs: StoredPreferences): void {
 	if (typeof document === 'undefined') return;
 	const root = document.documentElement;
 
-	if (prefs.theme === 'system') root.removeAttribute('data-theme');
-	else root.setAttribute('data-theme', prefs.theme);
+	for (const [name, value] of Object.entries(rootAttributes(prefs))) {
+		// Rewriting data-theme would trigger a second compilation in every mounted World.
+		if (root.getAttribute(name) === value) continue;
 
-	if (prefs.reduceMotion) root.setAttribute('data-reduce-motion', '');
-	else root.removeAttribute('data-reduce-motion');
+		if (value === null) root.removeAttribute(name);
+		else root.setAttribute(name, value);
+	}
 
-	if (prefs.reduceTransparency) root.setAttribute('data-reduce-transparency', '');
-	else root.removeAttribute('data-reduce-transparency');
-
-	if (prefs.hideCounts) root.setAttribute('data-hide-counts', 'on');
-	else root.removeAttribute('data-hide-counts');
-
-	if (prefs.focus) root.setAttribute('data-focus', 'on');
-	else root.removeAttribute('data-focus');
+	if (prefs.textSize === DEFAULT_PREFERENCES.textSize) root.style.removeProperty('--text-scale');
+	else root.style.setProperty('--text-scale', String(prefs.textSize / 100));
 }
 
 export function getPreferences(): StoredPreferences {

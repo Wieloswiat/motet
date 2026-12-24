@@ -12,6 +12,8 @@ pub struct Card {
     pub created_at: String,
     pub name: String,
     pub rkey: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<super::at_motet_pilot_character::Sheet>,
     /// Typst source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,

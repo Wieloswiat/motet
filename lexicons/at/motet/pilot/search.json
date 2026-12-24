@@ -1,0 +1,166 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.search",
+	"defs": {
+		"main": {
+			"type": "query",
+			"description": "Find public records, one kind at a time. Posts must be currently admitted. Search for public Worlds with searchWorlds.",
+			"parameters": {
+				"type": "params",
+				"required": ["kind"],
+				"properties": {
+					"kind": {
+						"type": "string",
+						"knownValues": ["posts", "scenes", "characters", "people", "lore"]
+					},
+					"q": {
+						"type": "string",
+						"maxLength": 2048
+					},
+					"world": {
+						"type": "string",
+						"maxLength": 2048,
+						"description": "One World DID or handle."
+					},
+					"genre": {
+						"type": "string",
+						"maxLength": 2048,
+						"description": "One or more comma-separated World genres."
+					},
+					"language": {
+						"type": "string",
+						"maxLength": 512,
+						"description": "One or more comma-separated language tags."
+					},
+					"by": {
+						"type": "string",
+						"maxLength": 2048,
+						"description": "Author DID or handle."
+					},
+					"character": {
+						"type": "string",
+						"maxLength": 640,
+						"description": "Speaking character name."
+					},
+					"lane": {
+						"type": "string",
+						"knownValues": ["ic", "ooc"]
+					},
+					"from": {
+						"type": "string",
+						"description": "Inclusive calendar date, YYYY-MM-DD."
+					},
+					"to": {
+						"type": "string",
+						"description": "Inclusive calendar date, YYYY-MM-DD."
+					},
+					"exact": {
+						"type": "boolean",
+						"default": false
+					},
+					"archived": {
+						"type": "boolean",
+						"default": true,
+						"description": "Include closed scenes and their posts."
+					},
+					"spoilers": {
+						"type": "boolean",
+						"default": false,
+						"description": "Include posts whose only self-label is spoiler."
+					},
+					"sort": {
+						"type": "string",
+						"knownValues": ["relevance", "newest", "oldest"]
+					},
+					"limit": {
+						"type": "integer",
+						"minimum": 1,
+						"maximum": 50,
+						"default": 50
+					},
+					"cursor": {
+						"type": "string",
+						"description": "Continue a previous search with the same filters. Search returns at most the first 1000 matches."
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["hits"],
+					"properties": {
+						"hits": {
+							"type": "array",
+							"maxLength": 50,
+							"items": {
+								"type": "ref",
+								"ref": "#hit"
+							}
+						},
+						"cursor": {
+							"type": "string"
+						}
+					}
+				}
+			}
+		},
+		"hit": {
+			"type": "object",
+			"required": ["uri", "title"],
+			"properties": {
+				"uri": {
+					"type": "string",
+					"format": "at-uri"
+				},
+				"title": {
+					"type": "string"
+				},
+				"snippet": {
+					"type": "string"
+				},
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"worldName": {
+					"type": "string"
+				},
+				"scene": {
+					"type": "string",
+					"format": "record-key"
+				},
+				"place": {
+					"type": "ref",
+					"ref": "at.motet.pilot.queryDefs#place"
+				},
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"authorHandle": {
+					"type": "string",
+					"format": "handle"
+				},
+				"characterName": {
+					"type": "string"
+				},
+				"createdAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"lane": {
+					"type": "string",
+					"knownValues": ["ic", "ooc"]
+				},
+				"archived": {
+					"type": "boolean"
+				},
+				"labeled": {
+					"type": "boolean",
+					"description": "True for a spoiler hit. Keep its snippet folded."
+				}
+			}
+		}
+	}
+}

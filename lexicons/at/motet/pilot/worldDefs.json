@@ -1,0 +1,328 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.worldDefs",
+	"defs": {
+		"details": {
+			"type": "object",
+			"required": ["displayName", "joinPolicy"],
+			"properties": {
+				"displayName": {
+					"type": "string",
+					"maxLength": 640,
+					"maxGraphemes": 64
+				},
+				"description": {
+					"type": "string",
+					"maxLength": 8000,
+					"maxGraphemes": 2000
+				},
+				"joinPolicy": {
+					"type": "string",
+					"enum": ["invite", "open", "approval"]
+				},
+				"config": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#config"
+				}
+			}
+		},
+		"settings": {
+			"type": "object",
+			"description": "The owner’s current view. Public metadata and scene access are independent. Changing settings cannot change either audience.",
+			"required": ["world", "revision", "public", "membersOnly", "details"],
+			"properties": {
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"revision": {
+					"type": "string",
+					"maxLength": 512,
+					"minLength": 1
+				},
+				"public": {
+					"type": "boolean"
+				},
+				"membersOnly": {
+					"type": "boolean"
+				},
+				"details": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#details"
+				}
+			}
+		},
+		"config": {
+			"type": "object",
+			"properties": {
+				"language": {
+					"type": "string",
+					"maxLength": 35,
+					"format": "language"
+				},
+				"genre": {
+					"type": "string",
+					"maxLength": 160
+				},
+				"system": {
+					"type": "string",
+					"maxLength": 160
+				},
+				"pace": {
+					"type": "string",
+					"maxLength": 160
+				},
+				"postLength": {
+					"type": "string",
+					"maxLength": 160
+				},
+				"tags": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"maxLength": 96
+					},
+					"maxLength": 12
+				},
+				"rules": {
+					"type": "string",
+					"maxLength": 8000
+				},
+				"content": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"maxLength": 96
+					},
+					"maxLength": 12
+				},
+				"offScreen": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"maxLength": 96
+					},
+					"maxLength": 12
+				},
+				"never": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"maxLength": 96
+					},
+					"maxLength": 12
+				},
+				"theme": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#theme"
+				},
+				"recruiting": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#recruiting"
+				}
+			}
+		},
+		"theme": {
+			"type": "object",
+			"description": "Only preset IDs, named treatments and six-digit hex colours. Never CSS or external resources.",
+			"required": ["preset"],
+			"properties": {
+				"preset": {
+					"type": "string",
+					"enum": ["motet", "neon", "ashfall", "vellum", "hollow", "ledger", "kepler"]
+				},
+				"mode": {
+					"type": "string",
+					"enum": ["light", "dark"]
+				},
+				"reading": {
+					"type": "string",
+					"enum": ["serif", "sans"]
+				},
+				"corner": {
+					"type": "string",
+					"enum": ["round", "squircle", "bevel", "square"]
+				},
+				"ornament": {
+					"type": "string",
+					"enum": ["none", "rule", "fade", "filigree", "segment"]
+				},
+				"finish": {
+					"type": "string",
+					"enum": ["matte", "satin", "sheen"]
+				},
+				"density": {
+					"type": "string",
+					"enum": ["comfortable", "standard", "compact"]
+				},
+				"paragraphs": {
+					"type": "string",
+					"enum": ["spaced", "indented"]
+				},
+				"display": {
+					"type": "string",
+					"enum": [
+						"motet",
+						"motet-condensed",
+						"source-serif",
+						"oxanium",
+						"big-shoulders-stencil",
+						"cormorant",
+						"grenze-gotisch",
+						"archivo",
+						"mono"
+					]
+				},
+				"primary": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				},
+				"secondary": {
+					"type": "string",
+					"maxLength": 7,
+					"minLength": 7
+				}
+			}
+		},
+		"recruiting": {
+			"type": "object",
+			"description": "The seat limit counts ordinary members and outstanding invitations. Applications require a name and a pace question.",
+			"properties": {
+				"title": {
+					"type": "string",
+					"maxLength": 240
+				},
+				"notice": {
+					"type": "string",
+					"maxLength": 3000
+				},
+				"seats": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100
+				},
+				"closesAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"fields": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#field"
+					},
+					"maxLength": 12
+				}
+			}
+		},
+		"field": {
+			"type": "object",
+			"description": "Keep the same ID when editing a question. Options belong only to choices. The word limit belongs only to long answers.",
+			"required": ["id", "label", "kind", "required"],
+			"properties": {
+				"id": {
+					"type": "string",
+					"maxLength": 36
+				},
+				"label": {
+					"type": "string",
+					"maxLength": 160
+				},
+				"hint": {
+					"type": "string",
+					"maxLength": 320
+				},
+				"kind": {
+					"type": "string",
+					"enum": ["short", "long", "choice", "number"]
+				},
+				"required": {
+					"type": "boolean"
+				},
+				"options": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"maxLength": 96
+					},
+					"maxLength": 12
+				},
+				"multiple": {
+					"type": "boolean"
+				},
+				"limit": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 600
+				}
+			}
+		},
+		"answer": {
+			"type": "object",
+			"required": ["id", "value"],
+			"properties": {
+				"id": {
+					"type": "string",
+					"maxLength": 36
+				},
+				"value": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"maxLength": 4096
+					},
+					"maxLength": 12
+				}
+			}
+		},
+		"application": {
+			"type": "object",
+			"description": "Only submitted questions and answers for this application, never for a newer form. Only the applicant and authorized reviewers may read them.",
+			"required": ["member", "version", "revision", "status", "updatedAt"],
+			"properties": {
+				"member": {
+					"type": "string",
+					"format": "did"
+				},
+				"version": {
+					"type": "string",
+					"maxLength": 13
+				},
+				"revision": {
+					"type": "string",
+					"maxLength": 512,
+					"minLength": 1
+				},
+				"status": {
+					"type": "string",
+					"enum": ["pending", "revise", "declined", "accepted", "withdrawn"]
+				},
+				"updatedAt": {
+					"type": "string",
+					"format": "datetime"
+				},
+				"fields": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#field"
+					},
+					"maxLength": 12
+				},
+				"answers": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#answer"
+					},
+					"maxLength": 12
+				},
+				"note": {
+					"type": "string",
+					"maxLength": 1000
+				}
+			}
+		}
+	}
+}
