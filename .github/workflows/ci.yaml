@@ -89,6 +89,9 @@ jobs:
         # devenv 2.4.0, aligned with the module revision in devenv.lock.
         run: nix profile add github:cachix/devenv/9655d320b8f9df74dbecf681f52a7334574606c3
       # Host-trusted TLS stays in .devenv/state/tls, including in test mode.
+      # Some runners start with another resolver, which can't answer for local names.
+      - name: Use the systemd-resolved stub
+        run: sudo ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
       - name: Set up local TLS
         run: devenv shell -- tls-setup
       # Watch the first run: readiness probes can hang devenv test (cachix/devenv#3215).
