@@ -229,6 +229,20 @@ pub(crate) async fn enqueue(
     Ok(())
 }
 
+/// Drop a deleted World's unpublished decisions.
+pub(crate) async fn discard(txn: &mut Txn<'_>, world: &Did) -> Result<(), SpaceError> {
+    #[derive(Deserialize)]
+    struct Target {
+        world: Did,
+    }
+    for (key, value) in txn.scan(keys::PUBLICATIONS, usize::MAX).await? {
+        if serde_json::from_slice::<Target>(&value)?.world == *world {
+            txn.delete(key.into());
+        }
+    }
+    Ok(())
+}
+
 async fn prior_destination(txn: &Txn<'_>, previous: u64) -> Result<Destination, QueueError> {
     if let Some(value) = txn.get(&keys::publication(previous)).await? {
         return Ok(serde_json::from_slice::<Receipt>(&value)?.destination);

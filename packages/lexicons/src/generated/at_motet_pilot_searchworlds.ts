@@ -5,6 +5,8 @@ import type * as at_motet_pilot_querydefs from './at_motet_pilot_querydefs.js';
 export const SearchWorldsNsid = 'at.motet.pilot.searchWorlds' as const;
 
 export interface SearchWorldsParams {
+  /** Include archived Worlds. */
+  archived?: boolean;
   cursor?: string;
   exact?: boolean;
   /** One or more comma-separated World genres. */

@@ -163,6 +163,7 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
             || nsid == motet_lexicons::at_motet_pilot_play_away::NSID
             || nsid == motet_lexicons::at_motet_pilot_play_sceneturn::NSID
             || nsid == crate::management::METHOD.nsid
+            || nsid == crate::deletion::METHOD.nsid
             || nsid == crate::applications::METHOD.nsid
             || nsid == crate::activity::METHOD.nsid
             || nsid == crate::member_worlds::METHOD.nsid
@@ -225,6 +226,7 @@ fn routes<R: Records + 'static>(
     let service = crate::repo_writes::register(service, &state.shard);
     let service = crate::lore::register(service, &state.shard);
     let service = crate::management::register(service, &state.shard, members_play);
+    let service = crate::deletion::register(service, &state.shard, &state.hosting);
     let service = crate::applications::register(service, &state.shard);
     let service = crate::away::register(service, &state.shard);
     let service = crate::turns::register(service, &state.shard);

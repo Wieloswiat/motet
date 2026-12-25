@@ -17,6 +17,7 @@ export * as at_motet_pilot_createcharacter from './at_motet_pilot_createcharacte
 export * as at_motet_pilot_createpost from './at_motet_pilot_createpost.js';
 export * as at_motet_pilot_deletecharacter from './at_motet_pilot_deletecharacter.js';
 export * as at_motet_pilot_deletepost from './at_motet_pilot_deletepost.js';
+export * as at_motet_pilot_deleteworld from './at_motet_pilot_deleteworld.js';
 export * as at_motet_pilot_dicedefs from './at_motet_pilot_dicedefs.js';
 export * as at_motet_pilot_editlore from './at_motet_pilot_editlore.js';
 export * as at_motet_pilot_finishmembersworld from './at_motet_pilot_finishmembersworld.js';
@@ -58,6 +59,7 @@ export * as at_motet_pilot_page from './at_motet_pilot_page.js';
 export * as at_motet_pilot_play_applications from './at_motet_pilot_play_applications.js';
 export * as at_motet_pilot_play_away from './at_motet_pilot_play_away.js';
 export * as at_motet_pilot_play_closescene from './at_motet_pilot_play_closescene.js';
+export * as at_motet_pilot_play_deleteworld from './at_motet_pilot_play_deleteworld.js';
 export * as at_motet_pilot_play_editlore from './at_motet_pilot_play_editlore.js';
 export * as at_motet_pilot_play_getscenecontrols from './at_motet_pilot_play_getscenecontrols.js';
 export * as at_motet_pilot_play_listactivity from './at_motet_pilot_play_listactivity.js';

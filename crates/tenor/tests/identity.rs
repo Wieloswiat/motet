@@ -1227,3 +1227,40 @@ async fn a_handle_without_the_did_documents_confirmation_is_not_served() {
         .expect("response");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+/// Old links still name a deleted World. Another owner must not receive them,
+/// but the same owner can start over at the same address.
+#[tokio::test]
+async fn a_deleted_worlds_address_stays_with_its_owner() {
+    let f = Fixture::new().await;
+    let reserved = f.reserve("again.motet.test", false).await;
+    let (status, created) = f.create(&reserved, &Fixture::signed(&reserved, &f.rotation)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let old = created["did"].as_str().expect("World DID").to_owned();
+    let (status, body) = f
+        .post("at.motet.pilot.play.deleteWorld", json!({"world": old}), OWNER, &old)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resolve = "/xrpc/com.atproto.identity.resolveHandle?handle=again.motet.test";
+    assert!(!query(f.router(), resolve).await.0.is_success());
+
+    let request = json!({
+        "op": "take-over",
+        "handle": "again.motet.test",
+        "rotationKey": to_public(&f.rotation).expect("public rotation key").to_string(),
+        "tenorRotationKey": false,
+    });
+    let (status, body) = f
+        .post(api::RESERVE_WORLD.nsid, request, OTHER, f.hosting.service_did())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "HandleTaken");
+
+    let reserved = f.reserve("again.motet.test", false).await;
+    let (status, created) = f.create(&reserved, &Fixture::signed(&reserved, &f.rotation)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_ne!(created["did"], old.as_str());
+    let (status, resolved) = query(f.router(), resolve).await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["did"], created["did"]);
+}

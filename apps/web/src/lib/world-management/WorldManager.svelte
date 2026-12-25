@@ -3,6 +3,7 @@
 		at_motet_pilot_manageworld as api,
 		type at_motet_pilot_worlddefs as defs
 	} from '@motet/lexicons';
+	import { resolve } from '$app/paths';
 	import { flushSync, onDestroy, onMount, tick } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { procedure, XrpcError } from '#lib/api.js';
@@ -12,6 +13,7 @@
 	import { guardProse } from '#lib/member-play/leave.js';
 	import About, { aboutIssue, buildDetails } from './About.svelte';
 	import ArchiveWorld from './ArchiveWorld.svelte';
+	import DeleteWorld from './DeleteWorld.svelte';
 	import WorldAbout from './WorldAbout.svelte';
 	import Recruiting, { buildRecruiting, recruitingIssue } from './Recruiting.svelte';
 	import ThemeEditor from './ThemeEditor.svelte';
@@ -31,6 +33,7 @@
 	const about = { label: 'About and rules', icon: 'gavel', key: 'about' } as const;
 	const archive = { label: 'Archive World', icon: 'archive', key: 'archive' } as const;
 	const reopen = { label: 'Reopen World', icon: 'play_arrow', key: 'archive' } as const;
+	const removal = { label: 'Delete World', icon: 'delete', key: 'delete' } as const;
 
 	const sections = [
 		overview,
@@ -44,7 +47,7 @@
 		{ label: 'Theme', icon: 'palette', key: 'theme' }
 	] as const;
 
-	type Section = (typeof sections)[number] | typeof archive | typeof reopen;
+	type Section = (typeof sections)[number] | typeof archive | typeof reopen | typeof removal;
 
 	let applications = $state<{ canLeave: () => boolean }>();
 	let selected = $state<Section>();
@@ -71,6 +74,7 @@
 		const items: Section[] = isPublic ? [...sections] : [about];
 
 		if (canArchive) items.push(archived ? reopen : archive);
+		items.push(removal);
 
 		return items;
 	});
@@ -331,6 +335,17 @@
 							change={changeArchive}
 						/>
 					{/key}
+				{:else if section.key === 'delete'}
+					<DeleteWorld
+						{world}
+						{actor}
+						name={settings.details.displayName}
+						disabled={busy}
+						ondeleted={() => {
+							flushSync(clear);
+							location.assign(resolve('/'));
+						}}
+					/>
 				{:else if section.key === 'about' && archived}
 					<strong dir="auto">{settings.details.displayName}</strong>
 					<WorldAbout

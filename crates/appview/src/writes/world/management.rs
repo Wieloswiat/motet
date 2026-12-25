@@ -6,11 +6,13 @@ use std::sync::Arc;
 use axum::Json;
 use axum::response::{IntoResponse as _, Response};
 use motet_lexicons::at_motet_pilot_play_applications::{ApplicationsInput, ApplicationsOutput};
+use motet_lexicons::at_motet_pilot_play_deleteworld::{DeleteWorldInput, DeleteWorldOutput};
 use motet_lexicons::at_motet_pilot_play_manageworld::{ManageWorldInput, ManageWorldOutput};
 use motet_lexicons::at_motet_pilot_worlddefs::Application;
 use motet_lexicons::{
-    at_motet_pilot_applications as applications, at_motet_pilot_manageworld as management,
-    at_motet_pilot_play_applications as review, at_motet_pilot_play_manageworld as owner,
+    at_motet_pilot_applications as applications, at_motet_pilot_deleteworld as deletion,
+    at_motet_pilot_manageworld as management, at_motet_pilot_play_applications as review,
+    at_motet_pilot_play_deleteworld as host, at_motet_pilot_play_manageworld as owner,
 };
 use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
@@ -18,7 +20,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{client_error, forbidden, invalid, service_token_error, upstream};
-use crate::api::State;
+use crate::api::{State, valid_did};
 use crate::auth::{self, store::SessionRef};
 use crate::writes::client::{ClientError, Target};
 use crate::writes::post::decode_input;
@@ -35,8 +37,17 @@ const APPLICATIONS: Method = Method {
     ..MANAGEMENT
 };
 
+const DELETION: Method = Method {
+    nsid: deletion::NSID,
+    max_body: 4 * 1024,
+    ..MANAGEMENT
+};
+
 pub(super) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
-    service.method(MANAGEMENT, manage).method(APPLICATIONS, apply)
+    service
+        .method(MANAGEMENT, manage)
+        .method(APPLICATIONS, apply)
+        .method(DELETION, delete)
 }
 
 pub(crate) async fn session(
@@ -185,6 +196,26 @@ fn matches_settings(request: &ManageWorldInput, settings: &ManageWorldOutput) ->
             (None, Some(actual)) => serde_json::to_value(actual).is_ok_and(|v| v == serde_json::json!({})),
             _ => false,
         }
+}
+
+/// The World's host decides who may delete it. Its account status, not this
+/// reply, removes the World from public pages.
+async fn delete(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let form: deletion::DeleteWorldInput = decode_input(&input, "invalid World deletion")?;
+    let session = session(&state, &caller, &input, &form.actor).await?;
+    if !form.extra.is_empty() || !valid_did(&form.world) {
+        return Err(invalid("invalid World deletion"));
+    }
+    let request = DeleteWorldInput {
+        world: form.world,
+        extra: form.extra,
+    };
+    let reply = send(&state, &session, &request.world, host::NSID, &request).await?;
+    let reply: DeleteWorldOutput = serde_json::from_value(reply).map_err(|_| upstream())?;
+    if reply.world != request.world || !reply.extra.is_empty() {
+        return Err(upstream());
+    }
+    Ok(Json(reply).into_response())
 }
 
 async fn apply(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {

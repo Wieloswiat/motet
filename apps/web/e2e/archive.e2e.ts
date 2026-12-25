@@ -17,7 +17,7 @@ function articles(page: Page) {
 
 // Closing scenes instead of pausing the World would strand the cast on reopen.
 // A stale public projection could still offer the owner a composer or a new scene.
-test('archiving keeps public posts readable and reopening admits the next post in the same scene', async ({
+test('a World can be archived, reopened in the same scene and then deleted for every reader', async ({
 	page,
 	browser
 }) => {
@@ -114,7 +114,24 @@ test('archiving keeps public posts readable and reopening admits the next post i
 		await guest.reload();
 		await expect(articles(guest)).toContainText([first.value.body, second.value.body]);
 		expect((await sceneProjection(guest, world, scene)).posts).toMatchObject([first, second]);
+
+		await tab('Manage');
+		const remove = page.getByRole('button', { name: 'Delete World', exact: true });
+		await remove.click({ timeout: interactionTimeout });
+		await page
+			.getByRole('region', { name: 'Delete World' })
+			.getByRole('button', { name: 'Delete World', exact: true })
+			.click();
+		const dialog = page.getByRole('dialog').filter({ hasText: world.name });
+		await dialog.getByRole('textbox').fill(world.name);
+		await dialog.getByRole('button', { name: 'Delete for good' }).click();
+		await expect(page).toHaveURL('/', { timeout: interactionTimeout });
 		expect(diagnostics.errors).toEqual([]);
+
+		// Readers lose the World only once the account status has crossed the relay and Tap.
+		await expect
+			.poll(async () => (await guest.goto(sceneUrl))?.status(), { timeout: projectionTimeout })
+			.toBe(404);
 	} finally {
 		await guest.close();
 	}

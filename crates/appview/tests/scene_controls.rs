@@ -161,6 +161,7 @@ async fn service_token(
             SUBMIT,
             MEMBERSHIP,
             "at.motet.pilot.play.manageWorld",
+            "at.motet.pilot.play.deleteWorld",
             "at.motet.pilot.play.openScene",
             "at.motet.pilot.play.setSceneCast",
             "at.motet.pilot.play.closeScene",
@@ -654,6 +655,7 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
     *mode.lock().await = HostReply::Legacy;
     check_scene_places(&app, &other_cookie, &tenor_url).await;
     check_ordered_opening(&app, &other_cookie, &narrowed_cookie, &tenor_url, &handle, &mode).await;
+    check_deletion(&app, &other_cookie, &tenor_url).await;
     pds_task.abort();
     tenor_task.abort();
 }
@@ -687,7 +689,9 @@ async fn procedure(app: &axum::Router, cookie: &str, method: &str, input: &Value
         .header(header::ORIGIN, ORIGIN)
         .header(header::COOKIE, format!("__Host-motet_session={cookie}"))
         .header(header::CONTENT_TYPE, "application/json");
-    let request = if method == "manageWorld" || (method == "openScene" && input.get("turnDays").is_some()) {
+    let request = if matches!(method, "manageWorld" | "deleteWorld")
+        || (method == "openScene" && input.get("turnDays").is_some())
+    {
         request.header("X-Motet-Account", OWNER)
     } else {
         request
@@ -806,6 +810,33 @@ async fn check_scene_places(app: &axum::Router, owner: &str, tenor: &str) {
         let (status, reply) = procedure(app, owner, "openScene", &changed).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "bad {key}: {reply}");
     }
+}
+
+// A form for one account must not delete as another. Afterwards the host must
+// report the account deleted, which is what hides it from public pages.
+async fn check_deletion(app: &axum::Router, owner: &str, tenor: &str) {
+    let forged = json!({"world":WORLD, "actor":AUTHOR});
+    assert_eq!(
+        procedure(app, owner, "deleteWorld", &forged).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let input = json!({"world":WORLD, "actor":OWNER});
+    for _ in 0..2 {
+        assert_eq!(
+            successful_procedure(app, owner, "deleteWorld", &input).await,
+            json!({"world":WORLD})
+        );
+    }
+    let status: Value = reqwest::Client::new()
+        .get(format!("{tenor}/xrpc/com.atproto.sync.getRepoStatus"))
+        .query(&[("did", WORLD)])
+        .send()
+        .await
+        .expect("tenor reports the account")
+        .json()
+        .await
+        .expect("account status");
+    assert_eq!(status, json!({"did":WORLD, "active":false, "status":"deleted"}));
 }
 
 async fn published_opening(tenor: &str, opened: &Value) -> Value {

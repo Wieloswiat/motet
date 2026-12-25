@@ -17,6 +17,7 @@ pub mod at_motet_pilot_createcharacter;
 pub mod at_motet_pilot_createpost;
 pub mod at_motet_pilot_deletecharacter;
 pub mod at_motet_pilot_deletepost;
+pub mod at_motet_pilot_deleteworld;
 pub mod at_motet_pilot_dicedefs;
 pub mod at_motet_pilot_editlore;
 pub mod at_motet_pilot_finishmembersworld;
@@ -58,6 +59,7 @@ pub mod at_motet_pilot_page;
 pub mod at_motet_pilot_play_applications;
 pub mod at_motet_pilot_play_away;
 pub mod at_motet_pilot_play_closescene;
+pub mod at_motet_pilot_play_deleteworld;
 pub mod at_motet_pilot_play_editlore;
 pub mod at_motet_pilot_play_getscenecontrols;
 pub mod at_motet_pilot_play_listactivity;
@@ -192,6 +194,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.createPost", include_str!("../../../../lexicons/at/motet/pilot/createPost.json")),
     ("at.motet.pilot.deleteCharacter", include_str!("../../../../lexicons/at/motet/pilot/deleteCharacter.json")),
     ("at.motet.pilot.deletePost", include_str!("../../../../lexicons/at/motet/pilot/deletePost.json")),
+    ("at.motet.pilot.deleteWorld", include_str!("../../../../lexicons/at/motet/pilot/deleteWorld.json")),
     ("at.motet.pilot.diceDefs", include_str!("../../../../lexicons/at/motet/pilot/diceDefs.json")),
     ("at.motet.pilot.editLore", include_str!("../../../../lexicons/at/motet/pilot/editLore.json")),
     ("at.motet.pilot.finishMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/finishMembersWorld.json")),
@@ -233,6 +236,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.play.applications", include_str!("../../../../lexicons/at/motet/pilot/play/applications.json")),
     ("at.motet.pilot.play.away", include_str!("../../../../lexicons/at/motet/pilot/play/away.json")),
     ("at.motet.pilot.play.closeScene", include_str!("../../../../lexicons/at/motet/pilot/play/closeScene.json")),
+    ("at.motet.pilot.play.deleteWorld", include_str!("../../../../lexicons/at/motet/pilot/play/deleteWorld.json")),
     ("at.motet.pilot.play.editLore", include_str!("../../../../lexicons/at/motet/pilot/play/editLore.json")),
     ("at.motet.pilot.play.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/play/getSceneControls.json")),
     ("at.motet.pilot.play.listActivity", include_str!("../../../../lexicons/at/motet/pilot/play/listActivity.json")),

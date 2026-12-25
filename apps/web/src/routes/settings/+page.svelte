@@ -7,6 +7,7 @@
 	import ReaderMenu from '#lib/components/ReaderMenu.svelte';
 	import { world } from '#lib/motet/world.js';
 	import Invitations from '../admin/Invitations.svelte';
+	import Worlds from '../admin/Worlds.svelte';
 	import AccountDetails from './AccountDetails.svelte';
 	import LanguageTime from './LanguageTime.svelte';
 	import Moderation from './Moderation.svelte';
@@ -36,6 +37,12 @@
 				id: 'invites',
 				label: 'Manage invites',
 				icon: 'mail',
+				hidden: !data.session || !data.canManageInvites
+			},
+			{
+				id: 'worlds',
+				label: 'Delete Worlds',
+				icon: 'delete',
 				hidden: !data.session || !data.canManageInvites
 			}
 		].filter((section) => !('hidden' in section && section.hidden))
@@ -145,6 +152,8 @@
 						<Privacy />
 					{:else if section.id === 'invites' && data.session && data.canManageInvites}
 						<Invitations operator={data.session.did} />
+					{:else if section.id === 'worlds' && data.session && data.canManageInvites}
+						<Worlds operator={data.session.did} />
 					{/if}
 					{#if data.session && (section.id === 'data' || deleting)}
 						<div class="records" hidden={section.id !== 'data'}>

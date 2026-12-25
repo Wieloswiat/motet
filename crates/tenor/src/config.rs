@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::ensure;
-use atproto_identity::validation::validate_service_endpoint;
+use atproto_identity::validation::{is_valid_did_method_plc, validate_service_endpoint};
 use clap::Args;
+use motet_rules::Did;
 use url::Url;
 
 use crate::store::{Reader, keys};
@@ -90,6 +91,10 @@ pub struct Config {
     #[arg(long, env = "MOTET_TENOR_MASTER_KEY_FILE")]
     pub master_key_file: PathBuf,
 
+    /// Accounts that may delete any World here, as comma-separated PLC DIDs.
+    #[arg(long, env = "MOTET_ADMIN_DIDS", default_value = "")]
+    pub admin_dids: String,
+
     #[arg(long, env = "MOTET_PLC_DIRECTORY", default_value = "https://plc.directory")]
     pub plc_directory: String,
 
@@ -120,6 +125,24 @@ impl Config {
             );
         }
         Ok(Some(Url::parse(provider)?))
+    }
+
+    /// Require exact DIDs, not handles. A handle can move to someone else.
+    pub fn operators(&self) -> anyhow::Result<Vec<Did>> {
+        let list = self.admin_dids.trim();
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
+        list.split(',')
+            .map(|did| {
+                let did = did.trim();
+                ensure!(
+                    is_valid_did_method_plc(did),
+                    "MOTET_ADMIN_DIDS needs comma-separated PLC DIDs"
+                );
+                Ok(Did::new(did))
+            })
+            .collect()
     }
 
     /// After `validate_play` and replay, refuse to downgrade a protected shard
@@ -175,6 +198,7 @@ mod tests {
             max_batch: 1,
             checkpoint_every: Duration::from_secs(10),
             master_key_file: PathBuf::new(),
+            admin_dids: String::new(),
             plc_directory: "https://plc.directory".into(),
             allow_private_network: false,
         }
@@ -187,7 +211,6 @@ mod tests {
         use std::sync::Arc;
 
         use bytes::Bytes;
-        use motet_rules::Did;
         use object_store::{ObjectStore, memory::InMemory};
 
         use crate::keys::MasterKey;

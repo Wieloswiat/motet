@@ -686,6 +686,16 @@ pub async fn list_writers_txn(
     Ok(WritersPage { repos, cursor })
 }
 
+/// Drop a deleted World's undelivered notices. Its signing key goes with it.
+pub(crate) async fn discard(txn: &mut Txn<'_>, world: &Did) -> Result<(), SpaceError> {
+    for (key, value) in txn.scan(keys::SPACE_NOTIFY_OUTBOX, usize::MAX).await? {
+        if decode::<Intent>(&value)?.space.space_did == world.as_str() {
+            txn.delete(key.into());
+        }
+    }
+    Ok(())
+}
+
 /// Include lapsed syncers. Every intent retains the generation so recreation cancels it.
 pub async fn queue_deletion(txn: &mut Txn<'_>, space: &SpaceUri, generation: &str) -> Result<(), SpaceError> {
     let current = info_txn(txn, space).await?;

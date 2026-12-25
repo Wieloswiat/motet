@@ -49,6 +49,9 @@ use audit_space::MarkAuditSpaceDeleted;
 #[path = "fixtures/cutoff.rs"]
 mod cutoff;
 
+#[path = "fixtures/deletion.rs"]
+mod deletion;
+
 #[path = "fixtures/invited.rs"]
 mod invited;
 

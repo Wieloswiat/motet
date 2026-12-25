@@ -16,6 +16,7 @@
 //! - [`event`]: firehose events, numbered and stored by the shard.
 //! - [`identity`]: owner-signed PLC reservations, handle resolution and discovery.
 //! - [`world`]: the atomic transition from a reservation to a hosted World.
+//! - [`deletion`]: taking a World out of service and purging its data.
 //! - [`spaces`]: the World's role-derived Space authority and repositories.
 //! - `authorization`: current role grants and member-attributed audit.
 //! - [`admission`]: reading a post back from its author and deciding it in
@@ -37,6 +38,7 @@ mod away;
 mod b64;
 pub mod config;
 pub mod crawl;
+pub mod deletion;
 pub mod dice;
 pub mod event;
 pub mod identity;

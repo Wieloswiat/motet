@@ -7,7 +7,7 @@ use motet_net::identity::DidResolver;
 use motet_net::{Fetcher, Policy};
 use motet_tenor::config::Config;
 use motet_tenor::keys::MasterKey;
-use motet_tenor::{api, identity, pds, shard};
+use motet_tenor::{api, deletion, identity, pds, shard};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 
 #[derive(Parser)]
@@ -36,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn serve(config: Config) -> anyhow::Result<()> {
     let invited = config.validate_play()?;
+    let operators = config.operators()?;
     let bucket = AmazonS3Builder::new()
         .with_endpoint(&config.s3_endpoint)
         .with_bucket_name(&config.s3_bucket)
@@ -76,7 +77,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             config.relay_urls,
         )
         .context("identity configuration")?
-        .with_members_world_writes(config.members_world_writes),
+        .with_members_world_writes(config.members_world_writes)
+        .with_operators(operators),
     );
     let state = Arc::new(api::State {
         shard: handle.clone(),
@@ -140,6 +142,9 @@ async fn maintain(hosting: Arc<identity::Hosting>, handle: shard::Handle) {
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     loop {
         interval.tick().await;
+        if let Err(error) = deletion::purge_deleted(&handle).await {
+            tracing::error!(%error, "deleted World purge failed");
+        }
         loop {
             match handle
                 .run(identity::SweepReservations {

@@ -22,6 +22,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::authorization::ServiceToken;
+use crate::deletion;
 use crate::keys::{KeyError, Purpose};
 use crate::shard::{Handle, Op, SubmitError, Txn, TxnError};
 use crate::store::{ReadError, Reader, keys};
@@ -93,6 +94,7 @@ pub struct Hosting {
     relay_urls: Vec<Url>,
     hostname: String,
     members_world_writes: bool,
+    operators: Vec<Did>,
 }
 
 impl Hosting {
@@ -134,6 +136,7 @@ impl Hosting {
             relay_urls,
             hostname,
             members_world_writes: false,
+            operators: Vec::new(),
         })
     }
 
@@ -142,6 +145,17 @@ impl Hosting {
     pub fn with_members_world_writes(mut self, enabled: bool) -> Self {
         self.members_world_writes = enabled;
         self
+    }
+
+    /// Accounts that may delete any World on this tenor.
+    #[must_use]
+    pub fn with_operators(mut self, operators: Vec<Did>) -> Self {
+        self.operators = operators;
+        self
+    }
+
+    pub(crate) fn is_operator(&self, account: &Did) -> bool {
+        self.operators.contains(account)
     }
 
     pub(crate) fn members_world_writes(&self) -> bool {
@@ -362,7 +376,7 @@ impl ReserveWorld {
             crate::repo::RepoError::InvalidRecord(message) => IdentityError::InvalidProfile(message),
             other => other.into(),
         })?;
-        if txn.get(&keys::handle(&handle)).await?.is_some() {
+        if deletion::handle_taken(txn, &handle, &self.owner).await? {
             return Err(IdentityError::HandleTaken);
         }
         if let Some(id) = txn.get(&keys::reserved_handle(&handle)).await? {
@@ -476,6 +490,20 @@ fn remove_draft(txn: &mut Txn<'_>, id: &str, reservation: &Reservation) {
     }
 }
 
+/// Remove the reservation that became `world`. It names the owner and the World.
+pub(crate) async fn forget_reservation(txn: &mut Txn<'_>, owner: &Did, world: &Did) -> Result<(), IdentityError> {
+    for (_, id) in txn.scan(&keys::reservation_op(owner, ""), usize::MAX).await? {
+        let id = std::str::from_utf8(&id).map_err(|_| IdentityError::Inconsistent)?;
+        let reserved = load(txn, id).await?;
+        if let Some(signed) = &reserved.signed
+            && plc::Did::from_genesis(signed)?.to_string() == world.as_str()
+        {
+            remove_draft(txn, id, &reserved);
+        }
+    }
+    Ok(())
+}
+
 /// Bounded expiry work, ordered oldest first so live drafts cannot starve
 /// expired ones. A submitting intent has left this index before any network I/O.
 #[derive(Debug)]
@@ -586,7 +614,7 @@ impl Op for BeginCreate {
         verify_reserved(&reserved.operation, &self.request.signed_operation)?;
         let did = Did::new(plc::Did::from_genesis(&self.request.signed_operation)?.to_string());
         if reserved.scene_read == SceneRead::MembersOnly && !reserved.created {
-            world::require_fresh_members_identity(txn, &did, &reserved.handle).await?;
+            world::require_fresh_members_identity(txn, &did, &reserved.handle, &reserved.owner).await?;
             if txn.get(&keys::reserved_key(&id, Purpose::Rotation)).await?.is_some() {
                 return Err(IdentityError::Inconsistent);
             }

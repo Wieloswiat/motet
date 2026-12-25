@@ -176,6 +176,10 @@ async fn requires_invite(reader: &Reader, caller: &Caller, method: &str, audienc
     {
         return Ok(true);
     }
+    // An owner may remove their World even after losing access to private play.
+    if method == crate::deletion::METHOD.nsid {
+        return Ok(false);
+    }
     // Revocations are sent by the credential authority, not a player. Keep
     // processing them even after an account loses access.
     if method == api::RESERVE_WORLD.nsid

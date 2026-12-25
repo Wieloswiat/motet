@@ -50,7 +50,7 @@ fn account<'a>(input: &'a Input, name: &str) -> Result<Option<&'a str>, XrpcErro
     Ok(Some(handle))
 }
 
-fn flag(input: &Input, name: &str, default: bool) -> Result<bool, XrpcError> {
+pub(crate) fn flag(input: &Input, name: &str, default: bool) -> Result<bool, XrpcError> {
     optional_param(input, name).map_or(Ok(default), |s| s.parse().map_err(|_| invalid(name)))
 }
 

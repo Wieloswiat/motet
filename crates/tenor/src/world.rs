@@ -13,6 +13,7 @@ use bytes::Bytes;
 use motet_rules::Did;
 use serde::{Deserialize, Serialize};
 
+use crate::deletion;
 use crate::event::Event;
 use crate::identity::{self, IdentityError};
 use crate::keys::Purpose;
@@ -90,7 +91,9 @@ pub async fn bootstrap_members_only(
     let policy = keys::members_only_scenes(world);
     if txn.world(world).is_some()
         || txn.get(&keys::world_info(world)).await?.is_some()
-        || txn.get(&keys::handle(&info.handle)).await?.is_some()
+        || deletion::handle_taken(txn, &info.handle, &info.owner)
+            .await
+            .map_err(|_| SpaceError::Conflict)?
         || txn.get(&policy).await?.is_some()
     {
         return Err(SpaceError::Conflict);
@@ -107,10 +110,11 @@ pub(crate) async fn require_fresh_members_identity(
     txn: &Txn<'_>,
     world: &Did,
     handle: &str,
+    owner: &Did,
 ) -> Result<(), IdentityError> {
     if txn.world(world).is_some()
         || txn.get(&keys::world_info(world)).await?.is_some()
-        || txn.get(&keys::handle(handle)).await?.is_some()
+        || deletion::handle_taken(txn, handle, owner).await?
         || txn.get(&keys::members_only_scenes(world)).await?.is_some()
         || crate::repo::head_txn(txn, world).await?.is_some()
     {
@@ -158,12 +162,12 @@ impl Op for CreateWorld {
             });
         }
         if txn.get(&keys::world_info(&self.did)).await?.is_some()
-            || txn.get(&keys::handle(&reserved.handle)).await?.is_some()
+            || deletion::handle_taken(txn, &reserved.handle, &reserved.owner).await?
         {
             return Err(IdentityError::Inconsistent);
         }
         if reserved.scene_read == identity::SceneRead::MembersOnly {
-            require_fresh_members_identity(txn, &self.did, &reserved.handle).await?;
+            require_fresh_members_identity(txn, &self.did, &reserved.handle, &reserved.owner).await?;
             if txn
                 .get(&keys::reserved_key(&self.reservation, Purpose::Rotation))
                 .await?

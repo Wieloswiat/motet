@@ -40,6 +40,11 @@
 					"exact": {
 						"type": "boolean",
 						"default": true
+					},
+					"archived": {
+						"type": "boolean",
+						"default": true,
+						"description": "Include archived Worlds."
 					}
 				}
 			},

@@ -21,6 +21,7 @@
 //! | `m/`        | pending World invitations by recipient                 |
 //! | `t/`        | spent member service tokens and their expiry order     |
 //! | `u/`        | suggested turns and member-only Away settings          |
+//! | `z/`        | deleted Worlds whose data is still being removed       |
 //!
 //! DIDs contain no `/`, so they can be a path component as they are. A
 //! component that can contain `/` is followed by `\0` instead.
@@ -51,6 +52,9 @@ pub(crate) const MEMBERS_RESERVATION_EXPIRIES: &[u8] = b"x-members/";
 
 /// Unpublished admissions and closings, captured with their rules decisions.
 pub const PUBLICATIONS: &[u8] = b"p/queue/";
+
+const PUBLICATION_OPERATIONS: &[u8] = b"p/operation/";
+const PUBLICATION_LATEST: &[u8] = b"p/latest/";
 
 /// The next per-shard publication decision sequence.
 pub const PUBLICATION_SEQ: &[u8] = b"p/next";
@@ -157,7 +161,7 @@ pub fn publication_queue(sequence: u64) -> Vec<u8> {
 #[must_use]
 pub fn publication_operation(world: &Did, operation: &motet_rules::OperationId) -> Vec<u8> {
     join(&[
-        b"p/operation/",
+        PUBLICATION_OPERATIONS,
         &(world.as_str().len() as u64).to_be_bytes(),
         world.as_str().as_bytes(),
         operation.as_str().as_bytes(),
@@ -269,7 +273,7 @@ pub(crate) fn application_operation(world: &Did, actor: &Did, operation: &str) -
 #[must_use]
 pub fn publication_latest(world: &Did, post: &motet_rules::RecordUri) -> Vec<u8> {
     join(&[
-        b"p/latest/",
+        PUBLICATION_LATEST,
         &(world.as_str().len() as u64).to_be_bytes(),
         world.as_str().as_bytes(),
         post.as_str().as_bytes(),
@@ -292,6 +296,61 @@ pub fn world_info(world: &Did) -> Vec<u8> {
 #[must_use]
 pub fn world_archive(world: &Did) -> Vec<u8> {
     join(&[WORLDS, world.as_str().as_bytes(), b"/archived"])
+}
+
+/// What remains of a deleted World.
+pub(crate) fn world_tombstone(world: &Did) -> Vec<u8> {
+    join(&[WORLDS, world.as_str().as_bytes(), b"/deleted"])
+}
+
+/// Deleted Worlds that still have data to remove.
+pub(crate) const WORLD_PURGES: &[u8] = b"z/";
+
+pub(crate) fn world_purge(world: &Did) -> Vec<u8> {
+    join(&[WORLD_PURGES, world.as_str().as_bytes()])
+}
+
+/// Every prefix holding only one World's rows. Its identity, keys and Space
+/// inventory go with the World, and issued credentials expire on their own.
+/// A key family added for a World belongs here too.
+pub(crate) fn world_rows(world: &Did) -> Vec<Vec<u8>> {
+    let did = world.as_str();
+    let mut prefixes: Vec<Vec<u8>> = [
+        "b",
+        "r",
+        "h",
+        "u",
+        "m",
+        "a",
+        "c/scene",
+        "c/membership",
+        "c/turn",
+        "c/away",
+        "c/management",
+        "c/lore",
+        "d/public",
+        "d/operation",
+        "s/repo",
+        "s/members",
+    ]
+    .into_iter()
+    .map(|family| format!("{family}/{did}/").into_bytes())
+    .collect();
+    for family in ["writer", "revision", "sequence", "registration", "revoked"] {
+        prefixes.push(format!("s/notify/{family}/at:space/{did}/").into_bytes());
+    }
+    for family in [PUBLICATION_OPERATIONS, PUBLICATION_LATEST] {
+        prefixes.push(join(&[family, &(did.len() as u64).to_be_bytes(), did.as_bytes()]));
+    }
+    prefixes.push(last_roll_tid(world));
+    prefixes
+}
+
+/// The receipt that a publication operation row points to.
+pub(crate) fn operation_publication(key: &[u8], sequence: &[u8]) -> Option<Vec<u8>> {
+    let sequence = <[u8; 8]>::try_from(sequence).ok()?;
+    key.starts_with(PUBLICATION_OPERATIONS)
+        .then(|| publication(u64::from_be_bytes(sequence)))
 }
 
 #[must_use]

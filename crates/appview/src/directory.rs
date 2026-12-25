@@ -31,7 +31,12 @@ pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
 }
 
 async fn search(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    validate_params(&input, &["q", "limit", "cursor", "world", "genre", "language", "exact"])?;
+    validate_params(
+        &input,
+        &[
+            "q", "limit", "cursor", "world", "genre", "language", "exact", "archived",
+        ],
+    )?;
     page(&state.pool, &input, None).await
 }
 
@@ -74,6 +79,7 @@ const DIRECTORY: &str = with_worlds!(
       AND ($3::text IS NULL OR did = $3 OR lower(handle) = lower($3))
       AND ($4::text[] IS NULL OR lower(config->>'genre') = ANY($4))
       AND ($5::text[] IS NULL OR lower(config->>'language') = ANY($5))
+      AND ($7 OR config->>'archived' IS DISTINCT FROM 'true')
       AND NOT EXISTS (
           SELECT FROM unnest($6::text[]) term
           WHERE strpos(lower(concat_ws(chr(10), did, '@' || handle, display_name, description,
@@ -101,6 +107,7 @@ async fn page(pool: &PgPool, input: &Input, author: Option<&str>) -> Result<Resp
             .bind(filters.genres)
             .bind(filters.languages)
             .bind(filters.terms)
+            .bind(search::flag(input, "archived", true)?)
     };
     let rows = query.fetch_all(pool).await.map_err(|error| database_error(&error))?;
     let more = rows.len() > limit;

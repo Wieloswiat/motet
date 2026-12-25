@@ -280,6 +280,33 @@ fn config(did: &str, rev: u32, cid: &str, pin: &str, value: &Value) -> Event {
     )
 }
 
+/// Home asks for live Worlds only. Dropping archived Worlds from search too
+/// would leave their readers no way to find them.
+#[tokio::test]
+#[ignore = "integration: needs PostgreSQL"]
+async fn archived_worlds_leave_the_front_page_but_stay_searchable() {
+    let (_, _, mut indexer, router) = setup_with(archive()).await;
+    indexer
+        .ingest(&[
+            world(WORLD),
+            profile(WORLD, 1, "name", "Finished"),
+            config(WORLD, 1, "archived", "name", &json!({"archived": true})),
+            world(OTHER),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        ok(&router, &format!("{SEARCH}?archived=false&limit=1")).await,
+        json!({"worlds": [{"did": OTHER}]})
+    );
+    let found = ok(&router, &format!("{SEARCH}?q=finished")).await;
+    assert_eq!(found["worlds"][0]["config"]["archived"], true);
+    assert_eq!(
+        query(&router, &format!("{SEARCH}?archived=no")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 /// The public listing must never join old or foreign settings to a new profile.
 /// Reading the public repo alone would also leak restricted configuration after a cutoff.
 #[tokio::test]

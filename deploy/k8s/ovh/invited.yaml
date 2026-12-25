@@ -43,6 +43,11 @@ spec:
           env:
             - name: MOTET_INVITED_PLAYER_PDS
               value: 'https://pds.motet.at'
+            - name: MOTET_ADMIN_DIDS
+              valueFrom:
+                configMapKeyRef:
+                  name: motet-player-operators
+                  key: invite-issuers
 ---
 apiVersion: apps/v1
 kind: Deployment

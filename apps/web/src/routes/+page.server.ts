@@ -9,7 +9,7 @@ export const load: PageServerLoad = async ({ parent, request, cookies }) => {
 
 	const [yours, discover] = await Promise.all([
 		session && listWorlds(request, { mine: true }, 4),
-		listWorlds(request, {}, 24)
+		listWorlds(request, { archived: false }, 24)
 	]);
 
 	return {

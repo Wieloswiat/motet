@@ -44,6 +44,7 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.away?aud=* ",
     "rpc:at.motet.pilot.play.sceneTurn?aud=* ",
     "rpc:at.motet.pilot.play.manageWorld?aud=* ",
+    "rpc:at.motet.pilot.play.deleteWorld?aud=* ",
     "rpc:at.motet.pilot.play.editLore?aud=* ",
     "rpc:at.motet.pilot.play.applications?aud=* ",
     "rpc:at.motet.pilot.play.listActivity?aud=* ",

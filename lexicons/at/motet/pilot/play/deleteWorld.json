@@ -1,0 +1,41 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.deleteWorld",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Permanently delete a World from its host, as its owner or a site operator. Players keep the posts in their own repositories. Repeating the request is safe.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				}
+			]
+		}
+	}
+}

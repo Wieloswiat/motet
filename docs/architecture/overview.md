@@ -158,6 +158,11 @@ Each implementation contract has one home in the workspace:
   Each procedure supports both reads and writes. The tenor consumes the
   token even on a successful read so it cannot be reused for a write.
   Members-only settings also require an eligible private roster session.
+- **Deleting a World** ([ADR 0034](../adr/0034-deleting-worlds.md)): the owner
+  or a site operator (`MOTET_ADMIN_DIDS`) calls `deleteWorld`.
+  `tenor::deletion` takes the World out of service in one operation and
+  purges its rows in the background. The `#account` status hides it from
+  public pages. Older log segments, archives and backups keep copies.
 - **AppView write routing**: `MOTET_APPVIEW_TENOR_URL` and
   `MOTET_APPVIEW_TENOR_DID` select the default tenor for World creation, with
   the owner's sole PLC rotation key kept in the browser. Later World-scoped

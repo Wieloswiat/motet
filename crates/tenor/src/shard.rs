@@ -58,7 +58,10 @@ use crate::store::{self, Reader, space_uris};
 /// (rules entries only). Replaying a format it doesn't know is an error,
 /// never a guess.
 pub const FORMAT: u32 = 2;
-const READABLE_FORMATS: [u32; 2] = [1, 2];
+/// Only a segment that ends a World uses this format, so an older binary can
+/// still replay every other segment.
+const ENDING_FORMAT: u32 = 3;
+const READABLE_FORMATS: [u32; 3] = [1, FORMAT, ENDING_FORMAT];
 
 /// One entry in a shard's log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +76,8 @@ pub enum Entry {
     },
     /// What a host operation did to the database, and the events it emitted.
     Write(Write),
+    /// A World's command stream ends. Its rules state is dropped.
+    End { world: Did },
 }
 
 impl Entry {
@@ -80,7 +85,7 @@ impl Entry {
     #[must_use]
     pub fn world(&self) -> Option<&Did> {
         match self {
-            Self::Begin { world, .. } | Self::Apply { world, .. } => Some(world),
+            Self::Begin { world, .. } | Self::Apply { world, .. } | Self::End { world } => Some(world),
             Self::Write(_) => None,
         }
     }
@@ -213,6 +218,7 @@ impl Op for Entry {
     async fn run(self, txn: &mut Txn<'_>) -> Result<Applied, Self::Error> {
         let applied = match self {
             Self::Begin { world, epoch } => txn.begin_world(world, epoch),
+            Self::End { world } => txn.end_world(world),
             Self::Apply { world, op, command } => txn.command(world, op, command).await?,
             Self::Write(write) => {
                 for Mutation { key, value } in write.mutations {
@@ -231,11 +237,14 @@ impl Op for Entry {
     }
 }
 
+/// Rules state over the shard's own. `None` marks a World that ended.
+type Rules = BTreeMap<Did, Option<World>>;
+
 /// Writes of the operations already run in this batch.
 #[derive(Default)]
 struct Staged {
     writes: BTreeMap<Vec<u8>, Option<Bytes>>,
-    worlds: BTreeMap<Did, World>,
+    worlds: Rules,
     entries: Vec<Entry>,
 }
 
@@ -243,7 +252,7 @@ struct Staged {
 #[derive(Default)]
 struct Scope {
     writes: BTreeMap<Vec<u8>, Option<Bytes>>,
-    worlds: BTreeMap<Did, World>,
+    worlds: Rules,
     entries: Vec<Entry>,
     events: Vec<Event>,
 }
@@ -393,16 +402,21 @@ impl Txn<'_> {
             .worlds
             .get(world)
             .or_else(|| self.batch.worlds.get(world))
-            .or_else(|| self.base.get(world))
+            .map_or_else(|| self.base.get(world), Option::as_ref)
     }
 
     /// Bound each range before merging. A World may be in all three maps, or
     /// it may have been created earlier in this batch and not be in the base.
     pub(crate) fn world_ids(&self, after: Option<&Did>, limit: usize) -> impl Iterator<Item = &Did> {
         let bounds = (after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded);
-        [self.base, &self.batch.worlds, &self.scope.worlds]
+        let hosted = |did: &&Did| self.world(did).is_some();
+        let staged = [&self.batch.worlds, &self.scope.worlds]
             .into_iter()
-            .flat_map(|map| map.range(bounds).take(limit).map(|(did, _)| did))
+            .flat_map(|map| map.range(bounds).map(|(did, _)| did).filter(hosted).take(limit));
+        let base = self.base.range(bounds).map(|(did, _)| did);
+        base.filter(hosted)
+            .take(limit)
+            .chain(staged)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .take(limit)
@@ -438,6 +452,7 @@ impl Txn<'_> {
             .worlds
             .iter()
             .chain(&self.batch.worlds)
+            .filter_map(|(did, state)| Some((did, state.as_ref()?)))
             .chain(self.base)
             .any(|(did, state)| did != world && state.has_operation(op))
     }
@@ -445,9 +460,9 @@ impl Txn<'_> {
     fn rules(&mut self, entry: Entry) -> Applied {
         if let Some(world) = entry.world()
             && !self.scope.worlds.contains_key(world)
-            && let Some(current) = self.batch.worlds.get(world).or_else(|| self.base.get(world))
+            && let Some(current) = self.world(world).cloned()
         {
-            self.scope.worlds.insert(world.clone(), current.clone());
+            self.scope.worlds.insert(world.clone(), Some(current));
         }
         let applied = apply_rules(&mut self.scope.worlds, &entry);
         self.scope.entries.push(entry);
@@ -457,6 +472,11 @@ impl Txn<'_> {
     /// Starts a World's command stream on this shard.
     pub fn begin_world(&mut self, world: Did, epoch: u32) -> Applied {
         self.rules(Entry::Begin { world, epoch })
+    }
+
+    /// Ends a World's command stream. Nothing can be decided in it again.
+    pub(crate) fn end_world(&mut self, world: Did) -> Applied {
+        self.rules(Entry::End { world })
     }
 
     /// Applies one command and captures publication in the same log segment.
@@ -795,7 +815,7 @@ impl Shard {
                 // Audience and sequence allocation are effects, not rules.
                 // Replaying them against today's scene state would change history.
                 match entry {
-                    Entry::Begin { .. } | Entry::Apply { .. } => {
+                    Entry::Begin { .. } | Entry::Apply { .. } | Entry::End { .. } => {
                         let _ = txn.rules(entry);
                     }
                     Entry::Write(_) => {
@@ -806,8 +826,7 @@ impl Shard {
                 staged.adopt(scope);
             }
             if in_db {
-                shard.dirty.extend(staged.worlds.keys().cloned());
-                shard.worlds.extend(staged.worlds);
+                shard.adopt_rules(staged.worlds);
             } else {
                 shard.write_segment(seq, staged).await?;
             }
@@ -1008,9 +1027,18 @@ impl Shard {
             .write_with_options(batch, &WriteOptions { seqnum: db_seq(seq) })
             .await?;
         self.applied = Some(seq);
-        self.dirty.extend(staged.worlds.keys().cloned());
-        self.worlds.extend(staged.worlds);
+        self.adopt_rules(staged.worlds);
         Ok(events)
+    }
+
+    fn adopt_rules(&mut self, staged: Rules) {
+        for (did, state) in staged {
+            self.dirty.insert(did.clone());
+            match state {
+                Some(state) => self.worlds.insert(did, state),
+                None => self.worlds.remove(&did),
+            };
+        }
     }
 
     /// Snapshots the rules of Worlds changed since the last checkpoint and
@@ -1026,9 +1054,10 @@ impl Shard {
         }
         let mut batch = WriteBatch::new();
         for did in std::mem::take(&mut self.dirty) {
-            if let Some(world) = self.worlds.get(&did) {
-                let snapshot = serde_json::to_vec(world).expect("rules state always serializes");
-                batch.put(store::keys::world_rules(&did), snapshot);
+            let key = store::keys::world_rules(&did);
+            match self.worlds.get(&did) {
+                Some(world) => batch.put(key, serde_json::to_vec(world).expect("rules state always serializes")),
+                None => batch.delete(key),
             }
         }
         batch.put(store::keys::RULES_AT, be(applied));
@@ -1063,18 +1092,26 @@ fn db_seq(seq: Seq) -> u64 {
         .expect("log positions stay far below u64::MAX / 2")
 }
 
-fn apply_rules(worlds: &mut BTreeMap<Did, World>, entry: &Entry) -> Applied {
+fn apply_rules(worlds: &mut Rules, entry: &Entry) -> Applied {
     match entry {
         Entry::Begin { world, epoch } => {
-            if worlds.contains_key(world) {
+            if worlds.get(world).is_some_and(Option::is_some) {
                 return Err(Rejected::AlreadyBegun(world.clone()));
             }
-            worlds.insert(world.clone(), World::new(*epoch));
+            worlds.insert(world.clone(), Some(World::new(*epoch)));
             Ok(Outcome::Unchanged)
         }
+        Entry::End { world } => match worlds.get_mut(world) {
+            Some(state @ Some(_)) => {
+                *state = None;
+                Ok(Outcome::Unchanged)
+            }
+            _ => Err(Rejected::UnknownWorld(world.clone())),
+        },
         Entry::Apply { world, op, command } => {
             let state = worlds
                 .get_mut(world)
+                .and_then(Option::as_mut)
                 .ok_or_else(|| Rejected::UnknownWorld(world.clone()))?;
             state.apply(op.clone(), command.clone()).map_err(|e| match e {
                 CommandError::OperationReused(op) => Rejected::OperationReused(op),
@@ -1097,8 +1134,9 @@ fn encode(entries: &[Entry]) -> Bytes {
         format: u32,
         entries: &'a [Entry],
     }
+    let ending = entries.iter().any(|entry| matches!(entry, Entry::End { .. }));
     let segment = SegmentRef {
-        format: FORMAT,
+        format: if ending { ENDING_FORMAT } else { FORMAT },
         entries,
     };
     Bytes::from(serde_json::to_vec(&segment).expect("entries always serialize"))

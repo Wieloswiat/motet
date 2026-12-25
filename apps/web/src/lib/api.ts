@@ -62,7 +62,7 @@ const publicQueries = new Set<string>([
 export async function query<Output>(
 	fetcher: typeof fetch,
 	method: string,
-	params: Record<string, string | number | undefined> = {}
+	params: Record<string, string | number | boolean | undefined> = {}
 ): Promise<Output> {
 	const search = new URLSearchParams();
 

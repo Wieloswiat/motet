@@ -22,7 +22,7 @@ export class AppViewConfigError extends Error {
 export async function serverQuery<Output>(
 	request: Request,
 	method: string,
-	params: Record<string, string | number | undefined> = {},
+	params: Record<string, string | number | boolean | undefined> = {},
 	{ timeoutMs }: { timeoutMs?: number } = {}
 ): Promise<Output> {
 	return queryAppView(request, appViewOrigin(), method, params, timeoutMs);
@@ -83,7 +83,7 @@ function queryAppView<Output>(
 	request: Request,
 	origin: URL,
 	method: string,
-	params: Record<string, string | number | undefined>,
+	params: Record<string, string | number | boolean | undefined>,
 	timeoutMs: number | undefined,
 	mode?: 'memberStatus'
 ): Promise<Output> {

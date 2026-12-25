@@ -13,6 +13,7 @@ use motet_rules::Did;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::deletion;
 use crate::identity::{self, IdentityError};
 use crate::repo::{self, Head};
 use crate::store::{Reader, keys};
@@ -284,6 +285,10 @@ async fn latest(reader: &Reader, params: &Params) -> Result<Response, Error> {
 }
 
 async fn status(reader: &Reader, params: &Params) -> Result<Response, Error> {
+    let did = resolve(reader, required(params, "did")?).await?;
+    if deletion::is_deleted(reader, &did).await.map_err(internal)? {
+        return Ok(Json(json!({ "did": did.as_str(), "active": false, "status": "deleted" })).into_response());
+    }
     let (did, head) = repository(reader, required(params, "did")?).await?;
     let info = world::get(reader, &did)
         .await

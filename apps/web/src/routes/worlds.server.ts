@@ -8,7 +8,7 @@ import { AppViewConfigError, serverQuery } from '#lib/server/appview.js';
 // A stalled shelf must not hide the rest of Home, including the member access link.
 export async function listWorlds(
 	request: Request,
-	selection: { mine: true } | { q?: string },
+	selection: { mine: true } | { q?: string; archived?: boolean },
 	limit: number,
 	cursor?: string
 ) {
@@ -25,7 +25,7 @@ export async function listWorlds(
 		return await serverQuery<search.SearchWorldsOutput>(
 			request,
 			search.SearchWorldsNsid,
-			{ q: selection.q, limit, cursor },
+			{ q: selection.q, archived: selection.archived, limit, cursor },
 			{ timeoutMs: 2500 }
 		);
 	} catch (error) {

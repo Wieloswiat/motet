@@ -113,7 +113,7 @@
 						redirect: 'error'
 					}),
 				directory.SearchWorldsNsid,
-				{ cursor, limit: 24 }
+				{ cursor, limit: 24, archived: false }
 			);
 
 			if (!controller.signal.aborted) page = result;
