@@ -26,6 +26,9 @@ Copyright 2020 The Grenze Gotisch Project Authors (https://github.com/Omnibus-Ty
 Archivo
 Copyright 2020 The Archivo Project Authors (https://github.com/Omnibus-Type/Archivo)
 
+DiceFont
+Copyright Franco Ponticelli (https://github.com/fponticelli/dicefont)
+
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:
 https://scripts.sil.org/OFL

@@ -33,8 +33,7 @@ build the same CSS from `src/panda/` with Panda.
 ## Left out
 
 - **Exported webfonts.** We obtain the text and icon fonts from the sources
-  below, not from either design export. We still omit the dice font because
-  we have not confirmed its licence (ADR 0009).
+  below, not from either design export.
 - **`mglawica-bg.jpg`.** The Mgławica Mocy forum's own header art, included
   in the export only to review the sample with the art's author. It is not
   ours to publish.
@@ -79,6 +78,17 @@ archivo sha512-kslyKExv7f1/M2puYDcNKh7cqWIBkkjKguP4cX2luuXuAW4Ogzz9DFvm6g8p92soz
 the subsets and styles it uses. We keep the width axis (`standard`) for the
 condensed IBM Plex Sans and Archivo titles. Reading text has real italic
 faces. Other scripts still use system fallbacks.
+
+## Dice font
+
+`src/fonts/dicefont.woff2` draws the die faces. It is the unmodified
+`dist/dicefont/dicefont.woff2` from
+[DiceFont](https://github.com/fponticelli/dicefont/tree/8f84f12832953f1e8604e93decc168bab29dcfb9)
+0.8.0 by Franco Ponticelli, SHA-256
+`9e9b7c42f52c1b648cadfeabf6b21610c277006f4c506b9283ee14ead5a27efa`.
+Its [licence page](https://github.com/fponticelli/dicefont/blob/8f84f12832953f1e8604e93decc168bab29dcfb9/assets/pages/04.license.md),
+README and `package.json` put the font files under the SIL Open Font License
+1.1. `src/fonts/OFL.txt` includes its notice.
 
 ## Material Symbols
 
