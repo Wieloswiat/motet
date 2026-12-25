@@ -48,3 +48,4 @@ prefer concrete actions and examples to new jargon.
 | [0032](0032-application-reviewers.md)           | Let applicants share a submission with appointed reviewers            | Accepted; supersedes the owner-only review rule in 0031            |
 | [0033](0033-inbox-reminders.md)                 | Send Inbox reminders only with separate consent                       | Accepted                                                           |
 | [0034](0034-deleting-worlds.md)                 | Delete Worlds from their host                                         | Accepted; log and archive copies remain                            |
+| [0035](0035-saved-themes.md)                    | Keep saved themes in the player's repo                                | Accepted                                                           |

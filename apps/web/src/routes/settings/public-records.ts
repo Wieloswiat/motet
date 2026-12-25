@@ -3,7 +3,8 @@ import {
 	at_motet_pilot_character as character,
 	at_motet_pilot_post as post,
 	at_motet_pilot_profile as profile,
-	at_motet_pilot_removeaccountrecord as remove
+	at_motet_pilot_removeaccountrecord as remove,
+	at_motet_pilot_theme as theme
 } from '@motet/lexicons';
 import { query, XrpcError } from '#lib/api.js';
 import { recordObject } from '#lib/moderation/reading.js';
@@ -13,7 +14,8 @@ import { isSceneKey } from '../w/[world]/play/records.js';
 export const collections = [
 	{ id: post.PostNsid, label: 'Posts' },
 	{ id: character.CharacterNsid, label: 'Characters' },
-	{ id: profile.ProfileNsid, label: 'Profile' }
+	{ id: profile.ProfileNsid, label: 'Profile' },
+	{ id: theme.ThemeNsid, label: 'Themes' }
 ] as const;
 
 export type Collection = (typeof collections)[number];
@@ -122,6 +124,9 @@ export function textOf({ value }: Entry): string {
 			}
 		}
 	}
+
+	if (value.$type === theme.ThemeNsid && 'name' in value && isString(value.name))
+		parts.push(value.name);
 
 	return parts.join('\n\n');
 }

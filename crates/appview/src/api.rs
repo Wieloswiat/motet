@@ -133,6 +133,7 @@ fn register(
     let service = writes::characters::register(service);
     let service = writes::profile::register(service);
     let service = writes::records::register(service);
+    let service = writes::themes::register(service);
     let service = writes::delete_post::register(service);
     let controlled = state.auth.private_consent_enabled();
     let service = if controlled { entry::register(service) } else { service };

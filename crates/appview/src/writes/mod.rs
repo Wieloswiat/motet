@@ -7,4 +7,5 @@ pub mod members_post;
 pub mod post;
 pub(crate) mod profile;
 pub(crate) mod records;
+pub(crate) mod themes;
 pub mod world;

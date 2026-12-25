@@ -15,7 +15,8 @@
 						"knownValues": [
 							"at.motet.pilot.post",
 							"at.motet.pilot.character",
-							"at.motet.pilot.profile"
+							"at.motet.pilot.profile",
+							"at.motet.pilot.theme"
 						]
 					},
 					"cursor": { "type": "string", "maxLength": 512 }

@@ -16,6 +16,27 @@ export function themeLabel(preset: string) {
 	return startingTheme(preset).name;
 }
 
+/** Records come back from a repo with their keys in another order. */
+function canonical(theme: defs.Theme | undefined): string {
+	// JSON.stringify types every replacer value as any.
+	return JSON.stringify(theme ?? { preset: 'motet' }, (_key, value) =>
+		fields(value) && !Array.isArray(value)
+			? Object.fromEntries(Object.entries(value).toSorted(([a], [b]) => (a < b ? -1 : 1)))
+			: value
+	);
+}
+
+export function sameTheme(a: defs.Theme | undefined, b: defs.Theme | undefined): boolean {
+	return canonical(a) === canonical(b);
+}
+
+/** An edited copy is no longer the starting theme it came from. */
+export function themeName(theme: defs.Theme | undefined): string {
+	const preset = theme?.preset ?? 'motet';
+
+	return sameTheme(theme, { preset }) ? themeLabel(preset) : 'Custom';
+}
+
 export { choices };
 
 function pick<T extends string>(keys: readonly T[], value: string | undefined) {

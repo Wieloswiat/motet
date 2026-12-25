@@ -10,7 +10,11 @@ use super::{
     GET_RECORD, Grant, PdsClient, PdsError, Session, SessionRef, method_url, resource_call, successful_body,
     validate_endpoint, xrpc_error,
 };
-use crate::auth::{SESSION_COOKIE, Server, accounts, login::named_pds, unique_cookie};
+use crate::auth::{
+    SESSION_COOKIE, Server, accounts,
+    login::{self, named_pds},
+    unique_cookie,
+};
 
 const PUT_RECORD: &str = "com.atproto.repo.putRecord";
 const DELETE_RECORD: &str = "com.atproto.repo.deleteRecord";
@@ -105,6 +109,15 @@ impl AccountRepo<'_> {
         self.check_session().await
     }
 
+    /// Whether the player's grant covers this collection, before anything is sent.
+    pub(crate) fn check_write(&self, collection: &str) -> Result<(), PdsError> {
+        if login::allows_repo(&self.current.grant.scope, collection) {
+            Ok(())
+        } else {
+            Err(PdsError::Session)
+        }
+    }
+
     async fn check_session(&self) -> Result<(), PdsError> {
         let live = match &self.selection {
             Selection::Browser(cookie) => accounts::authenticate(&self.server.store, cookie, true).await?,
@@ -157,6 +170,19 @@ impl AccountRepo<'_> {
             .pds
             .create_record_with_grant(&self.current.grant, collection, Some(key), record)
             .await
+    }
+
+    /// Create a record, then read back what the key holds. A lost reply and a
+    /// key already in use both need the exact record.
+    pub(crate) async fn create_or_read(
+        &self,
+        collection: &str,
+        key: &str,
+        record: Value,
+    ) -> Result<Option<Value>, PdsError> {
+        self.ensure_current().await?;
+        let _ = self.create(collection, key, record).await;
+        self.read_after_write(collection, key).await
     }
 
     pub(crate) async fn put(

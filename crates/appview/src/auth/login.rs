@@ -33,6 +33,7 @@ pub const SCOPE: &str = concat!(
     "repo:at.motet.pilot.post ",
     "repo:at.motet.pilot.profile ",
     "repo:at.motet.pilot.character ",
+    "repo:at.motet.pilot.theme ",
     "blob:image/jpeg ",
     "rpc:at.motet.pilot.tenor.reserveWorld?aud=* ",
     "rpc:at.motet.pilot.tenor.createWorld?aud=* ",
@@ -52,6 +53,12 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.submitAdmission?aud=*",
 );
 
+const REQUIRED_REPOS: [&str; 3] = [
+    "at.motet.pilot.post",
+    "at.motet.pilot.profile",
+    "at.motet.pilot.character",
+];
+
 // Check optional methods on use: refreshing an older grant cannot add permissions.
 const REQUIRED_METHODS: [&str; 6] = [
     "at.motet.pilot.tenor.reserveWorld",
@@ -69,7 +76,9 @@ pub(super) fn replacement_scope(current: &str, private: &str) -> String {
     let mut scope = String::with_capacity(SCOPE.len() + 1 + private.len());
     for permission in SCOPE.split_ascii_whitespace() {
         let required = permission == "atproto"
-            || permission.starts_with("repo:")
+            || permission
+                .strip_prefix("repo:")
+                .is_some_and(|collection| REQUIRED_REPOS.contains(&collection))
             || permission
                 .strip_prefix("rpc:")
                 .and_then(|rpc| rpc.strip_suffix("?aud=*"))
@@ -622,18 +631,19 @@ pub(super) fn has_required_scope(scope: &str) -> bool {
         return false;
     }
     let granted = ScopesSet::from_scope_string(scope);
-    let repos = [
-        "at.motet.pilot.post",
-        "at.motet.pilot.profile",
-        "at.motet.pilot.character",
-    ];
-    repos.into_iter().all(|collection| {
-        [RepoAction::Create, RepoAction::Update, RepoAction::Delete]
-            .into_iter()
-            .all(|action| granted.allows_repo(collection, &action))
-    }) && REQUIRED_METHODS
+    REQUIRED_REPOS
         .into_iter()
-        .all(|method| granted.allows_rpc(method, "*"))
+        .all(|collection| allows_repo(scope, collection))
+        && REQUIRED_METHODS
+            .into_iter()
+            .all(|method| granted.allows_rpc(method, "*"))
+}
+
+pub(super) fn allows_repo(scope: &str, collection: &str) -> bool {
+    let granted = ScopesSet::from_scope_string(scope);
+    [RepoAction::Create, RepoAction::Update, RepoAction::Delete]
+        .into_iter()
+        .all(|action| granted.allows_repo(collection, &action))
 }
 
 fn oauth_response<T: DeserializeOwned>(response: atproto_client::client::XrpcResponse) -> Result<T, Error> {

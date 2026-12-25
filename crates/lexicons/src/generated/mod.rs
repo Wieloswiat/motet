@@ -80,6 +80,7 @@ pub mod at_motet_pilot_reentermembersworld;
 pub mod at_motet_pilot_removeaccountrecord;
 pub mod at_motet_pilot_roll_request;
 pub mod at_motet_pilot_roll_result;
+pub mod at_motet_pilot_savetheme;
 pub mod at_motet_pilot_scene;
 pub mod at_motet_pilot_sceneturn;
 pub mod at_motet_pilot_search;
@@ -97,6 +98,7 @@ pub mod at_motet_pilot_tenor_createworld;
 pub mod at_motet_pilot_tenor_getmembersworldcreationreceipt;
 pub mod at_motet_pilot_tenor_reservemembersworld;
 pub mod at_motet_pilot_tenor_reserveworld;
+pub mod at_motet_pilot_theme;
 pub mod at_motet_pilot_themehistory;
 pub mod at_motet_pilot_updatecharacter;
 pub mod at_motet_pilot_updateprofile;
@@ -257,6 +259,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.removeAccountRecord", include_str!("../../../../lexicons/at/motet/pilot/removeAccountRecord.json")),
     ("at.motet.pilot.roll.request", include_str!("../../../../lexicons/at/motet/pilot/roll/request.json")),
     ("at.motet.pilot.roll.result", include_str!("../../../../lexicons/at/motet/pilot/roll/result.json")),
+    ("at.motet.pilot.saveTheme", include_str!("../../../../lexicons/at/motet/pilot/saveTheme.json")),
     ("at.motet.pilot.scene", include_str!("../../../../lexicons/at/motet/pilot/scene.json")),
     ("at.motet.pilot.sceneTurn", include_str!("../../../../lexicons/at/motet/pilot/sceneTurn.json")),
     ("at.motet.pilot.search", include_str!("../../../../lexicons/at/motet/pilot/search.json")),
@@ -274,6 +277,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.tenor.getMembersWorldCreationReceipt", include_str!("../../../../lexicons/at/motet/pilot/tenor/getMembersWorldCreationReceipt.json")),
     ("at.motet.pilot.tenor.reserveMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/reserveMembersWorld.json")),
     ("at.motet.pilot.tenor.reserveWorld", include_str!("../../../../lexicons/at/motet/pilot/tenor/reserveWorld.json")),
+    ("at.motet.pilot.theme", include_str!("../../../../lexicons/at/motet/pilot/theme.json")),
     ("at.motet.pilot.themeHistory", include_str!("../../../../lexicons/at/motet/pilot/themeHistory.json")),
     ("at.motet.pilot.updateCharacter", include_str!("../../../../lexicons/at/motet/pilot/updateCharacter.json")),
     ("at.motet.pilot.updateProfile", include_str!("../../../../lexicons/at/motet/pilot/updateProfile.json")),

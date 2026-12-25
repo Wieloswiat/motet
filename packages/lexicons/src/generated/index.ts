@@ -80,6 +80,7 @@ export * as at_motet_pilot_reentermembersworld from './at_motet_pilot_reentermem
 export * as at_motet_pilot_removeaccountrecord from './at_motet_pilot_removeaccountrecord.js';
 export * as at_motet_pilot_roll_request from './at_motet_pilot_roll_request.js';
 export * as at_motet_pilot_roll_result from './at_motet_pilot_roll_result.js';
+export * as at_motet_pilot_savetheme from './at_motet_pilot_savetheme.js';
 export * as at_motet_pilot_scene from './at_motet_pilot_scene.js';
 export * as at_motet_pilot_sceneturn from './at_motet_pilot_sceneturn.js';
 export * as at_motet_pilot_search from './at_motet_pilot_search.js';
@@ -97,6 +98,7 @@ export * as at_motet_pilot_tenor_createworld from './at_motet_pilot_tenor_create
 export * as at_motet_pilot_tenor_getmembersworldcreationreceipt from './at_motet_pilot_tenor_getmembersworldcreationreceipt.js';
 export * as at_motet_pilot_tenor_reservemembersworld from './at_motet_pilot_tenor_reservemembersworld.js';
 export * as at_motet_pilot_tenor_reserveworld from './at_motet_pilot_tenor_reserveworld.js';
+export * as at_motet_pilot_theme from './at_motet_pilot_theme.js';
 export * as at_motet_pilot_themehistory from './at_motet_pilot_themehistory.js';
 export * as at_motet_pilot_updatecharacter from './at_motet_pilot_updatecharacter.js';
 export * as at_motet_pilot_updateprofile from './at_motet_pilot_updateprofile.js';

@@ -158,6 +158,9 @@ Each implementation contract has one home in the workspace:
   Each procedure supports both reads and writes. The tenor consumes the
   token even on a successful read so it cannot be reused for a write.
   Members-only settings also require an eligible private roster session.
+- **Saved themes** ([ADR 0035](../adr/0035-saved-themes.md)): a player's named
+  themes are public records in their own repo. `writes::themes` saves them.
+  A World copies the theme it uses.
 - **Deleting a World** ([ADR 0034](../adr/0034-deleting-worlds.md)): the owner
   or a site operator (`MOTET_ADMIN_DIDS`) calls `deleteWorld`.
   `tenor::deletion` takes the World out of service in one operation and

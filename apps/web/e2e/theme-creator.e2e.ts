@@ -177,6 +177,17 @@ test('Theme Creator and history edit only the World draft until the owner saves'
 	await apply.click();
 	await expect(page.getByLabel('Primary colour')).toHaveValue('#aabbcc');
 
+	// The library lives in the player's own repo, so it must survive a reload without a World save.
+	await button('Save as new theme').click();
+	await page.getByRole('textbox', { name: 'Theme name' }).fill('Quarry');
+	await button('Save theme').click();
+	const quarry = page.getByRole('radio', { name: 'Quarry', exact: true });
+	await expect(quarry).toBeChecked({ timeout: interactionTimeout });
+	await publish();
+	await page.reload();
+	await section('Theme');
+	await expect(quarry).toBeChecked({ timeout: interactionTimeout });
+
 	expect(await page.evaluate((key) => localStorage.getItem(key), draftKey)).toBe(standalone);
 	expect(diagnostics.errors).toEqual([]);
 });

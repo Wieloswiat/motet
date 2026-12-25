@@ -394,6 +394,7 @@
 							{#key settings}
 								{#if section.key === 'theme' && isPublic && details.config}
 									<ThemeEditor
+										{actor}
 										history={{ world, actor, revision: settings.revision }}
 										bind:creatorDirty
 										bind:theme={details.config.theme}

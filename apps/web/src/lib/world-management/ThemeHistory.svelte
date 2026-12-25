@@ -5,7 +5,7 @@
 	} from '@motet/lexicons';
 	import { onMount, type Snippet } from 'svelte';
 	import { procedure, XrpcError } from '#lib/api.js';
-	import { themeLabel } from '#lib/motet/theme.js';
+	import { themeName } from '#lib/motet/theme.js';
 
 	let {
 		request,
@@ -85,7 +85,7 @@
 			<select value={selected.rev} onchange={(event) => (revision = event.currentTarget.value)}>
 				{#each entries as entry, index (entry.rev)}
 					<option value={entry.rev}
-						>{index + 1}. {themeLabel(entry.theme.preset)} · {date(entry.rev)}</option
+						>{index + 1}. {themeName(entry.theme)} · {date(entry.rev)}</option
 					>
 				{/each}
 			</select>

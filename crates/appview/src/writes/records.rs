@@ -12,6 +12,7 @@ use motet_lexicons::at_motet_pilot_accountrecords::{self as list, AccountRecord,
 use motet_lexicons::at_motet_pilot_removeaccountrecord::{self as remove, RemoveAccountRecordInput};
 use motet_lexicons::{
     Record as _, at_motet_pilot_character::Character, at_motet_pilot_post::Post, at_motet_pilot_profile::Profile,
+    at_motet_pilot_theme::Theme,
 };
 use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
@@ -43,7 +44,7 @@ pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
     service.method(LIST, page).method(REMOVE, delete)
 }
 
-fn author<'a>(caller: &'a Caller, input: &Input) -> Result<&'a str, XrpcError> {
+pub(super) fn author<'a>(caller: &'a Caller, input: &Input) -> Result<&'a str, XrpcError> {
     let Caller::AppviewSession { did, .. } = caller else {
         return Err(XrpcError::AuthRequired);
     };
@@ -53,7 +54,7 @@ fn author<'a>(caller: &'a Caller, input: &Input) -> Result<&'a str, XrpcError> {
     Ok(did)
 }
 
-fn upstream() -> XrpcError {
+pub(super) fn upstream() -> XrpcError {
     XrpcError::Protocol {
         status: StatusCode::BAD_GATEWAY,
         name: "UpstreamFailure",
@@ -61,7 +62,7 @@ fn upstream() -> XrpcError {
     }
 }
 
-fn pds_error(error: &PdsError) -> XrpcError {
+pub(super) fn pds_error(error: &PdsError) -> XrpcError {
     match error {
         PdsError::Session | PdsError::Refresh | PdsError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
             XrpcError::Protocol {
@@ -81,14 +82,14 @@ fn address<'a>(uri: &'a str, author: &str) -> Option<(&'a str, &'a str)> {
     }
     let (collection, key) = path.split_once('/')?;
     let valid = match collection {
-        Post::NSID | Character::NSID => Tid::decode(key).is_ok_and(|tid| tid.encode() == key),
+        Post::NSID | Character::NSID | Theme::NSID => Tid::decode(key).is_ok_and(|tid| tid.encode() == key),
         Profile::NSID => key == "self",
         _ => false,
     };
     valid.then_some((collection, key))
 }
 
-fn verify(record: &AccountRecord, author: &str, collection: &str) -> Result<(), XrpcError> {
+pub(super) fn verify(record: &AccountRecord, author: &str, collection: &str) -> Result<(), XrpcError> {
     if address(&record.uri, author).is_none_or(|(kind, _)| kind != collection)
         || record.value.get("$type").and_then(Value::as_str) != Some(collection)
         || compute_cid_from_json(&record.value)
@@ -156,7 +157,7 @@ async fn page(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
     let author = author(&caller, &input)?;
     validate_params(&input, &["collection", "cursor"])?;
     let collection = optional_param(&input, "collection")
-        .filter(|kind| matches!(*kind, Post::NSID | Character::NSID | Profile::NSID))
+        .filter(|kind| matches!(*kind, Post::NSID | Character::NSID | Profile::NSID | Theme::NSID))
         .ok_or_else(|| invalid("collection"))?;
     let cursor = optional_param(&input, "cursor");
     if cursor.is_some_and(|value| !valid_cursor(value)) {
@@ -243,6 +244,7 @@ async fn delete(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
         .account_repo(&input.headers, author)
         .await
         .map_err(|error| pds_error(&error))?;
+    repo.check_write(collection).map_err(|error| pds_error(&error))?;
     let current = repo.read(collection, key).await.map_err(|error| pds_error(&error))?;
     if collection == Post::NSID {
         check_publication(&state, author, key).await?;

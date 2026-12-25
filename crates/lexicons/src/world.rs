@@ -10,6 +10,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::application::text;
 use crate::at_motet_pilot_play_manageworld::ManageWorldInput;
+use crate::at_motet_pilot_theme::Theme as SavedTheme;
 use crate::at_motet_pilot_worlddefs::{Config, Details, Field, Place, Recruiting, Theme};
 
 impl ManageWorldInput {
@@ -218,6 +219,13 @@ fn colour(value: &str) -> bool {
         && value
             .strip_prefix('#')
             .is_some_and(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+impl SavedTheme {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        text(&self.name, 640, false) && self.theme.valid()
+    }
 }
 
 impl Theme {

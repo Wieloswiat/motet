@@ -1,0 +1,31 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.theme",
+	"defs": {
+		"main": {
+			"type": "record",
+			"description": "A theme a player saved to use again. Worlds copy it, so later edits do not change a World.",
+			"key": "tid",
+			"record": {
+				"type": "object",
+				"required": ["name", "theme", "createdAt"],
+				"properties": {
+					"name": {
+						"type": "string",
+						"minLength": 1,
+						"maxGraphemes": 64,
+						"maxLength": 640
+					},
+					"theme": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#theme"
+					},
+					"createdAt": {
+						"type": "string",
+						"format": "datetime"
+					}
+				}
+			}
+		}
+	}
+}

@@ -30,6 +30,7 @@ use tower::ServiceExt as _;
 const AUTHOR: &str = "did:plc:abcdefghijklmnopqrstuvwx";
 const POST: &str = "at.motet.pilot.post";
 const CHARACTER: &str = "at.motet.pilot.character";
+const THEME: &str = "at.motet.pilot.theme";
 const KEY: &str = "3jzfcijpj2z2a";
 const ORIGIN: &str = "https://motet.example";
 
@@ -179,16 +180,16 @@ async fn upload(State(repo): State<Repo>, data: bytes::Bytes) -> Response {
     ([("dpop-nonce", "fixture")], Json(json!({"blob":blob}))).into_response()
 }
 
-async fn write_character(State(repo): State<Repo>, Json(request): Json<Value>) -> Response {
+async fn write_record(State(repo): State<Repo>, Json(request): Json<Value>) -> Response {
     assert_eq!(request.get("repo").and_then(Value::as_str), Some(AUTHOR));
-    assert_eq!(request.get("collection").and_then(Value::as_str), Some(CHARACTER));
     assert_eq!(request.get("rkey").and_then(Value::as_str), Some(KEY));
-    let value = request.get("record").expect("character record");
+    let value = request.get("record").expect("new record");
     let cid = atproto_dasl::compute_cid_from_json(value)
-        .expect("compute character CID")
+        .expect("compute record CID")
         .to_string();
-    let uri = format!("at://{AUTHOR}/{CHARACTER}/{KEY}");
-    let mut host = repo.lock().expect("publish character");
+    let mut host = repo.lock().expect("publish record");
+    assert_eq!(request.get("collection").and_then(Value::as_str), Some(host.collection));
+    let uri = format!("at://{AUTHOR}/{}/{KEY}", host.collection);
     host.requests += 1;
     if request.get("swapRecord") != host.current.as_ref().map(|record| &record["cid"]) {
         return StatusCode::CONFLICT.into_response();
@@ -337,8 +338,8 @@ async fn fixture_for(collection: &'static str, scope: String) -> Fixture {
         .route("/xrpc/com.atproto.repo.getRecord", get(read))
         .route("/xrpc/com.atproto.repo.deleteRecord", post(delete))
         .route("/xrpc/com.atproto.repo.uploadBlob", post(upload))
-        .route("/xrpc/com.atproto.repo.createRecord", post(write_character))
-        .route("/xrpc/com.atproto.repo.putRecord", post(write_character))
+        .route("/xrpc/com.atproto.repo.createRecord", post(write_record))
+        .route("/xrpc/com.atproto.repo.putRecord", post(write_record))
         .with_state(Arc::clone(&repo));
     let task = tokio::spawn(async move { axum::serve(listener, pds).await.expect("serve fixture account") });
     let (router, cookie) = browser(pool.clone(), &origin, scope).await;
@@ -351,7 +352,7 @@ async fn fixture_for(collection: &'static str, scope: String) -> Fixture {
     }
 }
 
-async fn character(fixture: &Fixture, method: &str, body: &Value) -> (StatusCode, Value) {
+async fn publish_record(fixture: &Fixture, method: &str, body: &Value) -> (StatusCode, Value) {
     let request = Request::post(format!("/xrpc/at.motet.pilot.{method}"))
         .header(header::ORIGIN, ORIGIN)
         .header(header::COOKIE, &fixture.cookie)
@@ -375,7 +376,7 @@ async fn a_move_fences_portraits_and_cards_without_losing_the_original_operation
     let fixture = fixture_for(CHARACTER, format!("atproto repo:{CHARACTER} blob:image/jpeg")).await;
     let host = || fixture.repo.lock().expect("inspect character host");
     let card = json!({"author":AUTHOR, "op":KEY, "name":"Sparrow", "portraitJpeg":portrait()});
-    let publish = || character(&fixture, "createCharacter", &card);
+    let publish = || publish_record(&fixture, "createCharacter", &card);
     for (directory, status, error) in [
         (Directory::Unavailable, StatusCode::BAD_GATEWAY, "UpstreamFailure"),
         (Directory::Ambiguous, StatusCode::BAD_GATEWAY, "UpstreamFailure"),
@@ -407,7 +408,7 @@ async fn a_move_fences_portraits_and_cards_without_losing_the_original_operation
     let mut changed = card;
     changed["name"] = json!("Tern");
     assert_eq!(
-        character(&fixture, "createCharacter", &changed).await.1["error"],
+        publish_record(&fixture, "createCharacter", &changed).await.1["error"],
         "CharacterConflict"
     );
     assert_eq!(host().current.as_ref(), Some(&committed));
@@ -424,7 +425,7 @@ async fn only_the_current_host_can_confirm_a_character_after_a_move() {
     let card = json!({"author":AUTHOR, "op":KEY, "name":"Sparrow"});
     host().directory = Directory::MoveOnWrite;
     assert_eq!(
-        character(&fixture, "createCharacter", &card).await.1["error"],
+        publish_record(&fixture, "createCharacter", &card).await.1["error"],
         "UpstreamFailure"
     );
     let lookup = |method: &str| {
@@ -460,20 +461,26 @@ async fn a_former_host_cannot_establish_a_character_conflict_or_absence() {
     let fixture = fixture_for(CHARACTER, format!("atproto repo:{CHARACTER}")).await;
     let host = || fixture.repo.lock().expect("inspect character host");
     let card = json!({"author":AUTHOR, "op":KEY, "name":"Sparrow"});
-    let (status, original) = character(&fixture, "createCharacter", &card).await;
+    let (status, original) = publish_record(&fixture, "createCharacter", &card).await;
     assert_eq!(status, StatusCode::OK);
     let edit = json!({"author":AUTHOR, "rkey":KEY, "cid":original["cid"], "name":"Tern"});
-    assert_eq!(character(&fixture, "updateCharacter", &edit).await.0, StatusCode::OK);
+    assert_eq!(
+        publish_record(&fixture, "updateCharacter", &edit).await.0,
+        StatusCode::OK
+    );
     let revision = host().current.take().unwrap();
     for (record, outcome) in [(Some(revision), "CharacterConflict"), (None, "NotFound")] {
         host().current = record;
         host().directory = Directory::MoveOnRead;
         assert_eq!(
-            character(&fixture, "updateCharacter", &edit).await.1["error"],
+            publish_record(&fixture, "updateCharacter", &edit).await.1["error"],
             "OAuthSessionRequired"
         );
         host().directory = Directory::Current;
-        assert_eq!(character(&fixture, "updateCharacter", &edit).await.1["error"], outcome);
+        assert_eq!(
+            publish_record(&fixture, "updateCharacter", &edit).await.1["error"],
+            outcome
+        );
     }
     assert_eq!(host().redirected, 0);
 }
@@ -486,7 +493,7 @@ async fn text_edits_need_the_current_host_but_not_portrait_consent() {
     let fixture = fixture_for(CHARACTER, format!("atproto repo:{CHARACTER}")).await;
     let host = || fixture.repo.lock().expect("inspect character host");
     let card = json!({"author":AUTHOR, "op":KEY, "name":"Sparrow"});
-    let (status, original) = character(&fixture, "createCharacter", &card).await;
+    let (status, original) = publish_record(&fixture, "createCharacter", &card).await;
     assert_eq!(status, StatusCode::OK);
     let version = json!({"author":AUTHOR, "rkey":KEY, "cid":original["cid"]});
     let mut edit = version.clone();
@@ -495,7 +502,7 @@ async fn text_edits_need_the_current_host_but_not_portrait_consent() {
         host().directory = Directory::MoveOnRead;
         let before = host().requests;
         assert_eq!(
-            character(&fixture, method, body).await.1["error"],
+            publish_record(&fixture, method, body).await.1["error"],
             "OAuthSessionRequired"
         );
         assert_eq!(host().requests, before + 1);
@@ -504,10 +511,10 @@ async fn text_edits_need_the_current_host_but_not_portrait_consent() {
     let mut with_portrait = edit.clone();
     with_portrait["portraitJpeg"] = json!(portrait());
     assert_eq!(
-        character(&fixture, "updateCharacter", &with_portrait).await.1["error"],
+        publish_record(&fixture, "updateCharacter", &with_portrait).await.1["error"],
         "OAuthSessionRequired"
     );
-    let (status, updated) = character(&fixture, "updateCharacter", &edit).await;
+    let (status, updated) = publish_record(&fixture, "updateCharacter", &edit).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["name"], "Tern");
     assert_eq!(host().redirected, 0);
@@ -756,4 +763,58 @@ async fn a_read_cutoff_filters_the_host_page_without_losing_public_posts_or_the_
     assert_eq!(read().await.1, json!({"records":[other], "cursor":"later"}));
     repo.lock().expect("set up hidden post page").page = Some(json!({"records":[original], "cursor":"later"}));
     assert_eq!(read().await.1, json!({"records":[], "cursor":"later"}));
+}
+
+/// A saved theme must survive a lost reply without a duplicate, and an old tab
+/// must not overwrite a newer version. Without its own permission check, an
+/// older session would report a broken account host instead of offering renewal.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_saved_theme_replays_exactly_and_never_overwrites_a_newer_version() {
+    let old = fixture_for(THEME, format!("atproto repo:{CHARACTER}")).await;
+    let theme = json!({"rkey":KEY, "name":"Winter", "theme":{"preset":"vellum", "primary":"#335577"}});
+    let (status, refused) = publish_record(&old, "saveTheme", &theme).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refused["error"], "OAuthSessionRequired");
+    assert_eq!(old.repo.lock().expect("inspect old session").requests, 0);
+
+    let fixture = fixture_for(THEME, format!("atproto repo:{THEME}")).await;
+    let host = || fixture.repo.lock().expect("inspect theme host");
+    let save = |body: Value| {
+        let fixture = &fixture;
+        async move { publish_record(fixture, "saveTheme", &body).await }
+    };
+    let edit = |key: &str, value: Value| {
+        let mut body = theme.clone();
+        body[key] = value;
+        body
+    };
+    let invalid = edit("theme", json!({"preset":"vellum", "primary":"url(external)"}));
+    assert_eq!(save(invalid).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(host().requests, 0);
+
+    let (status, first) = save(theme.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(save(theme.clone()).await, (StatusCode::OK, first.clone()));
+    let another = edit("name", json!("Summer"));
+    assert_eq!(save(another).await.1["error"], "RecordConflict");
+
+    let created = host().current.clone().expect("saved theme")["value"]["createdAt"].clone();
+    let mut renamed = edit("name", json!("Deep winter"));
+    renamed["cid"] = first["cid"].clone();
+    let (status, second) = save(renamed.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(second["cid"], first["cid"]);
+    assert_eq!(save(renamed).await, (StatusCode::OK, second.clone()));
+    let mut stale = edit("name", json!("Old tab"));
+    stale["cid"] = first["cid"].clone();
+    assert_eq!(save(stale).await.1["error"], "RecordConflict");
+    let current = host().current.clone().expect("current theme");
+    assert_eq!(current["cid"], second["cid"]);
+    assert_eq!(current["value"]["name"], "Deep winter");
+    assert_eq!(current["value"]["createdAt"], created);
+
+    let (status, _) = remove(&fixture.router, &fixture.cookie, Some(AUTHOR), &current).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(host().current.is_none());
 }

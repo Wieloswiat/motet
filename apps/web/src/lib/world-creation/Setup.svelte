@@ -1,8 +1,9 @@
 <script lang="ts">
 	import type { at_motet_pilot_worlddefs as defs } from '@motet/lexicons';
+	import { page } from '$app/state';
 	import { tick, type Snippet } from 'svelte';
 	import { languages } from '#lib/components/motet/LanguagePicker.svelte';
-	import { themeLabel } from '#lib/motet/theme.js';
+	import { themeName } from '#lib/motet/theme.js';
 	import About, { aboutIssue, buildDetails } from '#lib/world-management/About.svelte';
 	import { facts, contentLines } from '#lib/world-management/about.js';
 	import Recruiting, {
@@ -189,6 +190,7 @@
 				<About bind:details tableOnly />
 			{:else if step === 2 && details.config}
 				<ThemeEditor
+					actor={page.data.session?.did}
 					bind:creatorDirty
 					bind:theme={details.config.theme}
 					name={details.displayName}
@@ -215,7 +217,7 @@
 							1
 						)}{/each}
 					{@render row('Table rules', normalized.config.rules, 1)}
-					{@render row('Starting theme', themeLabel(normalized.config.theme?.preset ?? 'motet'), 2)}
+					{@render row('Theme', themeName(normalized.config.theme), 2)}
 					{@render row('Joining', policyLabel(normalized.joinPolicy), 3)}
 					{@render row('Recruiting', call?.title, 3)}
 					{@render row('Notice', call?.notice, 3)}

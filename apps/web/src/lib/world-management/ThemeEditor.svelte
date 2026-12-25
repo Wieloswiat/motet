@@ -8,6 +8,7 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import ThemeCreator from './ThemeCreator.svelte';
 	import ThemeHistory from './ThemeHistory.svelte';
+	import ThemeLibrary from './ThemeLibrary.svelte';
 	import LocalChoice from '#lib/components/LocalChoice.svelte';
 	import {
 		DEFAULT_PREFERENCES,
@@ -19,6 +20,7 @@
 		choices,
 		chooseTheme,
 		declarations,
+		sameTheme,
 		starts,
 		themeLabel,
 		themeRecord
@@ -29,13 +31,15 @@
 		creatorDirty = $bindable(false),
 		name,
 		description,
-		history
+		history,
+		actor
 	}: {
 		theme: defs.Theme | undefined;
 		creatorDirty?: boolean;
 		name?: string;
 		description?: string;
 		history?: versions.ThemeHistoryInput;
+		actor?: string;
 	} = $props();
 
 	const id = $props.id();
@@ -74,7 +78,6 @@
 	let editing = $state(false);
 	const dark = new MediaQuery('(prefers-color-scheme: dark)');
 	const more = new MediaQuery('(prefers-contrast: more)');
-	const preset = $derived(theme?.preset ?? 'motet');
 	const record = $derived(themeRecord(theme));
 
 	const resolved = $derived({
@@ -100,14 +103,6 @@
 	}
 
 	const preview = $derived(compile(record, mode));
-
-	const samples = $derived(
-		starts.map((key) => ({
-			key,
-			label: themeLabel(key),
-			sample: compile(themeRecord({ preset: key }), 'world')
-		}))
-	);
 
 	const prose = $derived(description?.trim().split(/\n+/, 2).filter(Boolean) ?? []);
 	let showHistory = $state(false);
@@ -135,6 +130,14 @@
 		});
 	});
 </script>
+
+{#snippet tile(label: string, saved: defs.Theme)}
+	{@const sample = compile(themeRecord(saved), 'world')}
+	<span class="tile" aria-hidden="true" {...sample.attrs} style={declarations(sample.vars)}>
+		<span class="ink">Aa <span></span></span>
+	</span>
+	<span class="caption" dir="auto">{label}</span>
+{/snippet}
 
 {#snippet card(label: string, preview: Compiled)}
 	<figure aria-label={label} class="m-marked" {...preview.attrs} style={declarations(preview.vars)}>
@@ -167,21 +170,21 @@
 	{#if editing}
 		<ThemeCreator {theme} title={name} bind:dirty={creatorDirty} {finish} />
 	{/if}
+	{#if actor}
+		{#key actor}<ThemeLibrary {actor} {theme} {tile} choose={(saved) => (theme = saved)} />{/key}
+	{/if}
 	<fieldset>
 		<legend class="m-field__label">Starting theme</legend>
-		<div class="starts">
-			{#each samples as { key, label, sample } (key)}
+		<div class="m-theme-tiles">
+			{#each starts as key (key)}
 				<label>
 					<input
 						type="radio"
 						name={id}
-						checked={preset === key}
+						checked={sameTheme(theme, { preset: key })}
 						onchange={() => (theme = { preset: key })}
 					/>
-					<span class="tile" aria-hidden="true" {...sample.attrs} style={declarations(sample.vars)}>
-						<span class="ink">Aa <span></span></span>
-					</span>
-					<span class="caption">{label}</span>
+					{@render tile(themeLabel(key), { preset: key })}
 				</label>
 			{/each}
 		</div>
@@ -287,17 +290,17 @@
 	.history {
 		justify-self: start;
 	}
-	.starts,
+	.editor :global(.m-theme-tiles),
 	.controls {
 		display: grid;
 		gap: 12px;
 		grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
 	}
-	.starts {
+	.editor :global(.m-theme-tiles) {
 		margin-block: 8px;
 		grid-template-columns: repeat(auto-fill, minmax(min(100%, 168px), 1fr));
 	}
-	.starts label {
+	.editor :global(.m-theme-tiles label) {
 		position: relative;
 		display: flex;
 		flex-direction: column;
@@ -307,21 +310,21 @@
 		padding: 6px;
 		cursor: pointer;
 	}
-	.starts label:hover {
+	.editor :global(.m-theme-tiles label:hover) {
 		background: var(--surface-quiet);
 	}
-	.starts input {
+	.editor :global(.m-theme-tiles input) {
 		position: absolute;
 		inset: 0;
 		opacity: 0;
 		cursor: pointer;
 	}
-	.starts label:has(:checked) {
+	.editor :global(.m-theme-tiles label:has(:checked)) {
 		background: var(--accent-soft);
 		color: var(--on-accent-soft);
 		box-shadow: inset 0 0 0 2px var(--accent);
 	}
-	.starts label:has(:focus-visible) {
+	.editor :global(.m-theme-tiles label:has(:focus-visible)) {
 		outline: 2px solid var(--focus);
 		outline-offset: 2px;
 	}
