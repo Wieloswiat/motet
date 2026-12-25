@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { audit, compileWorld, type Compiled } from '@motet/design/engine';
+	import { compileWorld, type Compiled } from '@motet/design/engine';
 	import type {
 		at_motet_pilot_themehistory as versions,
 		at_motet_pilot_worlddefs as defs
@@ -19,7 +19,8 @@
 		choices,
 		chooseTheme,
 		declarations,
-		themeLabels,
+		starts,
+		themeLabel,
 		themeRecord
 	} from '#lib/motet/theme.js';
 
@@ -101,10 +102,9 @@
 	const preview = $derived(compile(record, mode));
 
 	const samples = $derived(
-		Object.entries(themeLabels).map(([key, [label, hint]]) => ({
+		starts.map((key) => ({
 			key,
-			label,
-			hint,
+			label: themeLabel(key),
 			sample: compile(themeRecord({ preset: key }), 'world')
 		}))
 	);
@@ -136,8 +136,7 @@
 	});
 </script>
 
-{#snippet card(label: string, preview: Compiled, face?: string)}
-	{@const checks = audit(preview.palette)}
+{#snippet card(label: string, preview: Compiled)}
 	<figure aria-label={label} class="m-marked" {...preview.attrs} style={declarations(preview.vars)}>
 		<h3 class="m-world__sceneTitle m-flanked" dir="auto">{name?.trim() || 'World title'}</h3>
 		<div class="m-divider__root" aria-hidden="true">
@@ -156,20 +155,6 @@
 			<span style:background="var(--surface)"></span>
 			<span style:background="var(--ink)"></span>
 		</div>
-		{#if !reader.plain && face}<p class="face">
-				{titles.get(face)} titles
-			</p>{/if}
-		<figcaption>
-			<span
-				>{preview.mode === 'dark' ? 'Dark' : 'Light'}{preview.palette.contrast === 'high'
-					? ' · High contrast'
-					: ''}</span
-			>
-			<span>Text {checks.find((check) => check.role === 'ink')?.ratio}:1</span>
-			<span class="accent"
-				>Accent text {checks.find((check) => check.role === 'on-accent')?.ratio}:1</span
-			>
-		</figcaption>
 	</figure>
 {/snippet}
 
@@ -185,7 +170,7 @@
 	<fieldset>
 		<legend class="m-field__label">Starting theme</legend>
 		<div class="starts">
-			{#each samples as { key, label, hint, sample } (key)}
+			{#each samples as { key, label, sample } (key)}
 				<label>
 					<input
 						type="radio"
@@ -196,13 +181,11 @@
 					<span class="tile" aria-hidden="true" {...sample.attrs} style={declarations(sample.vars)}>
 						<span class="ink">Aa <span></span></span>
 					</span>
-					<span class="caption">{label}<span>{hint}</span></span>
+					<span class="caption">{label}</span>
 				</label>
 			{/each}
 		</div>
-		<p class="m-field__help">
-			Changing the starting theme replaces your custom colours and settings.
-		</p>
+		<p class="m-field__help">Choosing one replaces your current colours and settings.</p>
 	</fieldset>
 
 	<div class="preview-controls">
@@ -221,7 +204,7 @@
 			onclick={() => (theme = undefined)}>Reset to Motet</button
 		>
 	</div>
-	{@render card('Theme preview', preview, resolved.display)}
+	{@render card('Theme preview', preview)}
 	{#if reader.plain}
 		<p class="m-field__help">Your reading settings hide World themes, including this preview.</p>
 	{/if}
@@ -240,8 +223,7 @@
 			{#key JSON.stringify([history.actor, history.world, history.revision])}
 				<ThemeHistory request={history} {restore}>
 					{#snippet children(saved)}
-						{@const earlier = themeRecord(saved)}
-						{@render card('Earlier theme preview', compile(earlier, mode), earlier.type?.display)}
+						{@render card('Earlier theme preview', compile(themeRecord(saved), mode))}
 					{/snippet}
 				</ThemeHistory>
 			{/key}
@@ -356,13 +338,10 @@
 		background:
 			var(--grain), var(--finish), linear-gradient(115deg, var(--accent), var(--ornament));
 	}
-	.ink,
-	.face {
+	.ink {
 		font: var(--display-weight) calc(22px * var(--display-adjust, 1))/1.1 var(--font-display);
 		text-transform: var(--display-case);
 		letter-spacing: var(--display-tracking);
-	}
-	.ink {
 		display: flex;
 		gap: 8px;
 		align-items: center;
@@ -376,19 +355,13 @@
 		border-radius: 50%;
 	}
 	.caption {
-		display: grid;
-		gap: 1px;
 		padding: 0 4px 4px;
 		font: 600 14px/20px var(--font-ui);
-	}
-	.caption span {
-		color: var(--ink-muted);
-		font: 400 12.5px/16px var(--font-ui);
 	}
 	.palette {
 		display: flex;
 		gap: 6px;
-		margin-block: 16px 10px;
+		margin-top: 16px;
 	}
 	.palette span {
 		width: 28px;
@@ -397,8 +370,7 @@
 		box-shadow: inset 0 0 0 1px var(--line-strong);
 	}
 	.swatch,
-	.preview-controls,
-	figcaption {
+	.preview-controls {
 		display: flex;
 		align-items: center;
 		gap: 8px;
@@ -453,20 +425,6 @@
 		-webkit-line-clamp: 5;
 		line-clamp: 5;
 		-webkit-box-orient: vertical;
-	}
-	figcaption {
-		margin-top: 20px;
-		gap: 12px;
-		justify-content: space-between;
-		font-size: 13px;
-		color: var(--ink-muted);
-	}
-	.accent {
-		background: var(--accent);
-		color: var(--on-accent);
-		padding: 6px 12px;
-		border-radius: var(--radius-control);
-		font-weight: 600;
 	}
 	summary {
 		cursor: pointer;

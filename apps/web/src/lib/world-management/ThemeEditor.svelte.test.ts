@@ -20,7 +20,7 @@ it('previews the edited title in both modes', async () => {
 	const preview = editor.getByRole('figure', { name: 'Theme preview' });
 	const title = preview.getByRole('heading', { name: 'Harbour' });
 
-	await editor.getByRole('radio', { name: /court/i }).click();
+	await editor.getByRole('radio', { name: 'Fantasy' }).click();
 	await expect.element(preview).toHaveStyle({ colorScheme: 'light' });
 	expect(getComputedStyle(title.element()).fontFamily).toContain('Cormorant Garamond');
 	await editor.getByRole('combobox', { name: 'Title face' }).selectOptions('oxanium');

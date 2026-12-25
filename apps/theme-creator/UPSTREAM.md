@@ -68,3 +68,7 @@ rebuilt here from the design system's Panda preset.
   checks. Controls show the compiler’s defaults for omitted fields, not
   values from the Motet preset.
   `src/frame.js` labels sample scenes and omits the demo draft composer.
+- Most field descriptions are gone, and choices that had one are plain
+  segmented controls. What remains reports a limit or a changed colour.
+  Starting themes use the engine's preset names in both modes. An embedded
+  editor omits the Imagery section, since a World theme has no art.

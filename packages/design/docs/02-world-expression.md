@@ -37,7 +37,7 @@ A World is not a palette with a poster. It is a combination of nine bounded axes
 
 ## Seven starting themes
 
-| | Motet (The Salt Road) | Neon Meridian | Ashfall | The Gilded Reach | Hollowmere | Cold Front | Kepler Relay |
+| | Motet | Neon | Wasteland | Fantasy | Gothic | Modern | Terminal |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Genre | default | cyberpunk | post-apocalyptic | ornate fantasy | gothic horror | contemporary strategy | diegetic terminal SF |
 | Palette | petrol, tonal, cool | cyan + magenta, vibrant, dark | rust + ochre, warm, dark | navy + gold, fidelity, light | oxblood, neutral, very dark | navy + signal orange | amber phosphor on brown-black |

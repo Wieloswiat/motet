@@ -182,12 +182,9 @@ import { connectWorld } from './world.js';
   function presetKey(key) { return key === 'saltroad' ? 'motet' : key; }
   var starts = embedded ? D.worlds.filter(function (w) { return Object.hasOwn(M.presets, presetKey(w.key)); }) : D.worlds;
   function presetName(key) {
-    if (embedded) return M.presets[presetKey(key)].name;
-    var w = D.byKey(key);
-    return key === 'saltroad' ? 'The Salt Road' : w ? w.name : key;
+    var preset = M.presets[presetKey(key)] || D.byKey(key);
+    return preset ? preset.name : key;
   }
-  var PRESET_NOTES = { saltroad: 'Motet’s own look', neon: 'Angular sci-fi', ashfall: 'Post-apocalyptic', vellum: 'Decorated fantasy', hollow: 'Gothic horror', ledger: 'Modern strategy', kepler: 'Diegetic terminal',
-    elarid: 'Heroic fantasy, Wieloświat', oskad: 'Weird west, Wieloświat', mglawica: 'Space opera archive' };
   function presetRecord(key) {
     var w = D.byKey(key) || D.worlds[0];
     return sanitize(embedded ? M.presets[presetKey(w.key)] : w.record).record;
@@ -362,23 +359,19 @@ import { connectWorld } from './world.js';
       var it = items.filter(function (x) { return String(x[0]) === e.detail.value; })[0];
       var v = it ? it[0] : e.detail.value;
       setPath(path, v === '' ? undefined : v);
-      if (opts.after) opts.after(v);
       commit();
     });
     refreshers.push(function () { setSeg(g, cur()); });
-    var hp = help(opts.help);
-    var box = h('div', { 'class': 'tc-field' }, label(text), g, hp);
-    box.helpEl = hp;
-    return box;
+    return h('div', { 'class': 'tc-field' }, label(text), g, help(opts.help));
   }
   function slider(path, o) {
     var s = M.Slider({ label: o.label, min: o.min, max: o.max, step: o.step || 1, value: val(path), format: o.format, marks: o.marks });
     s.addEventListener('input', function (e) { if (syncing) return; setPath(path, e.detail.value); live(); });
     s.addEventListener('change', function (e) { if (syncing) return; setPath(path, e.detail.value); commit(); });
     refreshers.push(function () { s.setValue(val(path)); });
-    return o.help ? h('div', { 'class': 'tc-field' }, s, help(o.help)) : s;
+    return s;
   }
-  function toggle(path, text, helpText, opts) {
+  function toggle(path, text, opts) {
     opts = opts || {};
     var on = function () { var v = val(path); return opts.on ? v === opts.on : !!v; };
     var sw = M.Switch({ checked: on(), label: text });
@@ -390,23 +383,16 @@ import { connectWorld } from './world.js';
       commit();
     });
     refreshers.push(function () { sw.setAttribute('aria-checked', String(on())); });
-    return h('div', { 'class': 'tc-switch' }, h('div', { 'class': 'tc-switch__text' }, h('span', { 'class': 'tc-switch__label', 'aria-hidden': 'true' }, text), help(helpText)), sw);
+    return h('div', { 'class': 'tc-switch' }, h('div', { 'class': 'tc-switch__text' }, h('span', { 'class': 'tc-switch__label', 'aria-hidden': 'true' }, text)), sw);
   }
-  function select(path, options, text, helpText, opts) {
-    opts = opts || {};
-    var s = M.Select({ label: text, value: val(path), options: options, help: helpText });
-    s.addEventListener('change', function (e) { if (syncing) return; setPath(path, e.detail.value); if (opts.after) opts.after(e.detail.value); commit(); });
+  function select(path, options, text) {
+    var s = M.Select({ label: text, value: val(path), options: options });
+    s.addEventListener('change', function (e) { if (syncing) return; setPath(path, e.detail.value); commit(); });
     refreshers.push(function () { s.setValue(val(path)); });
     return s;
   }
-  function radios(path, items, legend, helpText) {
-    var g = M.RadioGroup({ legend: legend, value: String(val(path)), variant: 'cards', help: helpText, items: items.map(function (it) { return { value: String(it[0]), label: it[1], description: it[2], icon: it[3] }; }),
-      onChange: function (v) { if (syncing) return; var it = items.filter(function (x) { return String(x[0]) === v; })[0]; setPath(path, it ? it[0] : v); commit(); } });
-    refreshers.push(function () { g.querySelectorAll('input[type=radio]').forEach(function (r) { r.checked = r.value === String(val(path)); }); });
-    return g;
-  }
   function color(path, o) {
-    var cp = M.ColorPicker({ label: o.label, value: get(S.record, path) || null, placeholder: o.placeholder, clearable: o.clearable, help: o.help, swatches: o.swatches, against: o.against });
+    var cp = M.ColorPicker({ label: o.label, value: get(S.record, path) || null, placeholder: o.placeholder, clearable: o.clearable, swatches: o.swatches });
     cp.addEventListener('input', function (e) { if (syncing) return; setPath(path, e.detail.value); live(); });
     cp.addEventListener('change', function (e) { if (syncing) return; setPath(path, e.detail.value || undefined); commit(); });
     refreshers.push(function () { cp.setValue(get(S.record, path) || (o.clearable ? null : SPEC[path].def)); });
@@ -424,8 +410,8 @@ import { connectWorld } from './world.js';
   nameEl.addEventListener('input', function () { S.name = nameEl.value; $('docName').textContent = S.name || 'Untitled theme'; });
   nameEl.addEventListener('change', function () { S.name = nameEl.value.trim().slice(0, 64); commit(); });
   refreshers.push(function () { if (document.activeElement !== nameEl) nameEl.value = S.name; });
-  var worldOptions = starts.map(function (w) { return { value: w.key, label: presetName(w.key), description: PRESET_NOTES[w.key] }; });
-  var basedSel = M.Select({ label: 'Based on', value: S.basedOn, options: worldOptions, help: 'Replaces every setting. Undo brings yours back.' });
+  var worldOptions = starts.map(function (w) { return { value: w.key, label: presetName(w.key) }; });
+  var basedSel = M.Select({ label: 'Based on', value: S.basedOn, options: worldOptions });
   basedSel.addEventListener('change', function (e) {
     if (syncing) return;
     var prev = S.name, wasPreset = prev === presetName(S.basedOn);
@@ -434,7 +420,7 @@ import { connectWorld } from './world.js';
     M.toast({ message: 'Started from ' + presetName(e.detail.value), action: { label: 'Undo', onClick: undo }, duration: 6000 });
   });
   refreshers.push(function () { basedSel.setValue(S.basedOn); });
-  var sampleSel = M.Select({ label: 'Sample scene', value: S.sample, options: starts.map(function (w) { return { value: w.key, label: w.scene.title, description: presetName(w.key) }; }), help: 'Preview text and characters only; not part of the theme.' });
+  var sampleSel = M.Select({ label: 'Sample scene', value: S.sample, options: starts.map(function (w) { return { value: w.key, label: w.scene.title }; }) });
   sampleSel.addEventListener('change', function (e) { if (syncing) return; S.sample = e.detail.value; saveDraft(); renderFrame(true); });
   refreshers.push(function () { sampleSel.setValue(S.sample); });
   panel.appendChild(h('div', { 'class': 'tc-ident' }, embedded ? null : nameInput, h('div', { 'class': 'tc-pair' }, basedSel, sampleSel)));
@@ -442,11 +428,10 @@ import { connectWorld } from './world.js';
   /* colour */
   var presetSwatches = starts.map(function (w) { return { value: w.record.palette.primary, label: presetName(w.key) }; });
   var resolvedBox = h('div', { 'class': 'tc-resolved' });
-  var notesBox = h('ul', { 'class': 'tc-notes' });
-  var primary = color('palette.primary', { label: 'Primary', help: 'Accent, links, buttons and the focus ring.', swatches: presetSwatches });
+  var primary = color('palette.primary', { label: 'Primary', swatches: presetSwatches });
   var secondary = color('palette.secondary', { label: 'Secondary', clearable: embedded, placeholder: embedded ? 'From primary' : undefined,
-    help: 'Ornaments, dividers and flourishes.', swatches: starts.map(function (w) { return { value: w.record.palette.secondary, label: presetName(w.key) }; }) });
-  var neutral = color('palette.neutral', { label: 'Neutral', clearable: true, placeholder: 'From temperature', help: 'Leave empty to tint the greys by temperature.' });
+    swatches: starts.map(function (w) { return { value: w.record.palette.secondary, label: presetName(w.key) }; }) });
+  var neutral = color('palette.neutral', { label: 'Neutral', clearable: true, placeholder: 'From temperature' });
   var overridesBox = h('div', { 'class': 'tc-overrides' });
   var ovMode = 'light';
   var ovModeSeg = M.Segmented({ label: 'Mode', value: 'light', items: [{ value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }] });
@@ -464,7 +449,7 @@ import { connectWorld } from './world.js';
     var set = get(S.record, 'palette.overrides.' + ovMode) || {};
     Object.keys(set).forEach(function (role) {
       var path = 'palette.overrides.' + ovMode + '.' + role;
-      var cp = M.ColorPicker({ label: ROLE_NAMES[role] || role, value: set[role], against: groundsFor(role, ovMode), help: ' ' });
+      var cp = M.ColorPicker({ label: ROLE_NAMES[role] || role, value: set[role], against: groundsFor(role, ovMode) });
       cp.addEventListener('input', function (e) { setPath(path, e.detail.value); live(); });
       cp.addEventListener('change', function (e) { setPath(path, e.detail.value); commit(); });
       var rm = M.IconButton({ icon: 'delete', label: 'Remove ' + (ROLE_NAMES[role] || role) });
@@ -477,7 +462,7 @@ import { connectWorld } from './world.js';
         commit(); renderOverrides();
       });
       ovPickers[role] = cp;
-      overridesBox.appendChild(h('div', { 'class': 'tc-override' }, cp, h('div', { style: { 'padding-bottom': '22px' } }, rm)));
+      overridesBox.appendChild(h('div', { 'class': 'tc-override' }, cp, rm));
     });
     var free = OVERRIDABLE.filter(function (r) { return !set[r]; });
     var addBox = M.Select({ label: Object.keys(set).length ? 'Add another' : 'Set an exact colour', placeholder: 'Choose a role', options: free.map(function (r) { return { value: r, label: ROLE_NAMES[r] || r }; }) });
@@ -495,83 +480,70 @@ import { connectWorld } from './world.js';
     var pal = M.buildPalette(liveRecord(), ovMode, { contrast: S.reader.contrast ? 'high' : 'standard' });
     Object.keys(ovPickers).forEach(function (role) {
       var a = (pal.adjustments || []).filter(function (x) { return x.kind === 'override' && x.role === role; })[0];
-      ovPickers[role].setHelp(a ? 'Shown as ' + a.to + ': ' + a.text.replace(/^Your [^ ]+( [a-z-]+)? colour was /, '') : 'Used as set.', a ? 'caution' : null);
+      ovPickers[role].setHelp(a ? 'Shown as ' + a.to + ': ' + a.text.replace(/^Your [^ ]+( [a-z-]+)? colour was /, '') : null, a ? 'caution' : null);
       ovPickers[role].setAgainst(groundsFor(role, ovMode));
     });
   }
   refreshers.push(renderOverrides);
   derived.push(function () { refreshOverrideNotes(); });
 
-  var SCHEMES = [['neutral', 'Neutral', 'Near-grey surfaces, a quiet accent'], ['tonal', 'Tonal', 'Tinted surfaces, a measured accent'], ['vibrant', 'Vibrant', 'A saturated accent over tinted surfaces'],
-    ['expressive', 'Expressive', 'Saturated accent, more colour in the surfaces'], ['fidelity', 'Fidelity', 'Keeps the primary as picked where contrast allows'], ['monochrome', 'Monochrome', 'Greys only; the accent is a weight, not a hue']];
-  var nf3 = new Intl.NumberFormat('en', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+  var SCHEMES = [['neutral', 'Neutral', 'Nearly grey'], ['tonal', 'Tonal', 'Lightly tinted'], ['vibrant', 'Vibrant', 'Strong accent'],
+    ['expressive', 'Expressive', 'Strong accent and surfaces'], ['fidelity', 'Fidelity', 'Closest to your primary'], ['monochrome', 'Monochrome', 'Greys only']];
   var signed = function (v) { return v > 0 ? '+' + v : v < 0 ? '−' + Math.abs(v) : '0'; };
   var colourSec = h('div', { 'class': 'tc-sec' },
     primary, secondary, neutral,
-    resolvedBox, notesBox,
+    resolvedBox,
     select('palette.scheme', SCHEMES.map(function (s) { return { value: s[0], label: s[1], description: s[2] }; }), 'Scheme'),
-    slider('palette.chroma', { label: 'Chroma ceiling', min: 0, max: 200, step: 5, format: function (v) { return nf3.format(v / 1000); }, help: 'The most colour the accent and surfaces may take, in OKLCH chroma.' }),
+    slider('palette.chroma', { label: 'Saturation', min: 0, max: 200, step: 5 }),
     slider('palette.temperature', { label: 'Temperature', min: -100, max: 100, step: 5, format: function (v) { return v < 0 ? 'Cool ' + Math.abs(v) : v > 0 ? 'Warm ' + v : 'Neutral'; }, marks: ['Cool', 'Warm'] }),
-    seg('palette.mode', [['', 'Reader’s choice'], ['light', 'Light'], ['dark', 'Dark']], 'Preferred mode', { help: 'Readers who choose “World default” get this mode. Both modes are always built.' }),
+    seg('palette.mode', [['', 'Reader’s choice'], ['light', 'Light'], ['dark', 'Dark']], 'Preferred mode'),
     h('div', { 'class': 'tc-pair' },
       slider('palette.depth.light', { label: 'Light depth', min: -2, max: 2, format: signed }),
       slider('palette.depth.dark', { label: 'Dark depth', min: -2, max: 2, format: signed })),
     M.Collapsible({ label: 'Exact colours', content: h('div', { 'class': 'tc-sec', style: { 'padding-top': '10px' } },
-      help('Pin a role to a colour. The engine keeps it only while it meets that role’s contrast duty, and otherwise moves its lightness until it does.'),
       ovModeSeg, overridesBox) }));
 
   function swatchChip(hx, name) { return h('span', { 'class': 'tc-chip', style: { background: hx }, 'data-tip': name + ' ' + hx, role: 'img', 'aria-label': name + ' ' + hx, tabindex: '0' }); }
   function renderResolved() {
     resolvedBox.innerHTML = '';
-    notesBox.innerHTML = '';
     var r = liveRecord(), contrast = S.reader.contrast ? 'high' : 'standard';
     var keys = [['surface', 'Page'], ['ink', 'Text'], ['accent', 'Accent'], ['accent-ink', 'Links'], ['ornament', 'Ornament'], ['focus', 'Focus']];
     ['light', 'dark'].forEach(function (mode) {
       var pal = M.buildPalette(r, mode, { contrast: contrast });
       resolvedBox.appendChild(h('div', { 'class': 'tc-resolved__row' }, h('span', null, mode === 'light' ? 'Light' : 'Dark'), keys.map(function (k) { return swatchChip(pal.hex[k[0]], k[1]); })));
-      (pal.adjustments || []).filter(function (a) { return a.kind !== 'override'; }).forEach(function (a) {
-        notesBox.appendChild(h('li', null,
-          a.from ? h('span', { 'class': 'tc-swap', 'aria-hidden': 'true' }, h('i', { style: { background: a.from } }), icon('arrow_forward'), h('i', { style: { background: a.to } })) : h('span', { 'class': 'tc-swap', 'aria-hidden': 'true' }, icon('info')),
-          h('span', null, h('b', null, mode === 'light' ? 'Light: ' : 'Dark: '), a.text)));
-      });
     });
-    notesBox.hidden = !notesBox.children.length;
   }
   derived.push(renderResolved);
-  derived.push(function () {
-    var sch = val('palette.scheme');
-    primary.setHelp(sch === 'fidelity' ? 'Used as picked for the accent wherever contrast allows.' : sch === 'monochrome' ? 'Only its hue tints the greys; the Monochrome scheme has no colour accent.' : 'Its hue and strength set the accent; the engine picks the lightness for each mode.');
-  });
 
   /* surfaces */
-  var sheetPick = radios('material.sheet', [['solid', 'Solid', 'Opaque; meets the art with the World’s edge'], ['veil', 'Veil', 'Translucent like Motet’s chrome, 16px blur'], ['frosted', 'Frosted', 'More see-through, 32px blur and fine grain']], 'Content sheet');
+  var sheetPick = seg('material.sheet', [['solid', 'Solid'], ['veil', 'Veil'], ['frosted', 'Frosted']], 'Page');
   var sheetNote = help('', 'caution');
+  sheetPick.appendChild(sheetNote);
   derived.push(function () {
     var place = val('imagery.placement'), sheet = val('material.sheet');
     var msg = '';
-    if (sheet !== 'solid' && !artUrl()) msg = 'Needs art behind the page; without it the sheet stays solid.';
-    else if (sheet !== 'solid' && place === 'header') msg = 'Header art scrolls away, so the sheet stays solid. Use continuous or backdrop placement.';
-    else if (sheet !== 'solid') msg = 'Turns solid for readers in high contrast or who reduce transparency.';
+    if (sheet !== 'solid' && !artUrl()) msg = 'The page stays solid without art.';
+    else if (sheet !== 'solid' && place === 'header') msg = 'The page stays solid with header art.';
     sheetNote.textContent = msg; sheetNote.hidden = !msg;
-    sheetNote.setAttribute('data-tone', /stays solid/.test(msg) ? 'caution' : '');
   });
   var surfacesSec = h('div', { 'class': 'tc-sec' },
     seg('material.finish', [['matte', 'Matte'], ['satin', 'Satin'], ['sheen', 'Sheen']], 'Finish'),
-    seg('material.grain', [[0, 'None'], [1, 'Fine'], [2, 'Medium'], [3, 'Coarse'], [4, 'Heavy']], 'Grain', { help: 'Grain raises the contrast of secondary text a little to stay readable.' }),
-    slider('material.tint', { label: 'Accent tint', min: 0, max: 12, format: function (v) { return v + '%'; }, help: 'Pulls the surfaces toward the accent.' }),
+    seg('material.grain', [[0, 'None'], [1, 'Fine'], [2, 'Medium'], [3, 'Coarse'], [4, 'Heavy']], 'Grain'),
+    slider('material.tint', { label: 'Accent tint', min: 0, max: 12, format: function (v) { return v + '%'; } }),
     seg('material.edge', [[0, 'None'], [1, 'Soft'], [2, 'Bright']], 'Edge light'),
     seg('material.shadow', [[0, 'Flat'], [1, 'Soft'], [2, 'Deep']], 'Shadows'),
-    embedded ? null : toggle('material.mica', 'Mica', 'Tints the surfaces with the art’s dominant colour.'),
-    embedded ? null : h('div', { 'class': 'tc-field' }, sheetPick, sheetNote));
+    embedded ? null : toggle('material.mica', 'Tint from art'),
+    embedded ? null : sheetPick);
 
   /* shape */
+  var bevels = window.CSS && CSS.supports && CSS.supports('corner-shape', 'bevel');
   var shapeSec = h('div', { 'class': 'tc-sec' },
-    seg('shape.corner', [['round', 'Round'], ['squircle', 'Squircle'], ['bevel', 'Bevel'], ['square', 'Square']], 'Corners', { help: 'Bevel needs a browser with corner-shape; elsewhere it draws as a small round corner.' }),
+    seg('shape.corner', [['round', 'Round'], ['squircle', 'Squircle'], ['bevel', 'Bevel'], ['square', 'Square']], 'Corners', { help: bevels ? null : 'This browser shows bevels as round corners.' }),
     slider('shape.scale', { label: 'Corner size', min: 0, max: 150, step: 5, format: function (v) { return v + '%'; } }),
-    seg('shape.profile', [['even', 'Even'], ['cut', 'Cut'], ['clipped', 'Clipped']], 'Panel profile', { help: 'Cut and clipped notch the corners of framed panels; controls stay even.' }),
+    seg('shape.profile', [['even', 'Even'], ['cut', 'Cut'], ['clipped', 'Clipped']], 'Panel corners'),
     seg('shape.border', [['none', 'None'], ['hairline', 'Hairline'], ['rule', 'Rule'], ['heavy', 'Heavy']], 'Borders'),
     seg('shape.tone', [['neutral', 'Neutral'], ['ornament', 'Ornament']], 'Border colour'),
-    toggle('shape.frame', 'Double frame', 'An inner rule inside framed panels.', { on: 'double', off: 'none' }));
+    toggle('shape.frame', 'Double frame', { on: 'double', off: 'none' }));
 
   /* ornament and edges */
   var ornSlot = 'motif';
@@ -583,7 +555,7 @@ import { connectWorld } from './world.js';
   var ornApply = M.Button({ variant: 'tonal', size: 'sm', icon: 'check', label: 'Use as motif' });
   var ornClear = M.Button({ variant: 'text', size: 'sm', icon: 'delete', label: 'Remove' });
   var ornSeg = M.Segmented({ label: 'Slot', value: 'motif', items: [{ value: 'motif', label: 'Motif' }, { value: 'corner', label: 'Corner' }, { value: 'flank', label: 'Flank' }] });
-  var ORN_HELP = { motif: 'Centred on dividers from level 1.', corner: 'Top-left corner piece, rotated for the others, from level 2.', flank: 'Beside headings from level 1.' };
+  var ORN_HELP = { motif: 'Shown on dividers.', corner: 'Draw the top-left corner. The others are rotated copies.', flank: 'Shown beside headings.' };
   var ornSlotHelp = help(ORN_HELP.motif);
   var pendingOrn = null;
   function parseOrnament(text) {
@@ -635,7 +607,7 @@ import { connectWorld } from './world.js';
     var cur = get(S.record, 'ornament.custom.' + ornSlot);
     ornApply.querySelector('span:last-child').textContent = 'Use as ' + ornSlot;
     ornClear.hidden = !cur;
-    ornSlotHelp.textContent = ORN_HELP[ornSlot] + (cur ? ' This slot uses your artwork.' : ' This slot uses the set’s artwork.');
+    ornSlotHelp.textContent = ORN_HELP[ornSlot];
     if (!pendingOrn) showOrn(cur || null);
   }
   ornTa.addEventListener('input', function () {
@@ -670,15 +642,15 @@ import { connectWorld } from './world.js';
   refreshers.push(refreshOrn);
   var ornamentSec = h('div', { 'class': 'tc-sec' },
     seg('ornament.set', [['rule', 'Rule'], ['fade', 'Fade'], ['filigree', 'Filigree'], ['segment', 'Segment']], 'Set'),
-    seg('ornament.level', [[0, 'Off'], [1, 'Dividers'], [2, 'Surfaces'], [3, 'Rich']], 'Level', { help: 'Dividers adds the motif and heading flanks; Surfaces adds corner pieces or the segment mark to framed panels.' }),
-    embedded ? null : select('ornament.edge', [['fade', 'Fade', 'Dissolves into the page across the full width'], ['straight', 'Straight', 'A clean edge; the art shows in the margins'], ['torn', 'Torn', 'Ragged paper'], ['burned', 'Burned', 'A scorched, uneven edge'], ['arch', 'Arch', 'A shallow arch, like a chapter opening']].map(function (e) { return { value: e[0], label: e[1], description: e[2] }; }), 'Where art meets the page'),
-    toggle('ornament.dropCap', 'Drop cap', 'On the first paragraph of each scene’s opening post.'),
+    seg('ornament.level', [[0, 'Off'], [1, 'Dividers'], [2, 'Surfaces'], [3, 'Rich']], 'Level'),
+    embedded ? null : select('ornament.edge', [['fade', 'Fade'], ['straight', 'Straight'], ['torn', 'Torn'], ['burned', 'Burned'], ['arch', 'Arch']].map(function (e) { return { value: e[0], label: e[1] }; }), 'Art edge'),
+    toggle('ornament.dropCap', 'Drop cap'),
     M.Collapsible({ label: 'Your own artwork', content: h('div', { 'class': 'tc-orn', style: { 'padding-top': '10px' } },
-      help('Single-colour vector paths only, drawn in the ornament colour. Up to 16 paths in a box of at most 512 by 512.'),
+      help('Up to 16 single-colour paths, at most 512 × 512.'),
       ornSeg, ornSlotHelp, ornText, ornErr, ornPrev, h('div', { 'class': 'tc-row' }, ornApply, ornClear)) }));
 
   /* type */
-  var faceSelect = select('type.display', Object.keys(FACE_NAMES).map(function (k) { return { value: k, label: FACE_NAMES[k] }; }), 'Display face', 'Titles, scene headings and, if chosen, character names. All faces cover Polish.');
+  var faceSelect = select('type.display', Object.keys(FACE_NAMES).map(function (k) { return { value: k, label: FACE_NAMES[k] }; }), 'Display face');
   faceSelect.querySelectorAll('.m-listbox__option').forEach(function (o) { var f = M.faces[o.getAttribute('data-value')]; if (f) { var l = o.querySelector('.m-listbox__optionLabel'); l.style.fontFamily = f.stack; l.style.fontVariationSettings = f.axes; l.style.fontSize = Math.round(15 * f.adjust) + 'px'; } });
   var typeSec = h('div', { 'class': 'tc-sec' },
     faceSelect,
@@ -687,7 +659,7 @@ import { connectWorld } from './world.js';
       slider('type.weight', { label: 'Weight', min: 300, max: 900, step: 50 }),
       slider('type.tracking', { label: 'Tracking', min: -40, max: 160, step: 5, format: function (v) { return (v / 1000).toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + ' em'; } })),
     seg('type.names', [['ui', 'Interface face'], ['display', 'Display face']], 'Character names'),
-    seg('type.reading', [['serif', 'Serif'], ['sans', 'Sans']], 'Reading face', { help: 'Readers can still choose their own reading face.' }),
+    seg('type.reading', [['serif', 'Serif'], ['sans', 'Sans']], 'Reading face'),
     seg('type.numerals', [['proportional', 'Proportional'], ['tabular', 'Tabular'], ['oldstyle', 'Oldstyle']], 'Numerals'),
     seg('type.paragraphs', [['spaced', 'Spaced'], ['indented', 'Indented']], 'Paragraphs'));
 
@@ -822,59 +794,57 @@ import { connectWorld } from './world.js';
     [['Dominant', dm], ['Darkest', rg[0]], ['Lightest', rg[1]]].forEach(function (x) { if (x[1]) measured.appendChild(h('span', null, h('i', { style: { background: x[1] } }), x[0], h('code', null, x[1]))); });
   });
   var pctOff = function (v) { return v ? v + '%' : 'Off'; };
-  var backingSeg = seg('imagery.titleBacking', [['shade', 'Shade'], ['halo', 'Halo'], ['none', 'None']], 'Behind the title',
-    { help: 'Shade tints the art under the title just enough for 4.6:1, and not at all where the art already contrasts. Halo outlines the letters only. None holds only while the art itself gives 4.6:1.' });
+  var backingSeg = seg('imagery.titleBacking', [['shade', 'Shade'], ['halo', 'Halo'], ['none', 'None']], 'Behind the title');
+  var backingNote = help('', 'caution');
+  backingSeg.appendChild(backingNote);
   derived.push(function () {
     var on = val('imagery.title') === 'art' && !!artUrl();
     backingSeg.hidden = !on;
     if (!on) return;
     var out = M.compileWorld(liveRecord(), { mode: previewMode(), supports: { backdrop: true, cornerShape: true } });
     var a = (out.adjustments || []).filter(function (x) { return x.role === 'title'; })[0];
-    var hp = backingSeg.helpEl;
-    hp.textContent = a ? a.text : 'Shade tints the art under the title just enough for 4.6:1, and not at all where the art already contrasts. Halo outlines the letters only. None holds only while the art itself gives 4.6:1.';
-    hp.setAttribute('data-tone', a ? 'caution' : '');
+    backingNote.textContent = a ? a.text : ''; backingNote.hidden = !a;
   });
-  var imagerySec = embedded ? help('World themes don’t include background images.') : h('div', { 'class': 'tc-sec' },
-    h('div', { 'class': 'tc-field' }, label('Art'), artGrid, help('One image per World: behind the page, at its top, or both. Drop a file on the grid to upload.')),
-    radios('imagery.placement', [['continuous', 'Continuous', 'Fixed behind the page; seen in full at the top and in the margins'], ['backdrop', 'Backdrop', 'Behind the page; a band shows under the chrome'], ['header', 'Header', 'At the top of the page; scrolls away and ends in the World’s edge']], 'Placement'),
-    h('div', { 'class': 'tc-field' }, label('Focus'), focusBox, h('div', { 'class': 'tc-pair' }, fxS, fyS), help('The part of the image that stays in view on narrow screens.')),
-    seg('imagery.title', [['page', 'On the page'], ['art', 'On the art'], ['hidden', 'Hidden']], 'World title', { help: 'On the art stands the mark, title and byline on the art above the edge. Hidden is for art that carries the World’s own wordmark: mark and title leave the screen, screen readers still get the title, and both come back on phones and whenever the art isn’t shown.' }),
+  var imagerySec = embedded ? null : h('div', { 'class': 'tc-sec' },
+    h('div', { 'class': 'tc-field' }, label('Art'), artGrid),
+    seg('imagery.placement', [['continuous', 'Continuous'], ['backdrop', 'Backdrop'], ['header', 'Header']], 'Placement'),
+    h('div', { 'class': 'tc-field' }, label('Focus'), focusBox, h('div', { 'class': 'tc-pair' }, fxS, fyS)),
+    seg('imagery.title', [['page', 'On the page'], ['art', 'On the art'], ['hidden', 'Hidden']], 'World title'),
     backingSeg,
     h('p', { 'class': 'tc-sub' }, 'Treatments'),
-    help('They combine; 0% is off.'),
-    slider('imagery.treatments.veil', { label: 'Veil', min: 0, max: 100, step: 5, format: pctOff, help: 'Lays the page colour over the art.' }),
-    slider('imagery.treatments.vignette', { label: 'Vignette', min: 0, max: 100, step: 5, format: pctOff, help: 'Fades the edges into the page.' }),
-    slider('imagery.treatments.duotone', { label: 'Duotone', min: 0, max: 100, step: 5, format: pctOff, help: 'Recolours the art in the accent and ornament hues.' }),
-    slider('imagery.treatments.blur', { label: 'Blur', min: 0, max: 100, step: 5, format: pctOff, help: 'Softens detail, up to 24px.' }),
-    slider('imagery.treatments.parallax', { label: 'Parallax', min: 0, max: 100, step: 5, format: pctOff, help: 'The art drifts as the page scrolls: fixed art rises at up to half its speed, header art scrolls away at down to half. Not shown to readers who reduce motion.' }),
+    slider('imagery.treatments.veil', { label: 'Veil', min: 0, max: 100, step: 5, format: pctOff }),
+    slider('imagery.treatments.vignette', { label: 'Vignette', min: 0, max: 100, step: 5, format: pctOff }),
+    slider('imagery.treatments.duotone', { label: 'Duotone', min: 0, max: 100, step: 5, format: pctOff }),
+    slider('imagery.treatments.blur', { label: 'Blur', min: 0, max: 100, step: 5, format: pctOff }),
+    slider('imagery.treatments.parallax', { label: 'Parallax', min: 0, max: 100, step: 5, format: pctOff }),
     measured);
 
   /* composition */
   var plateSeg = seg('composition.plate', [['ink', 'Ink'], ['accent', 'Accent']], 'Plate colour');
   derived.push(function () { plateSeg.hidden = val('composition.names') !== 'plate'; });
   var compositionSec = h('div', { 'class': 'tc-sec' },
-    radios('composition.post', [['open', 'Open', 'Prose on the page, divided by the World’s divider'], ['card', 'Card', 'Each post framed in the World’s profile'], ['dossier', 'Dossier', 'Filed as a document with a form header strip'], ['log', 'Log', 'A transcript in ruled rows, speaker in the accent']], 'Posts', 'Spacing between posts follows density.'),
+    seg('composition.post', [['open', 'Open'], ['card', 'Card'], ['dossier', 'Dossier'], ['log', 'Log']], 'Posts'),
     seg('composition.portrait', [['gutter', 'Gutter'], ['inline', 'Inline'], ['none', 'None']], 'Portraits'),
     seg('composition.names', [['plain', 'Plain'], ['plate', 'Name plate']], 'Speaker names'),
     plateSeg,
-    seg('density', [['comfortable', 'Comfortable'], ['standard', 'Standard'], ['compact', 'Compact']], 'Density', { help: 'Readers on touch screens always get 44px targets.' }));
+    seg('density', [['comfortable', 'Comfortable'], ['standard', 'Standard'], ['compact', 'Compact']], 'Density'));
 
   /* motion and icons */
   var replay = M.Button({ variant: 'text', size: 'sm', icon: 'replay', label: 'Replay the page' });
   replay.addEventListener('click', function () { renderFrame(true); });
   var motionSec = h('div', { 'class': 'tc-sec' },
-    radios('motion.character', [['standard', 'Standard', 'Quick springs with a trace of bounce'], ['crisp', 'Crisp', 'Shorter and exact; no bounce'], ['soft', 'Soft', 'Slower, rounder springs for decorative fades'], ['eerie', 'Eerie', 'Functional motion stays quick; decoration lingers']], 'Motion', 'Motion that carries meaning never takes longer than 420 ms. Readers who reduce motion get none.'),
+    seg('motion.character', [['standard', 'Standard'], ['crisp', 'Crisp'], ['soft', 'Soft'], ['eerie', 'Eerie']], 'Motion'),
     replay,
     seg('icons.style', [['outlined', 'Outlined'], ['rounded', 'Rounded'], ['sharp', 'Sharp']], 'Icons'),
     slider('icons.weight', { label: 'Icon weight', min: 200, max: 600, step: 100 }));
 
   /* chrome */
   var chromeSec = h('div', { 'class': 'tc-sec' },
-    slider('chrome.tint', { label: 'Chrome tint', min: 0, max: 8, format: function (v) { return v + '%'; }, help: 'Motet’s corner islands keep their layout, type and colours; a World may tint their glass a little toward its accent.' }));
+    slider('chrome.tint', { label: 'Navigation tint', min: 0, max: 8, format: function (v) { return v + '%'; } }));
 
   var SUMMARY = {
-    colour: function () { var s = SCHEMES.filter(function (x) { return x[0] === val('palette.scheme'); })[0]; return (s ? s[1] : '') + ', ' + nf3.format(val('palette.chroma') / 1000); },
-    surfaces: function () { return cap1(val('material.finish')) + (embedded ? ', grain ' + val('material.grain') : ', ' + val('material.sheet') + ' sheet'); },
+    colour: function () { var s = SCHEMES.filter(function (x) { return x[0] === val('palette.scheme'); })[0]; return s ? s[1] : ''; },
+    surfaces: function () { return cap1(val('material.finish')) + (embedded ? ', grain ' + val('material.grain') : ', ' + val('material.sheet') + ' page'); },
     shape: function () { return cap1(val('shape.corner')) + ', ' + val('shape.border'); },
     ornament: function () { var l = val('ornament.level'); return cap1(val('ornament.set')) + (l ? ', level ' + l : ', off'); },
     type: function () { return FACE_NAMES[val('type.display')] || ''; },
@@ -888,21 +858,21 @@ import { connectWorld } from './world.js';
     chrome: function () { return 'Tint ' + val('chrome.tint') + '%'; }
   };
   function cap1(s) { s = String(s || ''); return s.charAt(0).toUpperCase() + s.slice(1); }
-  var acc = M.Accordion({ multiple: true, items: [
-    { title: 'Colour', icon: 'palette', content: colourSec, open: true },
-    { title: 'Surfaces', icon: 'layers', content: surfacesSec },
-    { title: 'Shape', icon: 'rounded_corner', content: shapeSec },
-    { title: 'Ornament and edges', icon: 'draw', content: ornamentSec },
-    { title: 'Type', icon: 'text_fields', content: typeSec },
-    { title: 'Imagery', icon: 'image', content: imagerySec },
-    { title: 'Composition', icon: 'view_agenda', content: compositionSec },
-    { title: 'Motion and icons', icon: 'animation', content: motionSec },
-    { title: 'Platform chrome', icon: 'web_asset', content: chromeSec }
-  ].map(function (it) { it.meta = ' '; return it; }) });
+  var sections = [
+    { key: 'colour', title: 'Colour', icon: 'palette', content: colourSec, open: true },
+    { key: 'surfaces', title: 'Surfaces', icon: 'layers', content: surfacesSec },
+    { key: 'shape', title: 'Shape', icon: 'rounded_corner', content: shapeSec },
+    { key: 'ornament', title: 'Ornament', icon: 'draw', content: ornamentSec },
+    { key: 'type', title: 'Type', icon: 'text_fields', content: typeSec },
+    { key: 'imagery', title: 'Imagery', icon: 'image', content: imagerySec },
+    { key: 'composition', title: 'Layout', icon: 'view_agenda', content: compositionSec },
+    { key: 'motion', title: 'Motion and icons', icon: 'animation', content: motionSec },
+    { key: 'chrome', title: 'Navigation', icon: 'web_asset', content: chromeSec }
+  ].filter(function (it) { return it.content; });
+  var acc = M.Accordion({ multiple: true, items: sections.map(function (it) { return Object.assign({ meta: ' ' }, it); }) });
   panel.appendChild(acc);
   var metaEls = acc.querySelectorAll('.m-accordion__meta');
-  var SUM_KEYS = ['colour', 'surfaces', 'shape', 'ornament', 'type', 'imagery', 'composition', 'motion', 'chrome'];
-  derived.push(function () { SUM_KEYS.forEach(function (k, i) { if (metaEls[i]) metaEls[i].textContent = SUMMARY[k](); }); });
+  derived.push(function () { sections.forEach(function (it, i) { if (metaEls[i]) metaEls[i].textContent = SUMMARY[it.key](); }); });
 
   /* ---------------------------------------------------------------- bar */
   var bar = $('barActions');
@@ -971,25 +941,25 @@ import { connectWorld } from './world.js';
   var devSeg = M.Segmented({ label: 'Device', value: S.device, items: [{ value: 'desktop', label: 'Desktop', icon: 'desktop_windows' }, { value: 'phone', label: 'Phone', icon: 'smartphone' }] });
   devSeg.addEventListener('change', function (e) { S.device = e.detail.value; saveDraft(); layoutDevice(); });
 
-  function readerRow(key, text, sub, invert) {
-    var sw = M.Switch({ checked: invert ? !S.reader[key] : S.reader[key], label: text });
+  function readerRow(key, text) {
+    var sw = M.Switch({ checked: S.reader[key], label: text });
     sw.setAttribute('data-m-ready', '');
     sw.addEventListener('click', function () {
       var on = sw.getAttribute('aria-checked') !== 'true';
       sw.setAttribute('aria-checked', String(on));
-      S.reader[key] = invert ? !on : on;
+      S.reader[key] = on;
       updateFrame(); scheduleDerived(); refreshOverrideNotes();
     });
-    return h('div', { 'class': 'tc-switch' }, h('div', { 'class': 'tc-switch__text' }, h('span', { 'class': 'tc-switch__label', 'aria-hidden': 'true' }, text), help(sub)), sw);
+    return h('div', { 'class': 'tc-switch' }, h('div', { 'class': 'tc-switch__text' }, h('span', { 'class': 'tc-switch__label', 'aria-hidden': 'true' }, text)), sw);
   }
   var readerPop = M.Popover({ trigger: M.Button({ variant: 'text', icon: 'tune', label: 'Reader' }), title: 'Preview as a reader', align: 'end', width: 340,
     content: h('div', { 'class': 'tc-pop' },
-      readerRow('contrast', 'High contrast', 'Contrast themes raise every duty and make sheets solid.'),
-      readerRow('decoration', 'World decoration', 'Readers can turn off ornaments, art and grain.', false),
-      readerRow('plainDisplay', 'Plain display text', 'Keeps the World’s colours while using Motet’s UI face and normal case for headings and names.'),
-      readerRow('spacedParagraphs', 'Spaced paragraphs', 'Overrides indented paragraphs with clear vertical breaks.'),
-      readerRow('reduceTransparency', 'Reduce transparency', 'Chrome and sheets turn solid.'),
-      readerRow('plain', 'Motet’s plain look', 'Shows the World without its theme.')) });
+      readerRow('contrast', 'High contrast'),
+      readerRow('decoration', 'World decoration'),
+      readerRow('plainDisplay', 'Plain display text'),
+      readerRow('spacedParagraphs', 'Spaced paragraphs'),
+      readerRow('reduceTransparency', 'Reduce transparency'),
+      readerRow('plain', 'Hide World theme')) });
   var checksBody = h('div', { 'class': 'tc-pop' });
   var checksBtn = M.Button({ variant: 'text', icon: 'fact_check', label: 'Checks' });
   var checksCount = h('span', { 'class': 'tc-count', 'aria-hidden': 'true', hidden: true });
@@ -1007,7 +977,7 @@ import { connectWorld } from './world.js';
       var total = Object.keys(M.roleChecks).length;
       checksBody.appendChild(h('div', { 'class': 'tc-checks__mode', 'data-fail': fails.length ? '' : null },
         icon(fails.length ? 'error' : 'check_circle'),
-        h('span', null, h('b', null, mode === 'light' ? 'Light: ' : 'Dark: '), (total - fails.length) + ' of ' + total + ' contrast duties pass' + (fails.length ? '; ' + fails.map(function (f) { return ROLE_NAMES[f] || f; }).join(', ') + ' below' : ''))));
+        h('span', null, h('b', null, mode === 'light' ? 'Light: ' : 'Dark: '), (total - fails.length) + ' of ' + total + ' contrast checks pass' + (fails.length ? '; ' + fails.map(function (f) { return ROLE_NAMES[f] || f; }).join(', ') + ' below' : ''))));
       var list = h('ul', { 'class': 'tc-notes' }, (pal.adjustments || []).map(function (a) {
         notes++;
         return h('li', null,
@@ -1016,7 +986,7 @@ import { connectWorld } from './world.js';
       }));
       if (list.children.length) checksBody.appendChild(list);
     });
-    if (!notes) checksBody.appendChild(help('The engine used every colour as the record describes it.'));
+    if (!notes) checksBody.appendChild(help('No colours adjusted.'));
     var open = M.Button({ variant: 'tonal', size: 'sm', icon: 'palette', label: 'Open the palette view' });
     open.addEventListener('click', function () { checksPop.close(true); S.view = 'palette'; setSeg(viewSeg, 'palette'); saveDraft(); renderFrame(true); });
     checksBody.appendChild(open);
@@ -1034,9 +1004,9 @@ import { connectWorld } from './world.js';
   var exportCode = h('pre', { 'class': 'tc-code', tabindex: '0', 'aria-label': 'Exported JSON' });
   var exportNote = help('');
   var EXPORT_NOTES = {
-    record: 'A Theme Creator file to import later. Images aren’t bundled.',
-    standard: 'A place.mode.standard.theme in the World’s preferred mode, so other mode-aware apps show its colours and type.',
-    dtcg: 'Resolved light and dark roles, radii and durations as DTCG 2025.10 tokens for design tools.'
+    record: 'A file you can import later. Images aren’t included.',
+    standard: 'Colours and type for apps that support standard.mode.',
+    dtcg: 'Design tokens for design tools.'
   };
   var exportSeg = M.Segmented({ label: 'Format', value: 'record', items: [{ value: 'record', label: 'Motet record' }, { value: 'standard', label: 'standard.mode' }, { value: 'dtcg', label: 'DTCG' }] });
   exportSeg.addEventListener('change', function (e) { exportKind = e.detail.value; fillExport(); });
@@ -1142,7 +1112,7 @@ import { connectWorld } from './world.js';
     return h('div', { 'class': 'tc-strip', 'aria-hidden': 'true' }, ['canvas', 'surface', 'accent', 'ornament', 'ink'].map(function (k) { return h('span', { style: { background: pal.hex[k] } }); }));
   }
   var presetGrid = h('div', { 'class': 'tc-presets' }, starts.map(function (w) {
-    var b = h('button', { 'class': 'tc-preset', type: 'button' }, presetStrip(presetRecord(w.key)), h('span', null, presetName(w.key)), h('small', null, PRESET_NOTES[w.key]));
+    var b = h('button', { 'class': 'tc-preset', type: 'button' }, presetStrip(presetRecord(w.key)), h('span', null, presetName(w.key)));
     b.addEventListener('click', function () {
       applyPreset(w.key); S.docId = null; S.savedSnap = null;
       commit(); syncControls(); renderFrame(true); measureArt();
@@ -1163,7 +1133,7 @@ import { connectWorld } from './world.js';
     savedList.innerHTML = '';
     savedList.hidden = !savedDocs.length;
     savedNote.innerHTML = '';
-    if (!dbRef) { savedNote.appendChild(M.Alert({ tone: 'info', title: 'The shared library isn’t available here', description: 'Your draft stays in this browser. Export the record to keep a copy.' })); return; }
+    if (!dbRef) { savedNote.appendChild(M.Alert({ tone: 'info', title: 'The shared library isn’t available here', description: 'Export the theme to keep a copy.' })); return; }
     if (!savedDocs.length) { savedNote.appendChild(help('Nothing saved yet. Saved themes are shared with everyone who can open this page.')); return; }
     savedDocs.forEach(function (d) {
       var data = d.data, rec = sanitize(migrate(data.record, data.engine)).record;

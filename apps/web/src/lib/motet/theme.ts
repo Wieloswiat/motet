@@ -9,20 +9,11 @@ import type { at_motet_pilot_worlddefs as defs } from '@motet/lexicons';
 import { advancedRecord, choices, colour, editorTheme, fields } from './theme-advanced.js';
 import { toCompileOptions, type StoredPreferences } from './preferences.js';
 
-export const themeLabels = {
-	motet: ['Motet', 'Quiet and round, no ornament'],
-	vellum: ['Court', 'Gilt frames, classical serif'],
-	hollow: ['Gothic', 'Near black, slow fades'],
-	ashfall: ['Wasteland', 'Stencil type, rust and grain'],
-	neon: ['Neon', 'Clipped panels, technical type'],
-	kepler: ['Relay', 'Amber terminal light'],
-	ledger: ['Operations', 'Dense, plain, tabular']
-} as const;
-
-const starts = Object.keys(themeLabels);
+/** The starting themes, in the order the editor lists them. */
+export const starts = ['motet', 'vellum', 'hollow', 'ashfall', 'neon', 'kepler', 'ledger'] as const;
 
 export function themeLabel(preset: string) {
-	return Object.entries(themeLabels).find(([key]) => key === preset)?.[1][0] ?? 'Motet';
+	return startingTheme(preset).name;
 }
 
 export { choices };

@@ -41,7 +41,7 @@ it('saves a theme change without rewriting recruiting, place or rules settings',
 
 	const screen = await render(WorldManager, { world, actor });
 	await screen.getByRole('button', { name: 'Theme', exact: true }).click();
-	await screen.getByRole('radio', { name: /Court/ }).click();
+	await screen.getByRole('radio', { name: 'Fantasy' }).click();
 	await screen.getByRole('button', { name: 'Save changes' }).click();
 	await expect.element(screen.getByRole('button', { name: /Retry/ })).toBeVisible();
 	expect(requests[1]).toMatchObject({

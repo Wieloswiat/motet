@@ -395,13 +395,13 @@ it('keeps table, theme and recruiting edits local through review', async () => {
 	await form.getByRole('button', { name: /Table/ }).click();
 	await form.getByRole('button', { name: 'Mystery' }).click();
 	await form.getByRole('button', { name: 'Look', exact: true }).click();
-	await form.getByRole('radio', { name: /court/i }).click();
+	await form.getByRole('radio', { name: 'Fantasy' }).click();
 	await form.getByRole('button', { name: 'People' }).click();
 	await form.getByRole('radio', { name: /Applications/ }).click();
 	await form.getByLabelText('Public notice').fill('Two players');
 	await form.getByRole('button', { name: 'Review', exact: true }).click();
 	await expect.element(form.getByText('Two players')).toBeVisible();
-	await expect.element(form.getByText('Court', { exact: true })).toBeVisible();
+	await expect.element(form.getByText('Fantasy', { exact: true })).toBeVisible();
 	await expect.element(form.getByText('Mystery', { exact: true })).toBeVisible();
 	await expect.element(form.getByText('Applications', { exact: true })).toBeVisible();
 	expect(network).not.toHaveBeenCalled();

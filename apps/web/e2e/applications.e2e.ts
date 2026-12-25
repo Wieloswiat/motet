@@ -282,7 +282,7 @@ test('an applicant shares only a revision with a reviewer and joins after owner 
 		await owner.getByRole('textbox', { name: 'About', exact: true }).fill(description);
 		await owner.getByRole('textbox', { name: 'Table rules' }).fill(rules);
 		await openSection(owner, 'Theme');
-		await owner.getByRole('radio', { name: /^Court/ }).check();
+		await owner.getByRole('radio', { name: 'Fantasy', exact: true }).check();
 		await saveWorld(owner);
 
 		await openSection(owner, 'Recruiting');

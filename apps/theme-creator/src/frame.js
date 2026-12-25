@@ -112,7 +112,7 @@ import './motet.js';
         h('td', null, ok ? h('span', { 'class': 'pal__ok' }, M.icon('check'), 'Passes') : h('span', { 'class': 'pal__bad' }, M.icon('close'), 'Below')));
     });
     var fill = function (bg, fg, label) { return h('div', { 'class': 'pal__fill', style: { background: 'var(--' + bg + ')', color: 'var(--' + fg + ')' } }, h('span', null, label), h('code', null, hx[bg])); };
-    s.appendChild(h('h2', { 'class': 'pal__head' }, mode === 'dark' ? 'Dark' : 'Light', h('small', null, pass + ' of ' + total + ' contrast duties pass' + (high ? ' at high contrast' : ''))));
+    s.appendChild(h('h2', { 'class': 'pal__head' }, mode === 'dark' ? 'Dark' : 'Light', h('small', null, pass + ' of ' + total + ' contrast checks pass' + (high ? ' at high contrast' : ''))));
     s.appendChild(h('div', { 'class': 'pal__surfaces' }, surfaces.map(function (k) {
       return h('div', { 'class': 'pal__surface', style: { background: 'var(--' + k + ')' } }, h('b', null, names[k]), h('span', null, hx[k]));
     })));

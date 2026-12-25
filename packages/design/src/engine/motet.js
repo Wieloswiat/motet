@@ -211,7 +211,7 @@ const motet = (function () {
     var aL = scheme === 'fidelity' ? prim.l : (dark ? 0.76 : 0.5);
     if (scheme !== 'monochrome' && scheme !== 'fidelity' && prim.c - ac > 0.035)
       adjust('accent', 'chroma', prim, { l: prim.l, c: ac, h: prim.h }, null,
-        'Accent toned down by the ' + SCHEME_NAMES[scheme] + ' scheme. Raise chroma, or pick Vibrant or Fidelity, to keep more of the seed.');
+        'Accent toned down by the ' + SCHEME_NAMES[scheme] + ' scheme. Raise the saturation, or pick Vibrant or Fidelity, to keep more colour.');
     var wantAccent = { l: aL, c: ac, h: prim.h };
     var accent = gamut(wantAccent);
     if (ac - accent.c > 0.015) { adjust('accent', 'gamut', wantAccent, accent, null, 'Accent saturation reduced to fit screen colours (sRGB) at this lightness.'); adjustments[adjustments.length - 1].from = null; }
@@ -1135,7 +1135,7 @@ const motet = (function () {
     /* Angular sci-fi after Cyberpunk 2077 and Destiny: clipped panels, an offset accent bar
        notched into each frame, technical uppercase display type, crisp motion. */
     neon: {
-      id: 'neon', name: 'Neon Meridian',
+      id: 'neon', name: 'Neon',
       palette: { primary: '#19c3d6', secondary: '#e2408e', scheme: 'vibrant', chroma: 160, temperature: -60, depth: { dark: -1, light: 0 }, mode: 'dark' },
       material: { finish: 'sheen', grain: 2, tint: 5, edge: 1, shadow: 1, sheet: 'frosted' },
       shape: { corner: 'bevel', scale: 60, border: 'rule', profile: 'clipped', tone: 'neutral' },
@@ -1149,7 +1149,7 @@ const motet = (function () {
     },
     /* Post-apocalyptic: cut steel plates, stencilled name plates, heavy grain, a burned edge. */
     ashfall: {
-      id: 'ashfall', name: 'Ashfall',
+      id: 'ashfall', name: 'Wasteland',
       palette: { primary: '#b5532c', secondary: '#c9a24a', scheme: 'tonal', chroma: 75, temperature: 65, depth: { dark: 0, light: -1 }, mode: 'dark' },
       material: { finish: 'matte', grain: 4, tint: 6, edge: 0, shadow: 1 },
       shape: { corner: 'square', scale: 0, border: 'heavy', profile: 'cut', tone: 'neutral' },
@@ -1163,7 +1163,7 @@ const motet = (function () {
     },
     /* Restrained high fantasy: gilt hairlines, filigree, drop caps, chapter rhythm. */
     vellum: {
-      id: 'vellum', name: 'The Gilded Reach',
+      id: 'vellum', name: 'Fantasy',
       palette: { primary: '#2d4f8f', secondary: '#b8862b', scheme: 'fidelity', chroma: 100, temperature: 45, depth: { light: 0, dark: 0 }, mode: 'light' },
       material: { finish: 'satin', grain: 2, tint: 3, edge: 1, shadow: 2 },
       shape: { corner: 'round', scale: 90, border: 'hairline', profile: 'even', tone: 'ornament', frame: 'double' },
@@ -1177,7 +1177,7 @@ const motet = (function () {
     },
     /* Gothic horror: near-black, blackletter names, fading rules, slow decorative fades. */
     hollow: {
-      id: 'hollow', name: 'Hollowmere',
+      id: 'hollow', name: 'Gothic',
       palette: { primary: '#8e2a3a', secondary: '#7d6f86', scheme: 'neutral', chroma: 30, temperature: 10, depth: { dark: -2, light: -1 }, mode: 'dark' },
       material: { finish: 'matte', grain: 3, tint: 4, edge: 0, shadow: 2 },
       shape: { corner: 'round', scale: 35, border: 'hairline', profile: 'even' },
@@ -1191,7 +1191,7 @@ const motet = (function () {
     },
     /* Contemporary strategy after Papers, Please and Orwell: posts filed as documents with a form header. */
     ledger: {
-      id: 'ledger', name: 'Cold Front',
+      id: 'ledger', name: 'Modern',
       palette: { primary: '#1f3f73', secondary: '#e0662b', scheme: 'tonal', chroma: 85, temperature: -20, depth: { light: 0, dark: 0 }, mode: 'light' },
       material: { finish: 'matte', grain: 0, tint: 0, edge: 1, shadow: 0 },
       shape: { corner: 'squircle', scale: 45, border: 'rule', profile: 'even' },
@@ -1206,7 +1206,7 @@ const motet = (function () {
     /* Diegetic terminal after Alien: Isolation and the Pip-Boy: one phosphor hue, monospaced
        labels, log-style posts without portraits. Prose stays proportional and readable. */
     kepler: {
-      id: 'kepler', name: 'Kepler Relay',
+      id: 'kepler', name: 'Terminal',
       palette: { primary: '#f0a33a', secondary: '#f0a33a', neutral: '#2e2414', scheme: 'tonal', chroma: 140, temperature: 0, depth: { dark: -1, light: 0 }, mode: 'dark' },
       material: { finish: 'matte', grain: 3, tint: 0, edge: 0, shadow: 0, sheet: 'veil' },
       shape: { corner: 'square', scale: 0, border: 'rule', profile: 'even', tone: 'ornament' },

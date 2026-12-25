@@ -2,7 +2,7 @@ import fc from 'fast-check';
 import { expect, it } from 'vitest';
 import { audit, compileWorld } from '@motet/design/engine';
 import { DEFAULT_PREFERENCES } from './preferences.js';
-import { chooseTheme, recordTheme, themeLabels, themeRecord, worldSheet } from './theme.js';
+import { chooseTheme, recordTheme, starts, themeRecord, worldSheet } from './theme.js';
 import { forWorld, readWorldReaders } from './theme-reader.js';
 
 // Blindly spreading unknown lexicon fields would pass art URLs, CSS and even
@@ -64,7 +64,7 @@ it('keeps accent labels legible for extreme authored colours', () => {
 
 // A preset's special profile, level or drop cap must survive opening the Creator and applying without edits.
 it('keeps existing Worlds looking the same in both modes after an editor round trip', () => {
-	for (const preset of Object.keys(themeLabels)) {
+	for (const preset of starts) {
 		for (const before of [
 			themeRecord({ preset }),
 			themeRecord({ preset, corner: 'round', ornament: 'none' })

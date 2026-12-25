@@ -166,6 +166,8 @@ Reapply these after a new export:
   - `ColorPicker` clears an invalid hex entry when another control replaces it.
     Refreshing contrast checks preserves the text and any error. Valid short
     hex colours update the preview without interrupting six-digit input.
+  - Names the starting themes by genre (Fantasy, Gothic, Wasteland and so on) instead of
+    after the sample Worlds. Their keys are stored in World records and stay the same.
   - Upgrades `enhance()` tooltips to top-layer `popover="manual"`, WCAG 1.4.13 hover
     persistence, viewport clamping, and deduplicated `#m-tip` / Escape listeners.
 - `src/tokens.css`: syncs fixed chrome alpha/muted/accent and `contrast-dark`

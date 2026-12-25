@@ -159,7 +159,7 @@ test('Theme Creator and history edit only the World draft until the owner saves'
 	await section('About and rules');
 	await rulesField.fill(rules);
 	await section('Theme');
-	await page.getByRole('radio', { name: /^Court/ }).check();
+	await page.getByRole('radio', { name: 'Fantasy', exact: true }).check();
 	const current = await publish();
 	expect(current).toMatchObject({ rules, theme: { preset: 'vellum' } });
 
