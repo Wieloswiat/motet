@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::turns::succeed;
 use super::{
     CLOSE, Fixture, LATE_APPLICANT, OPEN, OWNER, PLAYER, ProfileInput, STRANGER, WORLD, applications, away, cutoff,
-    management, member_worlds, memberships, turns,
+    invited, management, member_worlds, memberships, turns,
 };
 
 async fn request(f: &Fixture, actor: &str, input: Value) -> (StatusCode, Value) {
@@ -86,6 +86,25 @@ async fn a_public_profile_does_not_make_members_only_activity_public() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(directory["worlds"][0]["status"], "invited");
     assert_activity(&f, STRANGER, &[]).await;
+}
+
+/// Limiting private play to invited accounts must not refuse everyone's
+/// activity, or hide public Worlds from players on another host.
+#[tokio::test]
+async fn an_invited_tenor_shows_public_activity_to_hosted_and_foreign_players() {
+    let mut f = Fixture::with_profile(false, public_profile()).await;
+    let _active = invited::invited(&mut f).await;
+    succeed(&f, MEMBERSHIP, memberships::invite("invite"), OWNER).await;
+    let invitation = json!({"kind":"invited","world":WORLD,"worldName":"The Reach"});
+    assert_activity(&f, OWNER, &[]).await;
+    assert_activity(&f, STRANGER, std::slice::from_ref(&invitation)).await;
+    invited::document(&f, STRANGER, "https://elsewhere.test");
+    assert_activity(&f, STRANGER, &[invitation]).await;
+
+    let mut private = Fixture::with_profile(true, public_profile()).await;
+    let _active = invited::invited(&mut private).await;
+    succeed(&private, MEMBERSHIP, memberships::invite("invite"), OWNER).await;
+    assert_activity(&private, STRANGER, &[]).await;
 }
 
 fn application(kind: &str, result: &Value) -> Value {

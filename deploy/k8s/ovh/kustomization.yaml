@@ -19,7 +19,7 @@ images:
     digest: sha256:a6b3d70823a19a3d942920c69968169f7bd5afa0c7503b700403bd874147ddff
   - name: ghcr.io/wieloswiat/motet-tenor
     newName: localhost:5000/motet-tenor
-    digest: sha256:5c083f6f61e71d3e2dcbcbd0a76f576a1fd911ce128bc0adbf34656724102c6a
+    digest: sha256:d67c23e77f18833e7c5390b8c6ef3c2bfc851a060c6b0e9c878807b9705b4faf
   - name: ghcr.io/wieloswiat/motet-tap
     newName: localhost:5000/motet-tap
     digest: sha256:46d2694b0dfaedfe15974531040638d38da65c32e5654c0e567b40601e838c4d

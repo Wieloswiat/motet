@@ -181,6 +181,8 @@ async fn requires_invite(reader: &Reader, caller: &Caller, method: &str, audienc
     if method == api::RESERVE_WORLD.nsid
         || method == api::CREATE_WORLD.nsid
         || method == notify::NOTIFY_CREDENTIALS_REVOKED_NSID
+        // Activity names the tenor, not a World, and lists only public Worlds.
+        || method == crate::activity::METHOD.nsid
     {
         return Ok(false);
     }
