@@ -55,6 +55,20 @@
 	.site-header {
 		height: var(--chrome-offset, 72px);
 	}
+	/* The islands float over the page, so its own surface has to reach the top.
+	   Pages on the bare canvas already match it. */
+	.site-header:has(
+		+ :global(
+			:is(.m-page__root:not(.m-page__root--ground_canvas), .m-world__root, [data-live-world])
+		)
+	) {
+		margin-bottom: calc(-1 * var(--chrome-offset, 72px));
+	}
+	.site-header + :global(:is(.m-page__root:not(.m-page__root--ground_canvas), .m-world__root)),
+	.site-header + :global([data-live-world] > :is(.m-page__root, .m-world__root)) {
+		box-sizing: border-box;
+		padding-top: var(--chrome-offset, 72px);
+	}
 	.session-banner {
 		position: relative;
 		z-index: 40;
