@@ -6,6 +6,8 @@ export const OpenSceneNsid = 'at.motet.pilot.play.openScene' as const;
 export interface OpenSceneInput {
   arc?: string;
   cast?: string[];
+  /** Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. */
+  characters?: string[];
   location?: string;
   /** A caller-chosen operation ID, unique to this World and actor. */
   op: string;

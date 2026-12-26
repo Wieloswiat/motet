@@ -17,16 +17,18 @@ export interface Entry {
   author: string;
   card: at_motet_pilot_listcharacters.Card;
   displayName?: string;
-  firstAt: string;
+  firstAt?: string;
   handle?: string;
-  lastAt: string;
+  lastAt?: string;
+  /** Current World listing version. Absent for cards known only from posts. */
+  listingCid?: string;
   posts: number;
   sceneCount: number;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }
 
-/** Current public cards used in visible, admitted in-character posts in this World. Filter by author or search name and epithet. Supply both author and rkey to page the scenes for one character instead. Not a roster or approval list. */
+/** Current public cards listed by their players or used in visible, admitted in-character posts here. Filter by author or search name and epithet. Supply author and rkey to page appearances in scenes. Not a membership list. */
 export const ListWorldCharactersNsid = 'at.motet.pilot.listWorldCharacters' as const;
 
 export interface ListWorldCharactersParams {

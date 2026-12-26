@@ -30,6 +30,8 @@
 	let portraitJpeg = $state<string>();
 	let removePortrait = $state(false);
 	let message = $state('');
+	let validate = $state(false);
+	const issue = $derived(validate ? checkText(name.trim(), summary, sheet) : '');
 	let confirmed = $state(false);
 	let stale = $state(false);
 	let panel = $state<HTMLElement>();
@@ -44,7 +46,11 @@
 			changed(sheet, card.sheet)
 	);
 
-	guardProse(() => mode === 'edit' && !confirmed && unsaved);
+	const canDiscard = guardProse(() => mode === 'edit' && !confirmed && unsaved);
+
+	function cancel() {
+		if (!busy && !preparing && canDiscard()) mode = null;
+	}
 
 	onMount(() => {
 		active = true;
@@ -59,6 +65,7 @@
 		summary = card.summary ?? '';
 		sheet = publicSheet(card.sheet ?? {});
 		message = '';
+		validate = false;
 		renew = false;
 		portraitJpeg = undefined;
 		removePortrait = false;
@@ -70,9 +77,11 @@
 	async function change() {
 		if (!mode || busy || confirmed || stale || preparing) return;
 		const title = name.trim();
-		message = mode === 'edit' ? checkText(title, summary, sheet) : '';
+		message = '';
+		validate = mode === 'edit';
 
-		if (message) return;
+		if (issue) return;
+		validate = false;
 
 		if (mode === 'edit' && !unsaved) {
 			mode = null;
@@ -191,6 +200,8 @@
 		<h2 id="card-change">{mode === 'edit' ? 'Edit card' : 'Delete this public card?'}</h2>
 		{#if mode === 'edit'}
 			<CardFields
+				publicReferences
+				world={context?.world}
 				bind:name
 				bind:summary
 				bind:sheet
@@ -212,7 +223,7 @@
 				undone. Posts and public copies may remain.
 			</p>
 		{/if}
-		{#if message}<p role="alert">{message}</p>{/if}
+		{#if issue || message}<p role="alert">{issue || message}</p>{/if}
 		{#if renew}<RenewSession actor={player.did} disabled={busy} />{/if}
 		<div class="actions">
 			{#if stale}
@@ -226,8 +237,10 @@
 					class="m-button m-button--variant_text"
 					type="button"
 					disabled={busy || preparing}
-					onclick={() => (mode = null)}>Cancel</button
+					onclick={cancel}
 				>
+					{mode === 'delete' ? 'Keep card' : unsaved ? 'Discard changes' : 'Close editor'}
+				</button>
 				<button
 					class="m-button m-button--variant_filled"
 					class:m-button--tone_danger={mode === 'delete'}

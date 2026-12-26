@@ -28,9 +28,21 @@
 					? 'Back to scene'
 					: 'Characters'}
 			</a>
-			{#key JSON.stringify([data.player.did, data.context])}
-				<CharacterForm standalone player={data.player} context={data.context} />
-			{/key}
+			{#if data.world.config?.archived}
+				<p>This World is archived. You can still read its characters.</p>
+			{:else if data.context}
+				{#key JSON.stringify([data.player.did, data.context])}
+					<CharacterForm
+						standalone
+						player={data.player}
+						context={data.context}
+						worldName={worldLabel(data.world)}
+						sheetFields={data.world.config?.sheetFields}
+					/>
+				{/key}
+			{:else}
+				<p>Couldn’t verify this World. No public card was created.</p>
+			{/if}
 		</div>
 	</main>
 </div>

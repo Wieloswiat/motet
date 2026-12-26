@@ -94,6 +94,9 @@ describe('public scene record boundaries', () => {
 			openedBy: 'did:plc:opener'
 		};
 
+		// Ignoring a bad role would offer a narrator instead of an assigned character.
+		const role = 'at://did:plc:opener/at.motet.pilot.character/3k6kycarnmw2x';
+
 		for (const badValue of [
 			null,
 			undefined,
@@ -108,6 +111,11 @@ describe('public scene record boundaries', () => {
 			{ $type: validValue.$type, title: 'A scene', state: 'open', cast: [] },
 			{ ...validValue, openedBy: false },
 			{ $type: validValue.$type, title: 'A scene', state: 'open', openedBy: 'did:plc:opener' },
+			{ ...validValue, characters: null },
+			{ ...validValue, characters: role },
+			{ ...validValue, characters: [role, role] },
+			{ ...validValue, characters: [role.replace('opener', 'other')] },
+			{ ...validValue, characters: [role + '/extra'] },
 			{ ...validValue, cast: 'did:plc:opener' },
 			{ ...validValue, cast: ['did:plc:opener', 42] }
 		]) {

@@ -35,17 +35,21 @@ async function publicScenes(request: Request, world: string) {
 }
 
 export const load: PageServerLoad = async ({ params, request, parent }) => {
-	const [world, { session }] = await Promise.all([publicWorld(request, params.world), parent()]);
+	const pendingWorld = publicWorld(request, params.world);
 
-	const [listing, played] = await Promise.all([
-		publicScenes(request, world.did),
-		session
-			? playedCards(request, world.did, session.did, ({ card, sceneCount }) => ({
-					name: card.name,
-					rkey: card.rkey,
-					sceneCount
-				}))
-			: null
+	const [world, listing, played] = await Promise.all([
+		pendingWorld,
+		pendingWorld.then(({ did }) => publicScenes(request, did)),
+		parent().then(async ({ session }) => {
+			if (!session) return null;
+			const { did } = await pendingWorld;
+
+			return playedCards(request, did, session.did, ({ card, sceneCount }) => ({
+				name: card.name,
+				rkey: card.rkey,
+				sceneCount
+			}));
+		})
 	]);
 
 	return { world, ...listing, played };

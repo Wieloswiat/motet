@@ -47,6 +47,15 @@
 							"maxLength": 320,
 							"maxGraphemes": 80,
 							"description": "Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title."
+						},
+						"memberCharacters": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.worldDefs#memberSelection"
+							},
+							"maxLength": 100,
+							"description": "Exact private card versions for players in the cast. Names stay in this scene even if the cards change later."
 						}
 					}
 				}
@@ -87,6 +96,10 @@
 				{
 					"name": "Forbidden",
 					"description": "The actor is not authorized to open a scene in this World."
+				},
+				{
+					"name": "Conflict",
+					"description": "The selected characters have changed. Check the cast and start a new attempt."
 				}
 			]
 		}

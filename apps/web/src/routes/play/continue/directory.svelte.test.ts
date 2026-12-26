@@ -60,6 +60,110 @@ it('lets a player renew directory access without replacing other accounts or for
 	]);
 });
 
+// A public editor would persist the draft or lose the original field when the World changes.
+it('keeps new private sheets in memory, retries unchanged and edits the frozen template', async () => {
+	const fields = [{ id: 'rank', label: 'Rank', kind: 'short', required: true }];
+	const sheet = { fields, answers: [{ id: 'rank', value: ['Warden'] }] };
+
+	const card = {
+		id: '3lkpm73o53k42',
+		revision: '3lkpm73o53k43',
+		author: actor,
+		name: 'Birch',
+		sheet
+	};
+
+	const requests = replies(
+		Response.json({ status: 'member', membersOnly: true }),
+		Response.json({ world, actor, entries: [], sheetFields: fields }),
+		new Response(null, { status: 504 }),
+		Response.json({ world, actor, entries: [card], sheetFields: [] }),
+		Response.json({ error: 'Forbidden' }, { status: 403 }),
+		Response.json({ world, actor, entries: [], sheetFields: [] })
+	);
+
+	const screen = await render(MemberPage, props);
+	await screen.getByRole('textbox', { name: 'World DID' }).fill(world);
+	await screen.getByRole('button', { name: 'Check invitations' }).click();
+	await screen.getByRole('button', { name: 'Characters' }).click();
+	await screen.getByRole('button', { name: 'New character' }).click();
+	await screen.getByRole('textbox', { name: 'Name', exact: true }).fill(card.name);
+	const rank = screen.getByRole('textbox', { name: 'Rank' });
+	await rank.fill('Warden');
+	await screen.getByRole('button', { name: 'Save character' }).click();
+	await expect.element(rank).toBeDisabled();
+	await screen.getByRole('button', { name: 'Retry same change' }).click();
+	await screen.getByRole('button', { name: 'Edit character' }).click();
+	await expect.element(rank).toHaveValue('Warden');
+	expect(requests[2]).toEqual({
+		actor,
+		world,
+		action: 'create',
+		op: expect.any(String),
+		name: card.name,
+		sheet
+	});
+	expect(requests[3]).toEqual(requests[2]);
+	const saved = JSON.stringify([localStorage, sessionStorage, history.state, location.href]);
+
+	for (const value of [card.id, card.name, 'Warden']) expect(saved).not.toContain(value);
+	// Another tab can switch the account behind the editor. Rechecking must neither
+	// revive a private form without membership nor replace the writer's only draft.
+	await rank.fill('A new rank');
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await expect.element(rank).not.toBeInTheDocument();
+	expect(document.body.textContent).not.toContain(card.name);
+	const check = screen.getByRole('button', { name: 'Check character access' });
+	await check.click();
+	await expect.element(screen.getByText('Character access could not be confirmed.')).toBeVisible();
+	await expect.element(rank).not.toBeInTheDocument();
+	await check.click();
+	await expect.element(rank).toHaveValue('A new rank');
+	expect(requests.slice(4)).toEqual([
+		{ world, actor, action: 'list' },
+		{ world, actor, action: 'list' }
+	]);
+	expect(JSON.stringify([localStorage, sessionStorage, history.state])).not.toContain('A new rank');
+});
+
+// A removed player must not keep invisible roles. Reselecting just one character must not revive the others.
+it('adds the player once and stages only the chosen private revision, never its name', async () => {
+	const entry = {
+		id: '3lkpm73o53k42',
+		revision: '3lkpm73o53k43',
+		author: 'did:web:example.test',
+		name: 'Birch'
+	};
+
+	const other = { ...entry, id: '3lkpm73o53k44', name: 'Ash' };
+
+	const requests = replies(
+		Response.json({ world, actor, owner: true, entries: [entry, other] }),
+		Response.json({ world, actor, owner: true, entries: [entry, other] }),
+		Response.json({ attempt: crypto.randomUUID() })
+	);
+
+	const screen = await render(MemberSceneOpen, { world, actor, onrecheck: async () => {} });
+	await screen.getByRole('button', { name: 'Open a scene' }).click();
+	await screen.getByRole('textbox', { name: 'Scene title' }).fill(title);
+	await screen.getByRole('button', { name: 'Choose characters' }).click();
+	const choose = screen.getByRole('button', { name: /^Birch/ });
+	await choose.click();
+	await screen.getByRole('button', { name: /^Ash/ }).click();
+	await screen.getByRole('button', { name: 'Remove did:web:example.test from cast' }).click();
+	await choose.click();
+	await screen.getByRole('button', { name: 'Review scene' }).click();
+	await expect.element(screen.getByRole('heading', { name: 'Review your scene' })).toBeVisible();
+	expect(document.body.textContent).not.toContain('Ash');
+	expect(requests[2]).toEqual({
+		action: 'stage',
+		world,
+		title,
+		cast: [entry.author],
+		memberCharacters: [{ id: entry.id, revision: entry.revision }]
+	});
+});
+
 // A default label copied from the title would expose it to every member before scene approval.
 it.each(['', label])(
 	'stages only an explicit directory label (%s), separate from the title',
@@ -280,6 +384,243 @@ async function sceneSetup(...responses: Response[]) {
 
 	return { screen, requests };
 }
+
+const birch = {
+	id: '3lkpm73o53k45',
+	revision: '3lkpm73o53k46',
+	author: 'did:web:example.test',
+	name: 'Birch'
+};
+
+function names(entries = [birch], cursor?: string) {
+	return Response.json({ actor, world, owner: true, entries, cursor });
+}
+
+function switchTabs() {
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	hidden.mockRestore();
+	document.dispatchEvent(new Event('visibilitychange'));
+}
+
+// Returning to the editor confirms membership, not that the old sheet still exists.
+it('keeps unsaved edits until confirmed cancellation without reopening a deleted sheet', async () => {
+	const own = { ...birch, author: actor };
+	const { screen } = await ownerRoster(names([own]), names([own]), names([]), names([]));
+	await screen.getByRole('button', { name: 'Characters' }).click();
+	await screen.getByRole('button', { name: /^Birch/ }).click();
+	await screen.getByRole('button', { name: 'Edit character' }).click();
+	const name = screen.getByRole('textbox', { name: 'Name', exact: true });
+	await name.fill('Ash');
+	switchTabs();
+	await screen.getByRole('button', { name: 'Check character access' }).click();
+	const cancel = screen.getByRole('button', { name: 'Cancel', exact: true });
+	vi.stubGlobal('confirm', () => false);
+	await cancel.click();
+	await expect.element(name).toHaveValue('Ash');
+	vi.stubGlobal('confirm', () => true);
+	await cancel.click();
+	await expect.element(screen.getByText('No characters here yet.')).toBeVisible();
+	expect(document.body.textContent).not.toContain(own.name);
+});
+
+// A page with no visible authors is not the end of the list. An earlier cursor
+// must not bring a departed author's sheet back into the picker.
+it('checks the selected page before staging and refuses a backward cursor', async () => {
+	const cursor = '3lkpm73o53k44';
+
+	const { screen, requests } = await sceneSetup(
+		names([], cursor),
+		names(),
+		names([]),
+		names([], cursor),
+		names([birch], '3lkpm73o53k43')
+	);
+
+	const choose = screen.getByRole('button', { name: 'Choose characters' });
+	const more = screen.getByRole('button', { name: 'More characters' });
+	const select = screen.getByRole('button', { name: /^Birch/ });
+	const input = screen.getByRole('textbox', { name: 'Scene title' });
+	await input.fill(title);
+	await choose.click();
+	await more.click();
+	await select.click();
+	await screen.getByRole('button', { name: 'Review scene' }).click();
+	await expect.element(screen.getByText(/A character changed/)).toBeVisible();
+	await expect.element(input).toHaveValue(title);
+	expect(requests.at(-1)).toEqual({ world, actor, action: 'list', cursor });
+	await choose.click();
+	await more.click();
+	await expect.element(screen.getByText(/Couldn’t load characters/)).toBeVisible();
+	await expect.element(select).not.toBeInTheDocument();
+	expect(requests.slice(2)).toHaveLength(5);
+});
+
+async function assignedScene(...responses: Response[]) {
+	const { screen, requests } = await sceneSetup(names(), ...responses);
+	const input = screen.getByRole('textbox', { name: 'Scene title' });
+	const directory = screen.getByRole('textbox', { name: 'Directory label (optional)' });
+	await input.fill(title);
+	await directory.fill(label);
+	await screen.getByRole('button', { name: 'Choose characters' }).click();
+	await screen.getByRole('button', { name: /^Birch/ }).click();
+
+	return { screen, requests, input, directory };
+}
+
+// A character adds its author to the separate cast picker. Hiding only the directory
+// would expose that DID even after the owner removed the character.
+it.each([false, true])(
+	'conceals a refused directory without losing unfinished cast input (role removed: %s)',
+	async (removed) => {
+		const { screen, input, requests } = await assignedScene(
+			Response.json({ error: 'Forbidden' }, { status: 403 }),
+			Response.json({ error: 'AuthRequired' }, { status: 401 }),
+			names()
+		);
+
+		const draft = screen.getByRole('region', { name: 'Open a scene' });
+		const player = draft.getByRole('combobox', { name: 'Cast members (optional)' });
+		const pending = 'did:plc:cccccccccccccccccccccccc';
+		await player.fill(pending);
+
+		if (removed) await draft.getByRole('button', { name: 'Remove Birch' }).click();
+		await draft.getByRole('button', { name: 'Refresh characters' }).click();
+		await expect.element(draft.getByRole('alert')).toBeVisible();
+		await expect.element(draft).not.toHaveTextContent(birch.name);
+		await expect.element(draft).not.toHaveTextContent(birch.author);
+		await expect.element(draft.getByRole('button', { name: 'Review scene' })).toBeDisabled();
+
+		const check = draft.getByRole('button', {
+			name: removed ? 'Check cast access' : 'Check selected characters'
+		});
+
+		await check.click();
+		await expect.element(check).toBeVisible();
+		await expect.element(draft).not.toHaveTextContent(birch.author);
+		await check.click();
+		await expect.element(draft).toHaveTextContent(birch.author);
+		await expect.element(player).toHaveValue(pending);
+		await expect.element(input).toHaveValue(title);
+
+		if (!removed) await expect.element(draft).toHaveTextContent(birch.name);
+		expect(requests.at(-1)).toEqual({ world, actor, action: 'list' });
+	}
+);
+
+// A prepared scene is not evidence that the opener still has access. Discarding
+// its attempt on denial would also make a later retry a second opening.
+it.each([
+	{ error: 'Forbidden', status: 403 },
+	{ error: 'AuthRequired', status: 401 }
+])(
+	'hides the reviewed assignment on $error but retains the exact opening',
+	async ({ error, status }) => {
+		const attempt = crypto.randomUUID();
+
+		const { screen, requests } = await assignedScene(
+			names(),
+			Response.json({ attempt }),
+			Response.json({ error }, { status }),
+			new Response(null, { status: 504 })
+		);
+
+		await screen.getByRole('button', { name: 'Review scene' }).click();
+		const review = screen.getByRole('region', { name: 'Review your scene' });
+		await expect.element(review).toHaveTextContent(birch.name);
+		await expect.element(review).toHaveTextContent(birch.author);
+		await review.getByRole('button', { name: 'Open scene', exact: true }).click();
+		await expect.element(review.getByRole('alert')).toBeVisible();
+		await expect.element(review).not.toHaveTextContent(birch.name);
+		await expect.element(review).not.toHaveTextContent(birch.author);
+		await expect
+			.element(review.getByRole('button', { name: /Edit scene|edit cast/ }))
+			.not.toBeInTheDocument();
+		expect(opening.read(actor)).toBe(attempt);
+		await review.getByRole('button', { name: 'Retry the same opening' }).click();
+		await expect.element(review.getByText(/couldn’t confirm the scene/)).toBeVisible();
+		expect(requests.slice(5)).toEqual([{ attempt }, { attempt }]);
+		const saved = JSON.stringify([localStorage, sessionStorage, history.state, location.href]);
+
+		for (const value of [birch.name, birch.author, birch.id, birch.revision])
+			expect(saved).not.toContain(value);
+	}
+);
+
+const refusals = [
+	{ error: 'Conflict', status: 409, message: /A character or its player/ },
+	{ error: 'NotSupported', status: 501, message: /doesn’t support scenes with characters/ }
+];
+
+// A conflict or unsupported host can surface after staging. Abandoning the
+// attempt is a separate choice, never an automatic cancellation or new opening.
+it.each(refusals)(
+	'keeps the staged title and label through explicit abandonment after a first $error',
+	async ({ error, status }) => {
+		const attempt = crypto.randomUUID();
+
+		const { screen, requests, input, directory } = await assignedScene(
+			names(),
+			Response.json({ attempt }),
+			Response.json({ error }, { status }),
+			names(),
+			Response.json({ attempt: crypto.randomUUID() })
+		);
+
+		await screen.getByRole('button', { name: 'Review scene' }).click();
+		await screen.getByRole('button', { name: 'Open scene', exact: true }).click();
+		const abandon = screen.getByRole('button', { name: 'Stop checking and edit cast' });
+		vi.stubGlobal('confirm', () => false);
+		await abandon.click();
+		await expect
+			.element(screen.getByRole('button', { name: 'Retry the same opening' }))
+			.toBeVisible();
+		expect(opening.read(actor)).toBe(attempt);
+		vi.stubGlobal('confirm', () => true);
+		await abandon.click();
+		await expect.element(input).toHaveValue(title);
+		await expect.element(directory).toHaveValue(label);
+		expect(opening.read(actor)).toBeNull();
+		expect(requests.slice(5)).toEqual([{ attempt }]);
+		await screen.getByRole('button', { name: 'Check selected characters' }).click();
+		await screen.getByRole('button', { name: 'Remove Birch' }).click();
+		await screen.getByRole('button', { name: 'Review scene' }).click();
+		await expect.element(screen.getByRole('heading', { name: 'Review your scene' })).toBeVisible();
+		expect(requests.at(-1)).toEqual({
+			action: 'stage',
+			world,
+			title,
+			cast: [birch.author],
+			directoryLabel: label
+		});
+	}
+);
+
+// The first send could have opened the scene. Neither an unsupported host nor
+// a conflict on replay can prove the first attempt failed.
+it.each(refusals)(
+	'retries only the exact reviewed cast after a lost response and later $error',
+	async ({ error, status, message }) => {
+		const attempt = crypto.randomUUID();
+
+		const { screen, requests } = await assignedScene(
+			names(),
+			Response.json({ attempt }),
+			new Response(null, { status: 504 }),
+			Response.json({ error }, { status })
+		);
+
+		await screen.getByRole('button', { name: 'Review scene' }).click();
+		await screen.getByRole('button', { name: 'Open scene', exact: true }).click();
+		await screen.getByRole('button', { name: 'Retry the same opening' }).click();
+		await expect.element(screen.getByText(message)).toBeVisible();
+		await expect
+			.element(screen.getByRole('button', { name: /Edit scene|edit cast/ }))
+			.not.toBeInTheDocument();
+		expect(opening.read(actor)).toBe(attempt);
+		expect(requests.slice(5)).toEqual([{ attempt }, { attempt }]);
+	}
+);
 
 // An owner remains a reader after archiving. A cached role must not preserve
 // the option to start another scene or hide older ones.
@@ -813,6 +1154,32 @@ it('restores a private draft and roll only after reading the same selection agai
 	await expect.element(screen.getByRole('spinbutton', { name: 'Modifier' })).toHaveValue(7);
 	expect(requests).toEqual([{ id }, { id, after: next }, { id }]);
 	expect(JSON.stringify([localStorage, sessionStorage, history.state])).not.toContain(text);
+});
+
+// Leaving a tab must not expose yesterday’s byline or auto-send the selected
+// character when the player returns. A denied reread still owes the writer their prose.
+it('conceals assigned names and preserves only draft text after a failed access recheck', async () => {
+	const id = crypto.randomUUID();
+	const text = 'An unfinished story';
+	const role = { name: birch.name, id: birch.id, author: actor };
+
+	const requests = sceneReplies(
+		Response.json({ ...firstPage, memberRoles: [role] }),
+		Response.json({ error: 'NotFound' }, { status: 404 })
+	);
+
+	const screen = await openComposer(id);
+	const view = screen.getByRole('button', { name: 'View scene' });
+	await view.click();
+	await expect.element(screen.getByText(role.name)).toBeVisible();
+	await screen.getByRole('textbox', { name: 'Write a post' }).fill(text);
+	switchTabs();
+	expect(document.body.textContent).not.toContain(role.name);
+	await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
+	await view.click();
+	await expect.element(screen.getByRole('textbox', { name: 'Your draft text' })).toHaveValue(text);
+	expect(document.body.textContent).not.toContain(role.name);
+	expect(requests).toEqual([{ id }, { id }]);
 });
 
 // An expired selection can reject a page turn or the send itself. Neither

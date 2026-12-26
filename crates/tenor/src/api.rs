@@ -160,6 +160,8 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
     if let Ok(Path(nsid)) = path {
         let private = nsid == receipt::METHOD.nsid
             || nsid == crate::membership::METHOD.nsid
+            || nsid == crate::member_characters::METHOD.nsid
+            || nsid == crate::character_listings::METHOD.nsid
             || nsid == motet_lexicons::at_motet_pilot_play_away::NSID
             || nsid == motet_lexicons::at_motet_pilot_play_sceneturn::NSID
             || nsid == crate::management::METHOD.nsid
@@ -225,20 +227,23 @@ fn routes<R: Records + 'static>(
     };
     let service = crate::repo_writes::register(service, &state.shard);
     let service = crate::lore::register(service, &state.shard);
+    let service = crate::character_listings::register(service, &state.shard);
     let service = crate::management::register(service, &state.shard, members_play);
     let service = crate::deletion::register(service, &state.shard, &state.hosting);
     let service = crate::applications::register(service, &state.shard);
     let service = crate::away::register(service, &state.shard);
     let service = crate::turns::register(service, &state.shard);
-    let service = crate::scenes::register(service, &state.shard);
+    let open_members = invited || state.hosting.members_world_writes();
+    let service = crate::scenes::register(service, &state.shard, members_play && open_members);
     let service = crate::membership::register(service, &state.shard, members_play, players.cloned());
     let service = crate::reader_access::register(service, &state.shard);
     let service = if members_play {
+        let service = crate::member_characters::register(service, &state.shard);
         crate::reader_access::register_credential(service, &state.shard, players.cloned())
     } else {
         service
     };
-    let service = if players.is_some() || state.hosting.members_world_writes() {
+    let service = if open_members {
         let service = service
             .method(RESERVE_MEMBERS_WORLD, |state, caller, input| {
                 reserve_world::<R>(state, caller, input, SceneRead::MembersOnly)
@@ -402,6 +407,7 @@ fn refusal_code(refusal: &Refusal) -> &'static str {
         Refusal::UnknownScene => "UnknownScene",
         Refusal::SceneClosed => "SceneClosed",
         Refusal::NotInCast => "NotInCast",
+        Refusal::InvalidCharacter => "InvalidCharacter",
         Refusal::Suspended => "Suspended",
         Refusal::AlreadyAdmitted => "AlreadyAdmitted",
         Refusal::StaleEdit { .. } => "StaleEdit",

@@ -1,6 +1,7 @@
 //! Retain only the request needed to replay the tenor's operation receipt.
 
 use chrono::{DateTime, Utc};
+use motet_lexicons::at_motet_pilot_worlddefs::MemberSelection;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -8,6 +9,8 @@ use uuid::Uuid;
 use crate::auth::store::{SessionRef, SessionStore};
 
 const MAX_CIPHERTEXT: usize = 8192;
+// 100 selections add 5,021 bytes to the sealed JSON.
+const MAX_WITH_CHARACTERS: usize = 14 * 1024;
 const MAX_STAGED: i64 = 8;
 const MAX_LIVE: i64 = 128;
 
@@ -19,6 +22,8 @@ pub(super) struct Draft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_label: Option<String>,
     pub cast: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_characters: Vec<MemberSelection>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -67,7 +72,12 @@ impl Journal<'_> {
             .seal
             .seal_members_scene_open(id, &intent)
             .map_err(|_| Error::Store)?;
-        if sealed.len() > MAX_CIPHERTEXT {
+        let limit = if intent.draft.member_characters.is_empty() {
+            MAX_CIPHERTEXT
+        } else {
+            MAX_WITH_CHARACTERS
+        };
+        if sealed.len() > limit {
             return Err(Error::Size);
         }
         self.reap().await?;

@@ -225,29 +225,8 @@ pub async fn write_as_world(
     require_live(&info_txn(txn, space).await?)?;
     let world = Did::new(&space.space_did);
     validate_authority_records(txn, &world, space, &writes).await?;
-    let mut role_removed = false;
-    for write in &writes {
-        if write.collection == Role::NSID {
-            match write.action {
-                OpAction::Create => crate::away::role_created(txn, &world, &write.rkey)?,
-                OpAction::Delete => {
-                    txn.delete(keys::away_role(&world, &write.rkey));
-                    role_removed = true;
-                }
-                OpAction::Update => {}
-            }
-        } else if write.collection == Membership::NSID {
-            // Supersede any pending invitation. Otherwise an ejected member could accept it later.
-            txn.delete(keys::invitation(&world, &write.rkey));
-            crate::applications::supersede(txn, &world, &write.rkey);
-            crate::away::reset(txn, &world, &write.rkey);
-        }
-    }
     let access_changes = notify::AccessChanges::from_writes(&writes);
     let committed = commit_records(txn, space, writes).await?;
-    if role_removed {
-        crate::away::reconcile(txn, &world).await?;
-    }
     if access_changes.affects_access() {
         credentials::reconcile(txn, &world).await?;
         notify::reconcile_writers(txn, space, &access_changes).await?;
@@ -342,6 +321,29 @@ async fn commit_records(
         },
     );
     repo.apply_commit(prepared).await?;
+    // A batch can change a member's roles and retire a role at the same time.
+    // Check membership against the final records in this transaction.
+    let mut retired = BTreeSet::new();
+    for op in ops {
+        if op.collection == Membership::NSID {
+            txn.delete(keys::invitation(&owner, &op.rkey));
+            crate::applications::supersede(txn, &owner, &op.rkey, op.action).await?;
+            crate::away::reset(txn, &owner, &op.rkey);
+        } else if op.collection == Role::NSID {
+            match op.action {
+                OpAction::Create => crate::away::role_created(txn, &owner, &op.rkey)?,
+                OpAction::Delete => {
+                    txn.delete(keys::away_role(&owner, &op.rkey));
+                    retired.insert(op.rkey);
+                }
+                OpAction::Update => {}
+            }
+        }
+    }
+    if !retired.is_empty() {
+        crate::away::reconcile(txn, &owner).await?;
+        crate::applications::reconcile_retired_roles(txn, &owner, space, &retired).await?;
+    }
     Ok(SpaceCommitted { commit, results })
 }
 

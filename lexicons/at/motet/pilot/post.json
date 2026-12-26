@@ -55,6 +55,11 @@
 					"roll": {
 						"type": "ref",
 						"ref": "at.motet.pilot.diceDefs#request"
+					},
+					"memberCharacter": {
+						"type": "string",
+						"format": "tid",
+						"description": "The author’s assigned role in a members-only scene. Only for in-character posts."
 					}
 				}
 			}

@@ -49,3 +49,4 @@ prefer concrete actions and examples to new jargon.
 | [0033](0033-inbox-reminders.md)                 | Send Inbox reminders only with separate consent                       | Accepted                                                           |
 | [0034](0034-deleting-worlds.md)                 | Delete Worlds from their host                                         | Accepted; log and archive copies remain                            |
 | [0035](0035-saved-themes.md)                    | Keep saved themes in the player's repo                                | Accepted                                                           |
+| [0036](0036-characters-and-casting.md)          | Keep character drafts, listings and scene roles separate              | Accepted; amends 0021 and 0031                                     |

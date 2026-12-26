@@ -248,6 +248,7 @@
 		gap: 8px;
 	}
 	p {
+		overflow-wrap: anywhere;
 		margin: 0;
 	}
 	.assign,

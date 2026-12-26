@@ -7,6 +7,8 @@ export interface OpenSceneInput {
   arc?: string;
   /** Members' handles or DIDs. The opener is added automatically. */
   cast?: string[];
+  /** Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. */
+  characters?: string[];
   location?: string;
   /** A caller-chosen operation ID, unique to this World and actor. Reuse it when retrying the same request. */
   op: string;

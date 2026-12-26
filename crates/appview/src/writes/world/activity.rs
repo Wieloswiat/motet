@@ -43,7 +43,7 @@ pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> R
     let token = state
         .auth
         .pds()
-        .scoped_service_token_by_ref(&session, target.audience(), tenor::NSID)
+        .scoped_service_token_by_ref(&session.reference, target.audience(), tenor::NSID)
         .await
         .map_err(service_token_error)?;
     let body = serde_json::to_value(&request).map_err(|_| XrpcError::Internal)?;

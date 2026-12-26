@@ -73,8 +73,6 @@ const props = {
 		world,
 		session: alice,
 		sceneKey: 'gate',
-		sceneControls: null,
-		sceneControlsUnavailable: false,
 		returnTo: '/w/did:plc:world/play/gate',
 		scenePage: { world, scene, posts: [post(99)], cursor: '4:99' }
 	}
@@ -120,6 +118,23 @@ it('lays out IC paragraphs without styling OOC, interpreting markup or altering 
 	stream.setAttribute('data-dropcap', 'off');
 	expect(getComputedStyle(first, '::first-letter').float).toBe('none');
 	expect(parseFloat(getComputedStyle(second).textIndent)).toBe(0);
+});
+
+// Styling a word must not let a player get a muted phrase onto the screen.
+it('checks the displayed words of a formatted post before revealing them', async () => {
+	const first = post(0);
+	first.value.body = '*North* gate';
+	vi.stubGlobal('fetch', async () => Response.json({ ...safety, words: ['north gate'] }));
+
+	const reader = await render(Reader, {
+		...props,
+		data: { ...props.data, scenePage: { world, scene, posts: [first] } }
+	});
+
+	await expect.element(reader.getByText('Muted word')).toBeVisible();
+	await expect.element(reader.getByRole('article')).not.toBeInTheDocument();
+	await reader.getByRole('button', { name: 'Show', exact: true }).click();
+	await expect.element(reader.getByRole('article')).toHaveTextContent('North gate');
 });
 
 // A missed tab notification must not let newly loaded posts use an old block list.
@@ -383,6 +398,8 @@ function postReplies(...responses: Response[]) {
 
 		if (url.includes('moderationSafety')) return Response.json(safety);
 
+		if (url.includes('getSceneControls')) return Response.json({ setCast: false, close: false });
+
 		if (!url.includes('createPost')) throw new Error('Unexpected request');
 		attempts.push(String(init?.body));
 		const response = responses.shift();
@@ -582,9 +599,12 @@ it('exports only revealed posts and resets the editor and action menu on an acco
 		value: { ...open.scenePage.scene.value, cast: [alice.did, bob.did] }
 	};
 
+	const visible = post(7);
+	visible.value.body = 'The *tide* rises 7';
+
 	const data = {
 		...open,
-		scenePage: { ...open.scenePage, scene: shared, posts: [muted, item, post(7)] }
+		scenePage: { ...open.scenePage, scene: shared, posts: [muted, item, visible] }
 	};
 
 	vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
@@ -595,7 +615,7 @@ it('exports only revealed posts and resets the editor and action menu on an acco
 		)
 	);
 	const reader = await render(Reader, { ...props, data });
-	await expect.element(reader.getByText('The tide rises 7')).toBeVisible();
+	await expect.element(reader.getByRole('article')).toHaveTextContent('The tide rises 7');
 	await expect.element(reader.getByText('The tide rises 6')).not.toBeInTheDocument();
 	const hidden = reader.getByText('The tide rises 5');
 	await expect.element(hidden).not.toBeInTheDocument();
@@ -611,7 +631,7 @@ it('exports only revealed posts and resets the editor and action menu on an acco
 
 	if (!(blob instanceof Blob)) throw new Error('Expected a scene file.');
 	const file = await blob.text();
-	expect(file).toContain('The tide rises 7');
+	expect(file).toContain(visible.value.body);
 	expect(file).not.toContain('The tide rises 6');
 	expect(file).not.toContain('The tide rises 5');
 	const editor = reader.getByRole('textbox', { name: 'Write a post' });

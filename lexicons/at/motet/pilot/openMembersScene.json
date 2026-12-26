@@ -44,6 +44,15 @@
 							"maxLength": 320,
 							"maxGraphemes": 80,
 							"description": "Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title."
+						},
+						"memberCharacters": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.worldDefs#memberSelection"
+							},
+							"maxLength": 100,
+							"description": "Exact private card versions for players in the cast. Names stay in this scene even if the cards change later."
 						}
 					}
 				}
@@ -84,6 +93,14 @@
 			},
 			"errors": [
 				{
+					"name": "NotSupported",
+					"description": "The World host does not support members-only character assignments."
+				},
+				{
+					"name": "OAuthSessionRequired",
+					"description": "The current account needs permission to check scene support."
+				},
+				{
 					"name": "WorldSceneOpenConsentRequired",
 					"description": "A current approved World opening scope is required."
 				},
@@ -94,6 +111,10 @@
 				{
 					"name": "Forbidden",
 					"description": "The current actor cannot open a scene in the World."
+				},
+				{
+					"name": "Conflict",
+					"description": "The selected characters have changed. Check the cast and start a new attempt."
 				}
 			]
 		}

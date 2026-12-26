@@ -247,6 +247,19 @@ pub(crate) struct Roster {
     private: bool,
 }
 
+pub(crate) async fn roster_rows(
+    txn: &Txn<'_>,
+    world: &Did,
+    members: &SpaceUri,
+) -> Result<Vec<(Bytes, Bytes)>, SpaceError> {
+    let prefix = keys::space_records(world, members, Some(Membership::NSID));
+    let rows = txn.scan(&prefix, MAX_ROSTER + 1).await?;
+    if rows.len() > MAX_ROSTER {
+        return Err(SpaceError::Conflict);
+    }
+    Ok(rows)
+}
+
 impl Roster {
     pub(crate) async fn public(txn: &Txn<'_>, info: WorldInfo) -> Result<Self, SpaceError> {
         if !matches!(world::scene_read_policy(txn, &info.did).await?, SceneReadPolicy::Public) {
@@ -264,6 +277,20 @@ impl Roster {
 
     pub(crate) async fn authorize(&self, txn: &Txn<'_>, method: &str) -> Result<(), SpaceError> {
         self.policy(txn).await?.0.rpc(method)
+    }
+
+    // A member's request never grants them generic writes to the World repo.
+    pub(crate) async fn authorize_listing(
+        &self,
+        txn: &Txn<'_>,
+        action: atproto_oauth::scopes::RepoAction,
+    ) -> Result<(), SpaceError> {
+        let (policy, _) = self.policy(txn).await?;
+        policy.rpc(crate::character_listings::METHOD.nsid)?;
+        policy.typed_repo(
+            motet_lexicons::at_motet_pilot_worldcharacter::WorldCharacter::NSID,
+            action,
+        )
     }
 
     pub(crate) async fn available(&self, txn: &Txn<'_>, seats: Option<i64>) -> Result<i64, SpaceError> {
@@ -384,13 +411,8 @@ impl Roster {
     }
 
     async fn ordinary_members(&self, txn: &Txn<'_>) -> Result<Vec<Entry>, SpaceError> {
-        let prefix = keys::space_records(&self.info.did, &self.members, Some(Membership::NSID));
-        let rows = txn.scan(&prefix, MAX_ROSTER + 1).await?;
-        if rows.len() > MAX_ROSTER {
-            return Err(SpaceError::Conflict);
-        }
         let mut result = Vec::new();
-        for (_, raw) in rows {
+        for (_, raw) in roster_rows(txn, &self.info.did, &self.members).await? {
             let record = spaces::decode(&raw)?;
             let membership: Membership = spaces::record_value(&record)?;
             if membership.roles == [WORLD_MEMBER_ROLE] && membership.member != self.info.owner.as_str() {

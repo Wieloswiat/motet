@@ -328,6 +328,10 @@ fn legacy_rpc_method(nsid: &str) -> bool {
                 | "at.motet.pilot.tenor.createWorld"
                 | motet_lexicons::at_motet_pilot_play_editlore::NSID
                 | motet_lexicons::at_motet_pilot_editlore::NSID
+                | motet_lexicons::at_motet_pilot_managecharacter::NSID
+                | motet_lexicons::at_motet_pilot_play_managecharacter::NSID
+                | motet_lexicons::at_motet_pilot_membercharacters::NSID
+                | motet_lexicons::at_motet_pilot_play_membercharacters::NSID
                 | motet_lexicons::at_motet_pilot_play_manageworld::NSID
                 | motet_lexicons::at_motet_pilot_manageworld::NSID
                 | motet_lexicons::at_motet_pilot_play_deleteworld::NSID

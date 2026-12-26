@@ -411,6 +411,8 @@ impl Records for PausedReadback {
         self.resume.notified().await;
         Ok(Some(Fetched {
             register: "in-character".into(),
+            character: None,
+            member_character: None,
             roll: None,
             cid: post.cid.clone(),
             author: Did::new(PLAYER),

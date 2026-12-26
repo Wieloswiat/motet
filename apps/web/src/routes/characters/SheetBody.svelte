@@ -5,6 +5,7 @@
 		at_motet_pilot_listcharacters as list,
 		at_motet_pilot_listworldcharacters as directory
 	} from '@motet/lexicons';
+	import Inline from '#lib/links/Inline.svelte';
 	import AccountSafety from '#lib/moderation/AccountSafety.svelte';
 	import ReportDialog from '#lib/moderation/ReportDialog.svelte';
 	import { portraitUrl } from './portrait.js';
@@ -19,7 +20,10 @@
 		children,
 		entry,
 		scenes,
-		showScenes = false
+		showScenes = false,
+		onScenes,
+		publicReferences = false,
+		membersOnly = false
 	}: {
 		card: list.Card | Pick<list.Card, 'name' | 'summary' | 'sheet'>;
 		portrait?: string;
@@ -30,10 +34,24 @@
 		entry?: directory.Entry;
 		scenes?: Snippet;
 		showScenes?: boolean;
+		onScenes?: (open: boolean) => void;
+		publicReferences?: boolean;
+		membersOnly?: boolean;
 	} = $props();
 
 	const sheet = $derived(card.sheet);
-	const record = $derived('cid' in card ? card : undefined);
+	const record = $derived(!membersOnly && 'cid' in card ? card : undefined);
+
+	const answers = $derived(
+		sheet?.fields?.flatMap(({ id, label, kind }) => {
+			const value = sheet?.answers?.find((answer) => answer.id === id)?.value.join('\n');
+
+			return value ? [{ id, label, kind, value }] : [];
+		})
+	);
+
+	const story = $derived(answers?.filter(({ kind }) => kind === 'long') ?? []);
+	const facts = $derived(answers?.filter(({ kind }) => kind !== 'long') ?? []);
 
 	const tabs = [
 		['Biography', 'history_edu'],
@@ -44,16 +62,24 @@
 	let selected = $state<string>();
 	const tab = $derived(selected ?? (showScenes ? 'Scenes' : 'Biography'));
 	let details = $state(false);
+
+	$effect(() => onScenes?.(tab === 'Scenes'));
 </script>
 
 <svelte:head
 	>{#if record}<title>{card.name} · Characters · Motet</title>{/if}</svelte:head
 >
 
+{#snippet prose(text: string)}
+	<p dir="auto">
+		{#if !membersOnly && (record || publicReferences)}<Inline {text} />{:else}{text}{/if}
+	</p>
+{/snippet}
+
 {#snippet fact(label: string, value?: string)}
 	{#if value}
 		<div class="m-datalist__item m-datalist__item--variant_stacked">
-			<dt class="m-datalist__label m-datalist__label--variant_stacked">{label}</dt>
+			<dt dir="auto" class="m-datalist__label m-datalist__label--variant_stacked">{label}</dt>
 			<dd class="m-datalist__value m-datalist__value--variant_stacked" dir="auto">{value}</dd>
 		</div>
 	{/if}
@@ -62,9 +88,13 @@
 <div class="m-world__layout">
 	<article>
 		<header>
-			<div class="portrait m-ornamented">
-				<div><CharacterMark name={card.name} src={portrait ?? portraitUrl(author, record)} /></div>
-			</div>
+			{#if !membersOnly}
+				<div class="portrait m-ornamented">
+					<div>
+						<CharacterMark name={card.name} src={portrait ?? portraitUrl(author, record)} />
+					</div>
+				</div>
+			{/if}
 			<div class="headline">
 				<div class="identity">
 					<svelte:element this={record ? 'h1' : 'h4'} dir="auto" class="title"
@@ -79,7 +109,8 @@
 							>
 						{/if}
 						<span class="m-chip m-chip--kind_fact"
-							><span class="m-icon" aria-hidden="true">public</span>Public</span
+							><span class="m-icon" aria-hidden="true">{membersOnly ? 'lock' : 'public'}</span
+							>{membersOnly ? 'Members only' : 'Public'}</span
 						>
 					</div>
 				</div>
@@ -106,35 +137,41 @@
 					{@render fact('Created', record.createdAt)}
 				</dl>
 			</div>{/if}
-		<nav class="m-tabs__root" aria-label="Character">
-			{#each tabs as [label, icon] (label)}
-				{#if label !== 'Scenes' || scenes}
-					<button
-						class="m-tabs__tab"
-						type="button"
-						aria-current={tab === label ? 'page' : undefined}
-						onclick={() => (selected = label)}
-					>
-						<span class="m-icon" aria-hidden="true">{icon}</span>{label}
-					</button>
-				{/if}
-			{/each}
-		</nav>
+		{#if !sheet?.fields || scenes}
+			<nav class="m-tabs__root" aria-label="Character">
+				{#each tabs as [label, icon] (label)}
+					{#if (label !== 'Scenes' || scenes) && (label !== 'Relationships' || !sheet?.fields)}
+						<button
+							class="m-tabs__tab"
+							type="button"
+							aria-current={tab === label ? 'page' : undefined}
+							onclick={() => (selected = label)}
+						>
+							<span class="m-icon" aria-hidden="true">{icon}</span>{label}
+						</button>
+					{/if}
+				{/each}
+			</nav>
+		{/if}
 		{#if tab === 'Scenes' && scenes}
 			{@render scenes()}
-		{:else if tab === 'Relationships'}
+		{:else if tab === 'Relationships' && !sheet?.fields}
 			{#if sheet?.relationships}
-				<div class="m-prose"><p dir="auto">{sheet.relationships}</p></div>
+				<div class="m-prose">{@render prose(sheet.relationships)}</div>
 			{:else}<p class="empty">No relationships listed.</p>{/if}
-		{:else if card.summary || sheet?.appearance || sheet?.motive}
+		{:else if card.summary || sheet?.appearance || sheet?.motive || story.length}
 			<div class="m-prose m-prose--lead">
-				{#if card.summary}<p dir="auto">{card.summary}</p>{/if}
+				{#if card.summary}{@render prose(card.summary)}{/if}
 				{#if sheet?.appearance}<h2>Appearance</h2>
-					<p dir="auto">{sheet.appearance}</p>{/if}
+					{@render prose(sheet.appearance)}{/if}
 				{#if sheet?.motive}<h2>Motivation</h2>
-					<p dir="auto">{sheet.motive}</p>{/if}
+					{@render prose(sheet.motive)}{/if}
+				{#each story as { id, label, value } (id)}
+					<h2 dir="auto">{label}</h2>
+					{@render prose(value)}
+				{/each}
 			</div>
-		{:else}
+		{:else if !facts.length}
 			<p class="empty">No biography yet.</p>
 		{/if}
 	</article>
@@ -143,9 +180,15 @@
 			{@render fact('From', sheet?.homeland)}
 			{@render fact('Age', sheet?.age)}
 			{@render fact('Traits', sheet?.traits)}
+			{#each facts as { id, label, value } (id)}
+				{@render fact(label, value)}
+			{/each}
 			{#if entry}
-				{@render fact('In play since', entry.firstAt.slice(0, 10))}
-				{@render fact('Posts', `${entry.posts}, last ${entry.lastAt.slice(0, 10)}`)}
+				{@render fact('In play since', entry.firstAt?.slice(0, 10))}
+				{@render fact(
+					'Posts',
+					entry.lastAt ? `${entry.posts}, last ${entry.lastAt.slice(0, 10)}` : String(entry.posts)
+				)}
 			{:else if record}
 				{@render fact('Created', record.createdAt.slice(0, 10))}
 			{/if}
@@ -262,6 +305,7 @@
 		background: none;
 		border: 0;
 	}
+	dd,
 	.m-prose p {
 		white-space: pre-wrap;
 	}

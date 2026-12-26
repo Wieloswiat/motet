@@ -3,7 +3,15 @@
 
 	export type Action = Pick<
 		api.ApplicationsInput,
-		'action' | 'version' | 'revision' | 'member' | 'answers' | 'note' | 'cursor' | 'reviewRevision'
+		| 'action'
+		| 'version'
+		| 'revision'
+		| 'member'
+		| 'answers'
+		| 'note'
+		| 'cursor'
+		| 'reviewRevision'
+		| 'keepDraft'
 	>;
 </script>
 
@@ -33,6 +41,9 @@
 	let conflict = $state(false);
 	let renew = $state(false);
 	let stale = $state(false);
+	let suspended = $state(false);
+	let editor = $state(0);
+	let applicant = $state<Application>();
 	let reviewing = $state(false);
 	const ownerView = $derived(player === undefined);
 	const queue = $derived(ownerView || reviewing);
@@ -52,12 +63,21 @@
 		retry = undefined;
 		busy = false;
 		decision = '';
+		suspended = false;
 	}
 
-	function lock() {
+	function lock(event: Event) {
 		flushSync(() => {
-			stale = true;
-			issue = 'Reload to check the signed-in account.';
+			if (event.type === 'motet:stale-account' && result && !queue) {
+				pending.abort();
+				pending = new AbortController();
+				busy = false;
+				issue = '';
+				suspended = true;
+			} else {
+				stale = true;
+				issue = 'Reload to check the signed-in account.';
+			}
 		});
 	}
 
@@ -65,16 +85,19 @@
 		if (stale) return;
 		const action = ownerView ? 'list' : 'status';
 		pending = new AbortController();
-		const { signal } = pending;
-		window.addEventListener('motet:stale-account', lock, { signal });
-		window.addEventListener('motet:leaving-account', lock, { signal });
-		void request({ actor: sessionActor, world: targetWorld, action }, signal);
+		const events = new AbortController();
+		window.addEventListener('motet:stale-account', lock, { signal: events.signal });
+		window.addEventListener('motet:leaving-account', lock, { signal: events.signal });
+		void request({ actor: sessionActor, world: targetWorld, action }, pending.signal);
 
-		return clear;
+		return () => {
+			events.abort();
+			clear();
+		};
 	});
 
 	function send(input: Action) {
-		if (busy || pending.signal.aborted) return;
+		if (busy || suspended || pending.signal.aborted) return;
 
 		const op =
 			input.action === 'list' || input.action === 'status' ? undefined : crypto.randomUUID();
@@ -83,6 +106,15 @@
 	}
 
 	function matchesView(reply: api.ApplicationsOutput) {
+		if (
+			reply.draft &&
+			(queue ||
+				!reply.member ||
+				reply.applications.length !== 1 ||
+				reply.applications[0].status !== 'accepted')
+		)
+			return false;
+
 		if (player === undefined) return !reply.reviewer;
 
 		if (!reviewing) return reply.applications.every((app) => app.member === actor);
@@ -95,19 +127,54 @@
 		);
 	}
 
-	async function request(input: api.ApplicationsInput, signal: AbortSignal) {
+	// Never move answers to a replacement question, or approval to a new audience.
+	function resume(reply: api.ApplicationsOutput) {
+		suspended = false;
+		const sameVersion = result?.applications[0]?.version === reply.applications[0]?.version;
+
+		if (applicant?.hasAnswers() || retry?.action === 'submit') {
+			if (
+				conflict ||
+				!sameVersion ||
+				result?.revision !== reply.revision ||
+				result?.reviewRevision !== reply.reviewRevision ||
+				reply.member ||
+				reply.invited ||
+				reply.closed
+			) {
+				conflict = true;
+				issue = 'The application changed. Copy your answers before refreshing.';
+
+				return;
+			}
+		} else if (!sameVersion || !result?.draft || !reply.draft) {
+			conflict = false;
+			editor++;
+		}
+
+		result = reply;
+
+		if (retry) issue = 'This change may already be saved. Retry it or refresh to check.';
+	}
+
+	async function request(input: api.ApplicationsInput, signal: AbortSignal, recheck = false) {
 		// An archive update must not restart the initial read over an unsent draft.
 		const pageAtStart = untrack(() => pageStatus);
 
 		if (input.action === 'list') reviewing = true;
 
 		// A withdrawn application may no longer be shared, even when a decision times out.
-		if (!input.op || input.member) result = undefined;
+		if (!recheck && (!input.op || input.member)) result = undefined;
+
+		// A stale-account signal can abort the wait after the World commits the change.
+		if (input.op && !input.member) retry = input;
 		busy = true;
 		issue = '';
 		decision = '';
-		conflict = false;
-		renew = false;
+
+		if (!recheck && !input.op) conflict = false;
+
+		if (!recheck) renew = false;
 
 		try {
 			const reply = await procedure<api.ApplicationsInput, api.ApplicationsOutput>(
@@ -119,14 +186,28 @@
 
 			if (signal.aborted) return;
 
-			retry = undefined;
-
-			if (reply.world !== input.world || !matchesView(reply)) {
-				result = undefined;
+			if (
+				reply.world !== input.world ||
+				(reply.draft && input.action !== 'status') ||
+				!matchesView(reply)
+			) {
+				if (result && !queue) suspended = true;
+				else retry = undefined;
 				issue = 'We couldn’t verify these applications.';
 
 				return;
 			}
+
+			if (recheck) {
+				checkedPage = pageAtStart;
+				renew = false;
+				resume(reply);
+
+				return;
+			}
+
+			retry = undefined;
+			conflict = false;
 
 			if (input.member) {
 				// A retried decision can return a newer application or no application at all.
@@ -144,13 +225,20 @@
 				else decision = 'The application changed. Refresh applications to see the latest decision.';
 			} else {
 				checkedPage = pageAtStart;
+				editor++;
 				result = reply;
 			}
 		} catch (error) {
 			if (signal.aborted) return;
 			const code = error instanceof XrpcError ? error.error : '';
+			const refused = error instanceof XrpcError && [401, 403, 404].includes(error.status);
 
-			if (code === 'Conflict') {
+			if (recheck || (refused && !queue && result)) {
+				suspended = true;
+				renew = code === 'OAuthSessionRequired';
+
+				if (!renew) issue = 'We couldn’t confirm access to your application.';
+			} else if (code === 'Conflict') {
 				retry = undefined;
 				conflict = true;
 				issue = input.reviewRevision
@@ -161,7 +249,7 @@
 				issue = queue
 					? 'Refresh applications and check your decision.'
 					: 'Check your answers and try again.';
-			} else if (error instanceof XrpcError && [401, 403, 404].includes(error.status)) {
+			} else if (refused) {
 				result = undefined;
 				retry = undefined;
 				reviewing = false;
@@ -193,7 +281,7 @@
 <section aria-label={queue ? 'Applications' : 'Your application'} aria-busy={busy}>
 	{#if queue}<h2>Applications</h2>{/if}
 	{#if result}
-		{#key result}
+		{#key editor}
 			{@const readOnly =
 				(pageStatus.archived && checkedPage !== pageStatus) ||
 				result.details.config?.archived === true}
@@ -201,7 +289,17 @@
 				{#if player === undefined || reviewing}
 					<ApplicationReview bind:this={review} {result} {send} archived={readOnly} />
 				{:else}
-					<Application {result} {player} {actor} {send} {conflict} archived={readOnly} />
+					<Application
+						bind:this={applicant}
+						{suspended}
+						{result}
+						{player}
+						{actor}
+						{send}
+						{conflict}
+						uncertain={!!retry}
+						archived={readOnly}
+					/>
 				{/if}
 			</fieldset>
 		{/key}
@@ -215,6 +313,24 @@
 				class="m-button m-button--variant_outline"
 				type="button"
 				onclick={() => location.reload()}>Reload</button
+			>
+		</div>
+	{:else if suspended}
+		{#if renew}
+			<a
+				class="m-button m-button--variant_text"
+				href={resolve('/w/[world]/apply', { world: encodeURIComponent(world) })}
+				target="_blank"
+				rel="noopener noreferrer">Update permissions in another tab</a
+			>
+		{/if}
+		<div>
+			<button
+				class="m-button m-button--variant_outline"
+				type="button"
+				disabled={busy}
+				onclick={() => request({ actor, world, action: 'status' }, pending.signal, true)}
+				>Check application access</button
 			>
 		</div>
 	{:else if renew}

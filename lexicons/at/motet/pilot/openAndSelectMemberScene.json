@@ -43,6 +43,10 @@
 			},
 			"errors": [
 				{
+					"name": "OAuthSessionRequired",
+					"description": "The current account needs permission to check scene support."
+				},
+				{
 					"name": "NotSupported"
 				},
 				{
@@ -63,6 +67,10 @@
 				},
 				{
 					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict",
+					"description": "The selected characters have changed. Check the cast and start a new attempt."
 				}
 			]
 		},

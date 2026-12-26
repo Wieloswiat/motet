@@ -42,8 +42,8 @@
 	</nav>
 	{#if data.context}
 		<p>
-			Choose this card when writing in a public scene. It appears in that World’s directory after
-			the scene accepts your post.
+			World listings use this card’s current name, portrait and sheet. Changes here apply everywhere
+			you use it.
 		</p>
 	{/if}
 	{#key `${data.card.uri}#${data.card.cid}`}

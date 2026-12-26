@@ -1,12 +1,15 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { languages } from '#lib/components/motet/LanguagePicker.svelte';
+	import Inline from '#lib/links/Inline.svelte';
+	import { plainText } from '#lib/links/inline.js';
 	import SafePost from '#lib/moderation/SafePost.svelte';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import { world } from '#lib/motet/world.js';
 	import CharacterMark from '../../characters/CharacterMark.svelte';
 	import { portraitUrl } from '../../characters/portrait.js';
+	import CopyCardLink from '../../characters/public/CopyCardLink.svelte';
 	import ProfileActions from './ProfileActions.svelte';
 	import type { PageData } from './$types';
 
@@ -20,6 +23,8 @@
 	const own = $derived(data.session?.did === profile.author);
 	const name = $derived(profile.displayName?.trim() || data.handle || 'Player');
 
+	const bio = $derived(profile.description && plainText(profile.description, false));
+
 	const spoken = $derived(
 		profile.languages
 			?.map((code) => languages.find((lang) => lang.code === code)?.name ?? code)
@@ -29,7 +34,7 @@
 
 <svelte:head><title>{name} · Profile · Motet</title></svelte:head>
 
-{#snippet identity(blocked: boolean)}
+{#snippet identity(blocked: boolean, mutedWords: boolean)}
 	<header>
 		<span class="m-avatar m-avatar--kind_account m-avatar--size_xl" aria-hidden="true"
 			>{[...name][0]?.toUpperCase()}</span
@@ -56,7 +61,12 @@
 			{:else}
 				<SafePost
 					author={profile.author}
-					text={[profile.pronouns, spoken, profile.description].join(' ')}
+					text={[
+						profile.pronouns,
+						spoken,
+						profile.description,
+						mutedWords && bio !== profile.description ? bio : undefined
+					].join(' ')}
 				>
 					<div class="facts">
 						{#if profile.pronouns}<span class="m-meta"
@@ -76,7 +86,9 @@
 								></span
 							>{/if}
 					</div>
-					{#if profile.description}<p class="bio" dir="auto">{profile.description}</p>{/if}
+					{#if profile.description}<p class="bio" dir="auto">
+							<Inline text={profile.description} />
+						</p>{/if}
 				</SafePost>
 			{/if}
 		</div>
@@ -102,26 +114,36 @@
 			<div class="cards">
 				{#each cards as card (card.uri)}
 					{@const subtitle = card.sheet?.epithet || card.sheet?.affiliation}
+					{@const summary = card.summary && plainText(card.summary, false)}
 					<div class="entry">
-						<SafePost text={[card.name, subtitle, card.summary].join(' ')}>
-							<a
-								class="card"
-								aria-labelledby="card-{card.rkey}"
-								href={resolve('/characters/public/[author]/[rkey]', { author, rkey: card.rkey })}
-							>
-								<span
-									class="m-avatar m-avatar--kind_character m-avatar--size_lg"
-									aria-hidden="true"
+						<SafePost
+							text={[
+								card.name,
+								subtitle,
+								card.summary,
+								summary !== card.summary ? summary : undefined
+							].join(' ')}
+						>
+							<div class="preview">
+								<a
+									class="card"
+									aria-labelledby="card-{card.rkey}"
+									href={resolve('/characters/public/[author]/[rkey]', { author, rkey: card.rkey })}
 								>
-									<CharacterMark name={card.name} src={portraitUrl(profile.author, card)} />
-								</span>
-								<div id="card-{card.rkey}">
-									<h2 dir="auto">{card.name}</h2>
-									{#if subtitle}<p dir="auto">{subtitle}</p>{/if}
-								</div>
-								<span class="m-icon" aria-hidden="true">chevron_right</span>
-								{#if card.summary}<p class="summary" dir="auto">{card.summary}</p>{/if}
-							</a>
+									<span
+										class="m-avatar m-avatar--kind_character m-avatar--size_lg"
+										aria-hidden="true"
+									>
+										<CharacterMark name={card.name} src={portraitUrl(profile.author, card)} />
+									</span>
+									<div id="card-{card.rkey}">
+										<h2 dir="auto">{card.name}</h2>
+										{#if subtitle}<p dir="auto">{subtitle}</p>{/if}
+									</div>
+									{#if summary}<p class="summary" dir="auto">{summary}</p>{/if}
+								</a>
+								<CopyCardLink author={profile.author} {card} compact />
+							</div>
 						</SafePost>
 					</div>
 				{:else}
@@ -140,12 +162,12 @@
 {/snippet}
 
 <div {@attach world(pageRef)} class="m-page__root">
-	<main class="m-page__main" id="main-content" tabindex="-1" data-sveltekit-preload-data="off">
+	<main class="m-page__main" id="main-content" tabindex="-1" data-sveltekit-preload-data="false">
 		{#key JSON.stringify([data.session?.did, profile.author])}
 			<SafetyReader actor={data.session?.did} page={profile} items={data.characters}>
 				{#snippet children(cards, filters)}
 					{@const blocked = filters?.blocked.includes(profile.author) ?? false}
-					{@render identity(blocked)}
+					{@render identity(blocked, !!filters?.words.length)}
 					{#if cards && !blocked}{@render shelf(cards)}{/if}
 				{/snippet}
 			</SafetyReader>
@@ -243,14 +265,19 @@
 		grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
 		gap: 16px;
 	}
-	.entry {
+	.entry,
+	.preview {
 		display: flex;
 		flex-direction: column;
+	}
+	.preview {
+		position: relative;
+		flex: 1;
 	}
 	.card {
 		flex: 1;
 		display: grid;
-		grid-template-columns: auto minmax(0, 1fr) auto;
+		grid-template-columns: auto minmax(0, 1fr) 32px;
 		align-items: center;
 		align-content: start;
 		gap: 12px;
@@ -261,6 +288,10 @@
 		background: var(--surface-raised);
 		color: var(--ink);
 		text-decoration: none;
+	}
+	.card .m-avatar {
+		position: relative;
+		overflow: hidden;
 	}
 	.card:hover {
 		border-color: var(--accent);

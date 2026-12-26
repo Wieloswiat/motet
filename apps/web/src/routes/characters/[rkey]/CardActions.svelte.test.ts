@@ -21,21 +21,57 @@ afterEach(() => {
 });
 
 // A dismiss button that submits, or a single-click delete, would silently change a public record.
-it('cancelling an edit or deletion never publishes and the next edit starts from the saved text', async () => {
+it('closes an unchanged edit or backs out of deletion without prompting or publishing', async () => {
 	const request = vi.fn();
+	const prompt = vi.fn(() => false);
 	vi.stubGlobal('fetch', request);
+	vi.stubGlobal('confirm', prompt);
 	const view = await render(CardActions, { player, card });
 	const edit = view.getByRole('button', { name: 'Edit card' });
-	const cancel = view.getByRole('button', { name: 'Cancel' });
-	const name = view.getByRole('textbox', { name: 'Name' });
 	await edit.click();
-	await userEvent.fill(name, 'Private notes');
-	await cancel.click();
+	await view.getByRole('button', { name: 'Close editor' }).click();
 	await view.getByRole('button', { name: 'Delete card' }).click();
-	await cancel.click();
-	await edit.click();
-	await expect.element(name).toHaveValue(card.name);
+	await view.getByRole('button', { name: 'Keep card' }).click();
+	await expect.element(edit).toBeVisible();
+	expect(prompt).not.toHaveBeenCalled();
 	expect(request).not.toHaveBeenCalled();
+});
+
+// Mistaking the editor's dismiss action for the link picker's Cancel could lose the whole sheet.
+it('keeps unsaved text through picker cancellation and discards it only after confirmation', async () => {
+	const prompt = vi.fn(() => false);
+	vi.stubGlobal('confirm', prompt);
+	const methods: string[] = [];
+	vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+		methods.push(init.method ?? 'GET');
+
+		return Response.json({ hits: [] });
+	});
+	const view = await render(CardActions, { player, card });
+	const edit = view.getByRole('button', { name: 'Edit card' });
+	const summary = view.getByRole('textbox', { name: 'Summary (optional)' });
+	const insert = view.getByRole('button', { name: 'Insert link in Summary' });
+	const discard = view.getByRole('button', { name: 'Discard changes' });
+	await edit.click();
+	await summary.fill('Private notes');
+	await insert.click();
+	await view.getByRole('button', { name: 'Cancel' }).click();
+	await expect.element(summary).toHaveFocus();
+	await expect.element(summary).toHaveValue('Private notes');
+	expect(prompt).not.toHaveBeenCalled();
+
+	await insert.click();
+	const search = view.getByRole('combobox');
+	await search.fill('Sailor');
+	await discard.click();
+	await expect.element(search).toHaveValue('Sailor');
+	await expect.element(summary).toHaveValue('Private notes');
+	prompt.mockReturnValue(true);
+	await discard.click();
+	await edit.click();
+	await expect.element(summary).toHaveValue(card.summary);
+	await expect.element(search).not.toBeInTheDocument();
+	expect(methods).not.toContain('POST');
 });
 
 // Do not lose edits to an account switch, or block the switch after reverting them.
@@ -86,6 +122,7 @@ it.each(['edit', 'delete'])(
 
 		if (edit) {
 			await renew.click();
+			await view.getByRole('button', { name: 'Discard changes' }).click();
 			await expect.element(name).toHaveValue('Swallow');
 		}
 
@@ -187,3 +224,49 @@ it.each([true, false])(
 		expect(sent.map((body) => JSON.parse(body))).toEqual([edit, { ...edit, removePortrait: true }]);
 	}
 );
+
+// A name-only comparison could confirm the wrong template. Saving just the edited answer
+// would instead discard the backstory and the remaining choice on that sheet.
+it('validates, previews and publishes all retained answers under their original labels', async () => {
+	const fields = [
+		{
+			id: 'trait',
+			kind: 'choice',
+			label: 'Trades',
+			options: ['Tailor', 'Sailor'],
+			multiple: true,
+			required: true
+		},
+		{ id: 'story', kind: 'long', label: 'At sea', limit: 2, required: true },
+		{ id: 'years', kind: 'number', label: 'Voyages', required: false }
+	];
+
+	const answers = [
+		{ id: 'story', value: ['Swam ashore'] },
+		{ id: 'years', value: ['2'] },
+		{ id: 'trait', value: ['Sailor', 'Tailor'] }
+	];
+
+	const retained = [answers[0], { id: 'trait', value: ['Tailor'] }];
+	const other = fields.with(1, { ...fields[1], label: 'On land' });
+	const requests = replies(Response.json({ ...card, sheet: { fields: other, answers: retained } }));
+	const view = await render(CardActions, { player, card: { ...card, sheet: { fields, answers } } });
+	await expect.element(view.getByRole('heading', { name: 'At sea' })).toBeVisible();
+	await view.getByRole('button', { name: 'Edit card' }).click();
+	await expect.element(view.getByRole('textbox', { name: 'Traits' })).not.toBeInTheDocument();
+	const voyages = view.getByRole('textbox', { name: 'Voyages' });
+	const publish = view.getByRole('button', { name: 'Publish changes' });
+	await voyages.fill('2e3');
+	await publish.click();
+	await expect.element(view.getByRole('alert')).toHaveTextContent(/Voyages.*whole number/);
+	await voyages.fill('');
+	await view.getByRole('checkbox', { name: 'Sailor' }).click();
+	await view.getByRole('button', { name: 'Preview sheet' }).click();
+	await expect.element(view.getByText('Tailor')).toBeVisible();
+	await expect.element(view.getByText('Swam ashore')).toBeVisible();
+	await expect.element(view.getByText('Voyages')).not.toBeInTheDocument();
+	expect(requests).toHaveLength(0);
+	await publish.click();
+	await expect.element(view.getByRole('alert')).toHaveTextContent(/Could not confirm/);
+	expect(requests).toMatchObject([{ sheet: { fields, answers: retained } }]);
+});

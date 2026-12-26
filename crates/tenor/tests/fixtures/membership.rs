@@ -351,3 +351,50 @@ async fn changing_the_role_after_inviting_cannot_promote_the_recipient() {
     assert_eq!(f.post(METHOD, accept, STRANGER).await.0, StatusCode::FORBIDDEN);
     assert_eq!(status(&f, STRANGER).await["status"], "invited");
 }
+
+/// Listing another player's card could imply that they joined. A delayed add or
+/// removal must not undo the owner's or player's more recent choice.
+#[tokio::test]
+async fn only_members_list_their_own_card_and_old_requests_cannot_restore_it() {
+    const LIST: &str = "at.motet.pilot.play.manageCharacter";
+    let mut f = Fixture::public().await;
+    let add = json!({"world":WORLD,"action":"add","author":STRANGER,"rkey":"3jzfcijpj2z2a","op":"list"});
+    assert_eq!(f.post(LIST, add.clone(), STRANGER).await.0, StatusCode::FORBIDDEN);
+    let offer = succeed(&f, invite("one"), OWNER).await;
+    let joined = succeed(&f, respond(&offer["invitations"][0]["revision"], "accept"), STRANGER).await;
+    assert_ne!(f.post(LIST, add.clone(), OWNER).await.0, StatusCode::OK);
+    let token = f.token(STRANGER, WORLD, LIST);
+    let (status, listed) = f.post_token(LIST, add.clone(), &token).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let mut remove = add.clone();
+    remove["action"] = "remove".into();
+    remove["op"] = "unlist".into();
+    remove["swapRecord"] = listed["listingCid"].clone();
+    assert_eq!(
+        f.post_token(LIST, remove.clone(), &token).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.post(LIST, remove.clone(), GM).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(f.post(LIST, remove.clone(), OWNER).await.0, StatusCode::OK);
+    f.reopen().await;
+    assert_eq!(f.post(LIST, add.clone(), STRANGER).await.0, StatusCode::CONFLICT);
+    let mut again = add;
+    again["op"] = "again".into();
+    let (status, next) = f.post(LIST, again.clone(), STRANGER).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_ne!(next["listingCid"], listed["listingCid"]);
+    assert_eq!(f.post(LIST, remove.clone(), STRANGER).await.0, StatusCode::CONFLICT);
+    succeed(&f, respond(&joined["revision"], "leave"), STRANGER).await;
+    super::management::archive(&f).await;
+    assert_eq!(f.post(LIST, remove.clone(), STRANGER).await.0, StatusCode::CONFLICT);
+    remove["swapRecord"] = next["listingCid"].clone();
+    assert_eq!(f.post(LIST, remove, STRANGER).await.0, StatusCode::OK);
+    let mut fresh = again.clone();
+    fresh["op"] = "archived".into();
+    fresh["author"] = OWNER.into();
+    assert_eq!(f.post(LIST, fresh, OWNER).await.0, StatusCode::CONFLICT);
+
+    let private = Fixture::with_scene_policy(true).await;
+    again["author"] = OWNER.into();
+    assert_eq!(private.post(LIST, again, OWNER).await.0, StatusCode::FORBIDDEN);
+}

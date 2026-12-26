@@ -40,7 +40,7 @@ test('an invited player resumes a draft and contributes one attributed post befo
 			.click();
 		await player.getByLabel('Name', { exact: true }).fill(name);
 		await player.getByRole('button', { name: 'Publish character' }).click();
-		await expect(player.getByRole('heading', { name, exact: true })).toBeVisible({
+		await expect(player.getByRole('heading', { name, exact: true, level: 1 })).toBeVisible({
 			timeout: interactionTimeout
 		});
 		const key = new URL(player.url()).pathname.split('/').at(-1);
@@ -108,7 +108,8 @@ test('an invited player resumes a draft and contributes one attributed post befo
 		await expect(article.getByRole('button', { name: 'Place saved' })).toBeVisible();
 		await player.goto('/');
 		await player.getByRole('link', { name: /Resume at place 1/ }).click();
-		await expect(article).toContainText(message);
+		await expect(article.locator('.m-post__body strong')).toHaveText('path');
+		await expect(article).toContainText(message.replace('*path*', 'path'));
 
 		await owner.getByRole('button', { name: 'Refresh membership' }).click();
 		await owner.getByRole('button', { name: 'Remove member' }).click();

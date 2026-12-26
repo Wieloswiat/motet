@@ -1,0 +1,29 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.worldCharacter",
+	"defs": {
+		"main": {
+			"type": "record",
+			"key": "any",
+			"description": "A player’s public listing in the World repo. It names a character, not a particular version. It grants no permissions.",
+			"record": {
+				"type": "object",
+				"required": ["author", "rkey", "createdAt"],
+				"properties": {
+					"author": {
+						"type": "string",
+						"format": "did"
+					},
+					"rkey": {
+						"type": "string",
+						"format": "tid"
+					},
+					"createdAt": {
+						"type": "string",
+						"format": "datetime"
+					}
+				}
+			}
+		}
+	}
+}

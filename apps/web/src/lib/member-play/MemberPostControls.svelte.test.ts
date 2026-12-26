@@ -37,6 +37,43 @@ afterEach(() => {
 	storePostAttempt(other, null);
 });
 
+// Only the selected IC role goes to the private API. A stale selection must not follow an OOC post.
+it('offers only assigned roles, binds the chosen role to the attempt and omits it on OOC posts', async () => {
+	const requests = replies({ status: 'prepared' }, receipt, receipt);
+
+	const memberRoles = [
+		{ author: actor, id: '3lkpm73o53k42', name: 'Birch' },
+		{ author: other, id: '3lkpm73o53k43', name: 'Maple' },
+		{ author: actor, id: '3lkpm73o53k44', name: 'Ash' }
+	];
+
+	const screen = await render(MemberPostControls, { actor, selection, memberRoles });
+	const roles = screen.getByRole('combobox', { name: 'Character', exact: true });
+	const editor = screen.getByRole('textbox');
+	const submit = screen.getByRole('button', { name: 'Post', exact: true });
+
+	expect(roles.element()).not.toHaveTextContent('Maple');
+	await editor.fill('Among the trees');
+	await submit.click();
+	expect(requests).toEqual([]);
+	await roles.selectOptions(memberRoles[2].id);
+	await submit.click();
+	await screen.getByRole('button', { name: 'Send the same draft again' }).click();
+	await screen.getByRole('button', { name: 'Write another post' }).click();
+	expect(requests[0]).toMatchObject({
+		memberCharacter: memberRoles[2].id,
+		register: 'in-character'
+	});
+	expect(requests[1]).toEqual(requests[0]);
+	await roles.selectOptions(memberRoles[0].id);
+	await screen.getByRole('combobox', { name: 'Posting as' }).selectOptions('out-of-character');
+	await expect.element(roles).not.toBeInTheDocument();
+	await editor.fill('A note');
+	await submit.click();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted and published.');
+	expect(requests[2]).not.toHaveProperty('memberCharacter');
+});
+
 // A legacy affirmative decision must not look like publication, or expose a second send.
 it('waits for a marked same-attempt report before offering a scene refresh', async () => {
 	const requests = replies(decision, receipt);

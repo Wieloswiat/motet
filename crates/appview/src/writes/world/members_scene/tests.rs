@@ -2,8 +2,10 @@ use chrono::{Duration, Utc};
 use futures::future::join_all;
 use sqlx::PgPool;
 
+use super::super::{client_error, service_token_error};
 use super::store::Error;
 use super::*;
+use crate::auth::pds::PdsError;
 use crate::auth::store::SessionStore;
 
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -21,6 +23,7 @@ fn draft() -> Draft {
         title: TITLE.into(),
         directory_label: None,
         cast: vec![CAST.into()],
+        member_characters: Vec::new(),
     })
     .expect("fixture draft")
 }
@@ -42,7 +45,9 @@ fn only_an_explicit_valid_label_reaches_the_host() {
         };
         Ok(serde_json::to_value(wire).unwrap())
     };
-    assert!(request(stage.clone()).unwrap().get("directoryLabel").is_none());
+    let legacy = request(stage.clone()).unwrap();
+    assert!(legacy.get("directoryLabel").is_none());
+    assert!(legacy.get("memberCharacters").is_none());
     for invalid in [String::new(), " padded".into(), "new\nline".into(), "a".repeat(81)] {
         let mut bad = stage.clone();
         bad["directoryLabel"] = invalid.into();
@@ -54,6 +59,92 @@ fn only_an_explicit_valid_label_reaches_the_host() {
     assert_eq!(request(valid).unwrap()["directoryLabel"], label);
     let replay = json!({"action":"open", "attempt":attempt, "directoryLabel": "new"});
     assert!(serde_json::from_value::<Action>(replay).is_err());
+}
+
+/// A stale or ambiguous selection must not turn into a different character on dispatch.
+#[test]
+fn a_scene_attempt_binds_distinct_cards_and_their_exact_revisions() {
+    let card = json!({"id": SCENE, "revision": GENERATION});
+    let stage = |cards| {
+        let action = json!({"action":"stage", "world": WORLD, "title": TITLE, "cast": [], "memberCharacters": cards});
+        let Action::Stage(draft) = serde_json::from_value(action).ok()? else {
+            return None;
+        };
+        validate_draft(draft).ok()
+    };
+    let draft = stage(json!([card])).expect("one exact character");
+    let op = Uuid::now_v7();
+    let wire = serde_json::to_value(OpenRequest { op, draft: &draft }).unwrap();
+    assert_eq!(wire["memberCharacters"], json!([card]));
+    for invalid in [
+        json!([card, {"id": SCENE, "revision": SCENE}]),
+        json!([{"id": SCENE, "revision": "latest"}]),
+        json!([{"id": SCENE, "revision": GENERATION, "author": ACTOR}]),
+        json!([{"id": "at://public", "revision": GENERATION}]),
+        json!(null),
+    ] {
+        assert!(stage(invalid).is_none());
+    }
+    let replay = json!({"action":"open", "attempt":op, "memberCharacters": []});
+    assert!(serde_json::from_value::<Action>(replay).is_err());
+}
+
+/// After a lost reply, retrying against an older tenor must not turn a
+/// restricted scene into one with free narration, even if public casting works.
+#[tokio::test]
+async fn only_current_private_cast_support_allows_sending_assignments() {
+    let op = Uuid::now_v7();
+    let plain = draft();
+    let body = OpenRequest { op, draft: &plain }
+        .into_body(async { panic!("a plain opening must not need the optional controls scope") })
+        .await
+        .unwrap();
+    assert_eq!(body, json!({"op":op, "world":WORLD, "title":TITLE, "cast":[CAST]}));
+
+    let cards = json!([{"id":SCENE, "revision":GENERATION}]);
+    let assigned = Draft {
+        member_characters: serde_json::from_value(cards.clone()).unwrap(),
+        ..plain
+    };
+    let request = || OpenRequest { op, draft: &assigned };
+    let supported = || async {
+        Ok(serde_json::from_value(json!({"setCast":false, "close":false, "memberCharacterCast":true})).unwrap())
+    };
+    let sent = request().into_body(supported()).await.unwrap();
+    assert_eq!(sent["memberCharacters"], cards);
+    for reply in [
+        json!({"setCast":true, "close":true, "characterCast":true}),
+        json!({"setCast":true, "close":true, "characterCast":true, "memberCharacterCast":false}),
+    ] {
+        let result = request()
+            .into_body(async { Ok(serde_json::from_value(reply).unwrap()) })
+            .await;
+        assert!(matches!(
+            result,
+            Err(XrpcError::Protocol {
+                name: "NotSupported",
+                ..
+            })
+        ));
+    }
+    for error in [ClientError::NotFound, ClientError::Conflict, ClientError::Upstream] {
+        let result = request().into_body(async { Err(client_error(error)) }).await;
+        assert_eq!(result, Err(upstream()));
+    }
+    let denied = request()
+        .into_body(async { Err(client_error(ClientError::Forbidden)) })
+        .await;
+    assert_eq!(denied, Err(forbidden()));
+    let missing = service_token_error(PdsError::Status(StatusCode::FORBIDDEN));
+    let result = request().into_body(async { Err(missing) }).await;
+    assert!(matches!(
+        result,
+        Err(XrpcError::Protocol {
+            name: "OAuthSessionRequired",
+            ..
+        })
+    ));
+    assert_eq!(request().into_body(supported()).await.unwrap(), sent);
 }
 
 fn binding(session: SessionRef) -> Binding<'static> {
@@ -131,10 +222,17 @@ async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original
     let original = binding(session(&vault, expiry).await);
     let replacement = binding(session(&vault, expiry).await);
     let label = "The midnight train";
-    let mut labeled = draft();
-    labeled.directory_label = Some(label.into());
+    // A full cast with roles exceeded the old sealed-intent limit.
+    let cast: Vec<_> = (0..99).map(|id| format!("did:web:member{id:02}.example.com")).collect();
+    let cards: Vec<_> = (0..100)
+        .map(|id| json!({"id": Tid::from_parts(id, 1).encode(), "revision": GENERATION}))
+        .collect();
+    let labeled = serde_json::from_value(json!({
+        "world": WORLD, "title": TITLE, "cast": cast, "directoryLabel": label, "memberCharacters": cards,
+    }))
+    .unwrap();
     let attempt = source
-        .stage(&original, labeled, ENDPOINT.into())
+        .stage(&original, validate_draft(labeled).unwrap(), ENDPOINT.into())
         .await
         .expect("stage immutable scene intent");
     assert!(matches!(
@@ -159,7 +257,8 @@ async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original
     };
     assert_eq!(
         serde_json::to_value(request).expect("wire request"),
-        json!({"world": WORLD, "title": TITLE, "cast": [CAST], "directoryLabel": label, "op": attempt})
+        json!({"world": WORLD, "title": TITLE, "cast": cast, "directoryLabel": label,
+            "memberCharacters": cards, "op": attempt})
     );
     assert!(matches!(
         observer.begin_dispatch(replacement.session, attempt).await,
@@ -169,7 +268,7 @@ async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original
         "SELECT attempted AND expires_at = session_expires_at, sealed FROM service.members_scene_open_attempts WHERE id = $1",
     ).bind(attempt).fetch_one(&pool).await.expect("retained attempt");
     assert!(preserved);
-    for text in [TITLE, label] {
+    for text in [TITLE, label, GENERATION] {
         assert!(!sealed.windows(text.len()).any(|window| window == text.as_bytes()));
     }
     let abandoned = source

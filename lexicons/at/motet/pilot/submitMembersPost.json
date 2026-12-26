@@ -42,6 +42,11 @@
 							"type": "ref",
 							"ref": "at.motet.pilot.diceDefs#request",
 							"description": "Optional only on send. Retry and status never accept fresh dice."
+						},
+						"memberCharacter": {
+							"type": "string",
+							"format": "tid",
+							"description": "The author’s assigned role in a members-only scene. Only for in-character posts."
 						}
 					}
 				}
@@ -85,7 +90,8 @@
 								"Suspended",
 								"AlreadyAdmitted",
 								"StaleEdit",
-								"SceneChanged"
+								"SceneChanged",
+								"InvalidCharacter"
 							],
 							"description": "Present only for a durable refusal from the World; transport or authorization errors are not an admission receipt."
 						},

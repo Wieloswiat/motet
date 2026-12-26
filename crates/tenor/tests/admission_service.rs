@@ -185,6 +185,8 @@ impl AuthorRepos {
             post.uri,
             Fetched {
                 register: register.into(),
+                character: None,
+                member_character: None,
                 roll: None,
                 cid: post.cid,
                 author: Did::new(author),

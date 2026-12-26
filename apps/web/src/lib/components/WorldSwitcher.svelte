@@ -87,7 +87,7 @@
 		<Menu.Content
 			class="m-menu__root world-menu"
 			aria-label="Switch World"
-			data-sveltekit-preload-data="off"
+			data-sveltekit-preload-data="false"
 		>
 			{#if actor}
 				{#if yours?.entries.size}

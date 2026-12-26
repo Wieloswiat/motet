@@ -29,6 +29,25 @@ describe('decodeMemberScenePage', () => {
 		expect(decodeMemberScenePage(page([]))).toEqual({ title, places: [] });
 	});
 
+	// A role lookup by ID alone could label another player's post, even a withheld place.
+	it('accepts only assigned voices for IC posts and no identity on withheld places', () => {
+		const role = { id: '3lkpm73o53k42', name: 'Birch', author };
+		const named = { ...post, memberCharacter: role.id };
+		const scene = { ...page([named]), memberRoles: [role] };
+		expect(decodeMemberScenePage(scene)).toEqual(scene);
+		expect(decodeMemberScenePage(page([named]))).toBeNull();
+		expect(decodeMemberScenePage({ ...scene, memberRoles: [role, role] })).toBeNull();
+
+		for (const invalid of [
+			post,
+			{ ...named, author: 'did:web:other.test' },
+			{ ...named, register: 'out-of-character' },
+			{ ...withheld, memberCharacter: role.id }
+		]) {
+			expect(decodeMemberScenePage({ ...scene, places: [invalid] })).toBeNull();
+		}
+	});
+
 	it('keeps archive status across cursors and never treats malformed status as live', () => {
 		for (const input of [page([post], place), page([post])]) {
 			const history = { ...input, archived: true };

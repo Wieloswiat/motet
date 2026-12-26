@@ -1,0 +1,145 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.memberCharacters",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read and manage members-only characters. List returns names, get returns a single sheet. Create or update your own character. Update and delete require its current revision. Only mutations carry an operation key.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "action"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["list", "get", "create", "update", "delete"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"id": {
+							"type": "string",
+							"format": "tid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						},
+						"cursor": {
+							"type": "string",
+							"format": "tid"
+						},
+						"name": {
+							"type": "string",
+							"maxGraphemes": 64,
+							"maxLength": 640
+						},
+						"summary": {
+							"type": "string",
+							"maxLength": 8192
+						},
+						"sheet": {
+							"type": "ref",
+							"ref": "at.motet.pilot.character#sheet"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				}
+			]
+		},
+		"result": {
+			"type": "object",
+			"required": ["world", "actor", "entries"],
+			"properties": {
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"actor": {
+					"type": "string",
+					"format": "did"
+				},
+				"entries": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "#entry"
+					},
+					"maxLength": 100
+				},
+				"sheetFields": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#field"
+					},
+					"maxLength": 12
+				},
+				"archived": {
+					"type": "boolean"
+				},
+				"owner": {
+					"type": "boolean"
+				},
+				"cursor": {
+					"type": "string",
+					"format": "tid"
+				}
+			}
+		},
+		"entry": {
+			"type": "object",
+			"required": ["id", "author", "revision", "name"],
+			"properties": {
+				"id": {
+					"type": "string",
+					"format": "tid"
+				},
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"revision": {
+					"type": "string",
+					"format": "tid"
+				},
+				"name": {
+					"type": "string",
+					"maxGraphemes": 64,
+					"maxLength": 640
+				},
+				"summary": {
+					"type": "string",
+					"maxLength": 8192
+				},
+				"sheet": {
+					"type": "ref",
+					"ref": "at.motet.pilot.character#sheet"
+				}
+			}
+		}
+	}
+}

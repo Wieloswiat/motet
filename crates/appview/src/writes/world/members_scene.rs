@@ -14,13 +14,14 @@ use motet_lexicons::at_motet_pilot_play_openmembersscene as tenor;
 use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::State;
 use crate::auth::{private_consent::ConsentError, store::SessionRef};
 use crate::private_spaces::credential::SceneSelection;
 use crate::writes::client::{ClientError, Target};
+use crate::writes::post::decode_input;
 
 use self::store::{Binding, Draft, Journal};
 use super::{forbidden, invalid, upstream};
@@ -119,8 +120,7 @@ fn journal(state: &State) -> Journal<'_> {
 }
 
 async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Response, XrpcError> {
-    let action: Action =
-        serde_json::from_slice(&input.body).map_err(|_| invalid("invalid members-only scene action"))?;
+    let action: Action = decode_input(input, "invalid members-only scene action")?;
     match action {
         Action::Stage(draft) => {
             let binding = session_binding(state, caller, &input.headers).await?;
@@ -171,13 +171,18 @@ fn validate_draft(mut draft: Draft) -> Result<Draft, XrpcError> {
     {
         return Err(invalid("select at most 99 cast accounts using their DIDs"));
     }
+    if !motet_lexicons::valid_member_selections(&draft.member_characters) {
+        return Err(invalid(
+            "select at most 100 distinct characters with their exact revisions",
+        ));
+    }
     // The writer treats cast as a set. No handle or identity lookup runs on replay.
     draft.cast.sort_unstable();
     draft.cast.dedup();
     Ok(draft)
 }
 
-async fn controlled_target(state: &State, world: &str) -> Result<Target, XrpcError> {
+pub(super) async fn controlled_target(state: &State, world: &str) -> Result<Target, XrpcError> {
     let target = state
         .client
         .world_target(world)
@@ -194,6 +199,27 @@ struct OpenRequest<'a> {
     op: Uuid,
     #[serde(flatten)]
     draft: &'a Draft,
+}
+
+impl OpenRequest<'_> {
+    // Older tenors silently ignore memberCharacters. Only poll the controls
+    // query for an assignment: older grants can still open plain scenes.
+    async fn into_body(
+        self,
+        controls: impl Future<Output = Result<super::Controls, XrpcError>>,
+    ) -> Result<Value, XrpcError> {
+        if !self.draft.member_characters.is_empty() {
+            let controls = controls.await.map_err(controls_error)?;
+            if controls.member_character_cast != Some(true) {
+                return Err(XrpcError::Protocol {
+                    status: StatusCode::NOT_IMPLEMENTED,
+                    name: "NotSupported",
+                    message: "This World does not support casting members-only characters.".into(),
+                });
+            }
+        }
+        serde_json::to_value(self).map_err(|_| XrpcError::Internal)
+    }
 }
 
 /// Run one staged open under the authenticated caller and the original session.
@@ -217,6 +243,16 @@ pub(crate) async fn open(
         .await
         .map_err(|error| consent_error(&error))?
         .ok_or_else(consent_required)?;
+    let request = OpenRequest {
+        op: attempt,
+        draft: &intent.draft,
+    }
+    .into_body(async {
+        // Keep the PDS and host calls off the opening future's stack. Plain
+        // scenes never poll this block and need no extra allocation.
+        Box::pin(super::scoped_scene_controls(state, &binding.session, &target, world)).await
+    })
+    .await?;
     journal
         .begin_dispatch(binding.session, attempt)
         .await
@@ -227,11 +263,6 @@ pub(crate) async fn open(
         .await
         .map_err(|error| consent_error(&error))?
         .ok_or_else(consent_required)?;
-    let request = serde_json::to_value(OpenRequest {
-        op: attempt,
-        draft: &intent.draft,
-    })
-    .map_err(|_| XrpcError::Internal)?;
     let response = state
         .client
         .post(&target, &token, tenor::NSID, &request)
@@ -285,6 +316,19 @@ impl Opened {
     }
 }
 
+// A missing controls endpoint or a conflict on that query says nothing
+// about the opening. The browser must retain the attempt for an exact retry.
+fn controls_error(error: XrpcError) -> XrpcError {
+    match error {
+        XrpcError::AuthRequired
+        | XrpcError::Protocol {
+            name: "OAuthSessionRequired" | "Forbidden",
+            ..
+        } => error,
+        _ => upstream(),
+    }
+}
+
 fn consent_required() -> XrpcError {
     XrpcError::Protocol {
         status: StatusCode::FORBIDDEN,
@@ -305,6 +349,11 @@ fn authority_error(error: &ClientError) -> XrpcError {
     match error {
         ClientError::NotFound => XrpcError::NotFound,
         ClientError::Forbidden | ClientError::Unauthorized => forbidden(),
+        ClientError::Conflict => XrpcError::Protocol {
+            status: StatusCode::CONFLICT,
+            name: "Conflict",
+            message: "The World rejected this scene opening. Check the cast and selected characters.".into(),
+        },
         ClientError::InvalidRequest(_) => invalid("the World host refused the exact scene-opening request"),
         _ => upstream(),
     }

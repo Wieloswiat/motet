@@ -14,6 +14,9 @@ pub struct OpenSceneInput {
     pub arc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast: Option<Vec<String>>,
+    /// Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     /// A caller-chosen operation ID, unique to this World and actor.

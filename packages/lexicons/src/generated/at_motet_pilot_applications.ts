@@ -10,8 +10,11 @@ export interface ApplicationsInput {
   actor: string;
   answers?: at_motet_pilot_worlddefs.Answer[];
   cursor?: string;
+  /** Submit only. Keep a private character draft for the applicant after approval. Discard it by version with discardDraft. */
+  keepDraft?: boolean;
   member?: string;
   note?: string;
+  /** For reserveCharacter, use the public card TID. Only the applicant can reserve one key for the accepted draft by version. This does not publish or list a card. */
   op?: string;
   /** Submit only. Share this submission with the exact current reviewers. Omit for owner-only review. */
   reviewRevision?: string;

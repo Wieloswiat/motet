@@ -14,7 +14,7 @@ use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_space::RecordUri;
 use atproto_space_client::{KemKeySource, SpaceAccess, SpaceClientError, SpaceCredentialGrant, kem_key_from_document};
-use motet_lexicons::{Record, at_motet_pilot_dicedefs::Request as RollRequest, at_motet_pilot_post::Post};
+use motet_lexicons::{Record, at_motet_pilot_post::Post};
 use motet_net::Fetcher;
 use motet_rules::{Cid, Did, SceneId, StrongRef};
 use serde::Deserialize;
@@ -148,7 +148,7 @@ impl Pds {
         cid: &atproto_dasl::Cid,
         grant: &SpaceCredentialGrant,
         remaining: Duration,
-    ) -> Result<Option<RollRequest>, PrivateReadFailure> {
+    ) -> Result<Fetched, PrivateReadFailure> {
         if target.author != uri.author_did
             || grant.claims.sub != uri.space.to_string()
             || grant.claims.iss != uri.space.space_did
@@ -182,12 +182,8 @@ impl Pds {
             }
             _ => PrivateReadFailure::InvalidRecord,
         })?;
-        if record.value.get("roll").is_none() {
-            return Ok(None);
-        }
-        decode_post(record.value)
-            .map(|post| post.roll)
-            .ok_or(PrivateReadFailure::InvalidRecord)
+        let post = decode_post(record.value).ok_or(PrivateReadFailure::InvalidRecord)?;
+        Ok(fetched(post, &uri.author_did, record.cid))
     }
 }
 
@@ -205,6 +201,20 @@ fn decode_post(value: Value) -> Option<Post> {
         return None;
     }
     Some(post)
+}
+
+// Do not carry private prose or arbitrary extension fields into the writer.
+fn fetched(post: Post, author: &str, cid: String) -> Fetched {
+    Fetched {
+        cid: Cid::new(cid),
+        author: Did::new(author),
+        world: Did::new(post.world),
+        scene: SceneId::new(post.scene),
+        register: post.register,
+        character: post.character,
+        member_character: post.member_character,
+        roll: post.roll,
+    }
 }
 
 #[derive(Deserialize)]
@@ -227,14 +237,7 @@ impl GetRecord {
         }
         crate::repo::validate_record(Post::NSID, rkey, &bytes).ok()?;
         let post = decode_post(self.value)?;
-        Some(Fetched {
-            cid: Cid::new(self.cid),
-            author: Did::new(author),
-            world: Did::new(post.world),
-            scene: SceneId::new(post.scene),
-            register: post.register,
-            roll: post.roll,
-        })
+        Some(fetched(post, author, self.cid))
     }
 }
 

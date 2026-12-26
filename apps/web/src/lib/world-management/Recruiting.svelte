@@ -1,6 +1,7 @@
 <script module lang="ts">
 	import type { at_motet_pilot_worlddefs as defs } from '@motet/lexicons';
 	import ApplicationField, { invalidText } from './ApplicationField.svelte';
+	import { fieldIssue, trimFields } from './fields.js';
 
 	const defaults: defs.Field[] = [
 		{
@@ -21,13 +22,6 @@
 		}
 	];
 
-	const kinds = [
-		['short', 'Short text'],
-		['long', 'Long text'],
-		['choice', 'Choice'],
-		['number', 'Number']
-	];
-
 	const policies = [
 		['invite', 'Invite only', 'Invite each player yourself.'],
 		['approval', 'Applications', 'Review each player before they join.'],
@@ -43,12 +37,7 @@
 			...call,
 			title: call.title?.trim() || undefined,
 			notice: call.notice?.trim() || undefined,
-			fields: call.fields?.map((field) => ({
-				...field,
-				label: field.label.trim(),
-				hint: field.hint?.trim() || undefined,
-				options: field.options?.map((option) => option.trim())
-			}))
+			fields: trimFields(call.fields)
 		};
 	}
 
@@ -66,39 +55,13 @@
 		)
 			return 'Choose a whole number of seats from 0 to 100.';
 
-		for (const field of call.fields ?? []) {
-			if (!field.label || invalidText(field.label, 160))
-				return 'Give every question a label up to 160 bytes.';
-
-			if (invalidText(field.hint ?? '', 320))
-				return `Use up to 320 bytes of help for “${field.label}”.`;
-
-			if (
-				field.limit !== undefined &&
-				(!Number.isInteger(field.limit) || field.limit < 1 || field.limit > 600)
-			)
-				return `Choose a word limit between 1 and 600 for “${field.label}”.`;
-
-			if (field.kind === 'choice') {
-				const options = field.options ?? [];
-
-				if (
-					options.length < 1 ||
-					new Set(options.map((v) => v.replace(/[A-Z]/g, (c) => c.toLowerCase()))).size !==
-						options.length ||
-					options.some((option) => !option || invalidText(option, 96))
-				)
-					return `Give “${field.label}” distinct options up to 96 bytes each.`;
-			}
-		}
-
-		return '';
+		return fieldIssue(call.fields ?? [], false);
 	}
 </script>
 
 <script lang="ts">
 	import { applicationSteps } from './recruiting.js';
-	import LocalSwitch from '#lib/components/LocalSwitch.svelte';
+	import FieldEditor from './FieldEditor.svelte';
 
 	let { details = $bindable() }: { details: defs.Details } = $props();
 	const id = $props.id();
@@ -110,7 +73,6 @@
 		[call.title, call.notice, call.closesAt].some((value) => value?.trim())
 	);
 
-	let selected = $state('');
 	let preview = $state(false);
 	const issue = $derived(recruitingIssue(details));
 
@@ -123,29 +85,14 @@
 		details = { ...details, joinPolicy };
 	}
 
-	function edit(field: defs.Field) {
-		update({ fields: fields.map((item) => (item.id === field.id ? field : item)) });
-	}
+	function changeFields(fields: defs.Field[]) {
+		update({ fields });
+		const config = details.config;
 
-	function changeKind(field: defs.Field, kind: string) {
-		edit({
-			...field,
-			kind,
-			options: kind === 'choice' ? ['', ''] : undefined,
-			multiple: undefined,
-			limit: undefined
-		});
-	}
-
-	function move(index: number, to: number) {
-		const next = fields.slice();
-		next.splice(to, 0, ...next.splice(index, 1));
-		update({ fields: next });
-	}
-
-	function add() {
-		selected = `q${crypto.randomUUID().replaceAll('-', '')}`;
-		update({ fields: [...fields, { id: selected, kind: 'short', label: '', required: false }] });
+		if (config?.sheetMappings)
+			config.sheetMappings = config.sheetMappings.filter(({ question }) =>
+				fields.some((field) => field.id === question)
+			);
 	}
 
 	function localTime(iso?: string) {
@@ -285,191 +232,7 @@
 				{/each}
 			</fieldset>
 		{:else}
-			<div class="questions">
-				{#each fields as field, i (field.id)}
-					{@const fixed = field.id === 'name' || field.id === 'pace'}
-					{@const open = selected === field.id}
-					<div class="fbox" class:open>
-						<div class="fhead">
-							<button
-								class="fbtn"
-								type="button"
-								aria-expanded={open}
-								onclick={() => (selected = open ? '' : field.id)}
-							>
-								<span class="m-icon" aria-hidden="true">{open ? 'expand_less' : 'expand_more'}</span
-								>
-								<span
-									><strong>{field.label || 'New question'}</strong><span class="m-field__help"
-										>{kinds.find(([kind]) => kind === field.kind)?.[1]}{fixed
-											? ' · Built in'
-											: ''}</span
-									></span
-								>
-							</button>
-							{#if fixed}
-								<span class="m-field__help"
-									><span class="m-icon" aria-hidden="true">lock</span>Required</span
-								>
-							{:else}
-								<LocalSwitch
-									label="Required"
-									checked={field.required}
-									change={(required) => edit({ ...field, required })}
-								/>
-							{/if}
-						</div>
-						{#if open}
-							<div class="fedit">
-								<div class="pair">
-									<label class="m-field__root"
-										><span class="m-field__label">Question</span><span class="m-input__root"
-											><input
-												class="m-input__control"
-												value={field.label}
-												maxlength="160"
-												required
-												oninput={(e) => edit({ ...field, label: e.currentTarget.value })}
-											/></span
-										></label
-									>
-									<label class="m-field__root"
-										><span class="m-field__label">Help under it</span><span class="m-input__root"
-											><input
-												class="m-input__control"
-												value={field.hint ?? ''}
-												maxlength="320"
-												oninput={(e) =>
-													edit({ ...field, hint: e.currentTarget.value || undefined })}
-											/></span
-										></label
-									>
-								</div>
-								{#if field.id !== 'name'}
-									<fieldset class="m-fieldset__root">
-										<legend class="m-fieldset__legend">Answer</legend>
-										<div class="row">
-											{#each kinds as [kind, label] (kind)}
-												{#if !fixed || kind === 'short' || kind === 'choice'}
-													<button
-														type="button"
-														class="m-chip m-chip--kind_filter"
-														aria-pressed={field.kind === kind}
-														onclick={() => {
-															if (field.kind !== kind) changeKind(field, kind);
-														}}>{label}</button
-													>
-												{/if}
-											{/each}
-										</div>
-									</fieldset>
-								{/if}
-								{#if field.kind === 'choice'}
-									{@const options = field.options ?? []}
-									<fieldset class="options">
-										<legend class="m-fieldset__legend">Options</legend>
-										{#each options as option, j (j)}
-											<div class="option">
-												<div class="m-input__root">
-													<input
-														class="m-input__control"
-														aria-label="Option {j + 1}"
-														required
-														maxlength="96"
-														value={option}
-														oninput={(e) =>
-															edit({ ...field, options: options.with(j, e.currentTarget.value) })}
-													/>
-												</div>
-												<button
-													type="button"
-													class="m-icon-button m-icon-button--variant_standard"
-													aria-label="Remove option {j + 1}"
-													disabled={options.length <= 1}
-													onclick={() =>
-														edit({
-															...field,
-															options: options.toSpliced(j, 1),
-															multiple: options.length > 2 ? field.multiple : undefined
-														})}><span class="m-icon" aria-hidden="true">close</span></button
-												>
-											</div>
-										{/each}
-										<button
-											type="button"
-											class="m-button m-button--variant_text"
-											disabled={options.length >= 12}
-											onclick={() => edit({ ...field, options: [...options, ''] })}
-											><span class="m-icon" aria-hidden="true">add</span>Add an option</button
-										>
-										{#if !fixed && options.length > 1}<LocalSwitch
-												label="Applicants can pick more than one"
-												checked={!!field.multiple}
-												change={(multiple) => edit({ ...field, multiple })}
-											/>{/if}
-									</fieldset>
-								{:else if field.kind === 'long'}
-									<label class="m-field__root"
-										><span class="m-field__label">Word limit</span><span class="m-input__root"
-											><input
-												class="m-input__control"
-												type="number"
-												min="1"
-												max="600"
-												value={field.limit ?? ''}
-												oninput={(e) =>
-													edit({
-														...field,
-														limit: e.currentTarget.value ? e.currentTarget.valueAsNumber : undefined
-													})}
-											/></span
-										></label
-									>
-								{/if}
-								<div class="row">
-									{#if !fixed}
-										<button
-											type="button"
-											class="m-button m-button--variant_text m-button--tone_danger"
-											onclick={() => update({ fields: fields.toSpliced(i, 1) })}
-											><span class="m-icon" aria-hidden="true">delete</span>Remove field</button
-										>
-									{/if}
-									<div>
-										<button
-											type="button"
-											class="m-icon-button m-icon-button--variant_standard"
-											disabled={!i}
-											aria-label="Move up"
-											onclick={() => move(i, i - 1)}
-											><span class="m-icon" aria-hidden="true">arrow_upward</span></button
-										>
-										<button
-											type="button"
-											class="m-icon-button m-icon-button--variant_standard"
-											disabled={i === fields.length - 1}
-											aria-label="Move down"
-											onclick={() => move(i, i + 1)}
-											><span class="m-icon" aria-hidden="true">arrow_downward</span></button
-										>
-									</div>
-									<button
-										type="button"
-										class="m-button m-button--variant_tonal"
-										onclick={() => (selected = '')}>Done</button
-									>
-								</div>
-							</div>
-						{/if}
-					</div>
-				{/each}
-			</div>
-			<button
-				type="button"
-				class="m-button m-button--variant_outline"
-				disabled={fields.length >= 12}
-				onclick={add}><span class="m-icon" aria-hidden="true">add</span>Add a field</button
-			>
+			<FieldEditor {fields} change={changeFields} />
 		{/if}
 	{/if}
 	{#if issue}<p role="alert" class="m-field__help" data-tone="danger">{issue}</p>{/if}
@@ -478,18 +241,11 @@
 <style>
 	.recruiting,
 	.preview,
-	.fedit,
-	.questions,
-	.options,
 	.pair {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
 		gap: 16px;
 		overflow-wrap: anywhere;
-	}
-	.questions,
-	.options {
-		gap: 8px;
 	}
 	.pair {
 		grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr));
@@ -498,54 +254,18 @@
 	h4 {
 		font: 600 16px/22px var(--font-ui);
 	}
-	.row,
-	.option,
-	.fhead,
-	.fbtn {
+	.row {
 		display: flex;
 		align-items: center;
 		gap: 8px;
-	}
-	.row {
 		justify-content: space-between;
 		flex-wrap: wrap;
 	}
-	.option > div,
-	.fbtn {
-		flex: 1;
-		min-width: 0;
-	}
-	.fbox,
 	.preview {
+		padding: 16px;
 		border: 1px solid var(--line);
 		border-radius: var(--radius-md);
 		background: var(--surface-raised);
-	}
-	.fbox.open {
-		border-color: var(--line-strong);
-		box-shadow: var(--elevation-1);
-	}
-	.fhead {
-		padding-inline: 12px;
-		min-height: 64px;
-		flex-wrap: wrap;
-	}
-	.fbtn {
-		text-align: start;
-		cursor: pointer;
-		flex-basis: 160px;
-		padding-block: 8px;
-	}
-	.fedit,
-	.preview {
-		padding: 16px;
-	}
-	.fedit {
-		border-top: 1px solid var(--line);
-	}
-	.recruiting > button,
-	.options > button {
-		justify-self: start;
 	}
 	.announcement {
 		padding: 12px 16px;

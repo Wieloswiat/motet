@@ -43,6 +43,8 @@ fn post(rkey: &str, cid: &str) -> StrongRef {
 fn fetched(cid: &str, scene: &str) -> Fetched {
     Fetched {
         register: "in-character".into(),
+        character: None,
+        member_character: None,
         roll: None,
         cid: Cid::new(cid),
         author: Did::new(ALICE),

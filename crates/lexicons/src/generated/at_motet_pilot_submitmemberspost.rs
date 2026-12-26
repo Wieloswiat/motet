@@ -16,6 +16,9 @@ pub struct SubmitMembersPostInput {
     /// Required only for send. Nonblank Typst source, limited to 65,536 UTF-8 bytes. The retry journal never stores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// The author’s assigned role in a members-only scene. Only for in-character posts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_character: Option<String>,
     /// Required only for send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register: Option<String>,

@@ -1,10 +1,13 @@
--- Count the pinned post, not the current text at the same address. Never
--- treat an application, cast entry or role as a public appearance.
-, pins AS (
-    SELECT p.author, p.record->>'character' AS uri, p.scene, p.epoch, p.place_seq,
+-- Scope the shared visibility check before reusing it for posts and listings.
+, public_world AS (
+    SELECT did FROM worlds WHERE did = $1 AND NOT restricted
+), pins AS (
+    -- Two placements of one pin are still one post. Keep its last visible place.
+    SELECT DISTINCT ON (p.post_uri, p.post_cid)
+           p.author, p.record->>'character' AS uri, p.scene, p.epoch, p.place_seq,
            (p.record->>'createdAt')::timestamptz AS played_at
     FROM projection.admitted_posts p
-    JOIN worlds w ON w.did = p.world_did AND NOT w.restricted
+    JOIN public_world w ON w.did = p.world_did
     JOIN projection.scenes s ON s.world_did = w.did AND s.rkey = p.scene
     JOIN projection.records d ON d.uri = p.admission_uri AND d.cid = p.admission_cid
     WHERE p.world_did = $1 AND ($2::text IS NULL OR p.author = $2)
@@ -22,10 +25,27 @@
       AND octet_length(p.record->>'createdAt') <= 64
       AND p.record->>'createdAt' ~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$'
       AND pg_input_is_valid(p.record->>'createdAt', 'timestamptz')
+    ORDER BY p.post_uri, p.post_cid, p.epoch DESC, p.place_seq DESC
 ), usage AS (
     SELECT author, uri, count(*) AS posts, count(DISTINCT scene) AS scene_count,
            min(played_at) AS first_at, max(played_at) AS last_at
     FROM pins GROUP BY author, uri
+), listings AS (
+    SELECT l.record->>'author' AS author, l.cid AS listing_cid, l.record AS listing,
+           'at://' || (l.record->>'author') || '/at.motet.pilot.character/' || (l.record->>'rkey') AS uri
+    FROM projection.records l
+    JOIN public_world w ON w.did = l.did
+    WHERE l.did = $1 AND l.collection = 'at.motet.pilot.worldCharacter' AND l.cid IS NOT NULL
+      AND l.record->>'$type' = l.collection AND NOT (l.record ? 'labels')
+      AND jsonb_typeof(l.record->'author') = 'string' AND jsonb_typeof(l.record->'rkey') = 'string'
+      AND l.record->>'author' <> l.did AND octet_length(l.rkey) <= 512 AND l.rkey ~ '^[A-Za-z0-9._~:-]+$'
+      AND l.rkey = (l.record->>'author') || '.' || (l.record->>'rkey')
+      AND ($2 IS NULL OR l.record->>'author' = $2)
+), directory AS (
+    SELECT author, uri, listing_cid, listing, coalesce(posts, 0) AS posts,
+           coalesce(scene_count, 0) AS scene_count, first_at, last_at
+    FROM usage FULL JOIN listings USING (author, uri)
+    WHERE $3 IS NULL OR uri = $3
 ), appearances AS (
     -- Only a detail request selects one URI. Link to its last admitted place in each scene.
     SELECT DISTINCT ON (scene) scene, epoch, place_seq, count(*) OVER part AS posts,
@@ -48,9 +68,12 @@ SELECT u.*, c.cid, c.record AS value, a.handle,
            'scene', scene, 'title', title, 'location', location, 'posts', posts, 'lastAt', last_at,
            'place', jsonb_build_object('epoch', epoch, 'seq', place_seq)
        ) ORDER BY last_at DESC, scene COLLATE "C") FROM scene_page) AS scenes
-FROM usage u
+FROM directory u
 JOIN projection.records c ON c.uri = u.uri AND c.did = u.author AND c.cid IS NOT NULL
-    AND c.collection = 'at.motet.pilot.character' AND NOT (c.record ? 'labels')
+    AND c.collection = 'at.motet.pilot.character' AND c.record->>'$type' = c.collection
+    AND NOT (c.record ? 'labels') AND c.rkey ~ '^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$'
+    AND jsonb_typeof(c.record->'name') = 'string' AND octet_length(c.record->>'name') BETWEEN 1 AND 640
+    AND c.record->>'name' !~ '[[:cntrl:]]'
 LEFT JOIN projection.accounts a ON a.did = u.author
 LEFT JOIN projection.records f ON f.uri = 'at://' || u.author || '/at.motet.pilot.profile/self'
     AND f.cid IS NOT NULL AND f.record->>'$type' = 'at.motet.pilot.profile' AND NOT (f.record ? 'labels')

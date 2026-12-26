@@ -29,6 +29,17 @@ export interface Application {
   [extra: string]: unknown;
 }
 
+export interface CharacterDraft {
+  answers?: Answer[];
+  fields?: Field[];
+  name: string;
+  /** The record key reserved by this applicant. Reuse it even after a lost reply. Its presence does not confirm publication. */
+  publicationKey?: string;
+  summary?: string;
+  /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
+  [extra: string]: unknown;
+}
+
 export interface Config {
   announcement?: Announcement;
   /** The World is read-only while archived. Only archive and reopen can change this field. */
@@ -44,6 +55,10 @@ export interface Config {
   postLength?: string;
   recruiting?: Recruiting;
   rules?: string;
+  /** Use these fields instead of the standard character sheet. An empty array keeps only the name, summary and optional public portrait. */
+  sheetFields?: Field[];
+  /** Optional application question IDs to copy to a draft summary or sheet field. Name is automatic. Omission uses the pitch as summary when possible. */
+  sheetMappings?: Mapping[];
   system?: string;
   tags?: string[];
   theme?: Theme;
@@ -70,6 +85,28 @@ export interface Field {
   multiple?: boolean;
   options?: string[];
   required: boolean;
+  /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
+  [extra: string]: unknown;
+}
+
+export interface Mapping {
+  question: string;
+  target: string;
+  /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
+  [extra: string]: unknown;
+}
+
+export interface MemberRole {
+  author: string;
+  id: string;
+  name: string;
+  /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
+  [extra: string]: unknown;
+}
+
+export interface MemberSelection {
+  id: string;
+  revision: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }

@@ -27,6 +27,8 @@
 					lore={data.lore}
 					q={data.q}
 					create={data.create}
+					parent={data.parent}
+					version={data.version}
 				/>
 			{/key}
 		{:else}

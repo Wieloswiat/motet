@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use motet_lexicons::at_motet_pilot_dicedefs::{Request as RollRequest, Result as Roll};
+use motet_lexicons::at_motet_pilot_getscene::Character;
 use motet_lexicons::at_motet_pilot_querydefs::World;
 use motet_xrpc::server::{Authenticate, Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, RegistryError, XrpcError};
@@ -140,6 +141,7 @@ fn register(
     let (service, posting) = match runtime {
         Some(runtime) => {
             let posting = Posting::Mounted;
+            let service = writes::world::member_characters::register(service);
             let service = writes::members_post::register(service);
             let service = read_wire::register(continuation_wire::register(service, posting), runtime);
             (service, posting)
@@ -261,7 +263,8 @@ async fn get_record_version(state: Arc<State>, _caller: Caller, input: Input) ->
     let row: Option<(serde_json::Value, bool)> = sqlx::query_as(
         "SELECT v.record, r.cid IS NOT DISTINCT FROM v.cid \
          FROM projection.record_versions v JOIN projection.records r USING (uri) \
-         WHERE v.uri = $1 AND v.cid = $2 AND r.collection NOT IN ('at.motet.pilot.worldConfig', 'at.motet.pilot.page') \
+         WHERE v.uri = $1 AND v.cid = $2 AND r.collection NOT IN ( \
+             'at.motet.pilot.worldConfig', 'at.motet.pilot.page', 'at.motet.pilot.worldCharacter') \
            AND (r.collection NOT IN ('at.motet.pilot.scene', 'at.motet.pilot.admission') OR \
                 NOT (v.record ? 'labels' OR coalesce(r.record ? 'labels', false))) \
            AND (r.collection <> 'at.motet.pilot.admission' OR NOT (v.record ? 'roll') OR EXISTS ( \
@@ -364,6 +367,8 @@ struct Scenes {
 struct ScenePage {
     world: World,
     scene: Record,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    characters: Vec<Character>,
     posts: Vec<AdmittedPost>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cursor: Option<String>,
@@ -580,6 +585,56 @@ pub(crate) fn admitted_roll(post: &serde_json::Value, result: Roll) -> Option<Ro
     result.matches_request(&request).then_some(result)
 }
 
+// Do not substitute historical names. A missing or unreadable card must not
+// withhold the scene or erase the assignment on its signed record.
+async fn scene_characters(db: &mut sqlx::PgConnection, scene: &Record) -> Result<Vec<Character>, XrpcError> {
+    #[derive(sqlx::FromRow)]
+    struct Role {
+        #[sqlx(flatten)]
+        card: writes::characters::Published,
+        author: String,
+    }
+
+    let (Some(uris), Some(players)) = (
+        scene.value.get("characters").and_then(serde_json::Value::as_array),
+        scene.value.get("cast").and_then(serde_json::Value::as_array),
+    ) else {
+        return Ok(Vec::new());
+    };
+    if uris.is_empty() || uris.len() > 100 || players.len() > 100 {
+        return Ok(Vec::new());
+    }
+    let choices: Vec<_> = uris
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|uri| {
+            motet_lexicons::character_owner(uri).is_some_and(|author| players.iter().any(|did| did == author))
+        })
+        .collect();
+    let rows: Vec<Role> = sqlx::query_as(
+        "SELECT r.did AS author, r.uri, r.cid, r.record AS value \
+         FROM unnest($1::text[]) WITH ORDINALITY AS role(uri, position) \
+         JOIN projection.records r ON r.uri = role.uri LEFT JOIN projection.accounts a ON a.did = r.did \
+         WHERE r.collection = 'at.motet.pilot.character' AND r.cid IS NOT NULL AND NOT (r.record ? 'labels') \
+           AND a.active IS DISTINCT FROM false ORDER BY role.position",
+    )
+    .bind(&choices)
+    .fetch_all(db)
+    .await
+    .map_err(|error| database_error(&error))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let card = row.card.card(&row.author).ok()?;
+            Some(Character {
+                uri: card.uri,
+                name: card.name,
+                extra: serde_json::Map::new(),
+            })
+        })
+        .collect())
+}
+
 async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
     validate_params(&input, &["actor", "scene", "limit", "cursor"])?;
     let limit = limit(&input)?;
@@ -608,6 +663,7 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
     .map_err(|error| database_error(&error))?;
     let (uri, cid, value) = row.ok_or(XrpcError::NotFound)?;
     let scene_record = Record { uri, cid, value };
+    let characters = scene_characters(&mut snapshot, &scene_record).await?;
     // Two placements of one pin could show different results. Count them across
     // the whole scene, then page the prose and look up only this page's labels.
     let mut rows: Vec<PostRow> = sqlx::query_as(
@@ -662,6 +718,7 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
     Ok(scene_response(ScenePage {
         world,
         scene: scene_record,
+        characters,
         posts,
         cursor,
     }))

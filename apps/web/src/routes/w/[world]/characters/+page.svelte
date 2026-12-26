@@ -1,9 +1,13 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { SvelteURLSearchParams } from 'svelte/reactivity';
+	import type { Filters } from '#lib/moderation/api.js';
+	import { visibility } from '#lib/moderation/reading.js';
+	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
+	import { entryText } from '../../../characters/safety.js';
 	import { worldLabel } from '#lib/motet/world-name.js';
 	import WorldNav from '../WorldNav.svelte';
-	import PersonalCard from '../../../characters/PersonalCard.svelte';
+	import WorldListing from './WorldListing.svelte';
 	import CharacterTile from './CharacterTile.svelte';
 	import type { PageProps } from './$types';
 
@@ -11,12 +15,28 @@
 	let list = $state(false);
 	const world = $derived(encodeURIComponent(data.world.did));
 
-	const groups = $derived(
-		Map.groupBy(
-			data.listing.characters,
-			(entry) => entry.card.sheet?.affiliation?.trim() || 'Unaffiliated'
-		)
-	);
+	type Entries = PageProps['data']['listing']['characters'];
+
+	function visibleEntries(entries: Entries, filters?: Filters) {
+		if (!filters) return entries;
+
+		return entries.filter(
+			(entry) =>
+				visibility(filters, {
+					author: entry.author,
+					text: filters.words.length ? entryText(entry) : ''
+				}) === 'show'
+		);
+	}
+
+	function groups(entries: Entries) {
+		return Map.groupBy(
+			entries,
+			(entry) =>
+				entry.card.sheet?.affiliation?.trim() ||
+				(data.world.config?.sheetFields ? 'Characters' : 'Unaffiliated')
+		);
+	}
 
 	function params(mine: boolean, cursor?: string) {
 		const values = new SvelteURLSearchParams();
@@ -32,6 +52,36 @@
 </script>
 
 <svelte:head><title>Characters · {worldLabel(data.world)} · Motet</title></svelte:head>
+
+{#snippet tiles(entries: Entries)}
+	{#each entries as entry (entry.card.uri)}
+		<CharacterTile
+			{entry}
+			world={data.world.did}
+			mine={entry.author === data.session?.did}
+			{list}
+		/>
+	{/each}
+{/snippet}
+
+{#snippet cards(visible: Entries)}
+	{#if !visible.length}
+		<p role="status">Characters on this page are hidden by your safety settings.</p>
+	{:else if list}
+		<div class="rows">
+			{@render tiles(visible)}
+		</div>
+	{:else}
+		<div class="grid">
+			{#each groups(visible) as [group, entries], i (group)}
+				<section aria-labelledby="group-{i}" style:--n={Math.min(entries.length, 3)}>
+					<h2 id="group-{i}" dir="auto">{group}</h2>
+					{@render tiles(entries)}
+				</section>
+			{/each}
+		</div>
+	{/if}
+{/snippet}
 
 <div class="m-world__root">
 	<main id="main-content" tabindex="-1" class="m-world__page">
@@ -82,7 +132,7 @@
 					>
 				{/each}
 			</div>
-			{#if data.session}
+			{#if data.session && !data.world.config?.archived}
 				<a
 					class="m-button m-button--variant_tonal m-button--size_sm"
 					href={resolve('/w/[world]/characters/new', { world })}
@@ -92,21 +142,25 @@
 			{/if}
 		</div>
 		{#if data.session}
-			{#if data.personal?.characters.length}
-				<div class="personal">
-					<h2>Your recent public cards · all Worlds</h2>
-					{#each data.personal.characters.slice(0, 3) as card (card.uri)}
-						<PersonalCard {card} player={data.session} context={{ world: data.world.did }} />
-					{/each}
-				</div>
-			{:else if data.personal === null}
-				<p role="alert">Couldn’t load your cards.</p>
-			{/if}
-			<p>
-				The World directory lists characters played in public scenes here. <a
-					href={resolve(`/characters?world=${world}#published`)}>All your cards</a
+			<div class="actions" data-sveltekit-preload-data="false">
+				{#if !data.world.config?.archived}
+					{#key `${data.world.did}/${data.session.did}`}
+						<WorldListing actor={data.session.did} world={data.world.did} />
+					{/key}
+				{/if}
+				<a
+					class="m-button m-button--variant_text m-button--size_sm"
+					href={resolve('/w/[world]/apply', { world })}
 				>
-			</p>
+					<span class="m-icon" aria-hidden="true">draft</span>Check application and draft
+				</a>
+				<a
+					class="m-button m-button--variant_text m-button--size_sm"
+					href={resolve(`/characters?world=${world}#published`)}
+				>
+					<span class="m-icon" aria-hidden="true">theater_comedy</span>All your public cards
+				</a>
+			</div>
 		{/if}
 		{#if !data.listing.characters.length}
 			<p role="status">
@@ -115,36 +169,19 @@
 					: data.paged
 						? 'No more characters.'
 						: data.mine
-							? 'You haven’t played a character in a public scene here yet.'
-							: 'No characters in public scenes yet.'}
+							? 'You don’t have any characters here yet.'
+							: 'No characters in this World yet.'}
 			</p>
-		{:else if list}
-			<div class="rows">
-				{#each data.listing.characters as entry (entry.card.uri)}
-					<CharacterTile
-						{entry}
-						world={data.world.did}
-						mine={entry.author === data.session?.did}
-						{list}
-					/>
-				{/each}
-			</div>
 		{:else}
-			<div class="grid">
-				{#each groups as [group, entries], i (group)}
-					<section aria-labelledby="group-{i}" style:--n={Math.min(entries.length, 3)}>
-						<h2 id="group-{i}" dir="auto">{group}</h2>
-						{#each entries as entry (entry.card.uri)}
-							<CharacterTile
-								{entry}
-								world={data.world.did}
-								mine={entry.author === data.session?.did}
-								{list}
-							/>
-						{/each}
-					</section>
-				{/each}
-			</div>
+			{#key JSON.stringify([data.session?.did, data.world.did])}
+				<SafetyReader actor={data.session?.did} page={data.listing} items={data.listing.characters}>
+					{#snippet children(items, filters)}
+						{#if items}
+							{@render cards(visibleEntries(items, filters))}
+						{/if}
+					{/snippet}
+				</SafetyReader>
+			{/key}
 		{/if}
 		{#if data.paged || data.listing.cursor}
 			<nav aria-label="Character pages">
@@ -172,11 +209,16 @@
 		overflow-wrap: anywhere;
 	}
 	.toolbar,
+	.actions,
 	nav {
 		display: flex;
 		align-items: center;
 		gap: 12px;
 		flex-wrap: wrap;
+	}
+	.actions {
+		gap: 4px 12px;
+		margin-top: -12px;
 	}
 	form {
 		flex: 1 1 200px;
@@ -206,11 +248,6 @@
 	}
 	.rows {
 		border-top: 1px solid var(--line);
-	}
-	.personal {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
-		gap: 16px;
 	}
 	.grid {
 		display: grid;

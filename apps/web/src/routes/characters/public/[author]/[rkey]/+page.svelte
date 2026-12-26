@@ -1,20 +1,34 @@
 <script lang="ts">
+	import SafePost from '#lib/moderation/SafePost.svelte';
+	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import CharacterSheet from '../../../CharacterSheet.svelte';
 	import { ownerSheet } from '../../../context.js';
+	import { sheetText } from '../../../safety.js';
 	import SheetBody from '../../../SheetBody.svelte';
-	import type { PageProps } from './$types';
+	import CopyCardLink from '../../CopyCardLink.svelte';
+	import type { PageData } from './$types';
 
-	let { data }: PageProps = $props();
+	let { data }: { data: Pick<PageData, 'author' | 'card' | 'session'> } = $props();
+	const actor = $derived(data.session?.did);
 </script>
 
 <CharacterSheet>
-	{#key data.card.uri}
-		<SheetBody card={data.card} player={data.author} author={data.author} actor={data.session?.did}>
-			{#if data.session?.did === data.author}
-				<a class="m-button m-button--variant_tonal" href={ownerSheet(data.author, data.card.rkey)}
-					>Manage card</a
-				>
-			{/if}
-		</SheetBody>
+	{#key JSON.stringify([actor, data.card.uri])}
+		<SafetyReader {actor} page={data.card}>
+			<SafePost author={data.author} text={actor ? sheetText(data.card) : ''}>
+				<SheetBody card={data.card} player={data.author} author={data.author} {actor}>
+					{#if actor === data.author}
+						<a
+							class="m-button m-button--variant_tonal"
+							data-sveltekit-preload-data="false"
+							href={ownerSheet(data.author, data.card.rkey)}
+						>
+							<span aria-hidden="true" class="m-icon">edit</span>Manage card
+						</a>
+					{/if}
+					<CopyCardLink author={data.author} card={data.card} />
+				</SheetBody>
+			</SafePost>
+		</SafetyReader>
 	{/key}
 </CharacterSheet>

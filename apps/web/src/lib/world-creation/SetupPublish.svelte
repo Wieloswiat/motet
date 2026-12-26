@@ -29,7 +29,8 @@
 		const result = await procedure<api.ManageWorldInput, api.ManageWorldOutput>(
 			api.ManageWorldNsid,
 			input,
-			signal
+			signal,
+			actor
 		);
 
 		signal.throwIfAborted();

@@ -43,13 +43,22 @@
 							"description": "Ordered by numeric epoch and sequence, without record paths, record versions, or totals. Equal text at two places is still two entries.",
 							"items": {
 								"type": "unknown",
-								"description": "Exactly one of {kind: \"post\", place: #place, body: string, register: \"in-character\" | \"out-of-character\", author: DID, createdAt?: datetime, roll?: at.motet.pilot.diceDefs#result} and {kind: \"withheld\", place: #place}. The author is the verified repository DID, not a claim in the post. The post’s timestamp is for display only and may be absent from older posts. A withheld place has no body, register, author, timestamp, or roll. This presentation uses kind, not $type; Lexicon unions require $type, so the two variants are checked by application code."
+								"description": "Exactly one of {kind: \"post\", place: #place, body: string, register: \"in-character\" | \"out-of-character\", author: DID, createdAt?: datetime, memberCharacter?: TID, roll?: at.motet.pilot.diceDefs#result} and {kind: \"withheld\", place: #place}. The author is the verified repository DID, not a claim in the post. The post’s timestamp is for display only and may be absent from older posts. A withheld place has no body, register, author, timestamp, character, or roll. This presentation uses kind, not $type; Lexicon unions require $type, so the two variants are checked by application code."
 							}
 						},
 						"next": {
 							"type": "ref",
 							"ref": "#place",
 							"description": "Position to send as after on the same read choice. Omitted when this page has no continuation; never null."
+						},
+						"memberRoles": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.worldDefs#memberRole"
+							},
+							"maxLength": 100,
+							"description": "Character names at opening. Only for a members-only scene."
 						}
 					}
 				}

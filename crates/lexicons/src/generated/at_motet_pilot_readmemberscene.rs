@@ -26,6 +26,9 @@ pub struct ReadMemberSceneOutput {
     /// True when the World was archived at the reader check. Omitted otherwise. Posting requires a separate check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// Character names at opening. Only for a members-only scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_roles: Option<Vec<super::at_motet_pilot_worlddefs::MemberRole>>,
     /// Position to send as after on the same read choice. Omitted when this page has no continuation; never null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Place>,

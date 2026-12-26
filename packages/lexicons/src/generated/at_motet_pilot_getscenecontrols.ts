@@ -10,6 +10,8 @@ export interface GetSceneControlsParams {
 }
 
 export interface GetSceneControlsOutput {
+  /** The host supports public character roles. This does not grant permission to change the cast. */
+  characterCast?: boolean;
   close: boolean;
   setCast: boolean;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */

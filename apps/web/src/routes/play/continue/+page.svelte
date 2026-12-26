@@ -4,6 +4,7 @@
 	import { flushSync, onDestroy, onMount, tick } from 'svelte';
 	import Membership from '#lib/components/Membership.svelte';
 	import WorldManager from '#lib/world-management/WorldManager.svelte';
+	import MemberCharacters from '#lib/member-play/MemberCharacters.svelte';
 	import MemberWorlds from '#lib/member-play/MemberWorlds.svelte';
 	import MemberSceneOpen from '#lib/member-play/MemberSceneOpen.svelte';
 	import { opening } from '#lib/member-play/attempt.js';
@@ -47,6 +48,8 @@
 	let selectedWorld = $state.raw<HostedWorld>();
 	let canOpen = $state(false);
 	let manage = $state(false);
+	let characters = $state.raw<{ actor: string; world: string }>();
+	let sheets = $state<MemberCharacters>();
 	let manager = $state<WorldManager>();
 	let sceneSetup = $state<MemberSceneOpen>();
 	let openingAttempt = $state<string | null>(null);
@@ -76,6 +79,7 @@
 	let notice = $state('');
 	let main = $state<HTMLElement | null>(null);
 	let active = true;
+	let sceneGeneration = 0;
 
 	const pageRef = { world: 'motet' };
 
@@ -97,7 +101,7 @@
 		return !worldBusy && (!sceneSetup || sceneSetup.canLeave());
 	}
 
-	function forgetWorld(): void {
+	function forgetWorld(keepSheet = false): void {
 		forgetScene();
 		worldInput = '';
 		invitationActor = '';
@@ -105,6 +109,8 @@
 		archived = false;
 		membersOnly = undefined;
 		selectedWorld = undefined;
+
+		if (!keepSheet) characters = undefined;
 		manage = false;
 		canOpen = false;
 		labels = [];
@@ -158,7 +164,7 @@
 			busy = false;
 			issue = '';
 			notice = '';
-			forgetWorld();
+			forgetWorld(keep && sheets?.suspend());
 			choice = null;
 		});
 	}
@@ -245,7 +251,7 @@
 
 		try {
 			// The tab hint may predate the current opening in another tab.
-			result = await openMemberScene(attempt, selected.id);
+			result = await openMemberScene(actor, attempt, selected.id);
 		} catch (error) {
 			if (!(error instanceof XrpcError && error.status === 404 && error.error === 'NotFound'))
 				throw error;
@@ -451,6 +457,12 @@
 		return true;
 	}
 
+	function pauseScene() {
+		forgetScene();
+
+		if (choice?.purpose === 'post') pausedSelection = choice.id;
+	}
+
 	async function viewScene(selected: MemberSceneChoice, after?: Place): Promise<void> {
 		if (selected.status === 'selected') {
 			sceneApproval = true;
@@ -459,22 +471,23 @@
 			return;
 		}
 
-		if (selected.status !== 'ready') return;
+		if (selected.status !== 'ready' || document.hidden) return;
+		const generation = sceneGeneration;
 
 		try {
 			const result = await readMemberScene(selected.id, after);
 
-			if (!active || choice !== selected) return;
+			if (!active || choice !== selected || generation !== sceneGeneration) return;
 			scene = result;
 			pausedSelection = undefined;
 			laterPage = after !== undefined;
 			focusHeading();
 		} catch (error) {
-			if (!active || choice !== selected) return;
+			if (!active || choice !== selected || generation !== sceneGeneration) return;
 			const code = error instanceof XrpcError ? error.error : '';
 
 			if (expireScene(selected.id, code)) return;
-			forgetScene();
+			pauseScene();
 
 			if (code === 'ContinuationInUse') {
 				issue = 'Another member access request is in progress.';
@@ -482,13 +495,21 @@
 				issue = 'We couldn’t load the scene. Try again later.';
 			}
 
-			if (choice?.purpose === 'post') pausedSelection = choice.id;
 			focusHeading();
 		}
 	}
 </script>
 
 <svelte:head><title>Member access · Motet</title></svelte:head>
+<svelte:document
+	onvisibilitychange={() => {
+		// The account guard checks identity on return, not current scene access.
+		if (document.hidden && choice?.status === 'ready') {
+			sceneGeneration++;
+			flushSync(pauseScene);
+		}
+	}}
+/>
 <svelte:window
 	onpagehide={() => hidePrivateView()}
 	onpageshow={(event) => {
@@ -672,6 +693,8 @@
 					}}
 					disabled={busy}>Cancel request</button
 				>
+			{:else if characters}
+				<!-- Keep a paused editor mounted outside the World navigation. -->
 			{:else if manage && invitationActor === data.session.did && membership === 'owner' && membersOnly && privatePlay}
 				<button
 					class="m-button m-button--variant_text"
@@ -708,6 +731,17 @@
 						onclick={() => {
 							if (canLeaveWorld()) void run(() => checkWorld(worldInput));
 						}}>Find scenes</button
+					>
+					<button
+						class="m-button m-button--variant_outline"
+						type="button"
+						disabled={worldBusy || roster?.isBusy()}
+						onclick={() => {
+							if (!canLeaveWorld()) return;
+							canOpen = false;
+							characters = { actor: invitationActor, world: worldInput };
+							focusHeading();
+						}}><span class="m-icon" aria-hidden="true">person</span>Characters</button
 					>
 					{#if membership === 'owner'}
 						<button
@@ -837,6 +871,18 @@
 				</form>
 			{/if}
 		{/if}
+		{#if characters && privatePlay && data.session && data.session.did === characters.actor}
+			<MemberCharacters
+				bind:this={sheets}
+				player={data.session}
+				world={characters.world}
+				onback={() => {
+					setMembership('');
+					characters = undefined;
+					focusHeading();
+				}}
+			/>
+		{/if}
 		{#if (!hidden || keepDraft) && privatePlay && data.postingAvailable && data.session}
 			{@const selected =
 				scene && choice?.purpose === 'post' && choice.status === 'ready' ? choice : null}
@@ -847,6 +893,7 @@
 						actor={data.session.did}
 						selection={selected?.id ?? null}
 						archived={scene?.archived}
+						memberRoles={scene?.memberRoles}
 						{pausedSelection}
 						onsenderror={expireScene}
 						onrefresh={selected ? () => run(() => viewScene(selected)) : undefined}

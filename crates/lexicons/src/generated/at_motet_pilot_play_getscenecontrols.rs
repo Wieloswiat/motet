@@ -19,7 +19,13 @@ pub struct GetSceneControlsParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetSceneControlsOutput {
+    /// The host supports public character roles. This does not grant permission to change the cast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_cast: Option<bool>,
     pub close: bool,
+    /// The host enforces private character assignments when opening a members-only scene. This does not grant permission to open one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_character_cast: Option<bool>,
     /// The host supports ordered public scenes. This does not grant permission to open one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordered_turns: Option<bool>,

@@ -4,14 +4,41 @@ import {
 	type at_motet_pilot_querydefs
 } from '@motet/lexicons';
 import { decodeRoll, type RollResult } from '#lib/components/dice.js';
+import type { Filters } from '#lib/moderation/api.js';
+import { visibility } from '#lib/moderation/reading.js';
 import { isString } from '#lib/text.js';
 import { ownCharacter } from './[scene]/public-draft.js';
+
+export interface CastCharacter {
+	author: string;
+	uri: string;
+	name?: string;
+	// The directory supplies a sheet. The scene itself only supplies a name.
+	safetyText?: string;
+}
+
+export function visibleCharacter(
+	{ author, name, safetyText }: Pick<CastCharacter, 'author' | 'name' | 'safetyText'>,
+	actor: string | undefined,
+	filters: Filters | undefined
+) {
+	return (
+		actor === undefined ||
+		author === actor ||
+		visibility(filters, { author, text: safetyText ?? name ?? '' }) === 'show'
+	);
+}
+
+export function characterLabel({ name, uri }: CastCharacter): string {
+	return name || `Unavailable character · ${uri.split('/').at(-1)}`;
+}
 
 export interface SceneView {
 	key: string;
 	title: string;
 	state: string;
 	cast: string[];
+	characters?: CastCharacter[];
 	openedBy: string;
 	turnDays?: 3 | 7 | 14;
 	location?: string;
@@ -34,7 +61,8 @@ export function isSceneKey(key: string): boolean {
 
 export function decodeScene(
 	record: at_motet_pilot_querydefs.Record,
-	worldDid: string
+	worldDid: string,
+	cards?: { uri: string; name: string }[]
 ): SceneView | null {
 	const prefix = `at://${worldDid}/${at_motet_pilot_scene.SceneNsid}/`;
 
@@ -71,6 +99,25 @@ export function decodeScene(
 		cast: value.cast,
 		openedBy: value.openedBy
 	};
+
+	// The signed cast, not the current card list, determines who can speak.
+	if ('characters' in value) {
+		const uris = value.characters;
+
+		if (!Array.isArray(uris) || uris.length > 100 || new Set(uris).size !== uris.length)
+			return null;
+		const names = new Map(cards?.map(({ uri, name }) => [uri, name]));
+		scene.characters = [];
+
+		for (const uri of uris) {
+			if (!isString(uri)) return null;
+			const author = uri.split('/')[2];
+
+			if (!author?.startsWith('did:') || !scene.cast.includes(author) || !ownCharacter(author, uri))
+				return null;
+			scene.characters.push({ author, uri, name: names.get(uri) });
+		}
+	}
 
 	if (
 		'turnDays' in value &&

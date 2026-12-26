@@ -128,7 +128,7 @@ proptest! {
                     prop_assert_eq!(admission.authority_rev, facts.rev);
                     prop_assert_eq!(&admission.replaces, replaces);
                 }
-                Command::Admit { .. } => {
+                Command::Admit { .. } | Command::RefuseCharacter { .. } => {
                     prop_assert!(matches!(outcome, Outcome::Refused(_)), "ineligible admission took a place");
                 }
                 Command::ObserveDeletion { post } => {
@@ -179,9 +179,10 @@ proptest! {
                     f.admitted.insert(post.post.uri.clone(), a.post.cid.clone());
                     f.scene_of.insert(post.post.uri.clone(), a.scene.clone());
                 }
-                (Command::Admit { post, replaces }, Outcome::Refused(why)) => {
+                (Command::Admit { post, replaces } | Command::RefuseCharacter { post, replaces }, Outcome::Refused(why)) => {
                     let previous = f.admitted.get(&post.post.uri);
                     let true_reason = match why {
+                        Refusal::InvalidCharacter => matches!(command, Command::RefuseCharacter { .. }),
                         Refusal::UnknownScene => !f.known.contains(&post.scene),
                         Refusal::SceneClosed => !f.open.contains(&post.scene),
                         Refusal::NotInCast => !f.cast(&post.scene).contains(&post.author),
@@ -267,6 +268,7 @@ impl Facts {
                     self.scene_of.insert(post.post.uri.clone(), post.scene.clone());
                 }
             }
+            Command::RefuseCharacter { .. } => {}
             Command::ObserveDeletion { post } => {
                 self.admitted.remove(post);
                 self.scene_of.remove(post);
@@ -312,7 +314,7 @@ impl Facts {
             Command::Reinstate { member } => {
                 self.suspended.remove(member);
             }
-            Command::Admit { .. } | Command::ObserveDeletion { .. } => {}
+            Command::Admit { .. } | Command::RefuseCharacter { .. } | Command::ObserveDeletion { .. } => {}
         }
     }
 }

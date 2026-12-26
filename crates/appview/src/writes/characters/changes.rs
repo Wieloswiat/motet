@@ -90,12 +90,17 @@ fn replace_text(
         fields.remove("summary");
     }
     if let Some(mut updated) = sheet {
-        if !updated.extra.is_empty() {
+        if !updated.extra.is_empty() || !updated.valid_custom() {
             return Err(invalid());
         }
         // Older clients omit the sheet. Newer clients may have stored fields we never show.
         if let Some(previous) = fields.remove("sheet") {
-            updated.extra = serde_json::from_value::<Sheet>(previous).map_err(|_| upstream())?.extra;
+            let previous: Sheet = serde_json::from_value(previous).map_err(|_| upstream())?;
+            // An older editor cannot see a custom template. It must not clear it.
+            if updated.fields != previous.fields {
+                return Err(invalid());
+            }
+            updated.extra = previous.extra;
         }
         fields.insert("sheet".into(), json!(updated));
     }

@@ -13,9 +13,15 @@ pub struct Scene {
     pub arc: Option<String>,
     /// The complete set of DIDs whose posts may be admitted while the scene is open.
     pub cast: Vec<String>,
+    /// Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<Vec<String>>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Character names at opening. Only for a members-only scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_roles: Option<Vec<super::at_motet_pilot_worlddefs::MemberRole>>,
     /// The member who opened the scene and must remain in its cast.
     pub opened_by: String,
     pub state: String,

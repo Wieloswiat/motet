@@ -26,7 +26,7 @@ test('only the current character can be deleted and public readers see its lates
 	const name = page.getByLabel('Name', { exact: true });
 	await name.fill('Tern');
 	await page.getByRole('button', { name: 'Publish character' }).click();
-	await expect(page.getByRole('heading', { name: 'Tern', exact: true })).toBeVisible({
+	await expect(page.getByRole('heading', { name: 'Tern', exact: true, level: 1 })).toBeVisible({
 		timeout: interactionTimeout
 	});
 	const stale = await page.context().newPage();
@@ -37,7 +37,7 @@ test('only the current character can be deleted and public readers see its lates
 	await name.fill('Sparrow');
 	await page.getByLabel('Summary (optional)').fill('First mate');
 	await page.getByRole('button', { name: 'Publish changes' }).click();
-	await expect(page.getByRole('heading', { name: 'Sparrow', exact: true })).toBeVisible({
+	await expect(page.getByRole('heading', { name: 'Sparrow', exact: true, level: 1 })).toBeVisible({
 		timeout: interactionTimeout
 	});
 	await stale.getByRole('button', { name: 'Confirm deletion' }).click();

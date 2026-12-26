@@ -103,7 +103,7 @@ impl Check {
     }
 }
 
-async fn eligible_reader(txn: &Txn<'_>, world: &Did, member: &Did) -> Result<bool, SpaceError> {
+pub(crate) async fn eligible_reader(txn: &Txn<'_>, world: &Did, member: &Did) -> Result<bool, SpaceError> {
     let Some(raw) = txn.get(&keys::world_info(world)).await? else {
         return Ok(false);
     };

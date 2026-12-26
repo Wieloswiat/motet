@@ -6,18 +6,23 @@
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import PageTree from './PageTree.svelte';
 	import Reader from './Reader.svelte';
+	import { pageLimit } from './pages.js';
 
 	let {
 		world,
 		actor,
 		lore,
 		q,
+		parent,
+		version,
 		create
 	}: {
 		world: string;
 		actor?: string;
 		lore: at_motet_pilot_getlore.GetLoreOutput;
 		q?: string;
+		parent?: string;
+		version?: string;
 		create: boolean;
 	} = $props();
 
@@ -43,7 +48,8 @@
 			const result = await procedure<api.EditLoreInput, api.EditLoreOutput>(
 				api.EditLoreNsid,
 				{ world, actor: account, action: 'status' },
-				AbortSignal.any([requests.signal, AbortSignal.timeout(15000)])
+				AbortSignal.any([requests.signal, AbortSignal.timeout(15000)]),
+				account
 			);
 
 			if (!requests.signal.aborted) canEdit = result.canEdit === true;
@@ -84,9 +90,9 @@
 			</div>
 		{/if}
 		{#key q}
-			<PageTree {world} {q} pages={lore.pages} active={lore.current?.page} />
+			<PageTree {world} {q} pages={lore.pages} active={create ? parent : lore.current?.page} />
 		{/key}
-		{#if actor && canEdit && !create && lore.pages.length < 256}
+		{#if actor && canEdit && !create && lore.pages.length < pageLimit}
 			<a
 				class="m-button m-button--variant_outline m-button--size_sm"
 				href={resolve('/w/[world]/lore?new#article', params)}
@@ -103,8 +109,9 @@
 			>
 		{/if}
 	</nav>
-	{#key JSON.stringify([lore.current?.page, lore.current?.cid, create, q])}
-		<Reader {world} {actor} {lore} {canEdit} {create} {checking} />
+	<!-- A projection refresh must not restart an editor or replace a pending retry. -->
+	{#key JSON.stringify([create, create ? parent : lore.current?.page, version, q])}
+		<Reader {world} {actor} {lore} {canEdit} {create} {parent} pinned={!!version} {checking} />
 	{/key}
 </div>
 
@@ -133,6 +140,12 @@
 		justify-content: space-between;
 		font: 400 13px/18px var(--font-ui);
 		color: var(--ink-muted);
+	}
+	@media (min-width: 1050px) {
+		nav {
+			position: sticky;
+			top: calc(var(--chrome-offset, 72px) + 8px);
+		}
 	}
 	@media (max-width: 740px) {
 		nav {

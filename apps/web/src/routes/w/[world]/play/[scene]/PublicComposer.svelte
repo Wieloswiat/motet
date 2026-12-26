@@ -4,6 +4,11 @@
 	import RollPicker from '#lib/components/RollPicker.svelte';
 	import { notation, rollRequest, type RollRequest } from '#lib/components/dice.js';
 	import ProsePreview from '#lib/components/ProsePreview.svelte';
+	import Inline from '#lib/links/Inline.svelte';
+	import { insertionIssue, reference } from '#lib/links/inline.js';
+	import { hasLinkSyntax, postParts, postText } from './ScenePost.svelte';
+	import ReferencePicker from '#lib/links/ReferencePicker.svelte';
+	import type { LinkTarget } from '#lib/links/targets.js';
 	import { resolve } from '$app/paths';
 	import { guardProse, composerKeydown } from '#lib/member-play/leave.js';
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
@@ -34,6 +39,7 @@
 		type SavedDraft
 	} from './public-draft.js';
 
+	import { characterLabel, type CastCharacter } from '../records.js';
 	import type { Place } from '../reading.js';
 	import { byteLength } from '#lib/text.js';
 
@@ -41,13 +47,15 @@
 		player?: string;
 		opening?: string;
 		requestedCharacter?: string;
+		castPending?: boolean;
+		characters?: CastCharacter[];
 		placeOf?: (target: Reply) => Place | undefined;
 		blocked: boolean;
 		closed: boolean;
 		onpost: (
 			post: at_motet_pilot_createpost.CreatePostInput,
 			onadmitted: () => void,
-			onunsent: () => void
+			onunsent: (character?: boolean) => void
 		) => Promise<void>;
 	};
 
@@ -61,6 +69,8 @@
 		player,
 		placeOf,
 		opening,
+		characters: cast = [],
+		castPending = false,
 		requestedCharacter
 	}: Props = $props();
 
@@ -78,19 +88,47 @@
 	let folded = $state(false);
 	let below = $state(false);
 
+	let insertion = $state.raw<{
+		start: number;
+		end: number;
+		source: string;
+		initial: 'people' | 'lore';
+	}>();
+
+	let preview = $state(false);
+
+	const linkedProse = $derived(hasLinkSyntax(body));
+
 	const tools = [
 		{ label: 'Bold', icon: 'format_bold', mark: '*' },
 		{ label: 'Italic', icon: 'format_italic', mark: '_' },
 		{ label: 'Quote selection', icon: 'format_quote', mark: '“' }
 	];
 
-	// A failed return link must not silently select “No character” (the empty option).
+	// A failed return link must not silently switch to narration.
 	const pendingSpeaker = 'choose';
-	let speaker = $state<string>(untrack(() => (requestedCharacter ? pendingSpeaker : '')));
+
+	const assigned = $derived(
+		cast.filter((role) => role.author === author && ownCharacter(author, role.uri))
+	);
+
+	const first = $derived(assigned.find((role) => role.name)?.uri);
+	let speaker = $state(untrack(() => (requestedCharacter ? pendingSpeaker : (first ?? ''))));
 	let roll = $state<RollRequest>();
 	const inCharacter = $derived(register === 'in-character');
-	const needsSpeaker = $derived(inCharacter && speaker === pendingSpeaker);
-	const character = $derived(inCharacter && !needsSpeaker && speaker ? speaker : undefined);
+	const role = $derived(assigned.find((item) => item.uri === speaker));
+
+	const needsSpeaker = $derived(
+		inCharacter && (speaker === pendingSpeaker || (assigned.length > 0 && !role?.name))
+	);
+
+	// A cast change can block publishing, but shouldn't prevent saving the original speaker.
+	const pendingLink = $derived(inCharacter && speaker === pendingSpeaker);
+
+	const character = $derived(
+		inCharacter && speaker && speaker !== pendingSpeaker ? speaker : undefined
+	);
+
 	let characters = $state.raw<listCharacters.Card[]>();
 	let retained = $state.raw<listCharacters.Card>();
 	let linked = $state.raw<listCharacters.Card>();
@@ -112,7 +150,9 @@
 
 	const byline = $derived(
 		character
-			? (selected?.name ?? `Saved character · ${character.split('/').at(-1)}`)
+			? role
+				? characterLabel(role)
+				: (selected?.name ?? `Character · ${character.split('/').at(-1)}`)
 			: (player ?? author)
 	);
 
@@ -128,9 +168,11 @@
 	let notice = $state('');
 	let action = $state('');
 	let busy = $derived(!!action);
+	const linkLocked = $derived(blocked || busy || closed || folded);
 	let unsaved = $derived(hasText() && !matches(saved?.draft));
 	let attempt = $state.raw<Draft>();
 	let unsentOp = $state('');
+	let unsentCharacter = $state(false);
 	let replaced = $state.raw<Draft>();
 
 	const currentDraft = $derived.by(() => {
@@ -144,6 +186,14 @@
 	const ended = $derived(currentDraft?.op === unsentOp ? currentDraft : undefined);
 	const controller = new AbortController();
 	const { signal } = controller;
+
+	// A cast edit can arrive while a player writes. Only default an untouched editor.
+	$effect(() => {
+		if (body || busy || requestedCharacter || role?.name) return;
+
+		if (first) speaker = first;
+		else if (!assigned.length && !selected) speaker = '';
+	});
 
 	export function hasText(): boolean {
 		return !!body.trim();
@@ -186,6 +236,54 @@
 		void tick().then(() => shortcut?.focus());
 	}
 
+	$effect(() => {
+		if (linkLocked) insertion = undefined;
+	});
+
+	function chooseReference(initial: 'people' | 'lore') {
+		if (linkLocked || !editor) return;
+		const { selectionStart: start, selectionEnd: end } = editor;
+		preview = false;
+		// Search only what the writer enters in the picker, never the selected prose.
+		insertion = { start, end, source: editor.value, initial };
+	}
+
+	function cancelReference() {
+		insertion = undefined;
+		editor?.focus();
+	}
+
+	function insertReference(target: LinkTarget, label: string) {
+		if (!insertion || !editor || linkLocked) return;
+		const { start, end, source } = insertion;
+		const link = reference(start === end ? label : source.slice(start, end), target);
+
+		// Consume a standalone mention trigger, not an @ inside a word or address.
+		const mention =
+			start === end && source[start - 1] === '@' && (start === 1 || /\s/.test(source[start - 2]));
+
+		const from = mention ? start - 1 : start;
+
+		if (source !== editor.value) notice = 'The text changed. Choose the link again.';
+		else if (!link)
+			notice = 'Select a short name on one line, or place the cursor without selecting.';
+		else {
+			const next = source.slice(0, from) + link + source.slice(end);
+
+			notice =
+				byteLength(next) > 65_536
+					? 'Not enough room for the link. Your text is unchanged.'
+					: insertionIssue(postParts(source, register), postParts(next, register), link, true);
+
+			if (!notice) {
+				editor.setRangeText(link, from, end, 'end');
+				body = editor.value;
+			}
+		}
+
+		cancelReference();
+	}
+
 	function format(mark: string) {
 		if (!editor || busy || closed) return;
 		const { selectionStart: start, selectionEnd: end } = editor;
@@ -218,9 +316,11 @@
 
 		const key = event.key.toLowerCase();
 
-		if ((event.ctrlKey || event.metaKey) && !event.altKey && (key === 'b' || key === 'i')) {
+		if ((event.ctrlKey || event.metaKey) && !event.altKey && ['b', 'i', 'k'].includes(key)) {
 			event.preventDefault();
-			format(key === 'b' ? '*' : '_');
+
+			if (key === 'k') chooseReference('people');
+			else format(key === 'b' ? '*' : '_');
 
 			return;
 		}
@@ -320,10 +420,25 @@
 	let accountVersion = 0;
 
 	onMount(() => {
-		window.addEventListener('motet:stale-account', () => accountVersion++, { signal });
+		window.addEventListener(
+			'motet:stale-account',
+			() => {
+				accountVersion++;
+				insertion = undefined;
+			},
+			{ signal }
+		);
 		checkStorage();
 
-		if (requestedCharacter && !closed) chooseFromLink(requestedCharacter);
+		if (requestedCharacter && !closed) {
+			if (!assigned.length) chooseFromLink(requestedCharacter);
+			else if (
+				!available &&
+				!body &&
+				assigned.some((item) => item.uri === requestedCharacter && item.name)
+			)
+				speaker = requestedCharacter;
+		}
 	});
 
 	onDestroy(() => controller.abort());
@@ -451,7 +566,7 @@
 			reply = copy.draft.reply;
 			roll = copy.draft.roll && { ...copy.draft.roll };
 
-			if (speaker && !closed && !selected) {
+			if (speaker && !closed && !selected && !assigned.length) {
 				try {
 					retained = await currentCard(speaker);
 				} catch {
@@ -464,7 +579,7 @@
 
 	function save(): void {
 		void run('save the draft', async () => {
-			if (!prefs.current.saveDrafts || needsSpeaker) return;
+			if (!prefs.current.saveDrafts || pendingLink) return;
 			saved = await changeDraft(destination, saved, snapshot(), signal);
 			available = true;
 		});
@@ -508,7 +623,7 @@
 	function post(event: SubmitEvent): void {
 		event.preventDefault();
 
-		if (closed || tooLong || needsSpeaker || ended) return;
+		if (closed || castPending || tooLong || needsSpeaker || ended || insertion) return;
 
 		if (!hasText()) {
 			notice = 'Write something before posting.';
@@ -517,6 +632,8 @@
 		}
 
 		void run('post', async () => {
+			if (closed || castPending || needsSpeaker) return;
+
 			// The admission status is outside the modal.
 			if (expanded) expand();
 			const sent = snapshot();
@@ -539,8 +656,10 @@
 				}
 			}
 
-			await onpost({ ...destination, ...sent }, admitted, () => {
-				if (!signal.aborted) unsentOp = sent.op;
+			await onpost({ ...destination, ...sent }, admitted, (changed) => {
+				if (signal.aborted) return;
+				unsentOp = sent.op;
+				unsentCharacter = !!changed;
 			});
 			await cleanup;
 		});
@@ -554,9 +673,9 @@
 />
 
 {#snippet face()}
-	{#if character && selected}
+	{#if character && (role || selected)}
 		<span class="m-avatar m-avatar--kind_character m-avatar--size_sm portrait" aria-hidden="true">
-			<CharacterMark name={selected.name} src={portraitUrl(author, selected)} />
+			<CharacterMark name={byline} src={portraitUrl(author, selected)} />
 		</span>
 	{:else}
 		<span class="m-avatar m-avatar--kind_account m-avatar--size_sm" aria-hidden="true"
@@ -606,7 +725,8 @@
 		class:folded
 		oncancel={(event) => {
 			event.preventDefault();
-			if (expanded) expand();
+			if (insertion) cancelReference();
+			else if (expanded) expand();
 		}}
 	>
 		<form
@@ -645,7 +765,7 @@
 					<option value="out-of-character">Out of character</option>
 				</select>
 				{#if inCharacter}
-					{#if options.size || speaker}
+					{#if assigned.length || options.size || speaker}
 						<label class="m-composer__speaker picker">
 							{@render face()}
 							<select
@@ -654,53 +774,73 @@
 								disabled={busy}
 								aria-label="Character"
 							>
-								{#if needsSpeaker}<option value={pendingSpeaker} disabled>Choose speaker</option
+								{#if speaker === pendingSpeaker}<option value={pendingSpeaker} disabled
+										>Choose speaker</option
 									>{/if}
-								<option value="">No character</option>
-								{#if character && !selected}<option value={character}>{byline}</option>{/if}
-								{#each options.values() as card (card.uri)}
-									<option value={card.uri}>{card.name}</option>
-								{/each}
+								{#if assigned.length}
+									{#if !speaker}<option value="" disabled>Choose speaker</option>{/if}
+									{#if character && !role}<option value={character} disabled
+											>{byline} · Not in cast</option
+										>{/if}
+									{#each assigned as item (item.uri)}
+										<option value={item.uri} disabled={!item.name}>{characterLabel(item)}</option>
+									{/each}
+								{:else}
+									<option value="">Narrate · No character</option>
+									{#if character && !selected}<option value={character}>{byline}</option>{/if}
+									{#each options.values() as card (card.uri)}
+										<option value={card.uri}>{card.name}</option>
+									{/each}
+								{/if}
 							</select>
 						</label>
+					{:else}
+						<span class="m-composer__speakerName">Narrate</span>
 					{/if}
-					{#if laterPage}
-						<button
-							type="button"
-							class="m-button m-button--variant_text m-button--size_sm"
-							disabled={blocked || busy}
-							onclick={() => loadCharacters()}>First page</button
-						>
-					{/if}
-					{#if !characters || cursor}
-						<button
-							type="button"
-							class="m-button m-button--variant_text m-button--size_sm"
-							disabled={blocked || busy}
-							onclick={() => loadCharacters(cursor)}
-							>{cursor ? 'More characters' : 'Choose character'}</button
-						>
-					{/if}
-					{#if !blocked && !busy}
-						<a
-							class="m-button m-button--variant_text m-button--size_sm"
-							href={resolve(`/w/[world]/characters/new?scene=${encodeURIComponent(scene)}`, {
-								world: encodeURIComponent(world)
-							})}
-							aria-label="Create a character"
-							title="Create a character"
-							><span class="m-icon" aria-hidden="true">person_add</span
-							>{#if characters && !options.size}Create a character{/if}</a
-						>
+					{#if !assigned.length}
+						{#if laterPage}
+							<button
+								type="button"
+								class="m-button m-button--variant_text m-button--size_sm"
+								disabled={blocked || busy}
+								onclick={() => loadCharacters()}>First page</button
+							>
+						{/if}
+						{#if !characters || cursor}
+							<button
+								type="button"
+								class="m-button m-button--variant_text m-button--size_sm"
+								disabled={blocked || busy}
+								onclick={() => loadCharacters(cursor)}
+								>{cursor ? 'More characters' : 'Choose character'}</button
+							>
+						{/if}
+						{#if !blocked && !busy}
+							<a
+								class="m-button m-button--variant_text m-button--size_sm"
+								href={resolve(`/w/[world]/characters/new?scene=${encodeURIComponent(scene)}`, {
+									world: encodeURIComponent(world)
+								})}
+								aria-label="Create a character"
+								title="Create a character"
+								><span class="m-icon" aria-hidden="true">person_add</span
+								>{#if characters && !options.size}Create a character{/if}</a
+							>
+						{/if}
 					{/if}
 				{:else}
 					{@render face()}<bdi class="m-composer__speakerName">{byline}</bdi>
 				{/if}
 			</div>
-			{#if needsSpeaker && !busy}
+			{#if castPending && !blocked}
+				<p class="m-field__help">Retry the cast change before posting.</p>
+			{:else if needsSpeaker && !busy}
 				<p class="m-field__help">
-					{#if available}Resume your draft to keep its original speaker, or choose a speaker for a
-						new post.{:else}Choose a speaker before posting.{/if}
+					{#if assigned.length && !first}Your assigned characters aren’t available. Ask for a cast
+						change or post out of character.
+					{:else if assigned.length}Choose an assigned character or post out of character.
+					{:else if available}Resume your draft to keep its original speaker, or choose a speaker
+						for a new post.{:else}Choose a speaker before posting.{/if}
 				</p>
 			{/if}
 			{#if reply}
@@ -738,10 +878,22 @@
 					required
 					aria-describedby="post-format-help"
 					onkeydown={keydown}
+					onfocus={() => {
+						insertion = undefined;
+						preview = false;
+					}}
 					disabled={busy}></textarea>
 			</div>
 			{#if tooLong}
 				<p role="alert">This post is too long. Shorten it before posting.</p>
+			{/if}
+			{#if insertion}
+				<ReferencePicker
+					{world}
+					initial={insertion.initial}
+					onpick={insertReference}
+					oncancel={cancelReference}
+				/>
 			{/if}
 			<div class="m-composer__foot composer-foot">
 				<div class="m-composer__tools" role="group" aria-label="Formatting">
@@ -756,10 +908,41 @@
 							><span class="m-icon" aria-hidden="true">{tool.icon}</span></button
 						>
 					{/each}
+					<button
+						type="button"
+						class="m-button m-button--variant_text m-button--size_sm mention"
+						title="Mention a player or character (Ctrl+K or ⌘K)"
+						aria-label="Mention a player or character"
+						aria-keyshortcuts="Control+k Meta+k"
+						disabled={linkLocked || !!insertion}
+						onclick={() => chooseReference('people')}
+						><span class="m-icon" aria-hidden="true">alternate_email</span>Mention</button
+					>
+					<button
+						type="button"
+						class="m-icon-button m-icon-button--variant_standard m-icon-button--size_sm"
+						title="Insert a link to lore or a scene"
+						aria-label="Insert link"
+						disabled={linkLocked || !!insertion}
+						onclick={() => chooseReference('lore')}
+						><span class="m-icon" aria-hidden="true">link</span></button
+					>
 				</div>
 				<RollPicker bind:roll disabled={blocked || busy} />
-				<ProsePreview source={body} />
-				{#if prefs.current.words}<WordCount {body} language={prefs.writingLanguage} />{/if}
+				{#if linkedProse}
+					<button
+						type="button"
+						class="m-button m-button--variant_text m-button--size_sm"
+						aria-expanded={preview}
+						onclick={() => (preview = !preview)}>{preview ? 'Hide preview' : 'Preview post'}</button
+					>
+				{:else}
+					<ProsePreview source={body} />
+				{/if}
+				{#if prefs.current.words}<WordCount
+						body={postText(body, register)}
+						language={prefs.writingLanguage}
+					/>{/if}
 				{#if !available || (saved && body)}
 					{#if prefs.current.saveDrafts}
 						<button
@@ -767,7 +950,7 @@
 							class="m-button m-button--variant_outline m-button--size_sm"
 							disabled={blocked ||
 								busy ||
-								needsSpeaker ||
+								pendingLink ||
 								!unsaved ||
 								(!!roll && !rollRequest(roll))}
 							onclick={save}>Save draft</button
@@ -794,7 +977,7 @@
 						<button
 							type="submit"
 							class="m-button m-button--variant_filled"
-							disabled={blocked || busy || needsSpeaker || tooLong}
+							disabled={blocked || busy || castPending || needsSpeaker || tooLong || !!insertion}
 						>
 							<span class="m-icon" aria-hidden="true">send</span>{action === 'post'
 								? 'Posting…'
@@ -803,6 +986,19 @@
 					{/if}
 				</div>
 			</div>
+			{#if linkedProse && preview}
+				<section
+					class="m-prose preview"
+					class:m-prose--ui={!inCharacter}
+					aria-label="Post preview"
+					dir="auto"
+				>
+					{#each postParts(body, register) as part, index (index)}{#if index % 2}{part}{:else}<Inline
+								text={part}
+								rich
+							/>{/if}{/each}
+				</section>
+			{/if}
 		</form>
 		<p class="m-field__help" id="post-format-help">
 			Posting publishes the text on your public account, even if this World refuses it.
@@ -821,6 +1017,8 @@
 		{#if notice}{notice}
 		{:else if ended && ended.op === replaced?.op}The saved copy changed in another tab. Check that
 			copy before posting.
+		{:else if ended && unsentCharacter}The cast changed before your post was sent. Check the cast
+			before trying again.
 		{:else if ended}Posting closed before your post was sent. Prepare a new attempt when posting
 			reopens.
 		{:else if saved}{matches(saved.draft)
@@ -867,6 +1065,7 @@
 		margin: 10px 12px;
 	}
 	.live-composer {
+		grid-template-columns: minmax(0, 1fr);
 		grid-template-rows: auto;
 	}
 	.dock-bar {
@@ -917,7 +1116,8 @@
 		font-family: var(--font-ui);
 	}
 	@media (max-width: 600px) {
-		.m-icon-button {
+		.m-icon-button,
+		.mention {
 			min-width: 40px;
 			min-height: 44px;
 		}
@@ -941,10 +1141,12 @@
 		overflow: hidden;
 	}
 	.picker {
+		min-width: 0;
 		max-width: 100%;
 	}
 	.picker select {
 		min-width: 0;
+		text-overflow: ellipsis;
 		min-height: 44px;
 		color: inherit;
 		background: transparent;
@@ -967,8 +1169,17 @@
 	.composer-body {
 		min-width: 0;
 	}
+	.preview {
+		border-block-start: 1px solid var(--line);
+		padding: 16px 20px;
+		overflow-wrap: anywhere;
+		white-space: pre-wrap;
+	}
+	.m-composer__tools,
 	.composer-foot {
 		flex-wrap: wrap;
+	}
+	.composer-foot {
 		padding-inline: 14px;
 		padding-block: 10px;
 	}

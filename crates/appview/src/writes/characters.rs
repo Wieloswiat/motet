@@ -58,6 +58,7 @@ pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
         .method(GET, get)
         .method(PUBLIC, public)
         .method(portrait::GET, portrait::get)
+        .method(directory::MANAGE, directory::manage)
         .method(directory::LIST, directory::list)
 }
 
@@ -95,7 +96,12 @@ fn prepare(did: &str, body: &[u8]) -> Result<(Card, Value, Option<String>), Xrpc
     if input.author != did {
         return Err(XrpcError::AuthRequired);
     }
-    if !input.extra.is_empty() || input.sheet.as_ref().is_some_and(|sheet| !sheet.extra.is_empty()) {
+    if !input.extra.is_empty()
+        || input
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| !sheet.extra.is_empty() || !sheet.valid_custom())
+    {
         return Err(invalid());
     }
     // A retry after a lost response must produce the original CID, including createdAt.
@@ -190,7 +196,7 @@ async fn create(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
 }
 
 #[derive(Deserialize, sqlx::FromRow)]
-pub(super) struct Published {
+pub(crate) struct Published {
     uri: String,
     cid: String,
     value: Value,
@@ -213,7 +219,7 @@ impl Published {
         Ok(rkey)
     }
 
-    pub(super) fn card(self, did: &str) -> Result<Card, XrpcError> {
+    pub(crate) fn card(self, did: &str) -> Result<Card, XrpcError> {
         if self.value.get("labels").is_some() {
             return Err(XrpcError::NotFound);
         }
@@ -224,6 +230,9 @@ impl Published {
         let rkey = self.checked_key(did)?.to_owned();
         let Self { uri, cid, value } = self;
         let record: Character = serde_json::from_value(value).map_err(|_| upstream())?;
+        if record.sheet.as_ref().is_some_and(|sheet| !sheet.valid_custom()) {
+            return Err(upstream());
+        }
         Ok(Card {
             rkey,
             uri,

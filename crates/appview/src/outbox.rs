@@ -98,6 +98,14 @@ pub(crate) async fn enqueue_public_post(
     Ok(id.map_or(EnqueuePost::Conflict, EnqueuePost::Ready))
 }
 
+async fn lock_account_order(tx: &mut Transaction<'_, Postgres>, account: &str) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(account)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn insert(
     tx: &mut Transaction<'_, Postgres>,
     account: &str,
@@ -107,10 +115,7 @@ async fn insert(
     request: Option<&Value>,
     session: Option<&[u8]>,
 ) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(account)
-        .execute(&mut **tx)
-        .await?;
+    lock_account_order(tx, account).await?;
     sqlx::query_scalar(
         "INSERT INTO service.outbox (id, account, op_id, kind, payload, request, session_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -132,7 +137,7 @@ async fn insert(
 /// Claims due jobs, preserving PDS write and tenor admission order per account.
 ///
 /// A published post waiting on admission does not block later PDS writes.
-/// Closed-World reconciliation has no sends and cannot block open jobs.
+/// Read-back-only posts and closed Worlds cannot block open jobs.
 /// `attempts` is the claim generation, not a retry count alone.
 pub async fn claim(pool: &PgPool, owner: &str, limit: i64, lease: Duration) -> sqlx::Result<Vec<Job>> {
     claim_matching(pool, owner, limit, lease, None, None).await
@@ -155,14 +160,17 @@ async fn claim_matching(
                AND j.next_attempt_at <= clock_timestamp() \
                AND (j.lease_until IS NULL OR j.lease_until <= clock_timestamp()) \
                AND ($4::text IS NULL OR j.kind = $4) AND ($5::uuid IS NULL OR j.id = $5) \
-               AND (g.started IS NOT NULL OR NOT EXISTS ( \
+               AND (g.started IS NOT NULL OR (j.kind = 'create-post' AND j.payload->>'stage' = 'read_back') \
+                 OR NOT EXISTS ( \
                    SELECT 1 FROM service.outbox e \
                    LEFT JOIN service.public_post_cutoff eg ON eg.world = e.payload->>'world' AND e.kind = 'create-post' \
                    WHERE e.account = j.account AND e.state = 'queued' AND e.sequence < j.sequence \
                      AND eg.started IS NULL \
+                     AND (e.kind <> 'create-post' OR e.payload->>'stage' IS DISTINCT FROM 'read_back') \
                      AND NOT (j.kind = 'create-post' AND j.payload->>'stage' IN ('publish', 'publishing') \
                               AND e.kind = 'create-post' AND e.payload->>'stage' = 'admission'))) \
-             ORDER BY (g.started IS NOT NULL), j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) \
+             ORDER BY (g.started IS NOT NULL OR (j.kind = 'create-post' AND j.payload->>'stage' = 'read_back')), \
+                      j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) \
          RETURNING o.id, o.account, o.op_id, o.kind, o.payload, o.attempts, o.session_id",
     )
     .bind(owner)
@@ -277,6 +285,25 @@ pub(crate) async fn dispatch_permission(
 
 /// Makes a stage transition durable before the corresponding outbound call.
 pub(crate) async fn advance(pool: &PgPool, job: &Job, owner: &str, payload: &Value) -> sqlx::Result<bool> {
+    // A read-back-only post gave up its position. If the record appeared,
+    // join behind any sends that could have started in the meantime.
+    if job.payload.get("stage").and_then(Value::as_str) == Some("read_back") {
+        let mut tx = pool.begin().await?;
+        lock_account_order(&mut tx, &job.account).await?;
+        let updated = sqlx::query(
+            "UPDATE service.outbox SET payload = $4, sequence = DEFAULT \
+             WHERE id = $1 AND lease_owner = $2 AND attempts = $3 AND state = 'queued' \
+               AND lease_until > clock_timestamp() AND payload->>'stage' = 'read_back'",
+        )
+        .bind(job.id)
+        .bind(owner)
+        .bind(job.attempts)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(updated.rows_affected() == 1);
+    }
     let updated = sqlx::query(
         "UPDATE service.outbox SET payload = $4 \
          WHERE id = $1 AND lease_owner = $2 AND attempts = $3 AND state = 'queued' \
@@ -291,7 +318,7 @@ pub(crate) async fn advance(pool: &PgPool, job: &Job, owner: &str, payload: &Val
     Ok(updated.rows_affected() == 1)
 }
 
-/// An admission must not overtake any earlier unfinished account operation.
+/// An admission must not overtake an earlier send still in the queue.
 pub(crate) async fn may_submit(pool: &PgPool, job: &Job, owner: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM service.outbox j \
@@ -299,7 +326,8 @@ pub(crate) async fn may_submit(pool: &PgPool, job: &Job, owner: &str) -> sqlx::R
            AND j.lease_until > clock_timestamp() AND j.payload->>'stage' = 'admission' \
            AND NOT EXISTS (SELECT 1 FROM service.outbox e \
                LEFT JOIN service.public_post_cutoff eg ON eg.world = e.payload->>'world' AND e.kind = 'create-post' \
-               WHERE e.account = j.account AND e.state = 'queued' AND e.sequence < j.sequence AND eg.started IS NULL))",
+               WHERE e.account = j.account AND e.state = 'queued' AND e.sequence < j.sequence AND eg.started IS NULL \
+                 AND (e.kind <> 'create-post' OR e.payload->>'stage' IS DISTINCT FROM 'read_back')))",
     )
     .bind(job.id)
     .bind(owner)
@@ -329,7 +357,26 @@ pub(crate) async fn retry_publication(pool: &PgPool, job: &Job, owner: &str) -> 
     Ok(updated.rows_affected() == 1)
 }
 
-/// Releases the lease and delays the next try. A pending earlier job still
+/// Keep the original PDS and record for read-back. Never send another create,
+/// even if the cast later permits the post again.
+pub(crate) async fn read_back_only(pool: &PgPool, job: &Job, owner: &str, outcome: &Value) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE service.outbox SET payload = payload || jsonb_build_object('stage', 'read_back'), \
+         outcome = $4, next_attempt_at = clock_timestamp() + $5, lease_owner = NULL, lease_until = NULL \
+         WHERE id = $1 AND lease_owner = $2 AND attempts = $3 AND state = 'queued' \
+           AND lease_until > clock_timestamp() AND payload->>'stage' = 'publishing'",
+    )
+    .bind(job.id)
+    .bind(owner)
+    .bind(job.attempts)
+    .bind(outcome)
+    .bind(retry_delay(job))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Releases the lease and delays the next try. A pending admission still
 /// blocks later admissions, but not later PDS writes.
 pub(crate) async fn reschedule(pool: &PgPool, job: &Job, owner: &str, outcome: &Value) -> sqlx::Result<bool> {
     let delay = retry_delay(job);

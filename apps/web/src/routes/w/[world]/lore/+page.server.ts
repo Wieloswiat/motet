@@ -11,6 +11,7 @@ export const load: PageServerLoad = async ({ request, params, url }) => {
 	const page = url.searchParams.get('page') ?? undefined;
 	const version = url.searchParams.get('version') ?? undefined;
 	const create = url.searchParams.has('new');
+	const parent = create ? (url.searchParams.get('parent') ?? undefined) : undefined;
 	let lore: api.GetLoreOutput | undefined;
 	let issue = '';
 
@@ -33,5 +34,5 @@ export const load: PageServerLoad = async ({ request, params, url }) => {
 		}
 	}
 
-	return { world, lore, q, create, issue };
+	return { world, lore, q, create, parent, version, issue };
 };

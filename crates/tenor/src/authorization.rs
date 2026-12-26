@@ -694,6 +694,7 @@ fn protected(collection: &str) -> bool {
             AUDIT
                 | motet_lexicons::at_motet_pilot_worldconfig::WorldConfig::NSID
                 | motet_lexicons::at_motet_pilot_page::Page::NSID
+                | motet_lexicons::at_motet_pilot_worldcharacter::WorldCharacter::NSID
                 | motet_lexicons::group_opensocial_declaration::Declaration::NSID
                 | "com.atproto.space.policy"
                 | "at.motet.pilot.scene"

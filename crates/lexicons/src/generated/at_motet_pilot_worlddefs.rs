@@ -47,6 +47,24 @@ pub struct Application {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CharacterDraft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<Answer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<Field>>,
+    pub name: String,
+    /// The record key reserved by this applicant. Reuse it even after a lost reply. Its presence does not confirm publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub announcement: Option<Announcement>,
@@ -75,6 +93,12 @@ pub struct Config {
     pub recruiting: Option<Recruiting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<String>,
+    /// Use these fields instead of the standard character sheet. An empty array keeps only the name, summary and optional public portrait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_fields: Option<Vec<Field>>,
+    /// Optional application question IDs to copy to a draft summary or sheet field. Name is automatic. Omission uses the pitch as summary when possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_mappings: Option<Vec<Mapping>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +140,37 @@ pub struct Field {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
     pub required: bool,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mapping {
+    pub question: String,
+    pub target: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberRole {
+    pub author: String,
+    pub id: String,
+    pub name: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberSelection {
+    pub id: String,
+    pub revision: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

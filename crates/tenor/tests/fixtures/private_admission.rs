@@ -23,6 +23,7 @@ const REVOCATION: &str = "com.atproto.space.notifyCredentialsRevoked";
 pub(super) struct PersonalPds {
     space: SpaceUri,
     roll: Option<Value>,
+    voice: Mutex<Option<Value>>,
     signing: KeyData,
     kem: KeyData,
     resolver: DidResolver,
@@ -46,6 +47,12 @@ fn record_cid(value: &Value) -> DaslCid {
 fn record(pds: &PersonalPds, rkey: &str) -> Value {
     let mut value = json!({"$type": POST_COLLECTION,"world":WORLD,"scene":pds.space.space_key.as_str(),"body":rkey,
            "register":"out-of-character","createdAt":"2026-10-26T00:00:00Z"});
+    if let Some(voice) = pds.voice.lock().expect("post voice").as_ref() {
+        value
+            .as_object_mut()
+            .expect("post")
+            .extend(voice.as_object().expect("character fields").clone());
+    }
     if let Some(roll) = &pds.roll {
         value.as_object_mut().expect("post").insert("roll".into(), roll.clone());
     }
@@ -170,6 +177,7 @@ async fn author_pds(
     let pds = Arc::new(PersonalPds {
         space,
         roll,
+        voice: Mutex::default(),
         signing,
         kem,
         resolver: DidResolver::new(f.fetcher.clone(), f.plc.origin()),
@@ -198,8 +206,8 @@ pub(super) fn submit(pds: &PersonalPds, op: &str) -> Value {
     }})
 }
 
-async fn members_play() -> Fixture {
-    let mut f = Fixture::with_scene_policy(true).await;
+pub(super) async fn members_play() -> Fixture {
+    let mut f = Fixture::with_hosting(true, ProfileInput::default(), true).await;
     f.members_play = true;
     f
 }
@@ -215,6 +223,46 @@ async fn open_space(f: &Fixture) -> SpaceUri {
     )
     .parse()
     .expect("scene URI")
+}
+
+/// A player can bypass the composer. Only the authenticated Space record
+/// can select one of their own roles, not another player's or a public URI.
+#[tokio::test]
+async fn private_admission_checks_the_verified_character_against_this_scene() {
+    let f = members_play().await;
+    let own = member_characters::create(&f, PLAYER, "Tern").await;
+    let other = member_characters::create(&f, GM, "Raven").await;
+    let mut input = private_input("roles");
+    input["memberCharacters"] = json!([
+        {"id":own["id"],"revision":own["revision"]},
+        {"id":other["id"],"revision":other["revision"]}
+    ]);
+    let (status, opened) = f.post(OPEN_MEMBERS, input, GM).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let space = opened["space"].as_str().unwrap().parse().unwrap();
+    let (pds, task) = personal_pds(&f, space).await;
+    for (op, voice) in [
+        ("missing", json!({"register":"in-character"})),
+        (
+            "foreign",
+            json!({"register":"in-character", "memberCharacter":other["id"]}),
+        ),
+        ("aside", json!({"memberCharacter":own["id"]})),
+        (
+            "mixed",
+            json!({"register":"in-character", "memberCharacter":own["id"],
+            "character":format!("at://{PLAYER}/at.motet.pilot.character/3jzfcijpj2z2a")}),
+        ),
+    ] {
+        *pds.voice.lock().unwrap() = Some(voice);
+        let (_, reply) = f.post(ADMIT, submit(&pds, op), PLAYER).await;
+        assert_eq!(reply["reason"], "InvalidCharacter", "{op}: {reply}");
+    }
+    *pds.voice.lock().unwrap() = Some(json!({"register":"in-character","memberCharacter":own["id"]}));
+    let (_, reply) = f.post(ADMIT, submit(&pds, "own"), PLAYER).await;
+    assert_eq!(reply["published"], true, "{reply}");
+    assert_eq!(reply["seq"], 0);
+    task.abort();
 }
 
 async fn reject_wrong_proofs(f: &Fixture, pds: &PersonalPds, input: &Value) {

@@ -22,6 +22,7 @@ use sha2::{Digest as _, Sha256};
 use crate::authorization::{Actor, require_active_world};
 use crate::membership::Roster;
 use crate::publication::QueueError;
+use crate::scenes::{current, read_block};
 use crate::shard::{Handle, Op, Txn};
 use crate::spaces::{self, SpaceError};
 use crate::store::keys;
@@ -166,24 +167,6 @@ async fn eligible<'a>(
         }
     }
     Ok(players)
-}
-
-async fn read_block<T: serde::de::DeserializeOwned>(txn: &Txn<'_>, world: &Did, cid: &[u8]) -> Result<T, SpaceError> {
-    let block = txn.get(&keys::block(world, cid)).await?.ok_or(SpaceError::Conflict)?;
-    atproto_dasl::from_slice(&block).map_err(|_| SpaceError::Conflict)
-}
-
-async fn current<T: serde::de::DeserializeOwned>(
-    txn: &Txn<'_>,
-    world: &Did,
-    scene: &SceneId,
-) -> Result<(String, T), SpaceError> {
-    let index = txn
-        .get(&keys::repo_record(world, Scene::NSID, scene.as_str()))
-        .await?
-        .ok_or(SpaceError::NotFound)?;
-    let cid = Cid::from_bytes(&index).map_err(|_| SpaceError::Conflict)?;
-    Ok((cid.to_string(), read_block(txn, world, &index).await?))
 }
 
 async fn open(txn: &Txn<'_>, world: &Did, scene: &SceneId) -> Result<(String, Schedule), SpaceError> {

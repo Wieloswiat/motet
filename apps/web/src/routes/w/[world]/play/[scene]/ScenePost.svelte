@@ -1,3 +1,30 @@
+<script module lang="ts">
+	import { plainText } from '#lib/links/inline.js';
+
+	// A name from another player can contain Typst code, even in a malformed link.
+	export function hasLinkSyntax(body: string) {
+		return body.includes('](/');
+	}
+
+	export function postParts(body: string, register: string) {
+		if (register === 'out-of-character') return [body];
+
+		// Bound the number of rich blocks. Keep the remaining lines in one pre-wrapped paragraph.
+		const limit = 64;
+		const parts = body.split(/(\r?\n(?:[ \t]*\r?\n)+)/, limit);
+
+		if (parts.length === limit) parts.push(body.slice(parts.join('').length));
+
+		return parts;
+	}
+
+	export function postText(body: string, register: string) {
+		return postParts(body, register)
+			.map((part, index) => (index % 2 ? part : plainText(part)))
+			.join('');
+	}
+</script>
+
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import type { Snippet } from 'svelte';
@@ -8,6 +35,7 @@
 	import DeletePost from '#lib/components/DeletePost.svelte';
 	import ProsePreview from '#lib/components/ProsePreview.svelte';
 	import WorldRoll from '#lib/components/WorldRoll.svelte';
+	import Inline from '#lib/links/Inline.svelte';
 	import type { PostView } from '../records.js';
 	import type { Place } from '../reading.js';
 	import Actions from './Actions.svelte';
@@ -26,9 +54,11 @@
 		failed,
 		save,
 		onreport,
+		sources,
 		reply
 	}: {
 		post: defs.AdmittedPost;
+		sources?: WeakMap<Element, string>;
 		content: PostView;
 		actor?: string;
 		identity: Snippet<[string]>;
@@ -46,15 +76,14 @@
 
 	const lane = $derived(content.register === 'out-of-character' ? 'ooc' : 'ic');
 
-	// Retain the separators for downloads, but let the reader choose paragraph spacing.
-	const paragraphs = $derived(lane === 'ic' ? content.body.split(/(\r?\n(?:[ \t]*\r?\n)+)/) : []);
-
 	const speaker = $derived(
-		(content.characterKey && post.characterName) || post.authorName || author
+		content.characterKey ? post.characterName || 'Unavailable character' : post.authorName || author
 	);
 
+	const views = ['source', 'record'] as const;
 	let record: HTMLDialogElement;
-	let viewed = $state(false);
+	let viewed = $state<'source' | 'record'>();
+	const dialogTitle = $derived(viewed === 'source' ? 'Post source' : 'Public post record');
 </script>
 
 {#snippet avatar(small: boolean)}
@@ -87,7 +116,13 @@
 	</button>
 {/snippet}
 
-<article class="m-post__root m-post__root--lane_{lane} m-marked" aria-label={`Post by ${author}`}>
+<article
+	{@attach (node) => {
+		sources?.set(node, content.body);
+	}}
+	class="m-post__root m-post__root--lane_{lane} m-marked"
+	aria-label={content.characterKey ? `Post by ${author} as ${speaker}` : `Post by ${author}`}
+>
 	<div class="m-post__portrait m-post__portrait--lane_{lane}">{@render avatar(false)}</div>
 	<div class="m-post__main">
 		<header class="m-post__header m-post__header--lane_{lane}">
@@ -102,6 +137,8 @@
 							rkey: encodeURIComponent(content.characterKey)
 						})}><bdi>{post.characterName}</bdi></a
 					>
+				{:else if content.characterKey}
+					<span class="m-post__name m-post__name--lane_{lane}">{speaker}</span>
 				{:else if post.authorName}
 					<a
 						class="m-post__name m-post__name--lane_{lane}"
@@ -114,14 +151,12 @@
 			</div>
 			<div class="m-post__author">
 				<span class="m-icon" aria-hidden="true">{lane === 'ic' ? 'edit_note' : 'chat'}</span>
-				{#if post.characterName && content.characterKey && post.authorName}
+				{#if content.characterKey && post.authorName}
 					<a href={resolve('/profile/[author]', { author: encodeURIComponent(post.author) })}
 						><bdi>{post.authorName}</bdi></a
 					>
 				{/if}
-				{#if post.authorName || (post.characterName && content.characterKey)}{@render identity(
-						post.author
-					)}{/if}
+				{#if post.authorName || content.characterKey}{@render identity(post.author)}{/if}
 				<span>Place {post.place.seq + 1}</span>
 				{#if post.place.epoch > 0}<span>Epoch {post.place.epoch}</span>{/if}
 				<span>{lane === 'ic' ? 'In character' : 'Out of character'}</span>
@@ -145,15 +180,20 @@
 							>
 							<p class="m-field__help">Moves your saved place on this device.</p>
 						{/if}
-						<button
-							type="button"
-							class="m-menu__item"
-							onclick={() => {
-								close();
-								viewed = true;
-								record.showModal();
-							}}><span class="m-icon" aria-hidden="true">data_object</span>View record</button
-						>
+						{#each views as view (view)}
+							<button
+								type="button"
+								class="m-menu__item"
+								onclick={() => {
+									close();
+									viewed = view;
+									record.showModal();
+								}}
+								><span class="m-icon" aria-hidden="true"
+									>{view === 'source' ? 'notes' : 'data_object'}</span
+								>View {view}</button
+							>
+						{/each}
 					{/snippet}
 				</Actions>
 			</div>
@@ -165,23 +205,28 @@
 				{parent.epoch}</a
 			>{/if}
 		{#if lane === 'ooc'}
-			<pre
-				dir="auto"
-				class="m-post__body m-post__body--lane_ooc m-prose m-prose--ui">{content.body}</pre>
+			<pre dir="auto" class="m-post__body m-post__body--lane_ooc m-prose m-prose--ui"><Inline
+					text={content.body}
+					rich
+				/></pre>
 		{:else}
 			<div
 				class="m-post__body m-post__body--lane_ic m-prose"
 				class:m-prose--lead={post.place.seq === 0}
 			>
-				{#each paragraphs as part, index (index)}{#if index % 2}{part}{:else if part}<p dir="auto">
-							{part}
+				{#each postParts(content.body, content.register) as part, index (index)}{#if index % 2}{part}{:else if part}<p
+							dir="auto"
+						>
+							<Inline text={part} rich />
 						</p>{/if}{/each}
 			</div>
 		{/if}
 		{#if content.roll}<WorldRoll roll={content.roll} />{/if}
 		{#if actor}
 			<div class="m-post__actions m-post__actions--lane_{lane}">
-				<ProsePreview source={content.body} createdAt={content.createdAt} />
+				{#if !hasLinkSyntax(content.body)}
+					<ProsePreview source={content.body} createdAt={content.createdAt} />
+				{/if}
 				<button
 					class="m-button m-button--variant_text m-button--size_sm"
 					type="button"
@@ -210,11 +255,12 @@
 	<dialog
 		bind:this={record}
 		class="m-dialog__root"
-		aria-label="Public post record"
-		onclose={() => (viewed = false)}
+		aria-label={dialogTitle}
+		onclose={() => (viewed = undefined)}
 	>
-		<h2 class="m-dialog__title">Public post record</h2>
-		{#if viewed}<pre class="m-dialog__body">{JSON.stringify(
+		<h2 class="m-dialog__title">{dialogTitle}</h2>
+		{#if viewed === 'source'}<pre class="m-dialog__body" dir="auto">{content.body}</pre>
+		{:else if viewed === 'record'}<pre class="m-dialog__body">{JSON.stringify(
 					{ uri: post.uri, cid: post.cid, value: post.value },
 					null,
 					2

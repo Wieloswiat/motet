@@ -110,6 +110,14 @@
 				{
 					"name": "UpstreamFailure",
 					"description": "The post could not be published to the author's PDS."
+				},
+				{
+					"name": "InvalidCharacter",
+					"description": "The chosen character does not match the scene cast."
+				},
+				{
+					"name": "CharacterNotSent",
+					"description": "The cast changed before this queued post was sent. Choose a current speaker and use a new operation."
 				}
 			]
 		}

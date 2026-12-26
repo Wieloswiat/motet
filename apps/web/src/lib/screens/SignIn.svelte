@@ -1,11 +1,18 @@
 <script lang="ts">
 	import { beforeNavigate } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { SvelteURLSearchParams } from 'svelte/reactivity';
 	import { accountLabel, type Account } from '#lib/components/accounts.js';
 	import { world } from '#lib/motet/world.js';
 	import { fullHandle, playerIdentifier } from '#lib/components/players.js';
+	import {
+		handlePrefix,
+		searchHandles,
+		suggestions,
+		type Match,
+		type Source
+	} from './sign-in-hints.js';
 
 	let {
 		returnTo,
@@ -24,6 +31,7 @@
 	let input = $state('');
 	const domain = $derived(playerDomain && fullHandle(playerDomain) ? playerDomain : null);
 	const identifier = $derived(playerIdentifier(input, domain));
+	const qualified = $derived(identifier.length <= 253 && fullHandle(identifier));
 	const title = $derived(account ? 'Add an account' : 'Sign in');
 	let pending: AbortController | undefined;
 	let ready = $state(false);
@@ -38,8 +46,98 @@
 	const loginDisabled = $derived(!ready || starting || (replaceRequired && !replace && !resume));
 	const signupDisabled = $derived(loginDisabled || resume);
 
+	let field: HTMLInputElement;
+	let composing = false;
+	let searching = $state(false);
+	let matches = $state.raw<Match[]>([]);
+	let active = $state(-1);
+	let waiting = $state(0);
+	let failed = $state(false);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let hints: AbortController | undefined;
+	const prefix = $derived(handlePrefix(input));
+	const choices = $derived(searching ? suggestions(prefix, domain, matches) : []);
+	const current = $derived(choices[active]);
+
+	function dismiss() {
+		clearTimeout(timer);
+		hints?.abort();
+		matches = [];
+		active = -1;
+		waiting = 0;
+		failed = false;
+		searching = false;
+	}
+
+	function suggest() {
+		dismiss();
+
+		if (composing || !prefix || starting || document.activeElement !== field) return;
+		searching = true;
+		const query = prefix;
+
+		const sources: Source[] =
+			query.length >= 3 && !/\.test\.?$/.test(query) ? ['motet', 'bluesky'] : ['motet'];
+
+		waiting = sources.length;
+		timer = setTimeout(() => {
+			hints = new AbortController();
+
+			for (const source of sources) void lookup(source, query, hints.signal);
+		}, 260);
+	}
+
+	async function lookup(source: Source, query: string, signal: AbortSignal) {
+		try {
+			const results = await searchHandles(source, query, signal);
+
+			if (!signal.aborted) matches = [...matches, ...results];
+		} catch {
+			if (!signal.aborted) failed = true;
+		} finally {
+			if (!signal.aborted) waiting--;
+		}
+	}
+
+	// OAuth resolves the visible handle anew. The DID only deduplicates results.
+	function choose(handle: string) {
+		dismiss();
+		input = handle;
+		field.focus();
+	}
+
+	// Closing the inline list on blur must not move a button between press and click.
+	function keepFocus(event: MouseEvent) {
+		if (searching && document.activeElement === field) event.preventDefault();
+	}
+
+	async function navigate(event: KeyboardEvent) {
+		if (composing || event.isComposing) return;
+
+		if (event.key === 'Escape' && searching) {
+			event.preventDefault();
+			dismiss();
+		} else if (event.key === 'Enter' && current) {
+			event.preventDefault();
+			choose(current.handle);
+		} else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && prefix) {
+			event.preventDefault();
+
+			if (!searching) suggest();
+
+			if (!choices.length || event.altKey) return;
+			active =
+				event.key === 'ArrowDown'
+					? (active + 1) % choices.length
+					: (active <= 0 ? choices.length : active) - 1;
+			await tick();
+			document.getElementById(`handle-option-${active}`)?.scrollIntoView({ block: 'nearest' });
+		}
+	}
+
 	// The reader can return to Motet while the provider is still answering.
 	function abandon() {
+		dismiss();
 		pending?.abort();
 		starting = false;
 		replace = false;
@@ -61,6 +159,7 @@
 		event.preventDefault();
 
 		if (signup ? signupDisabled : loginDisabled) return;
+		dismiss();
 		pending = new AbortController();
 		const { signal } = pending;
 		starting = true;
@@ -135,11 +234,7 @@
 	<title>{title}</title>
 </svelte:head>
 
-<div
-	{@attach world(pageRef)}
-	class="m-page__root m-page__root--ground_canvas"
-	style="box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 48px max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px))"
->
+<div {@attach world(pageRef)} class="m-page__root m-page__root--ground_canvas">
 	<main id="main-content" tabindex="-1" class="m-page__card">
 		<h1 style="margin: 0; font: 600 26px/32px var(--font-ui)">{title}</h1>
 		<noscript>Turn on JavaScript to sign in or create an account.</noscript>
@@ -176,6 +271,8 @@
 			<input type="hidden" name="returnTo" value={returnTo} />
 			<div class="m-field__root">
 				<label class="m-field__label" for="handle">Your handle</label>
+				<span id="handle-source" class="m-field__help">Searches Motet and Bluesky as you type.</span
+				>
 				<div class="m-input__root" style="--control-h: 48px">
 					<span class="m-input__addon" data-side="start" aria-hidden="true"
 						><span class="m-icon" aria-hidden="true">alternate_email</span></span
@@ -183,7 +280,27 @@
 					<input
 						class="m-input__control"
 						id="handle"
-						bind:value={input}
+						bind:this={field}
+						value={input}
+						role="combobox"
+						aria-autocomplete="list"
+						aria-expanded={choices.length > 0}
+						aria-controls={choices.length ? 'handle-list' : undefined}
+						aria-activedescendant={current ? `handle-option-${active}` : undefined}
+						oninput={(event) => {
+							input = event.currentTarget.value;
+							suggest();
+						}}
+						oncompositionstart={() => {
+							composing = true;
+							dismiss();
+						}}
+						oncompositionend={() => {
+							composing = false;
+							suggest();
+						}}
+						onkeydown={navigate}
+						onblur={dismiss}
 						disabled={!ready || starting}
 						name="identifier"
 						type="text"
@@ -191,23 +308,59 @@
 						autocomplete="username"
 						autocapitalize="none"
 						spellcheck="false"
-						aria-describedby="handle-help"
+						aria-describedby="handle-source handle-help"
 						required
 						style="font-size: 16px"
 					/>
 				</div>
-				<div
-					class="m-field__help"
-					id="handle-help"
-					aria-live="polite"
-					style="overflow-wrap: anywhere"
-				>
-					{#if domain && identifier !== input.trim().replace(/^@/, '')}
-						Continue as <strong>@{identifier}</strong>
-					{:else if domain}
+				{#if choices.length}
+					<div id="handle-list" role="listbox" aria-label="Handles" class="m-listbox__root">
+						{#each choices as choice, i (choice.handle)}
+							<button
+								class="m-listbox__option"
+								id="handle-option-{i}"
+								type="button"
+								role="option"
+								tabindex="-1"
+								aria-selected={i === active}
+								data-active={i === active || undefined}
+								onmousedown={keepFocus}
+								onclick={() => choose(choice.handle)}
+							>
+								<span class="m-icon" aria-hidden="true"
+									>{choice.did ? 'person' : 'alternate_email'}</span
+								>
+								<span class="m-listbox__optionText">
+									{#if choice.displayName}
+										<bdi class="m-listbox__optionLabel">{choice.displayName}</bdi>
+									{/if}
+									<span class="m-listbox__optionLabel handle" dir="ltr"
+										>@{#if choice.handle.startsWith(prefix)}<mark
+												>{choice.handle.slice(0, prefix.length)}</mark
+											>{choice.handle.slice(prefix.length)}{:else}{choice.handle}{/if}</span
+									>
+								</span>
+								{#if !choice.did}<span class="m-listbox__optionDescription">Complete</span>{/if}
+							</button>
+						{/each}
+					</div>
+				{/if}
+				<div class="m-field__help" id="handle-help" role="status">
+					{#if qualified}
+						<span>Continue as <strong>@{identifier}</strong></span>
+					{:else if !searching && domain}
 						Use your name on {domain} or a full handle.
-					{:else}
+					{:else if !searching}
 						Enter your full handle, including the domain.
+					{/if}
+					{#if searching}
+						<span class:m-visually-hidden={qualified || choices.length > 0}>
+							{#if matches.length}{choices.length}
+								{choices.length === 1 ? 'suggestion' : 'suggestions'}
+							{:else if waiting}Searching…
+							{:else if failed}Account search unavailable.
+							{:else}No suggestions.{/if}
+						</span>
 					{/if}
 				</div>
 			</div>
@@ -215,6 +368,7 @@
 				class="m-button m-button--variant_filled"
 				type="submit"
 				style="justify-content: center; min-height: 48px"
+				onmousedown={keepFocus}
 				disabled={loginDisabled}
 				><span>{resume ? 'Sign in and keep accounts' : 'Continue'}</span><span
 					class="m-icon"
@@ -241,6 +395,7 @@
 				<input type="hidden" name="returnTo" value={returnTo} />
 				<button
 					class="m-button m-button--variant_outline"
+					onmousedown={keepFocus}
 					disabled={signupDisabled}
 					type="submit"
 					style="justify-content: center; min-height: 44px; width: 100%"
@@ -250,11 +405,67 @@
 			</form>
 		{/if}
 		{#if account}
-			<a class="m-button m-button--variant_text" href={resolve('/')} style="overflow-wrap: anywhere"
-				>Return as {accountLabel(account)}</a
+			<a
+				class="m-button m-button--variant_text"
+				onmousedown={keepFocus}
+				href={resolve('/')}
+				style="overflow-wrap: anywhere">Return as {accountLabel(account)}</a
 			>
 		{:else if notice || replaceRequired || authError}
-			<a class="m-button m-button--variant_text" href={resolve('/')}>Back to Motet</a>
+			<a class="m-button m-button--variant_text" onmousedown={keepFocus} href={resolve('/')}
+				>Back to Motet</a
+			>
 		{/if}
 	</main>
 </div>
+
+<style>
+	.m-page__root {
+		box-sizing: border-box;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		/* Anchor the field while the list opens, including above a phone keyboard. */
+		padding: max(24px, 50svh - 260px) max(16px, env(safe-area-inset-right, 0px)) 48px
+			max(16px, env(safe-area-inset-left, 0px));
+	}
+	@media (max-width: 480px) {
+		.m-page__root {
+			padding-top: 24px;
+		}
+		#handle-source {
+			grid-column: 1 / -1;
+		}
+	}
+	.m-field__root {
+		grid-template-columns: 1fr auto;
+		align-items: center;
+		overflow-wrap: anywhere;
+	}
+	.m-input__root,
+	#handle-help,
+	.m-listbox__root {
+		grid-column: 1 / -1;
+	}
+	#handle-help {
+		min-height: 18px;
+	}
+	.m-listbox__root {
+		min-width: 0;
+		max-height: min(212px, 34svh);
+		background: var(--surface);
+		box-shadow: none;
+		backdrop-filter: none;
+	}
+	.m-listbox__option {
+		width: 100%;
+		text-align: start;
+		min-height: 44px;
+	}
+	.m-listbox__option:hover {
+		background: var(--surface-quiet);
+	}
+	.handle {
+		white-space: normal;
+	}
+</style>

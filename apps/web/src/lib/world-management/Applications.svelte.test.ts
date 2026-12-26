@@ -63,6 +63,7 @@ const player = { actor, world, player: 'tamsin.example' };
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	sessionStorage.removeItem(`motet.publishCharacter.v1:${actor}:${world}:${version}`);
 });
 
 // A step button must not transmit private text or bypass a required answer.
@@ -86,7 +87,12 @@ it('keeps answers in the editor until review and respects the story limit', asyn
 	await pitch.fill('Secret heir');
 	await button('Review').click();
 	await expect.element(screen.getByText('Secret heir')).toBeVisible();
-	await expect.element(screen.getByRole('checkbox')).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('checkbox', { name: /current reviewers/ }))
+		.not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('checkbox', { name: /private character draft/ }))
+		.not.toBeChecked();
 	expect(requests).toEqual([{ actor, world, action: 'status' }]);
 	vi.stubGlobal('confirm', () => false);
 	expect(window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))).toBe(
@@ -296,6 +302,275 @@ it('joins only against the reviewed open revision without sending old answers', 
 	});
 });
 
+const accepted = {
+	...status,
+	member: true,
+	applications: [{ ...pending, status: 'accepted', fields: undefined, answers: undefined }]
+};
+
+const withDraft = { ...accepted, draft: { name: 'Tamsin', summary: 'Secret heir' } };
+const readStatus = { actor, world, action: 'status' };
+
+// A refusal during retry does not prove that the first request failed.
+it('keeps a lost submission through renewal without resending it on the account check', async () => {
+	const current = { ...status, applications: [pending], reviewRevision: 'a'.repeat(43) };
+
+	const requests = replies(
+		Response.json(current),
+		Response.error(),
+		Response.json({ error: 'OAuthSessionRequired' }, { status: 403 }),
+		Response.json(current),
+		Response.json(current)
+	);
+
+	const screen = await render(Applications, player);
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Edit application').click();
+	await screen.getByRole('checkbox').click();
+	await screen.getByRole('textbox', { name: 'Posting pace' }).fill('Every day');
+
+	for (const name of ['Character', 'Story', 'Review']) await button(name).click();
+	await screen.getByRole('checkbox', { name: /private character draft/ }).click();
+	await screen.getByRole('checkbox', { name: /current reviewers/ }).click();
+	await button('Send application').click();
+	await button('Retry change').click();
+	const renew = screen.getByRole('link', { name: /Update permissions/ });
+	await expect.element(renew).toHaveAttribute('target', '_blank');
+	await expect.element(renew).toHaveAttribute('href', `/w/${encodeURIComponent(world)}/apply`);
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await expect.element(screen.getByText('Every day')).not.toBeInTheDocument();
+	expect(JSON.stringify([localStorage, sessionStorage, history.state])).not.toContain('Every day');
+	await expect.element(button('Retry change')).not.toBeInTheDocument();
+	vi.stubGlobal('confirm', () => false);
+	expect(window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))).toBe(
+		false
+	);
+	await button('Check application access').click();
+	await expect.element(screen.getByText('Every day')).toBeVisible();
+	await expect.element(button('Send application')).toBeDisabled();
+	expect(requests[1]).toMatchObject({
+		action: 'submit',
+		op: expect.any(String),
+		answers: [{ id: 'pace', value: ['Every day'] }, ...answers.slice(1)],
+		keepDraft: true,
+		reviewRevision: current.reviewRevision
+	});
+	expect(requests).toEqual([readStatus, requests[1], requests[1], readStatus]);
+	await button('Retry change').click();
+	await expect.element(button('Edit application')).toBeVisible();
+	expect(requests[4]).toEqual(requests[1]);
+});
+
+// A returning account must not reveal the draft before a fresh status, or edit a replacement version.
+it('restores private character edits only for the same accepted application', async () => {
+	const newer = {
+		...withDraft,
+		applications: [{ ...accepted.applications[0], version: '3lmw35fjjxx2z' }],
+		draft: { name: 'River' }
+	};
+
+	const requests = replies(
+		Response.json(withDraft),
+		Response.json({ ...withDraft, applications: [{ ...accepted.applications[0], member: owner }] }),
+		Response.json(withDraft),
+		Response.json(newer)
+	);
+
+	const screen = await render(Applications, player);
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	const name = screen.getByRole('textbox', { name: 'Name', exact: true });
+	await button('Review character draft').click();
+	await name.fill('Unpublished edit');
+	window.dispatchEvent(new Event('motet:stale-account'));
+	expect(JSON.stringify([localStorage, sessionStorage, history.state])).not.toContain(
+		'Unpublished edit'
+	);
+	await expect.element(name).not.toBeInTheDocument();
+	await button('Check application access').click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(name).not.toBeInTheDocument();
+	await button('Check application access').click();
+	await expect.element(name).toHaveValue('Unpublished edit');
+	await expect.element(name).toBeEnabled();
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await button('Check application access').click();
+	await button('Review character draft').click();
+	await expect.element(name).toHaveValue('River');
+	expect(requests).toEqual([readStatus, readStatus, readStatus, readStatus]);
+});
+
+// A replacement question can reuse an ID while this tab waits for the account check.
+it('recovers unsent answers under the original labels without filling a replacement form', async () => {
+	const next = fields.map((f) => (f.id === 'pace' ? { ...f, label: 'Work hours' } : f));
+
+	const requests = replies(
+		Response.json(status),
+		Response.json(status),
+		Response.json({
+			...status,
+			revision: 'new',
+			details: { ...details, config: { recruiting: { fields: next } } }
+		})
+	);
+
+	const screen = await render(Applications, player);
+	const recheck = screen.getByRole('button', { name: 'Check application access' });
+	const pace = screen.getByRole('textbox', { name: 'Posting pace' });
+	await pace.fill('Private schedule');
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await expect.element(pace).not.toBeInTheDocument();
+	await recheck.click();
+	await expect.element(pace).toHaveValue('Private schedule');
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await recheck.click();
+	await expect.element(screen.getByText('Private schedule')).toBeVisible();
+	await expect.element(screen.getByText('Posting pace')).toBeVisible();
+	await expect.element(screen.getByText('Work hours')).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
+	expect(requests).toEqual([readStatus, readStatus, readStatus]);
+});
+
+// A switch can finish while an old status check is still in flight.
+it('cannot restore a suspended editor after the player leaves the account', async () => {
+	replies(Response.json(status));
+	const screen = await render(Applications, player);
+	const pace = screen.getByRole('textbox', { name: 'Posting pace' });
+	await pace.fill('Private schedule');
+	window.dispatchEvent(new Event('motet:stale-account'));
+	const recheck = screen.getByRole('button', { name: 'Check application access' });
+	const read = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => read.promise);
+	await recheck.click();
+	window.dispatchEvent(new Event('motet:leaving-account'));
+	read.resolve(Response.json(status));
+	await expect.element(screen.getByRole('button', { name: 'Reload' })).toBeVisible();
+	await expect.element(recheck).not.toBeInTheDocument();
+	await expect.element(pace).not.toBeInTheDocument();
+});
+
+// A live archive or a cancelled Back must not throw away the player's edits.
+it('preserves a dirty character review until Back is confirmed and rechecks access', async () => {
+	const requests = replies(Response.json(withDraft), Response.json(status));
+	const screen = await render(Applications, player);
+	await screen.getByRole('button', { name: 'Review character draft' }).click();
+	const name = screen.getByRole('textbox', { name: 'Name', exact: true });
+	await name.fill('New name');
+	await screen.rerender({ archived: true });
+	await expect.element(screen.getByRole('button', { name: 'Publish character' })).toBeDisabled();
+	const back = screen.getByRole('button', { name: 'Back to application' });
+	vi.stubGlobal('confirm', () => false);
+	await back.click();
+	await expect.element(name).toHaveValue('New name');
+	expect(requests).toEqual([readStatus]);
+	vi.stubGlobal('confirm', () => true);
+	await back.click();
+	await expect.element(screen.getByRole('textbox', { name: 'Posting pace' })).toBeVisible();
+	await expect
+		.element(screen.getByRole('button', { name: 'Discard draft' }))
+		.not.toBeInTheDocument();
+	expect(requests).toEqual([readStatus, readStatus]);
+});
+
+// After approval, an uncertain discard must not spill onto a replacement application.
+it('warns before abandoning a lost discard and retries only the confirmed version', async () => {
+	const requests = replies(Response.json(withDraft), Response.error(), Response.json(accepted));
+	const screen = await render(Applications, player);
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Discard draft').click();
+	await button('Cancel').click();
+	await button('Discard draft').click();
+	expect(requests).toEqual([readStatus]);
+	await button('Confirm discard').click();
+	await expect.element(button('Retry change')).toBeVisible();
+	vi.stubGlobal('confirm', () => false);
+
+	const switchAccount = () =>
+		window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }));
+
+	expect(switchAccount()).toBe(false);
+	await button('Retry change').click();
+	await expect.element(button('Refresh status')).toBeEnabled();
+	await expect.element(button('Discard draft')).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('link', { name: 'Go to scenes' })).toBeVisible();
+	expect(switchAccount()).toBe(true);
+	expect(requests[1]).toEqual({
+		actor,
+		world,
+		action: 'discardDraft',
+		version,
+		op: expect.any(String)
+	});
+	expect(requests[2]).toEqual(requests[1]);
+});
+
+// A lost cleanup reply can mean the draft remains or that the discard landed late.
+// Neither Back nor Refresh should publish a second character or discard a new draft.
+it('rechecks the application after failed cleanup without repeating publication', async () => {
+	const requests = replies(
+		Response.json(withDraft),
+		Response.json({ status: 'member', membersOnly: false }),
+		Response.json(withDraft),
+		Response.json(accepted),
+		Response.error(),
+		Response.json(withDraft),
+		Response.json(withDraft),
+		Response.json(accepted)
+	);
+
+	const respond = window.fetch;
+	const writes: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url.endsWith('.createCharacter')) {
+			const { op }: { op: string } = JSON.parse(String(init.body));
+			writes.push(op);
+
+			return Response.json({
+				...withDraft.draft,
+				uri: `at://${actor}/at.motet.pilot.character/${op}`,
+				rkey: op,
+				cid: 'card'
+			});
+		}
+
+		if (url.endsWith('.manageCharacter')) {
+			const { rkey }: { rkey: string } = JSON.parse(String(init.body));
+			writes.push(rkey);
+
+			return Response.json({ world, author: actor, rkey, listingCid: 'listing' });
+		}
+
+		return respond(url, init);
+	});
+	const screen = await render(Applications, player);
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Review character draft').click();
+	await button('Review character').click();
+	await button('Publish character').click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/draft/);
+	await button('Back to application').click();
+	await expect.element(button('Discard draft')).toBeVisible();
+	await button('Review character draft').click();
+	await expect.element(screen.getByRole('link', { name: 'Full card' })).toBeVisible();
+	await expect.element(button('Publish character')).not.toBeInTheDocument();
+	await expect.element(button('Retry World listing')).not.toBeInTheDocument();
+	await button('Back to application').click();
+	await button('Refresh status').click();
+	await expect.element(button('Discard draft')).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('link', { name: 'Go to scenes' })).toBeVisible();
+	expect(writes).toEqual([expect.any(String), writes[0]]);
+	expect(writes[0]).not.toBe(version);
+	expect(requests).toEqual([
+		readStatus,
+		readStatus,
+		readStatus,
+		{ actor, world, action: 'reserveCharacter', version, op: writes[0] },
+		{ actor, world, action: 'discardDraft', version, op: `published-${writes[0]}` },
+		readStatus,
+		readStatus,
+		readStatus
+	]);
+});
+
 // The owner cannot approve a stale form, or send feedback with an old selection after clicking another applicant.
 it('binds reviewer actions to the exact applicant, version and current form', async () => {
 	const other = {
@@ -421,14 +696,62 @@ it('copies a public name only on explicit request from the same account', async 
 	]);
 });
 
-// A lost submission may be retried, but the same consent must not travel to a replacement roster.
-it('pins opt-in to the reviewed roster and resets to owner only on resubmission', async () => {
+// A lost submission may be retried only with the same audience and draft choice.
+it('pins both opt-ins to the reviewed submission on retry and hides the stale roster', async () => {
 	const reviewRevision = 'a'.repeat(43);
-	const next = { ...status, applications: [pending], reviewRevision: 'b'.repeat(43) };
 
 	const requests = replies(
-		Response.json({ ...next, reviewRevision }),
+		Response.json({ ...status, applications: [pending], reviewRevision }),
 		Response.error(),
+		Response.json({ error: 'Conflict' }, { status: 409 })
+	);
+
+	const screen = await render(Applications, player);
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Edit application').click();
+	await screen.getByRole('checkbox').click();
+
+	for (const name of ['Character', 'Story', 'Review']) await button(name).click();
+	const consent = screen.getByRole('checkbox', { name: /current reviewers/ });
+	const draft = screen.getByRole('checkbox', { name: /private character draft/ });
+	await expect.element(consent).not.toBeChecked();
+	await expect.element(draft).toHaveAccessibleName(/Background → Summary/);
+	await draft.click();
+	await expect.element(consent).not.toBeChecked();
+	await consent.click();
+	await button('Send application').click();
+	await button('Retry change').click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/reviewers/);
+	await expect.element(consent).not.toBeInTheDocument();
+	expect(requests[1]).toEqual({
+		actor,
+		world,
+		op: expect.any(String),
+		action: 'submit',
+		reviewRevision,
+		keepDraft: true,
+		answers,
+		revision: 'form',
+		version
+	});
+	expect(requests[2]).toEqual(requests[1]);
+});
+
+// Refresh must not silently transfer permission to the replacement reviewers.
+it('resets to owner only on resubmission after a roster conflict', async () => {
+	const required = fields.slice(0, 2);
+
+	const original = {
+		...status,
+		details: { ...details, config: { recruiting: { fields: required } } },
+		applications: [{ ...pending, fields: required, answers: answers.slice(0, 2) }],
+		reviewRevision: 'a'.repeat(43)
+	};
+
+	const next = { ...original, reviewRevision: 'b'.repeat(43) };
+
+	const requests = replies(
+		Response.json(original),
 		Response.json({ error: 'Conflict' }, { status: 409 }),
 		Response.json(next),
 		Response.json(next)
@@ -441,43 +764,49 @@ it('pins opt-in to the reviewed roster and resets to owner only on resubmission'
 	async function edit() {
 		await button('Edit application').click();
 		await screen.getByRole('checkbox').click();
-
-		for (const name of ['Character', 'Story', 'Review']) await button(name).click();
+		await button('Character').click();
+		await button('Review').click();
 		await expect.element(consent).not.toBeChecked();
 	}
 
 	await edit();
 	await consent.click();
 	await button('Send application').click();
-	await button('Retry change').click();
 	await expect.element(screen.getByRole('alert')).toHaveTextContent(/reviewers/);
-	await expect.element(consent).not.toBeInTheDocument();
-	expect(requests[1]).toMatchObject({
-		action: 'submit',
-		reviewRevision,
-		answers,
-		revision: 'form',
-		version
-	});
-	expect(requests[2]).toEqual(requests[1]);
+	expect(requests[1]).toMatchObject({ reviewRevision: original.reviewRevision });
 	vi.stubGlobal('confirm', () => true);
 	await button('Refresh applications').click();
 	await edit();
 	await button('Send application').click();
 	await expect.element(button('Edit application')).toBeVisible();
+	expect(requests[2]).toEqual(readStatus);
 	expect(requests.at(-1)).toEqual({
 		actor,
 		world,
 		action: 'submit',
 		op: expect.any(String),
 		version,
-		answers,
+		answers: answers.slice(0, 2),
 		revision: 'form'
 	});
 });
 
 const reviewer = { actor: 'did:plc:dddddddddddddddddddddddd', world, player: 'river.example' };
 const appointed = { ...status, member: true, reviewer: true };
+
+// The account may still be a player but no longer have permission to review.
+it('never resumes another player’s answers from a suspended review queue', async () => {
+	replies(Response.json(appointed), Response.json({ ...appointed, applications: [pending] }));
+	const screen = await render(Applications, reviewer);
+	await screen.getByRole('button', { name: 'Review applications' }).click();
+	await expect.element(screen.getByText('Secret heir')).toBeVisible();
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await expect.element(screen.getByRole('button', { name: 'Reload' })).toBeVisible();
+	await expect.element(screen.getByText('Secret heir')).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Check application access' }))
+		.not.toBeInTheDocument();
+});
 
 // Visiting the application form must not fetch other players’ answers. A retry may outlive access to the decision.
 it('opens the reviewer queue on request and drops answers on a terminal decision without claiming admission', async () => {

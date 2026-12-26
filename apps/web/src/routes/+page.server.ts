@@ -5,10 +5,11 @@ import { listWorlds } from './worlds.server.js';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ parent, request, cookies }) => {
-	const { session, sessionUnavailable, playerDomain } = await parent();
+	const account = parent();
 
-	const [yours, discover] = await Promise.all([
-		session && listWorlds(request, { mine: true }, 4),
+	const [{ session, sessionUnavailable, playerDomain }, yours, discover] = await Promise.all([
+		account,
+		account.then(({ session }) => session && listWorlds(request, { mine: true }, 4)),
 		listWorlds(request, { archived: false }, 24)
 	]);
 

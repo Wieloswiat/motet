@@ -4,6 +4,16 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Character {
+    pub name: String,
+    pub uri: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Get a public scene and its admitted public post versions in epoch and sequence order. Returns NotFound when the World or scene is unknown.
 pub const NSID: &str = "at.motet.pilot.getScene";
 
@@ -27,6 +37,9 @@ pub struct GetSceneParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetSceneOutput {
+    /// Current public names for available characters in the cast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<Vec<Character>>,
     /// The last returned epoch:seq when more posts are available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,

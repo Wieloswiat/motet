@@ -1,12 +1,13 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import type { at_motet_pilot_getlore, at_motet_pilot_loredefs as defs } from '@motet/lexicons';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
+	import { targetPath } from '#lib/links/targets.js';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import Article from './Article.svelte';
 	import Editor from './Editor.svelte';
 	import { article } from './article.js';
-	import { ancestors } from './pages.js';
+	import { ancestors, copyLink, pageLimit, pageTitle } from './pages.js';
 
 	let {
 		world,
@@ -14,6 +15,8 @@
 		lore,
 		canEdit,
 		create,
+		parent,
+		pinned,
 		checking
 	}: {
 		world: string;
@@ -21,6 +24,8 @@
 		lore: at_motet_pilot_getlore.GetLoreOutput;
 		canEdit: boolean;
 		create: boolean;
+		parent?: string;
+		pinned: boolean;
 		checking: boolean;
 	} = $props();
 
@@ -32,21 +37,55 @@
 	const blocks = $derived(article(entry?.body ?? ''));
 	const headings = $derived(blocks.filter((block) => block.kind === 'heading'));
 	const prefs = localPreferences();
-	let changing = $state<'suggest' | 'restore' | 'save'>();
-	let history = $state(false);
+
+	// Reaching the limit while a draft is open must not erase the draft.
+	const fullAtStart = untrack(() => lore.pages.length >= pageLimit);
+
+	let changing = $state.raw<{
+		mode: 'suggest' | 'restore' | 'save';
+		entry: defs.Entry;
+		revision?: string;
+	}>();
+
+	let saved = $state(false);
+	let panel = $state<'share' | 'history'>();
+	const pageLink = $derived(link());
+	const revisionLink = $derived(link(entry?.cid));
+	let copied = $state.raw<Awaited<ReturnType<typeof copyLink>>>();
+	let copying = $state(false);
 	let articleElement: HTMLElement;
 	const editing = $derived(actor && (create ? canEdit : changing));
 
 	async function edit(value: boolean) {
-		changing = value ? (!canEdit ? 'suggest' : older ? 'restore' : 'save') : undefined;
+		changing =
+			value && entry
+				? {
+						mode: !canEdit ? 'suggest' : older ? 'restore' : 'save',
+						entry,
+						revision: latest?.cid
+					}
+				: undefined;
 		await tick();
 		articleElement.focus();
+	}
+
+	function link(version?: string, anchor = 'article') {
+		if (!entry) return;
+
+		return targetPath({ kind: 'lore', world, page: entry.page, version, anchor }) ?? undefined;
+	}
+
+	async function copy(path?: string) {
+		if (copying || !path) return;
+		copying = true;
+		copied = await copyLink(path);
+		copying = false;
 	}
 </script>
 
 {#snippet links(title: string, pages: defs.Summary[])}
 	{#if pages.length}
-		<section class="links">
+		<section class="links" aria-label={title}>
 			<h2>{title}</h2>
 			<div class="chips">
 				{#each pages as page (page.page)}
@@ -54,7 +93,9 @@
 						class="m-chip m-chip--kind_fact"
 						href={resolve(`/w/[world]/lore?page=${encodeURIComponent(page.page)}#article`, params)}
 					>
-						<span class="m-icon" aria-hidden="true">menu_book</span><bdi>{page.title}</bdi>
+						<span class="m-icon" aria-hidden="true">menu_book</span><bdi
+							>{pageTitle(page, index)}</bdi
+						>
 					</a>
 				{/each}
 			</div>
@@ -63,9 +104,9 @@
 {/snippet}
 
 <article id="article" tabindex="-1" bind:this={articleElement}>
-	{#if create && canEdit && lore.pages.length >= 256}
+	{#if create && canEdit && fullAtStart}
 		<h1>New lore page</h1>
-		<p role="status">This World has reached its limit of 256 pages.</p>
+		<p role="status">This World has reached its limit of {pageLimit} pages.</p>
 	{:else if create && !canEdit}
 		<h1>New lore page</h1>
 		<p role="status">
@@ -77,12 +118,27 @@
 		</p>
 		<a href={resolve('/w/[world]/lore', params)}>Back to lore</a>
 	{:else if editing && actor}
+		{#if changing && !saved && changing.revision !== latest?.cid}
+			<p role="status" class="past">
+				A newer revision is available. Your draft hasn’t changed.
+				<a
+					target="_blank"
+					rel="noopener"
+					href={resolve(
+						`/w/[world]/lore?page=${encodeURIComponent(changing.entry.page)}#article`,
+						params
+					)}>Read latest in a new tab</a
+				>
+			</p>
+		{/if}
 		<Editor
 			{world}
 			{actor}
+			{parent}
 			pages={lore.pages}
-			entry={create ? undefined : entry}
-			mode={changing ?? 'create'}
+			entry={changing?.entry}
+			mode={changing?.mode ?? 'create'}
+			onsaved={() => (saved = true)}
 			oncancel={() => edit(false)}
 		/>
 	{:else if entry}
@@ -120,13 +176,31 @@
 				><span class="m-icon m-icon--sm" aria-hidden="true">public</span>Anyone</span
 			>
 			<span class="room"></span>
+			<button
+				type="button"
+				class="m-button m-button--variant_text m-button--size_sm"
+				aria-expanded={panel === 'share'}
+				onclick={() => {
+					panel = panel === 'share' ? undefined : 'share';
+					copied = undefined;
+				}}><span class="m-icon" aria-hidden="true">link</span>Share</button
+			>
 			{#if lore.history.length}
 				<button
 					type="button"
 					class="m-button m-button--variant_text m-button--size_sm"
-					aria-expanded={history}
-					onclick={() => (history = !history)}
+					aria-expanded={panel === 'history'}
+					onclick={() => (panel = panel === 'history' ? undefined : 'history')}
 					><span class="m-icon" aria-hidden="true">history</span>History</button
+				>
+			{/if}
+			{#if actor && canEdit && !older && lore.pages.length < pageLimit}
+				<a
+					class="m-button m-button--variant_text m-button--size_sm"
+					href={resolve(
+						`/w/[world]/lore?new&parent=${encodeURIComponent(entry.page)}#article`,
+						params
+					)}><span class="m-icon" aria-hidden="true">add</span>New subpage</a
 				>
 			{/if}
 			{#if actor && !checking && (canEdit || (!older && !entry.stub))}
@@ -143,7 +217,40 @@
 				</button>
 			{/if}
 		</div>
-		{#if history}
+		{#if panel === 'share'}
+			<div class="share">
+				<button
+					type="button"
+					class="m-button m-button--variant_outline m-button--size_sm"
+					disabled={copying || !pageLink}
+					onclick={() => copy(pageLink)}>Copy page link</button
+				>
+				<button
+					type="button"
+					class="m-button m-button--variant_outline m-button--size_sm"
+					disabled={copying || !revisionLink}
+					onclick={() => copy(revisionLink)}>Copy revision link</button
+				>
+				{#if copied && (copied.path === pageLink || copied.path === revisionLink)}
+					<span role="status"
+						>{copied.manual
+							? 'Copy manually:'
+							: copied.path === revisionLink
+								? 'Revision link copied.'
+								: 'Page link copied.'}</span
+					>
+					{#if copied.manual}<label class="m-input__root"
+							><input
+								class="m-input__control"
+								aria-label="Copy this link"
+								readonly
+								value={copied.manual}
+								onfocus={(e) => e.currentTarget.select()}
+							/></label
+						>{/if}
+				{/if}
+			</div>
+		{:else if panel === 'history'}
 			<ol class="versions" aria-label="History">
 				{#each lore.history as version (version.cid)}
 					<li>
@@ -154,16 +261,19 @@
 								params
 							)}
 						>
-							<time datetime={version.updatedAt}>{prefs.dateLabel(version.updatedAt)}</time> · {version.title}
+							<time datetime={version.updatedAt} title={version.updatedAt}
+								>{prefs.dateLabel(version.updatedAt)}</time
+							>
+							· <bdi>{version.title}</bdi>
 							{version.cid === latest?.cid ? '(latest)' : ''}
 						</a>
 					</li>
 				{/each}
 			</ol>
 		{/if}
-		{#if older}<p class="past">
-				Earlier revision. <a
-					href={resolve(`/w/[world]/lore?page=${encodeURIComponent(entry.page)}#article`, params)}
+		{#if older || pinned}<p class="past">
+				{older ? 'Earlier revision.' : 'Pinned revision.'}
+				<a href={resolve(`/w/[world]/lore?page=${encodeURIComponent(entry.page)}#article`, params)}
 					>Read latest</a
 				>
 			</p>{/if}
@@ -180,14 +290,20 @@
 				{/if}
 			</div>
 		{:else}
-			<Article {blocks} />
+			{#key entry.cid}
+				<Article {blocks} sectionLink={(id) => link(entry.cid, id)} />
+			{/key}
 		{/if}
+		{@render links(
+			older ? 'Current subpages' : 'Subpages',
+			lore.pages.filter((p) => p.parent === entry.page)
+		)}
 		{@render links(
 			'Related pages',
 			lore.pages.filter((p) => entry.links.includes(p.page))
 		)}
 		{@render links(
-			'Mentioned in',
+			older ? 'Currently mentioned in' : 'Mentioned in',
 			lore.pages.filter((p) => p.links.includes(entry.page))
 		)}
 	{:else}
@@ -217,7 +333,10 @@
 		{#if headings.length}
 			<nav class="toc" aria-label="On this page">
 				<h2><span class="m-icon m-icon--sm" aria-hidden="true">toc</span>On this page</h2>
-				{#each headings as heading (heading.id)}<a href={`#${heading.id}`}>{heading.text}</a>{/each}
+				{#each headings as heading (heading.id)}<a
+						class:subheading={heading.level === 3}
+						href={`#${heading.id}`}><bdi>{heading.text}</bdi></a
+					>{/each}
 			</nav>
 		{/if}
 	</aside>
@@ -270,6 +389,7 @@
 		color: var(--ink-muted);
 	}
 	.meta,
+	.share,
 	.chips {
 		display: flex;
 		flex-wrap: wrap;
@@ -324,12 +444,24 @@
 	.toc a:hover {
 		color: var(--ink);
 	}
+	.subheading {
+		padding-inline-start: 16px;
+	}
+	.share,
 	.versions,
 	.past {
 		background: var(--surface-quiet);
 		border-radius: var(--radius-md);
 		padding: 12px;
 		font: 400 14px/20px var(--font-ui);
+	}
+	.share label {
+		flex-basis: 100%;
+		min-width: 0;
+	}
+	.versions {
+		max-height: 45dvh;
+		overflow: auto;
 	}
 	.versions a {
 		display: block;

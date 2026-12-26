@@ -1,5 +1,6 @@
 //! Browser-only account hints. Only an explicit resolution may select a player by handle.
 
+mod hints;
 mod hosted;
 #[cfg(test)]
 mod tests;
@@ -18,9 +19,10 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use super::Server;
+pub(super) use hints::sign_in_hints;
 pub(super) use hosted::Directory;
 
-const SUGGESTIONS: usize = 6;
+const SUGGESTIONS: u8 = 6;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
@@ -91,7 +93,11 @@ async fn lookup(server: &Server, request: Search) -> Result<Vec<Player>, StatusC
         Search::Labels { dids } if (1..=64).contains(&dids.len()) && dids.iter().all(|id| valid_did(id)) => {
             local(server, "", &dids).await
         }
-        Search::Bluesky { query } if query.len() >= 3 && valid_prefix(&query) => bluesky(server, &query).await,
+        Search::Bluesky { query } if query.len() >= 3 && valid_prefix(&query) => Ok(hints::bluesky(server, &query)
+            .await?
+            .into_iter()
+            .map(|hint| hint.player)
+            .collect()),
         _ => Err(StatusCode::BAD_REQUEST),
     }
 }
@@ -120,24 +126,4 @@ async fn projected(pool: &PgPool, prefix: &str, dids: &[String]) -> Result<Vec<P
     .bind(dids)
     .fetch_all(pool)
     .await
-}
-
-#[derive(Deserialize)]
-struct Actors {
-    actors: Vec<Player>,
-}
-
-async fn bluesky(server: &Server, query: &str) -> Result<Vec<Player>, StatusCode> {
-    // An explicit choice, never the fallback for an empty local search. No
-    // cookies, session or World information accompanies the public query.
-    let url =
-        format!("https://public.api.bsky.app/xrpc/app.bsky.actor.searchActorsTypeahead?q={query}&limit={SUGGESTIONS}");
-    let bytes = server
-        .pds
-        .private_space_fetcher()
-        .get_bytes(&url)
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let Actors { actors } = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    Ok(actors.into_iter().take(SUGGESTIONS).filter(valid_hint).collect())
 }

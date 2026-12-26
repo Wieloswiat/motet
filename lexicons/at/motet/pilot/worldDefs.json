@@ -143,6 +143,24 @@
 				"archived": {
 					"type": "boolean",
 					"description": "The World is read-only while archived. Only archive and reopen can change this field."
+				},
+				"sheetFields": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#field"
+					},
+					"maxLength": 12,
+					"description": "Use these fields instead of the standard character sheet. An empty array keeps only the name, summary and optional public portrait."
+				},
+				"sheetMappings": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "#mapping"
+					},
+					"maxLength": 11,
+					"description": "Optional application question IDs to copy to a draft summary or sheet field. Name is automatic. Omission uses the pitch as summary when possible."
 				}
 			}
 		},
@@ -879,6 +897,88 @@
 				"note": {
 					"type": "string",
 					"maxLength": 1000
+				}
+			}
+		},
+		"mapping": {
+			"type": "object",
+			"required": ["question", "target"],
+			"properties": {
+				"question": {
+					"type": "string",
+					"maxLength": 36
+				},
+				"target": {
+					"type": "string",
+					"maxLength": 36
+				}
+			}
+		},
+		"characterDraft": {
+			"type": "object",
+			"required": ["name"],
+			"properties": {
+				"publicationKey": {
+					"type": "string",
+					"format": "tid",
+					"description": "The record key reserved by this applicant. Reuse it even after a lost reply. Its presence does not confirm publication."
+				},
+				"name": {
+					"type": "string",
+					"maxLength": 256
+				},
+				"summary": {
+					"type": "string",
+					"maxLength": 8192
+				},
+				"fields": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#field"
+					},
+					"maxLength": 12
+				},
+				"answers": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#answer"
+					},
+					"maxLength": 12
+				}
+			}
+		},
+		"memberSelection": {
+			"type": "object",
+			"required": ["id", "revision"],
+			"properties": {
+				"id": {
+					"type": "string",
+					"format": "tid"
+				},
+				"revision": {
+					"type": "string",
+					"format": "tid"
+				}
+			}
+		},
+		"memberRole": {
+			"type": "object",
+			"required": ["id", "author", "name"],
+			"properties": {
+				"id": {
+					"type": "string",
+					"format": "tid"
+				},
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"name": {
+					"type": "string",
+					"maxGraphemes": 64,
+					"maxLength": 640
 				}
 			}
 		}

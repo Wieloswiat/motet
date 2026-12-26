@@ -19,7 +19,12 @@
 						"format": "record-key",
 						"description": "The scene record key."
 					},
-					"limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 },
+					"limit": {
+						"type": "integer",
+						"minimum": 1,
+						"maximum": 100,
+						"default": 50
+					},
 					"cursor": {
 						"type": "string",
 						"description": "Continue after epoch:seq, with both components nonnegative signed 64-bit integers."
@@ -32,18 +37,51 @@
 					"type": "object",
 					"required": ["world", "scene", "posts"],
 					"properties": {
-						"world": { "type": "ref", "ref": "at.motet.pilot.queryDefs#world" },
-						"scene": { "type": "ref", "ref": "at.motet.pilot.queryDefs#record" },
+						"world": {
+							"type": "ref",
+							"ref": "at.motet.pilot.queryDefs#world"
+						},
+						"scene": {
+							"type": "ref",
+							"ref": "at.motet.pilot.queryDefs#record"
+						},
 						"posts": {
 							"type": "array",
 							"maxLength": 100,
-							"items": { "type": "ref", "ref": "at.motet.pilot.queryDefs#admittedPost" }
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.queryDefs#admittedPost"
+							}
 						},
 						"cursor": {
 							"type": "string",
 							"description": "The last returned epoch:seq when more posts are available."
+						},
+						"characters": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "#character"
+							},
+							"maxLength": 100,
+							"description": "Current public names for available characters in the cast."
 						}
 					}
+				}
+			}
+		},
+		"character": {
+			"type": "object",
+			"required": ["uri", "name"],
+			"properties": {
+				"uri": {
+					"type": "string",
+					"format": "at-uri"
+				},
+				"name": {
+					"type": "string",
+					"maxGraphemes": 64,
+					"maxLength": 640
 				}
 			}
 		}

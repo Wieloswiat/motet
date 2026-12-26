@@ -43,7 +43,7 @@
 			{#if data.session}
 				{@const key = `${data.world.did}/${data.session.did}`}
 				{#key key}
-					<section data-sveltekit-preload-data="off">
+					<section data-sveltekit-preload-data="false">
 						<h2>Your characters</h2>
 						{#if played}
 							{#each played.cards as card (card.rkey)}
@@ -82,9 +82,7 @@
 									</a>
 								</div>
 							{:else}
-								<p class="m-field__help">
-									None of your characters appear in public scenes here yet.
-								</p>
+								<p class="m-field__help">You don’t have any characters here yet.</p>
 							{/each}
 						{:else}<p class="m-field__help">Couldn’t load your characters in this World.</p>
 						{/if}

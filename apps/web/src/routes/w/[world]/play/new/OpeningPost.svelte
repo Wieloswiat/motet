@@ -7,6 +7,7 @@
 	} from '@motet/lexicons';
 	import { procedure, query, XrpcError } from '#lib/api.js';
 	import PublicComposer from '../[scene]/PublicComposer.svelte';
+	import type { CastCharacter } from '../records.js';
 	import type { Destination } from '../[scene]/public-draft.js';
 
 	let {
@@ -15,11 +16,13 @@
 		author,
 		player,
 		opening,
+		characters,
 		archived,
 		title
 	}: Destination & {
 		player: string;
 		opening: string;
+		characters: CastCharacter[];
 		archived: boolean;
 		title: string;
 	} = $props();
@@ -27,7 +30,7 @@
 	let attempt = $state.raw<{
 		draft: posts.CreatePostInput;
 		onadmitted: () => void;
-		onunsent: () => void;
+		onunsent: (character?: boolean) => void;
 	}>();
 
 	let cid = $state('');
@@ -43,7 +46,7 @@
 	async function publish(
 		draft: posts.CreatePostInput,
 		onadmitted: () => void,
-		onunsent: () => void
+		onunsent: (character?: boolean) => void
 	) {
 		if (
 			archived ||
@@ -80,7 +83,8 @@
 				: await procedure<posts.CreatePostInput, posts.CreatePostOutput>(
 						posts.CreatePostNsid,
 						draft,
-						AbortSignal.any([signal, AbortSignal.timeout(45_000)])
+						AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+						author
 					);
 
 			if (signal.aborted) return;
@@ -109,16 +113,20 @@
 				message = 'Opening post queued. Motet may retry automatically. Don’t post again.';
 			} else if (failure?.status === 409 && failure.error === 'PublicPostingClosed') {
 				message = 'Posting is closed. Wait for the World to reopen before retrying this post.';
-			} else if (failure?.status === 409 && failure.error === 'PublicPostNotSent') {
+			} else if (
+				failure?.status === 409 &&
+				['PublicPostNotSent', 'CharacterNotSent'].includes(failure.error)
+			) {
 				// Only a terminal receipt can rule out an earlier send with a lost reply.
 				attempt = undefined;
 				queued = false;
 				message = '';
-				onunsent();
+				onunsent(failure.error === 'CharacterNotSent');
 			} else if (
 				action === 'post' &&
 				((failure?.status === 404 && failure.error === 'NotFound') ||
-					(failure?.status === 400 && failure.error === 'InvalidRequest'))
+					(failure?.status === 400 &&
+						['InvalidRequest', 'InvalidCharacter'].includes(failure.error)))
 			) {
 				attempt = undefined;
 				message = draft.character
@@ -136,13 +144,14 @@
 
 <section aria-labelledby="review">
 	<h2 id="review">Scene opened: <bdi>{title}</bdi></h2>
-	{#if !archived && !attempt}<p>Review your public opening post as <bdi>{player}</bdi>.</p>{/if}
+	{#if !archived && !attempt}<p>Review your speaker and opening post before publishing.</p>{/if}
 	<PublicComposer
 		{world}
 		{scene}
 		{author}
 		{player}
 		{opening}
+		{characters}
 		onpost={publish}
 		blocked={!!attempt}
 		closed={archived || !!attempt}

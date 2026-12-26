@@ -16,17 +16,35 @@
 							"format": "record-key",
 							"description": "A caller-chosen operation ID, unique to this World and actor."
 						},
-						"world": { "type": "string", "format": "did" },
-						"scene": { "type": "string", "format": "record-key" },
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
 						"cast": {
 							"type": "array",
 							"maxLength": 100,
-							"items": { "type": "string", "format": "did" }
+							"items": {
+								"type": "string",
+								"format": "did"
+							}
 						},
 						"swapRecord": {
 							"type": "string",
 							"format": "cid",
 							"description": "The current scene CID. A stale value is refused."
+						},
+						"characters": {
+							"type": "array",
+							"items": {
+								"type": "string",
+								"format": "at-uri"
+							},
+							"maxLength": 100,
+							"description": "Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. Omit to keep the roles of remaining players. An empty array removes all roles."
 						}
 					}
 				}
@@ -37,9 +55,18 @@
 					"type": "object",
 					"required": ["scene", "uri", "cid"],
 					"properties": {
-						"scene": { "type": "string", "format": "record-key" },
-						"uri": { "type": "string", "format": "at-uri" },
-						"cid": { "type": "string", "format": "cid" }
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"uri": {
+							"type": "string",
+							"format": "at-uri"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid"
+						}
 					}
 				}
 			},
@@ -48,9 +75,18 @@
 					"name": "Forbidden",
 					"description": "The actor is not authorized to change this World's scene casts."
 				},
-				{ "name": "NotFound", "description": "The public scene or repository was not found." },
-				{ "name": "InvalidSwap", "description": "The scene record changed since swapRecord." },
-				{ "name": "SceneClosed", "description": "The scene is already closed." }
+				{
+					"name": "NotFound",
+					"description": "The public scene or repository was not found."
+				},
+				{
+					"name": "InvalidSwap",
+					"description": "The scene record changed since swapRecord."
+				},
+				{
+					"name": "SceneClosed",
+					"description": "The scene is already closed."
+				}
 			]
 		}
 	}

@@ -1,0 +1,84 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberCharacters",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read and manage members-only characters. List returns names, get returns a single sheet. Create or update your own character. Update and delete require its current revision. Only mutations carry an operation key.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["list", "get", "create", "update", "delete"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"id": {
+							"type": "string",
+							"format": "tid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						},
+						"cursor": {
+							"type": "string",
+							"format": "tid"
+						},
+						"name": {
+							"type": "string",
+							"maxGraphemes": 64,
+							"maxLength": 640
+						},
+						"summary": {
+							"type": "string",
+							"maxLength": 8192
+						},
+						"sheet": {
+							"type": "ref",
+							"ref": "at.motet.pilot.character#sheet"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.play.memberCharacters#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

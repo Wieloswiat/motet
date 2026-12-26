@@ -2,9 +2,11 @@ import {
 	compileWorld,
 	defaultRecord,
 	presets,
+	type CompileOptions,
 	type Compiled,
 	type WorldRecord
 } from '@motet/design/engine';
+import { MediaQuery } from 'svelte/reactivity';
 import type { at_motet_pilot_worlddefs as defs } from '@motet/lexicons';
 import { advancedRecord, choices, colour, editorTheme, fields } from './theme-advanced.js';
 import { toCompileOptions, type StoredPreferences } from './preferences.js';
@@ -153,10 +155,40 @@ export function declarations(vars: Compiled['vars'], unchanged?: Compiled['vars'
 		.join('');
 }
 
+// The engine reads these device settings in addition to the explicit theme and reader options.
+export function themeMedia() {
+	const motion = new MediaQuery('(prefers-reduced-motion: reduce)');
+	const transparency = new MediaQuery('(prefers-reduced-transparency: reduce)');
+	const coarse = new MediaQuery('(pointer: coarse)');
+
+	return () => [motion.current, transparency.current, coarse.current];
+}
+
+/** Keep one result per mounted layout or card. Navigation can replace a projection without changing its theme. */
+export function rememberTheme<T>(
+	compile: (record: WorldRecord, options: CompileOptions) => T,
+	media = themeMedia()
+) {
+	let last: { key: string; result: T } | undefined;
+
+	return (record: WorldRecord, options: CompileOptions) => {
+		const key = JSON.stringify([record, options, media()]);
+
+		if (last?.key !== key) last = { key, result: compile(record, options) };
+
+		return last.result;
+	};
+}
+
+export function createWorldSheet() {
+	const sheet = rememberTheme(compileSheet);
+
+	return (theme: defs.Theme | undefined, prefs: StoredPreferences) =>
+		sheet(prefs.plain ? defaultRecord : themeRecord(theme), toCompileOptions(prefs));
+}
+
 /** Compile both system palettes before paint. Only engine output enters CSS, never a DID or World name. */
-export function worldSheet(theme: defs.Theme | undefined, prefs: StoredPreferences) {
-	const record = prefs.plain ? defaultRecord : themeRecord(theme);
-	const options = toCompileOptions(prefs);
+function compileSheet(record: WorldRecord, options: CompileOptions) {
 	const mode = options.mode === 'world' ? record.palette.mode : options.mode;
 	const base = compileWorld(record, { ...options, mode: mode ?? 'light' });
 
@@ -168,7 +200,7 @@ export function worldSheet(theme: defs.Theme | undefined, prefs: StoredPreferenc
 
 	if (dark) css += `@media (prefers-color-scheme:dark){${rule(dark, base)}}`;
 
-	if (!prefs.highContrast) {
+	if (options.contrast !== 'high') {
 		const more = (result: Compiled) =>
 			rule(compileWorld(record, { ...options, mode: result.mode, contrast: 'high' }), result);
 

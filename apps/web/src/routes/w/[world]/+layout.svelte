@@ -8,7 +8,7 @@
 		subscribePreferences,
 		type StoredPreferences
 	} from '#lib/motet/preferences.js';
-	import { worldSheet } from '#lib/motet/theme.js';
+	import { createWorldSheet } from '#lib/motet/theme.js';
 	import {
 		browserWorldReaders,
 		forWorld,
@@ -36,6 +36,7 @@
 
 	const dark = new MediaQuery('(prefers-color-scheme: dark)');
 	const contrast = new MediaQuery('(prefers-contrast: more)');
+	const worldSheet = createWorldSheet();
 	const sheet = $derived(worldSheet(world?.config?.theme, forWorld(defaults, current)));
 
 	setWorldReader({

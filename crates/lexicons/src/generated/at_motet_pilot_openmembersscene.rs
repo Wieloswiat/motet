@@ -20,6 +20,9 @@ pub struct OpenMembersSceneInput {
     /// Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_label: Option<String>,
+    /// Exact private card versions for players in the cast. Names stay in this scene even if the cards change later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_characters: Option<Vec<super::at_motet_pilot_worlddefs::MemberSelection>>,
     /// Required for stage, prohibited for open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,

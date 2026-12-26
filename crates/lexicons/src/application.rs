@@ -28,7 +28,13 @@ impl ApplicationsInput {
         let action = self.action.as_str();
         let review = matches!(action, "accept" | "decline" | "revise");
         let appointment = matches!(action, "appoint" | "revoke");
-        if !review && !appointment && !matches!(action, "status" | "list" | "join" | "submit" | "withdraw") {
+        if !review
+            && !appointment
+            && !matches!(
+                action,
+                "status" | "list" | "join" | "submit" | "withdraw" | "discardDraft" | "reserveCharacter"
+            )
+        {
             return false;
         }
         self.extra.is_empty()
@@ -41,6 +47,7 @@ impl ApplicationsInput {
                 .op
                 .as_deref()
                 .is_none_or(|op| op.len() <= 128 && validate_record_key(op).is_ok())
+            && (action != "reserveCharacter" || self.op.as_deref().is_some_and(|op| validate_tid(op).is_ok()))
             && self.revision.is_some() == (appointment || matches!(action, "join" | "submit" | "accept"))
             && self
                 .revision
@@ -50,11 +57,14 @@ impl ApplicationsInput {
                 .review_revision
                 .as_deref()
                 .is_none_or(|rev| action == "submit" && audience(rev))
-            && (action == "submit" || self.version.is_some() == (review || matches!(action, "withdraw" | "revoke")))
+            && (action == "submit"
+                || self.version.is_some()
+                    == (review || matches!(action, "withdraw" | "revoke" | "discardDraft" | "reserveCharacter")))
             && self
                 .version
                 .as_deref()
                 .is_none_or(|version| validate_tid(version).is_ok())
+            && (self.keep_draft.is_none() || action == "submit")
             && self.answers.is_some() == (action == "submit")
             && self.answers.as_deref().is_none_or(valid_answers)
             && (action == "decline" || self.note.is_some() == (action == "revise"))
@@ -74,6 +84,14 @@ impl ApplicationsOutput {
     /// or the personal answers of someone whose case they just closed.
     #[must_use]
     pub fn valid_review(&self, action: &str, actor: &str) -> bool {
+        if let Some(draft) = &self.draft
+            && (action != "status"
+                || !self.member
+                || !matches!(self.applications.as_slice(), [app] if app.member == actor && app.status == "accepted")
+                || !draft.valid())
+        {
+            return false;
+        }
         if self.review_revision.as_deref().is_some_and(|rev| !audience(rev)) {
             return false;
         }
@@ -130,22 +148,30 @@ impl Application {
             ("pending" | "revise", Some(fields), Some(answers)) => {
                 self.note.is_some() == (self.status == "revise")
                     && crate::valid_application_fields(fields)
-                    && valid_answers(answers)
-                    && fields
-                        .iter()
-                        .all(|field| !field.required || answers.iter().any(|a| a.id == field.id))
-                    && answers.iter().all(|answer| {
-                        fields
-                            .iter()
-                            .find(|f| f.id == answer.id)
-                            .is_some_and(|field| matches_field(answer, field))
-                    })
+                    && matches_form(fields, answers)
+                    && complete(fields, answers)
             }
             ("declined", None, None) => true,
             ("accepted" | "withdrawn", None, None) => self.note.is_none(),
             _ => false,
         }
     }
+}
+
+pub(super) fn complete(fields: &[Field], answers: &[Answer]) -> bool {
+    fields
+        .iter()
+        .all(|field| !field.required || answers.iter().any(|a| a.id == field.id))
+}
+
+pub(super) fn matches_form(fields: &[Field], answers: &[Answer]) -> bool {
+    valid_answers(answers)
+        && answers.iter().all(|answer| {
+            fields
+                .iter()
+                .find(|f| f.id == answer.id)
+                .is_some_and(|field| matches_field(answer, field))
+        })
 }
 
 fn valid_answers(answers: &[Answer]) -> bool {

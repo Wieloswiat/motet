@@ -15,6 +15,8 @@ export interface Post {
   /** Self-labels (content notes, spoilers): com.atproto.label.defs#selfLabels. */
   labels?: unknown;
   lang?: string;
+  /** The author’s assigned role in a members-only scene. Only for in-character posts. */
+  memberCharacter?: string;
   register: string;
   /** The exact version this post answers. */
   reply?: com_atproto_repo_strongref.StrongRef;

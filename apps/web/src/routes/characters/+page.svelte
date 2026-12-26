@@ -8,6 +8,10 @@
 	let { data }: PageProps = $props();
 	const worldDid = $derived(encodeURIComponent(data.context?.world ?? ''));
 	const pageRef = { world: 'motet' };
+
+	const collection = $derived(
+		data.context ? resolve(`/characters?world=${worldDid}`) : resolve('/characters')
+	);
 </script>
 
 <svelte:head><title>Characters · Motet</title></svelte:head>
@@ -15,7 +19,7 @@
 <div {@attach world(pageRef)} class="m-page__root">
 	<main class="m-page__main" id="main-content" tabindex="-1">
 		<header>
-			<h1>Characters</h1>
+			<h1>{data.context ? 'Personal characters' : 'Characters'}</h1>
 			{#if data.context}
 				<a
 					class="m-button m-button--variant_text m-button--size_sm"
@@ -30,12 +34,26 @@
 				>{/if}
 		</header>
 		{#if data.session}
+			{#if data.context}
+				<p>Publishing here creates a public card without listing it in a World.</p>
+			{/if}
 			<div class="shelf">
 				{#key JSON.stringify([data.session.did, worldDid])}
 					<CharacterForm player={data.session} context={data.context} />
 				{/key}
 				<section id="published" aria-label="Published characters">
-					<h2>Your public cards</h2>
+					<header>
+						<h2>Your public cards</h2>
+						{#if data.context}
+							<a
+								class="m-button m-button--variant_tonal m-button--size_sm"
+								data-sveltekit-preload-data="false"
+								href={resolve('/w/[world]/characters/new', { world: worldDid })}
+							>
+								<span class="m-icon" aria-hidden="true">add</span>New character for this World
+							</a>
+						{/if}
+					</header>
 					{#if data.listing}
 						<div class="cards">
 							{#each data.listing.characters as card (card.uri)}
@@ -60,7 +78,7 @@
 						{/if}
 					{:else}
 						<p role="alert">
-							Could not load your characters. <a href={resolve('/characters')} data-sveltekit-reload
+							Could not load your characters. <a href={collection} data-sveltekit-reload
 								>Try again</a
 							>
 						</p>
@@ -68,7 +86,9 @@
 				</section>
 			</div>
 		{:else if !data.sessionUnavailable}
-			<a class="m-button m-button--variant_tonal" href={resolve('/sign-in?returnTo=/characters')}
+			<a
+				class="m-button m-button--variant_tonal"
+				href={resolve(`/sign-in?returnTo=${encodeURIComponent(collection)}`)}
 				>Sign in to see your characters</a
 			>
 		{/if}
@@ -91,7 +111,7 @@
 		min-width: 0;
 	}
 	h2 {
-		margin: 0 0 16px;
+		margin: 0 auto 0 0;
 		font: var(--text-ui-title);
 	}
 	h1 {

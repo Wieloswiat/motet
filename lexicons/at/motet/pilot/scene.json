@@ -50,6 +50,24 @@
 						"minimum": 3,
 						"maximum": 14,
 						"description": "Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post."
+					},
+					"characters": {
+						"type": "array",
+						"items": {
+							"type": "string",
+							"format": "at-uri"
+						},
+						"maxLength": 100,
+						"description": "Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles."
+					},
+					"memberRoles": {
+						"type": "array",
+						"items": {
+							"type": "ref",
+							"ref": "at.motet.pilot.worldDefs#memberRole"
+						},
+						"maxLength": 100,
+						"description": "Character names at opening. Only for a members-only scene."
 					}
 				}
 			}

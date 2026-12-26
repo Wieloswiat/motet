@@ -12,6 +12,7 @@ export type Refusal =
 	| 'UnknownScene'
 	| 'SceneClosed'
 	| 'NotInCast'
+	| 'InvalidCharacter'
 	| 'Suspended'
 	| 'AlreadyAdmitted'
 	| 'StaleEdit'
@@ -27,21 +28,32 @@ export type PostDraft = {
 	selection: string;
 	body: string;
 	register: Register;
+	memberCharacter?: string;
 	roll?: RollRequest;
 };
 
-export function sendMemberPost(draft: PostDraft) {
-	return procedure<PostDraft & { action: 'send' }, AuthorProgress>(postMethod, {
-		action: 'send',
-		...draft
-	});
+export function sendMemberPost(actor: string, draft: PostDraft) {
+	return procedure<PostDraft & { action: 'send' }, AuthorProgress>(
+		postMethod,
+		{
+			action: 'send',
+			...draft
+		},
+		undefined,
+		actor
+	);
 }
 
-export function checkMemberPost(action: 'status' | 'retry', attempt: string) {
-	return procedure<{ action: typeof action; attempt: string }, AuthorProgress>(postMethod, {
-		action,
-		attempt
-	});
+export function checkMemberPost(actor: string, action: 'status' | 'retry', attempt: string) {
+	return procedure<{ action: typeof action; attempt: string }, AuthorProgress>(
+		postMethod,
+		{
+			action,
+			attempt
+		},
+		undefined,
+		actor
+	);
 }
 
 export const storedPostAttempt = attempt.read;

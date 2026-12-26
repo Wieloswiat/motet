@@ -44,6 +44,7 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 /// Use every kind of storage that names a World before removing it.
 async fn play(f: &Fixture, members_only: bool) {
     if members_only {
+        super::member_characters::create(f, PLAYER, "Ferryman").await;
         f.open_members(private_input("open"), &f.token(GM, WORLD, OPEN_MEMBERS))
             .await
             .expect("members scene opens");

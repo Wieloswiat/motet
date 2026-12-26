@@ -22,6 +22,7 @@ fn draft(body: &str) -> Draft {
     Draft {
         body: body.into(),
         register: Register::InCharacter,
+        member_character: None,
         roll: None,
     }
 }
@@ -38,6 +39,26 @@ fn pin(draft: &Draft, created_at: &str, rkey: &str) -> Pin {
         created_at: created_at.into(),
         register: draft.register,
         op: Uuid::now_v7(),
+    }
+}
+
+/// Changing speakers must not replay a different admission, even for identical prose.
+#[test]
+fn a_private_attempt_cannot_change_or_drop_the_speaking_role() {
+    let mut original = draft(PRIVATE_MARKER);
+    let created = "2026-12-01T00:00:00Z";
+    let key = "3k5c5oqqa2223";
+    let narrator = pin(&original, created, key);
+    let role = "3k5c5oqqa2224";
+    original.member_character = Some(role.into());
+    assert!(narrator.record(&space(), &original).is_err());
+    let speaking = pin(&original, created, key);
+    let record = speaking.record(&space(), &original).expect("exact retry");
+    assert_eq!(record["memberCharacter"], role);
+    assert!(record.get("character").is_none());
+    for different in [Some("3k5c5oqqa2225".into()), None] {
+        original.member_character = different;
+        assert!(speaking.record(&space(), &original).is_err());
     }
 }
 

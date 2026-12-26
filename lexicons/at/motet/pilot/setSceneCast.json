@@ -36,6 +36,15 @@
 							"type": "string",
 							"format": "cid",
 							"description": "The current scene CID. A stale value is refused."
+						},
+						"characters": {
+							"type": "array",
+							"items": {
+								"type": "string",
+								"format": "at-uri"
+							},
+							"maxLength": 100,
+							"description": "Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. Omit to keep the roles of remaining players. An empty array removes all roles."
 						}
 					}
 				}
@@ -81,6 +90,10 @@
 				{
 					"name": "UpstreamFailure",
 					"description": "The PDS or tenor could not complete the request."
+				},
+				{
+					"name": "CharacterCastUnavailable",
+					"description": "The host did not confirm support for character roles."
 				}
 			]
 		}

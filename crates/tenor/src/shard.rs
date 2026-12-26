@@ -496,7 +496,8 @@ impl Txn<'_> {
             | Command::CloseScene { .. }
             | Command::SetSceneCast { .. }
             | Command::JoinCast { .. }
-            | Command::Admit { .. } => true,
+            | Command::Admit { .. }
+            | Command::RefuseCharacter { .. } => true,
             // Only a public cutoff freezes departures and deletion observations.
             Command::LeaveCast { .. } | Command::ObserveDeletion { .. } => false,
             Command::Suspend { .. } | Command::Reinstate { .. } => return Ok(false),

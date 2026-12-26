@@ -77,12 +77,12 @@ export const load: PageServerLoad = async ({ parent, request, url }) => {
 	const filters = readSearch(params);
 	const mine = !q && !params.has('kind') && params.get('mine') === '1';
 	const cursor = params.get('cursor') ?? undefined;
-	const { session } = await parent();
 
 	const [yours, groups] = await Promise.all([
-		session
-			? listWorlds(request, { mine: true }, mine ? 24 : 100, mine ? cursor : undefined)
-			: null,
+		parent().then(
+			({ session }) =>
+				session && listWorlds(request, { mine: true }, mine ? 24 : 100, mine ? cursor : undefined)
+		),
 		mine || filters.issue
 			? []
 			: Promise.all(filters.groups.map((kind) => results(request, filters, kind, cursor)))

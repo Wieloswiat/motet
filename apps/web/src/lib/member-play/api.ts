@@ -127,14 +127,18 @@ export function startRosterConsent(world: string) {
 }
 
 export function stageMemberScene(
+	actor: string,
 	world: string,
 	title: string,
 	cast: string[],
-	directoryLabel?: string
+	directoryLabel?: string,
+	memberCharacters?: open.OpenMembersSceneInput['memberCharacters']
 ) {
 	return procedure<open.OpenMembersSceneInput, open.OpenMembersSceneOutput>(
 		open.OpenMembersSceneNsid,
-		{ action: 'stage', world, title, cast, directoryLabel }
+		{ action: 'stage', world, title, cast, directoryLabel, memberCharacters },
+		undefined,
+		actor
 	);
 }
 
@@ -144,11 +148,13 @@ export type MemberSceneOpening = {
 	pending?: MemberSceneChoice;
 };
 
-export function openMemberScene(attempt: string, continuationId?: string) {
-	return procedure<{ attempt: string; continuationId?: string }, MemberSceneOpening>(openMethod, {
-		attempt,
-		continuationId
-	});
+export function openMemberScene(actor: string, attempt: string, continuationId?: string) {
+	return procedure<{ attempt: string; continuationId?: string }, MemberSceneOpening>(
+		openMethod,
+		{ attempt, continuationId },
+		undefined,
+		actor
+	);
 }
 
 export async function readMemberScene(id: string, after?: Place) {

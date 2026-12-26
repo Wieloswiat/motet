@@ -44,6 +44,7 @@ pub(super) enum PublicPosting {
     Open,
     Archived,
     SceneMissing,
+    InvalidCharacter,
 }
 
 /// Failures that affect whether a write may be retried.
@@ -175,14 +176,34 @@ impl Client {
 
     /// Public scenes stay readable during archive. Check the current World
     /// config on the same host, not a possibly older projection of its repo.
-    pub(super) async fn public_posting(&self, world: &str, scene: &str) -> Result<PublicPosting, ClientError> {
+    pub(super) async fn public_posting(
+        &self,
+        world: &str,
+        scene: &str,
+        author: &str,
+        post: &Value,
+    ) -> Result<PublicPosting, ClientError> {
         let target = self.world_target(world).await?;
-        if self
-            .public_record(&target, world, SCENE_COLLECTION, scene)
-            .await?
-            .is_none()
-        {
+        let Some(scene) = self.public_record(&target, world, SCENE_COLLECTION, scene).await? else {
             return Ok(PublicPosting::SceneMissing);
+        };
+        let roles = scene
+            .get("characters")
+            .map(motet_lexicons::character_choices)
+            .transpose()
+            .map_err(|_| ClientError::Upstream)?
+            .flatten();
+        let register = post
+            .get("register")
+            .and_then(Value::as_str)
+            .ok_or(ClientError::Upstream)?;
+        if !motet_lexicons::valid_post_character(
+            author,
+            register,
+            post.get("character").and_then(Value::as_str),
+            roles.as_deref().unwrap_or_default(),
+        ) {
+            return Ok(PublicPosting::InvalidCharacter);
         }
         let Some(value) = self.public_record(&target, world, WorldConfig::NSID, "self").await? else {
             // Legacy Worlds have no settings record.

@@ -149,6 +149,11 @@ enum Stage<'a> {
         rkey: &'a str,
         pds: Option<&'a str>,
     },
+    ReadBack {
+        world: &'a str,
+        rkey: &'a str,
+        pds: Option<&'a str>,
+    },
     Admission {
         world: &'a str,
         uri: &'a str,
@@ -366,7 +371,20 @@ async fn enqueue_public(
     request: &CreatePost,
     identity: &Value,
 ) -> Result<Uuid, XrpcError> {
-    let proof = state.client.public_posting(&request.world, &request.scene).await;
+    let character = request
+        .character
+        .as_deref()
+        .map(|uri| {
+            if motet_lexicons::character_owner(uri) != Some(author) {
+                return Err(XrpcError::InvalidRequest("expected your own character URI".into()));
+            }
+            uri.rsplit('/').next().ok_or(XrpcError::Internal)
+        })
+        .transpose()?;
+    let proof = state
+        .client
+        .public_posting(&request.world, &request.scene, author, identity)
+        .await;
     if !matches!(proof, Ok(PublicPosting::Open))
         || !reply_available(&state.pool, &request.world, &request.scene, identity)
             .await
@@ -381,15 +399,16 @@ async fn enqueue_public(
             Some((_, false)) => Err(operation_reused()),
             None if proof.is_err() => Err(scene_unavailable()),
             None if matches!(proof, Ok(PublicPosting::Archived)) => Err(public_closed()),
+            None if matches!(proof, Ok(PublicPosting::InvalidCharacter)) => Err(XrpcError::Protocol {
+                status: StatusCode::BAD_REQUEST,
+                name: "InvalidCharacter",
+                message: "Choose one of your characters in this scene.".into(),
+            }),
             None => Err(XrpcError::NotFound),
         };
     }
     // A retry of an existing post must not depend on the character still being available.
-    if let Some(uri) = &request.character {
-        let key = uri
-            .strip_prefix(&format!("at://{author}/at.motet.pilot.character/"))
-            .filter(|key| Tid::decode(key).is_ok_and(|tid| tid.encode() == *key))
-            .ok_or_else(|| XrpcError::InvalidRequest("expected your own character URI".into()))?;
+    if let Some(key) = character {
         super::characters::read(state.auth.pds(), session, author, key).await?;
     }
     let mut payload = json!({ "stage": "publish", "world": request.world, "rkey": request.op, "record": identity });
@@ -417,6 +436,11 @@ fn response(outcome: Value) -> Result<Response, XrpcError> {
             Some("scene_not_public" | "reply_not_found") => XrpcError::NotFound,
             // Only a terminal outbox receipt rules out a send by this operation.
             // A pre-enqueue refusal can race another request for the same key.
+            Some("invalid_character") => XrpcError::Protocol {
+                status: StatusCode::CONFLICT,
+                name: "CharacterNotSent",
+                message: "The cast changed before Motet sent this post. This attempt has ended.".into(),
+            },
             Some("public_closed") => XrpcError::Protocol {
                 status: StatusCode::CONFLICT,
                 name: "PublicPostNotSent",
@@ -450,7 +474,10 @@ pub(crate) async fn process(
         return Ok(());
     };
     let world = match stage {
-        Stage::Publish { world, .. } | Stage::Publishing { world, .. } | Stage::Admission { world, .. } => world,
+        Stage::Publish { world, .. }
+        | Stage::Publishing { world, .. }
+        | Stage::ReadBack { world, .. }
+        | Stage::Admission { world, .. } => world,
     };
     if outbox::cutoff::is_closed(pool, world).await? {
         return reconcile_closed(pool, auth, job, owner, session.as_ref(), stage).await;
@@ -460,11 +487,13 @@ pub(crate) async fn process(
         return Ok(());
     };
     let (recovering, pds) = match stage {
-        Stage::Publishing { pds, .. } => (true, pds),
+        Stage::Publishing { pds, .. } | Stage::ReadBack { pds, .. } => (true, pds),
         _ => (false, None),
     };
     match stage {
-        Stage::Publish { world, rkey } | Stage::Publishing { world, rkey, .. } => {
+        Stage::Publish { world, rkey }
+        | Stage::Publishing { world, rkey, .. }
+        | Stage::ReadBack { world, rkey, .. } => {
             let Some(record) = job.payload.get("record") else {
                 outbox::finish(pool, job, owner, true, &json!({"error": "upstream"})).await?;
                 return Ok(());
@@ -479,6 +508,7 @@ pub(crate) async fn process(
             };
             let existing = if recovering {
                 match read_back(auth, &session, &job.account, rkey, pds).await {
+                    Ok(None) if matches!(stage, Stage::ReadBack { .. }) => return uncertain(pool, job, owner).await,
                     Ok(value) => value,
                     Err(
                         PdsError::Session
@@ -488,10 +518,7 @@ pub(crate) async fn process(
                         outbox::pause(pool, job, owner, &json!({"error": "forbidden"})).await?;
                         return Ok(());
                     }
-                    Err(_) => {
-                        outbox::reschedule(pool, job, owner, &json!({"error": "publication_uncertain"})).await?;
-                        return Ok(());
-                    }
+                    Err(_) => return uncertain(pool, job, owner).await,
                 }
             } else {
                 None
@@ -594,7 +621,7 @@ async fn reconcile_closed(
     let (world, rkey, pds) = match stage {
         Stage::Publish { .. } => return cancel_unsent(pool, job, owner).await,
         Stage::Admission { .. } => return published_at_cutoff(pool, job, owner).await,
-        Stage::Publishing { world, rkey, pds } => (world, rkey, pds),
+        Stage::Publishing { world, rkey, pds } | Stage::ReadBack { world, rkey, pds } => (world, rkey, pds),
     };
     let (Some(session), Some(pds), Some(record)) = (session, pds, job.payload.get("record")) else {
         // Missing original origin in a legacy job does not establish absence.
@@ -743,12 +770,23 @@ async fn confirm_posting(
     owner: &str,
     send: &PublicSend<'_>,
 ) -> sqlx::Result<bool> {
-    match client.public_posting(send.world, send.scene).await {
+    match client
+        .public_posting(send.world, send.scene, &job.account, send.record)
+        .await
+    {
         Ok(PublicPosting::Open) => return Ok(true),
+        // The original create may still land, but a cast change ends permission
+        // to send it again. Keep checking its key without blocking later posts.
+        Ok(PublicPosting::InvalidCharacter) if send.recovering => {
+            outbox::read_back_only(pool, job, owner, &json!({"error": "publication_uncertain"})).await?;
+        }
         // A prior create may still land. Unlike a permanent cutoff, archive
         // can end, so the retry keeps its place in the author's queue.
         _ if send.recovering => uncertain(pool, job, owner).await?,
         Ok(PublicPosting::Archived) => cancel_unsent(pool, job, owner).await?,
+        Ok(PublicPosting::InvalidCharacter) => {
+            outbox::finish(pool, job, owner, true, &json!({"error": "invalid_character"})).await?;
+        }
         Ok(PublicPosting::SceneMissing) => {
             outbox::finish(pool, job, owner, true, &json!({"error": "scene_not_public"})).await?;
         }

@@ -10,7 +10,8 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use motet_lexicons::at_motet_pilot_worlddefs::Place;
+use motet_lexicons::at_motet_pilot_play_getscenecontrols::{GetSceneControlsOutput as SceneControls, NSID as CONTROLS};
+use motet_lexicons::at_motet_pilot_worlddefs::{MemberSelection, Place};
 use motet_rules::world::{Command, Outcome};
 use motet_rules::{Did, OperationId, SceneId};
 use motet_xrpc::server::{Input, Service};
@@ -31,7 +32,6 @@ const OPEN: &str = "at.motet.pilot.play.openScene";
 pub const OPEN_MEMBERS: &str = "at.motet.pilot.play.openMembersScene";
 const SET_CAST: &str = "at.motet.pilot.play.setSceneCast";
 const CLOSE: &str = "at.motet.pilot.play.closeScene";
-const CONTROLS: &str = "at.motet.pilot.play.getSceneControls";
 const MAX_CAST: usize = 100;
 
 const METHODS: [Method; 4] = [
@@ -63,12 +63,16 @@ const METHODS: [Method; 4] = [
 
 /// Add typed public-scene operations to the service-auth registry.
 #[must_use]
-pub(crate) fn register<S: Clone + Send + Sync + 'static>(mut service: Service<S>, shard: &Handle) -> Service<S> {
+pub(crate) fn register<S: Clone + Send + Sync + 'static>(
+    mut service: Service<S>,
+    shard: &Handle,
+    member_character_cast: bool,
+) -> Service<S> {
     for method in METHODS {
         let shard = shard.clone();
         let nsid = method.nsid;
         service = service.method(method, move |_, caller, input| {
-            dispatch(shard.clone(), nsid, caller, input)
+            dispatch(shard.clone(), nsid, caller, input, member_character_cast)
         });
     }
     service
@@ -122,6 +126,28 @@ struct OpenRequest {
         skip_serializing_if = "Option::is_none"
     )]
     turn_days: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "motet_lexicons::character_choices",
+        skip_serializing_if = "Option::is_none"
+    )]
+    characters: Option<Vec<String>>,
+    #[serde(
+        rename = "memberCharacters",
+        default,
+        deserialize_with = "choices",
+        skip_serializing_if = "Option::is_none"
+    )]
+    member_characters: Option<Vec<MemberSelection>>,
+}
+
+// Do not treat an explicit null as a scene without assignments.
+fn choices<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<MemberSelection>>, D::Error> {
+    let choices = Vec::deserialize(input)?;
+    if choices.len() > MAX_CAST {
+        return Err(serde::de::Error::custom("a cast can have at most 100 characters"));
+    }
+    Ok(Some(choices))
 }
 
 // Only omission means Free. In particular, do not accept an explicit null.
@@ -161,6 +187,8 @@ impl OpenMembersScene {
                 scene,
                 directory_label,
                 turn_days: None,
+                characters: None,
+                member_characters: None,
             },
         )
     }
@@ -168,6 +196,9 @@ impl OpenMembersScene {
     fn from_request(caller: Caller, input: OpenRequest) -> Result<Self, XrpcError> {
         if !matches!(&caller, Caller::Service { lxm, .. } if lxm == OPEN_MEMBERS) {
             return Err(XrpcError::AuthRequired);
+        }
+        if input.characters.is_some() {
+            return Err(invalid("public characters are not available in members-only scenes"));
         }
         if input.turn_days.is_some() {
             return Err(invalid("turnDays is only available in public scenes"));
@@ -180,7 +211,7 @@ impl OpenMembersScene {
             return Err(invalid("invalid members scene directory label"));
         }
         let request = serde_json::to_value(&input).map_err(internal)?;
-        let (world, op, change) = parse_open(input.scene, None)?;
+        let (world, op, change) = parse_open(input.scene, None, None, input.member_characters)?;
         let actor = Actor::from_caller(caller, world).map_err(space_error)?;
         Ok(Self {
             request: MutationRequest {
@@ -227,6 +258,12 @@ struct CastInput {
     world: String,
     scene: String,
     cast: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "motet_lexicons::character_choices",
+        skip_serializing_if = "Option::is_none"
+    )]
+    characters: Option<Vec<String>>,
     swap_record: String,
 }
 
@@ -269,10 +306,13 @@ enum Change {
         arc: Option<String>,
         cast: Vec<Did>,
         turn_days: Option<u8>,
+        characters: Option<Vec<String>>,
+        member_characters: Option<Vec<MemberSelection>>,
     },
     Cast {
         scene: String,
         cast: Vec<Did>,
+        characters: Option<Vec<String>>,
         swap: Cid,
     },
     Close {
@@ -354,7 +394,12 @@ fn cast(values: Vec<String>) -> Result<Vec<Did>, XrpcError> {
         .collect()
 }
 
-fn parse_open(body: OpenInput, turn_days: Option<u8>) -> Result<(Did, String, Change), XrpcError> {
+fn parse_open(
+    body: OpenInput,
+    turn_days: Option<u8>,
+    characters: Option<Vec<String>>,
+    member_characters: Option<Vec<MemberSelection>>,
+) -> Result<(Did, String, Change), XrpcError> {
     key(&body.op)?;
     if let Some(value) = &body.location {
         key(value)?;
@@ -371,11 +416,19 @@ fn parse_open(body: OpenInput, turn_days: Option<u8>) -> Result<(Did, String, Ch
             arc: body.arc,
             cast: cast(body.cast)?,
             turn_days,
+            characters,
+            member_characters,
         },
     ))
 }
 
-async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+async fn dispatch(
+    shard: Handle,
+    method: &'static str,
+    caller: Caller,
+    input: Input,
+    member_character_cast: bool,
+) -> Result<Response, XrpcError> {
     if method == CONTROLS {
         let [(name, target)] = input.params.as_slice() else {
             return Err(invalid("expected exactly one world parameter"));
@@ -384,14 +437,18 @@ async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: In
             return Err(invalid("expected exactly one world parameter"));
         }
         let actor = Actor::from_caller(caller, world(target.clone())?).map_err(space_error)?;
-        let controls = shard.run(Controls(actor)).await.map_err(internal)??;
+        let mut controls = shard.run(Controls(actor)).await.map_err(internal)??;
+        controls.member_character_cast = member_character_cast.then_some(true);
         return Ok(Json(controls).into_response());
     }
     let request: Value = serde_json::from_slice(&input.body).map_err(invalid)?;
+    if request.get("memberCharacters").is_some() || request.get("memberRoles").is_some() {
+        return Err(invalid("members-only characters are not available in public scenes"));
+    }
     let (world, op, change) = match method {
         OPEN => {
             let body: OpenRequest = serde_json::from_slice(&input.body).map_err(invalid)?;
-            parse_open(body.scene, body.turn_days)?
+            parse_open(body.scene, body.turn_days, body.characters, None)?
         }
         SET_CAST => {
             let body: CastInput = serde_json::from_slice(&input.body).map_err(invalid)?;
@@ -404,6 +461,7 @@ async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: In
                 Change::Cast {
                     scene: body.scene,
                     cast: cast(body.cast)?,
+                    characters: body.characters,
                     swap,
                 },
             )
@@ -440,14 +498,6 @@ async fn dispatch(shard: Handle, method: &'static str, caller: Caller, input: In
     Ok(Json(changed).into_response())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SceneControls {
-    set_cast: bool,
-    close: bool,
-    ordered_turns: bool,
-}
-
 struct Controls(Actor);
 
 impl Op for Controls {
@@ -468,9 +518,30 @@ impl Op for Controls {
             set_cast: writable && allowed(SET_CAST)?,
             close: writable && allowed(CLOSE)?,
             // Advertise support independently of this member's grants.
-            ordered_turns: true,
+            ordered_turns: Some(true),
+            character_cast: Some(true),
+            member_character_cast: None,
+            extra: serde_json::Map::new(),
         })
     }
+}
+
+pub(crate) async fn read_block<T: DeserializeOwned>(txn: &Txn<'_>, world: &Did, cid: &[u8]) -> Result<T, SpaceError> {
+    let block = txn.get(&keys::block(world, cid)).await?.ok_or(SpaceError::Conflict)?;
+    atproto_dasl::from_slice(&block).map_err(|_| SpaceError::Conflict)
+}
+
+pub(crate) async fn current<T: DeserializeOwned>(
+    txn: &Txn<'_>,
+    world: &Did,
+    scene: &SceneId,
+) -> Result<(String, T), SpaceError> {
+    let index = txn
+        .get(&keys::repo_record(world, SCENE, scene.as_str()))
+        .await?
+        .ok_or(SpaceError::NotFound)?;
+    let cid = Cid::from_bytes(&index).map_err(|_| SpaceError::Conflict)?;
+    Ok((cid.to_string(), read_block(txn, world, &index).await?))
 }
 
 /// Load the current signed public record through the transaction overlay.
@@ -572,6 +643,62 @@ fn set_cast(record: &mut Value, mut cast: Vec<Did>) -> Result<BTreeSet<Did>, Xrp
     Ok(players)
 }
 
+// An older client can remove a player but cannot silently clear everyone else's roles.
+fn set_characters(
+    record: &mut Value,
+    players: &BTreeSet<Did>,
+    characters: Option<Vec<String>>,
+) -> Result<(), XrpcError> {
+    let in_cast = |uri: &str| {
+        motet_lexicons::character_owner(uri).is_some_and(|author| players.iter().any(|did| did.as_str() == author))
+    };
+    if let Some(characters) = characters {
+        if !characters.iter().all(|uri| in_cast(uri)) {
+            return Err(invalid("choose public characters belonging to cast members"));
+        }
+        record
+            .as_object_mut()
+            .ok_or(XrpcError::Internal)?
+            .insert("characters".into(), characters.into());
+    } else if let Some(previous) = record.get_mut("characters") {
+        previous
+            .as_array_mut()
+            .ok_or(XrpcError::Internal)?
+            .retain(|uri| uri.as_str().is_some_and(in_cast));
+    }
+    Ok(())
+}
+
+async fn set_member_characters(
+    txn: &Txn<'_>,
+    actor: &Actor,
+    cast: &BTreeSet<Did>,
+    choices: &[MemberSelection],
+    record: &mut Value,
+) -> Result<(), XrpcError> {
+    let roles = crate::member_characters::resolve(txn, actor, choices)
+        .await
+        .map_err(|error| match error {
+            SpaceError::Conflict => XrpcError::Protocol {
+                status: StatusCode::CONFLICT,
+                name: "Conflict",
+                message: "The selected characters changed. Reload the cast before opening a scene.".into(),
+            },
+            other => space_error(other),
+        })?;
+    if roles
+        .iter()
+        .any(|role| !cast.iter().any(|did| did.as_str() == role.author))
+    {
+        return Err(invalid("choose characters belonging to cast members"));
+    }
+    record
+        .as_object_mut()
+        .ok_or(XrpcError::Internal)?
+        .insert("memberRoles".into(), json!(roles));
+    Ok(())
+}
+
 async fn prepare(
     change: Change,
     actor: &Actor,
@@ -585,6 +712,8 @@ async fn prepare(
             arc,
             cast,
             turn_days,
+            characters,
+            member_characters,
         } => {
             check_places(txn, world, location.as_deref(), arc.as_deref()).await?;
             let scene = Tid::new().to_string();
@@ -605,16 +734,26 @@ async fn prepare(
                 fields.insert("turnDays".into(), days.into());
             }
             let cast = set_cast(&mut record, cast)?;
+            set_characters(&mut record, &cast, characters)?;
+            if let Some(choices) = member_characters {
+                set_member_characters(txn, actor, &cast, &choices, &mut record).await?;
+            }
             let command = Command::OpenScene {
                 scene: SceneId::new(&scene),
                 cast,
             };
             (scene, record, command, None)
         }
-        Change::Cast { scene, cast, swap } => {
+        Change::Cast {
+            scene,
+            cast,
+            characters,
+            swap,
+        } => {
             let mut record = existing(txn, world, &scene, swap).await?;
             require_open(&record)?;
             let cast = set_cast(&mut record, cast)?;
+            set_characters(&mut record, &cast, characters)?;
             let command = Command::SetSceneCast {
                 scene: SceneId::new(&scene),
                 cast,

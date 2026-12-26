@@ -149,7 +149,11 @@ impl Snapshot {
             .filter(|p| !self.accounts.contains_key(&p.did) && valid_hint(p));
         hosted
             .chain(others)
-            .take(if dids.is_empty() { SUGGESTIONS } else { dids.len() })
+            .take(if dids.is_empty() {
+                usize::from(SUGGESTIONS)
+            } else {
+                dids.len()
+            })
             .collect()
     }
 }

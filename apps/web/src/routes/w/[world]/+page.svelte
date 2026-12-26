@@ -53,8 +53,10 @@
 						>
 					</a>
 				{:else}
-					<p>None of your characters appear in public scenes here yet.</p>
-					<a href={resolve('/characters')}>Manage your cards</a>
+					<p>You don’t have any characters here yet.</p>
+					{#if !world.config?.archived}<a
+							href={resolve('/w/[world]/characters', { world: worldPath })}>Add a character</a
+						>{/if}
 				{/each}
 			{:else}
 				<p>Couldn’t load your characters.</p>

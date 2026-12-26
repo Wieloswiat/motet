@@ -10,6 +10,8 @@ export interface SubmitMembersPostInput {
   attempt: string;
   /** Required only for send. Nonblank Typst source, limited to 65,536 UTF-8 bytes. The retry journal never stores it. */
   body?: string;
+  /** The author’s assigned role in a members-only scene. Only for in-character posts. */
+  memberCharacter?: string;
   /** Required only for send. */
   register?: string;
   /** Optional only on send. Retry and status never accept fresh dice. */

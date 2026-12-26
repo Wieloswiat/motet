@@ -19,6 +19,9 @@ pub struct OpenMembersSceneInput {
     pub directory_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Exact private card versions for players in the cast. Names stay in this scene even if the cards change later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_characters: Option<Vec<super::at_motet_pilot_worlddefs::MemberSelection>>,
     /// A caller-chosen operation ID, unique to this World and actor.
     pub op: String,
     pub title: String,

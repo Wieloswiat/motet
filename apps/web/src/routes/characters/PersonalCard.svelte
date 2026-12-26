@@ -26,6 +26,7 @@
 		>
 		<a
 			class="m-button m-button--variant_text m-button--size_sm"
+			data-sveltekit-preload-data="false"
 			href={ownerSheet(player.did, card.rkey, context)}
 			>Full card<span class="m-icon" aria-hidden="true">arrow_forward</span></a
 		>

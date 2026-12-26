@@ -68,7 +68,7 @@ pub(crate) fn register<S: Clone + Send + Sync + 'static>(
     service
 }
 
-fn base32(text: &str, len: usize) -> bool {
+pub(crate) fn base32(text: &str, len: usize) -> bool {
     text.len() == len
         && text
             .bytes()

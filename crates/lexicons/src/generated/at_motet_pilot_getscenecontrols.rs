@@ -19,6 +19,9 @@ pub struct GetSceneControlsParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetSceneControlsOutput {
+    /// The host supports public character roles. This does not grant permission to change the cast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_cast: Option<bool>,
     pub close: bool,
     pub set_cast: bool,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.

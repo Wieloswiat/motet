@@ -213,6 +213,7 @@ struct Network {
     key: KeyData,
     fail_pds: AtomicBool,
     lose_pds_response: AtomicBool,
+    lag_pds_reads: AtomicBool,
     conflict_pds: AtomicBool,
     reads: AtomicUsize,
     fail_tenor: AtomicBool,
@@ -274,6 +275,8 @@ fn fetched(author: &str, cid: String, record: &Value) -> Fetched {
         world: Did::new(record["world"].as_str().expect("World")),
         scene: SceneId::new(record["scene"].as_str().expect("scene")),
         register: record["register"].as_str().expect("register").to_owned(),
+        character: record["character"].as_str().map(str::to_owned),
+        member_character: None,
         roll: serde::Deserialize::deserialize(&record["roll"]).expect("roll request"),
     }
 }
@@ -376,7 +379,7 @@ async fn get_record(State(network): State<Arc<Network>>, Query(query): Query<Has
     let records = network.records.lock().expect("records");
     let values = network.values.lock().expect("record values");
     match (records.get(&uri), values.get(&uri)) {
-        (Some(record), Some(value)) => {
+        (Some(record), Some(value)) if !network.lag_pds_reads.load(Ordering::SeqCst) => {
             nonce(Json(json!({"uri":uri,"cid":record.cid.as_str(),"value":value})).into_response())
         }
         _ => nonce((StatusCode::BAD_REQUEST, Json(json!({"error":"RecordNotFound"}))).into_response()),
@@ -534,6 +537,7 @@ impl Fixture {
             key,
             fail_pds: AtomicBool::new(fail_pds),
             lose_pds_response: AtomicBool::new(false),
+            lag_pds_reads: AtomicBool::new(false),
             conflict_pds: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
             fail_tenor: AtomicBool::new(false),
@@ -1160,11 +1164,7 @@ async fn cutoff_reconciles_old_send_without_blocking_an_open_world() {
     fixture.network.fail_pds.store(false, Ordering::SeqCst);
     fixture.network.visible.store(true, Ordering::SeqCst);
     let (stop, worker) = fixture.worker();
-    sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp() WHERE op_id = $1")
-        .bind(&op)
-        .execute(&fixture.pool)
-        .await
-        .expect("make read-back due");
+    make_due(&fixture, &op).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while fixture.network.reads.load(Ordering::SeqCst) == pds_reads {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1232,12 +1232,135 @@ async fn late_commit(fixture: &Fixture, op: &str) -> (String, String) {
         .lock()
         .expect("values")
         .insert(uri.clone(), record);
+    make_due(fixture, op).await;
+    (uri, cid)
+}
+
+async fn make_due(fixture: &Fixture, op: &str) {
     sqlx::query("UPDATE service.outbox SET next_attempt_at = clock_timestamp() WHERE op_id = $1")
         .bind(op)
         .execute(&fixture.pool)
         .await
-        .expect("make late commit read-back due");
-    (uri, cid)
+        .expect("make post retry due");
+}
+
+fn scene_with_role(op: &str) -> (StatusCode, Value) {
+    let value = json!({
+        "$type":"at.motet.pilot.scene", "title":"Watch", "state":"open", "createdAt":"2026-10-26T00:00:00Z",
+        "cast":[AUTHOR], "openedBy":AUTHOR, "characters":[format!("at://{AUTHOR}/at.motet.pilot.character/{op}")]
+    });
+    let cid = atproto_dasl::compute_cid_from_json(&value).expect("scene CID");
+    let uri = format!("at://{WORLD}/at.motet.pilot.scene/{SCENE}");
+    let response = json!({"uri":uri,"cid":cid.to_string(),"value":value});
+    (StatusCode::OK, response)
+}
+
+/// A role assigned after enqueue supersedes the earlier check. Even if the
+/// role disappears, a retry of the cancelled draft must not publish it.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_new_role_cancels_the_unsent_narration_permanently() {
+    let fixture = Fixture::new(false).await;
+    let op = atproto_record::tid::Tid::new().to_string();
+    *fixture.network.scene_replies.lock().expect("scene replies") = VecDeque::from([None, Some(scene_with_role(&op))]);
+    let cancelled = fixture.post_with(&op, "Hello").await;
+    assert_eq!(cancelled.0, StatusCode::CONFLICT, "{}", cancelled.1);
+    assert_eq!(cancelled.1["error"], "CharacterNotSent");
+    assert_eq!(fixture.post_with(&op, "Hello").await, cancelled);
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 0);
+}
+
+async fn lose_create_then_change_cast(fixture: &Fixture, op: &str) -> (StatusCode, Value) {
+    let uncertain = fixture.post_with(op, "Late").await;
+    assert_eq!(uncertain.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        uncertain.1.get("error").and_then(Value::as_str),
+        Some("UpstreamFailure")
+    );
+    fixture.network.fail_pds.store(false, Ordering::SeqCst);
+    fixture.network.visible.store(true, Ordering::SeqCst);
+    *fixture.network.scene_replies.lock().expect("scene replies") = VecDeque::from([Some(scene_with_role(op))]);
+    make_due(fixture, op).await;
+    assert_eq!(fixture.post_with(op, "Late").await, uncertain);
+    uncertain
+}
+
+/// A cast change must not let an uncertain create block other Worlds, or
+/// turn a retry into a fresh send. A late commit must still reach admission
+/// once, without jumping ahead of a submission already awaiting its retry.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_cast_change_after_an_uncertain_create_releases_the_queue_but_keeps_read_back() {
+    let fixture = Fixture::new(true).await;
+    let op = atproto_record::tid::Tid::new().to_string();
+    let uncertain = lose_create_then_change_cast(&fixture, &op).await;
+    assert_eq!(fixture.post_with(&op, "Changed").await.0, StatusCode::BAD_REQUEST);
+
+    // The original cast is back. The author still does not know if the PDS committed.
+    make_due(&fixture, &op).await;
+    assert_eq!(fixture.post_with(&op, "Late").await, uncertain);
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 1);
+    assert!(fixture.network.submissions.lock().expect("submissions").is_empty());
+    let next = atproto_record::tid::Tid::new().to_string();
+    let (_, admitted) = fixture.post_in_world(OTHER_WORLD, &next, "Another World").await;
+    assert_eq!(admitted["status"], "admitted");
+
+    let waiting = atproto_record::tid::Tid::new().to_string();
+    fixture.network.fail_tenor.store(true, Ordering::SeqCst);
+    assert_eq!(fixture.post_with(&waiting, "Waiting").await.1["status"], "pending");
+    fixture.network.fail_tenor.store(false, Ordering::SeqCst);
+    let (uri, cid) = late_commit(&fixture, &op).await;
+    let (_, pending) = fixture.post_with(&op, "Late").await;
+    assert_eq!(pending["uri"], uri);
+    assert_eq!(pending["cid"], cid);
+    assert_eq!(pending["status"], "pending");
+    make_due(&fixture, &waiting).await;
+    assert_eq!(fixture.post_with(&waiting, "Waiting").await.1["status"], "admitted");
+    make_due(&fixture, &op).await;
+    let recovered = fixture.post_with(&op, "Late").await;
+    assert_eq!(recovered.1["uri"], uri);
+    assert_eq!(recovered.1["cid"], cid);
+    assert_eq!(recovered.1["status"], "admitted");
+    assert_eq!(fixture.post_with(&op, "Late").await, recovered);
+    assert_eq!(fixture.status(&uri).await, recovered);
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 3);
+    let submissions = fixture.network.submissions.lock().expect("submissions");
+    assert_eq!(submissions.iter().filter(|call| call["op"] == op).count(), 1);
+}
+
+/// A post that gave up its position still obeys a later cutoff. Recovering
+/// its exact pin must not let the worker submit a new public admission.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_cast_change_cannot_bypass_cutoff_when_a_late_create_appears() {
+    let fixture = Fixture::new(false).await;
+    fixture.network.lose_pds_response.store(true, Ordering::SeqCst);
+    fixture.network.lag_pds_reads.store(true, Ordering::SeqCst);
+    let op = atproto_record::tid::Tid::new().to_string();
+    lose_create_then_change_cast(&fixture, &op).await;
+    let receipt = cutoff_receipt(&fixture, WORLD).await;
+    cutoff::close(&cutoff_pool(&fixture).await, &receipt)
+        .await
+        .expect("close");
+    let uri = format!("at://{AUTHOR}/at.motet.pilot.post/{op}");
+    let cid = fixture.network.records.lock().expect("records")[&uri]
+        .cid
+        .as_str()
+        .to_owned();
+    fixture.network.lag_pds_reads.store(false, Ordering::SeqCst);
+    make_due(&fixture, &op).await;
+    let (stop, worker) = fixture.worker();
+    wait_for(&fixture.pool, "failed", false).await;
+    stop.send(true).expect("stop worker");
+    worker.await.expect("worker exits");
+
+    let recovered = fixture.post_with(&op, "Late").await;
+    assert_eq!(recovered.1["uri"], uri);
+    assert_eq!(recovered.1["cid"], cid);
+    assert_eq!(recovered.1["status"], "failed");
+    assert_eq!(fixture.status(&uri).await, recovered);
+    assert_eq!(fixture.network.writes.load(Ordering::SeqCst), 1);
+    assert!(fixture.network.submissions.lock().expect("submissions").is_empty());
 }
 
 /// Losing the scene check must delay the first send. Reporting a preflight

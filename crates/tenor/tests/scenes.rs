@@ -60,6 +60,9 @@ mod lore;
 #[path = "fixtures/management.rs"]
 mod management;
 
+#[path = "fixtures/member_characters.rs"]
+mod member_characters;
+
 #[path = "fixtures/member_worlds.rs"]
 mod member_worlds;
 
@@ -89,6 +92,8 @@ const SCENE: &str = "at.motet.pilot.scene";
 #[derive(Clone, Default)]
 struct AuthorRepos {
     scene: Arc<Mutex<String>>,
+    character: Option<String>,
+    aside: bool,
 }
 
 impl Records for AuthorRepos {
@@ -96,7 +101,9 @@ impl Records for AuthorRepos {
         let author = post.uri.as_str().split('/').nth(2).expect("post URI has an author");
         let scene = self.scene.lock().expect("fixture scene mutex is not poisoned").clone();
         std::future::ready(Ok(Some(Fetched {
-            register: "in-character".into(),
+            register: if self.aside { "out-of-character" } else { "in-character" }.into(),
+            character: self.character.clone(),
+            member_character: None,
             roll: None,
             cid: post.cid.clone(),
             author: Did::new(author),
@@ -252,6 +259,10 @@ impl Fixture {
     }
 
     async fn with_profile(members_only: bool, profile: ProfileInput) -> Self {
+        Self::with_hosting(members_only, profile, false).await
+    }
+
+    async fn with_hosting(members_only: bool, profile: ProfileInput, writes: bool) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let handle = running(
             Shard::open(Arc::clone(&store), "scenes", Arc::new(MasterKey::from_bytes(&[64; 32])))
@@ -275,7 +286,8 @@ impl Fixture {
                 fetcher.clone(),
                 Vec::new(),
             )
-            .expect("hosting configuration"),
+            .expect("hosting configuration")
+            .with_members_world_writes(writes),
         );
         let signing = generate_key(KeyType::K256Private).expect("PDS signing key");
         for did in [OWNER, GM, PLAYER, MEMBER, STRANGER, LATE_APPLICANT] {
@@ -501,6 +513,57 @@ async fn response(response: axum::response::Response) -> (StatusCode, Value) {
         .await
         .expect("response body");
     (status, serde_json::from_slice(&body).expect("JSON response"))
+}
+
+/// A character is not an implicit invitation. An old editor must not erase a
+/// returning player's roles, nor may a later cast change turn a refusal into a place.
+#[tokio::test]
+async fn only_assigned_characters_can_speak_for_a_cast_player() {
+    let mut f = Fixture::new().await;
+    let card = |did: &str, key: &str| format!("at://{did}/at.motet.pilot.character/{key}");
+    let first = card(PLAYER, "3jzfcijpj2z2a");
+    let second = card(PLAYER, "3jzfcijpj2z2b");
+    let other = card(MEMBER, "3jzfcijpj2z2c");
+    let mut input = json!({"op":"cast","world":WORLD,"title":"Harbour","cast":[PLAYER,MEMBER]});
+    for invalid in [
+        Value::Null,
+        json!([first, first]),
+        json!([card(STRANGER, "3jzfcijpj2z2d")]),
+        json!([card(PLAYER, "not-a-tid")]),
+        json!([format!("at://{PLAYER}/at.motet.pilot.post/3jzfcijpj2z2a")]),
+    ] {
+        input["characters"] = invalid;
+        assert_eq!(f.post(OPEN, input.clone(), GM).await.0, StatusCode::BAD_REQUEST);
+    }
+    input["characters"] = json!([first, other, second]);
+    let (status, opened) = f.post(OPEN, input, GM).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let scene = opened["scene"].as_str().unwrap();
+    let refused = f.admit(scene, PLAYER, "no-role").await;
+    assert_eq!(refused["reason"], "InvalidCharacter");
+    assert_eq!(f.admit(scene, GM, "narrator").await["seq"], 0);
+    f.repos.aside = true;
+    assert_eq!(f.admit(scene, PLAYER, "aside").await["status"], "admitted");
+    f.repos.character = Some(second.clone());
+    assert_eq!(f.admit(scene, PLAYER, "aside-role").await["reason"], "InvalidCharacter");
+    f.repos.aside = false;
+    assert_eq!(f.admit(scene, PLAYER, "second").await["status"], "admitted");
+    assert_eq!(f.admit(scene, GM, "borrowed").await["reason"], "InvalidCharacter");
+
+    let edit = json!({"op":"legacy","world":WORLD,"scene":scene,"cast":[PLAYER],"swapRecord":opened["cid"]});
+    let (status, changed) = f.post(SET_CAST, edit, GM).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let record = f.get_scene(scene).await;
+    assert_eq!(record["value"]["characters"], json!([first, second]));
+    let mut clear = json!({"op":"clear","world":WORLD,"scene":scene,"cast":[PLAYER],"swapRecord":changed["cid"],"characters":[other]});
+    assert_eq!(f.post(SET_CAST, clear.clone(), GM).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(f.get_scene(scene).await, record);
+    clear["characters"] = json!([]);
+    assert_eq!(f.post(SET_CAST, clear, GM).await.0, StatusCode::OK);
+    f.reopen().await;
+    f.repos.character = None;
+    assert_eq!(f.admit(scene, PLAYER, "no-role").await, refused);
+    assert_eq!(f.admit(scene, PLAYER, "after-clear").await["status"], "admitted");
 }
 
 const MEMBERS_SPACE_TYPE: &str = "at.motet.pilot.space.membersScene";
@@ -1313,7 +1376,10 @@ async fn scene_controls_are_read_only_and_lose_removed_roles_before_mutation() {
     for _ in 0..2 {
         let (status, controls) = f.controls(WORLD, &signed).await;
         assert_eq!(status, StatusCode::OK, "{controls}");
-        assert_eq!(controls, json!({"setCast":true,"close":true,"orderedTurns":true}));
+        assert_eq!(
+            controls,
+            json!({"setCast":true,"close":true,"orderedTurns":true,"characterCast":true})
+        );
     }
     let claims = signed.split('.').nth(1).expect("JWT claims");
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).expect("base64 claims")).unwrap();

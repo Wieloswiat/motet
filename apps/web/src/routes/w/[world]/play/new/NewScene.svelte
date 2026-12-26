@@ -12,12 +12,12 @@
 	import LocalChoice from '#lib/components/LocalChoice.svelte';
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import WordCount from '#lib/components/WordCount.svelte';
-	import CastPicker from '#lib/member-play/CastPicker.svelte';
+	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
+	import SceneCast from '../SceneCast.svelte';
 	import { guardProse } from '#lib/member-play/leave.js';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import { byteLength } from '#lib/text.js';
-	import { isSceneKey } from '../records.js';
-	import CharacterPicker from './CharacterPicker.svelte';
+	import { isSceneKey, type CastCharacter } from '../records.js';
 	import OpeningPost from './OpeningPost.svelte';
 	import type { PageData } from './$types';
 
@@ -38,8 +38,9 @@
 	let days = $state('7');
 	let renew = $state(false);
 	let cast = $state([untrack(() => player.did)]);
-	let picker = $state<CastPicker>();
-	let labels = $state<{ did: string; name: string }[]>([]);
+	let picker = $state<SceneCast>();
+	let browsing = $state(false);
+	let characters = $state<CastCharacter[]>([]);
 	let message = $state('');
 	let busy = $state(false);
 	let attempt = $state.raw<scenes.OpenSceneInput>();
@@ -71,13 +72,7 @@
 	function name(did: string) {
 		if (did === player.did) return player.handle === 'handle.invalid' ? 'You' : `@${player.handle}`;
 
-		return labels.find((label) => label.did === did)?.name ?? did;
-	}
-
-	function add(did: string, label: string) {
-		if (disabled || cast.includes(did) || cast.length >= 100) return;
-		labels = [...labels.filter((item) => cast.includes(item.did)), { did, name: label }];
-		cast = [...cast, did];
+		return did;
 	}
 
 	// Do not hand prose to an editor for a changed account, even after a successful open.
@@ -137,6 +132,7 @@
 				location: locations.find((p) => p.id === location)?.id,
 				arc: arcs.find((p) => p.id === arc)?.id,
 				cast: [...cast],
+				characters: characters.length ? characters.map(({ uri }) => uri) : undefined,
 				turnDays: order === 'ordered' ? Number(days) : undefined
 			};
 		}
@@ -149,7 +145,8 @@
 			const result = await procedure<scenes.OpenSceneInput, scenes.OpenSceneOutput>(
 				scenes.OpenSceneNsid,
 				attempt,
-				AbortSignal.any([signal, AbortSignal.timeout(45_000)])
+				AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+				player.did
 			);
 
 			if (signal.aborted) return;
@@ -178,6 +175,16 @@
 				message = 'Update permissions to open a scene. Leaving will discard this form.';
 
 				if (!retry) attempt = undefined;
+			} else if (
+				!retry &&
+				attempt.characters?.length &&
+				error instanceof XrpcError &&
+				error.status === 409 &&
+				error.error === 'CharacterCastUnavailable'
+			) {
+				attempt = undefined;
+				message =
+					'This World doesn’t support character assignments. Remove the characters to open with players only.';
 			} else if (
 				!retry &&
 				attempt.turnDays &&
@@ -235,6 +242,7 @@
 		{world}
 		scene={opened}
 		{opening}
+		{characters}
 		{title}
 		{archived}
 	/>
@@ -286,18 +294,21 @@
 		<section class="cast" aria-labelledby="cast-heading">
 			<h2 class="m-field__label" id="cast-heading">Cast</h2>
 			<p class="m-field__help">
-				Anyone can read the scene and cast list. Only World members in the cast can post.
+				The scene and cast are public. Only World members in the cast can post.
 			</p>
-			<CastPicker
-				actor={player.did}
-				publicWorld={world}
-				reorderable={order === 'ordered'}
-				bind:this={picker}
-				bind:cast
-				{name}
-				{disabled}
-			/>
-			<CharacterPicker {world} {cast} {add} disabled={disabled || cast.length >= 100} />
+			<SafetyReader actor={browsing ? player.did : undefined}>
+				<SceneCast
+					onbrowse={() => (browsing = true)}
+					actor={player.did}
+					{world}
+					bind:characters
+					reorderable={order === 'ordered'}
+					bind:this={picker}
+					bind:cast
+					{name}
+					{disabled}
+				/>
+			</SafetyReader>
 		</section>
 		<section class="m-composer__root m-marked" aria-label="Opening post">
 			<div class="m-composer__head">

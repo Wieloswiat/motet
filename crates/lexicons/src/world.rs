@@ -1,5 +1,6 @@
 //! Validate owner edits, projected configuration and form snapshots the same way.
 
+mod sheet;
 mod theme;
 
 use atproto_lexicon::validation::ValidateFlags;
@@ -103,6 +104,7 @@ impl Config {
                 .all(|v| unique_labels(v))
             && self.rules.as_deref().is_none_or(|v| text(v, 8000, true))
             && self.recruiting.as_ref().is_none_or(Recruiting::valid)
+            && self.valid_sheet()
             && self.theme.as_ref().is_none_or(Theme::valid)
             && self.announcement.as_ref().is_none_or(|notice| {
                 notice.extra.is_empty() && text(&notice.title, 240, false) && text(&notice.body, 3000, true)
@@ -127,17 +129,27 @@ impl Config {
     }
 
     // The AppView bounds the entire PostgreSQL JSON record at 96 KiB. Count
-    // escaped bytes on saves. Reserve 2 KiB for the envelope (128 bytes)
-    // and jsonb's spaces after separators (at most 1,757 with this schema).
+    // escaped bytes on saves. Reserve 2 KiB for the envelope and jsonb's
+    // spaces after separators, plus 1 KiB for sheet choices and mappings.
     fn fits_record(&self) -> bool {
-        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= 94 * 1024)
+        let kib = if self.sheet_fields.is_some() || self.sheet_mappings.is_some() {
+            93
+        } else {
+            94
+        };
+        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= kib * 1024)
     }
 
     /// Check a validated save against the current settings on the World writer.
     /// Existing scenes must keep their references, even after archival or rename.
     #[must_use]
     pub fn can_replace(&self, current: Option<&Self>, public: bool) -> bool {
-        if !public && (self.announcement.is_some() || self.locations.is_some() || self.arcs.is_some()) {
+        if !public
+            && (self.announcement.is_some()
+                || self.locations.is_some()
+                || self.arcs.is_some()
+                || self.sheet_mappings.is_some())
+        {
             return false;
         }
         current.is_none_or(|old| {

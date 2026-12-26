@@ -320,6 +320,126 @@ it('offers renewal only for the missing management grant', async () => {
 
 const privateWorld = { ...settings, public: false, membersOnly: true };
 
+const roles = {
+	id: 'roles',
+	label: 'Team',
+	kind: 'choice',
+	options: ['Sailor', 'Bard'],
+	required: true,
+	multiple: true
+};
+
+const questions = [
+	{ id: 'pace', kind: 'short', label: 'Pace', required: true },
+	{ id: 'name', kind: 'short', label: 'Character name', required: true },
+	{ id: 'pitch', kind: 'long', label: 'Pitch', required: false, limit: 300 }
+];
+
+// A cloned question must not share its label with the original or follow its position on reorder.
+it('keeps the selected answer and pitch when reordering and renaming a new sheet field', async () => {
+	await page.viewport(390, 844);
+	const story = { id: 'story', label: 'Story', kind: 'long', limit: 299, required: false };
+
+	const config = {
+		...details.config,
+		recruiting: { fields: [...questions, roles] },
+		sheetFields: [story]
+	};
+
+	const requests = replies(
+		Response.json({ ...settings, details: { ...details, joinPolicy: 'approval', config } }),
+		Response.error()
+	);
+
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Character sheet').click();
+	const team = screen.getByRole('combobox', { name: 'Copy Team to' });
+	const pitch = screen.getByRole('combobox', { name: 'Copy Pitch to' });
+	await expect.element(pitch).toHaveValue('summary');
+	await expect.element(pitch.getByRole('option', { name: /Story/ })).toBeDisabled();
+	await team.selectOptions(team.getByRole('option', { name: 'New sheet field' }));
+	await screen.getByRole('button', { name: /Team/ }).click();
+	await screen.getByRole('textbox', { name: 'Field label' }).fill(' Crew ');
+	await button('Move up').click();
+	await button('Preview fields').click();
+	const preview = screen.getByRole('group', { name: 'Custom fields' });
+	await expect.element(preview).toHaveTextContent(/Crew.*Sailor.*Bard.*Story/);
+	const id = team.getByRole('option', { name: 'Crew' }).element().getAttribute('value');
+	expect(id).toBeTruthy();
+	await expect.element(team).toHaveValue(id);
+	await button('Save changes').click();
+	await expect.element(button('Retry save')).toBeVisible();
+	expect(requests[1]).toHaveProperty('details.config', {
+		...config,
+		sheetFields: [{ ...roles, id, label: 'Crew' }, story],
+		sheetMappings: [
+			{ question: 'pitch', target: 'summary' },
+			{ question: 'roles', target: id }
+		]
+	});
+});
+
+// An incompatible form change must not silently drop a linked answer. Omitting [] would re-enable pitch.
+it('blocks a narrower destination and forgets a removed question without restoring a disabled pitch', async () => {
+	await page.viewport(390, 844);
+	const crew = { ...roles, id: 'crew' };
+
+	const config = {
+		...details.config,
+		recruiting: { fields: [...questions, roles] },
+		sheetFields: [crew],
+		sheetMappings: [{ question: 'roles', target: 'crew' }]
+	};
+
+	const requests = replies(
+		Response.json({ ...settings, details: { ...details, joinPolicy: 'approval', config } }),
+		Response.error()
+	);
+
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Recruiting').click();
+	await screen.getByRole('button', { name: /Team/ }).click();
+	await screen.getByRole('textbox', { name: 'Option 2' }).fill('Painter');
+	await button('Save changes').click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/Character sheet.*Team/);
+	expect(requests).toHaveLength(1);
+	await button('Remove field').click();
+	await button('Manage').click();
+	await button('Character sheet').click();
+	await expect.element(screen.getByRole('combobox', { name: 'Copy Pitch to' })).toHaveValue('');
+	await button('Save changes').click();
+	await expect.element(button('Retry save')).toBeVisible();
+	expect(requests[1]).toHaveProperty('details.config', {
+		...config,
+		recruiting: { fields: questions },
+		sheetMappings: []
+	});
+});
+
+// Owners can opt out of every classic field without publishing an application form or saving invalid choices.
+it('keeps a minimal members-only sheet distinct from a classic one', async () => {
+	await page.viewport(1120, 800);
+	const requests = replies(Response.json(privateWorld), Response.error());
+	const screen = await render(WorldManager, { world, actor });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Character sheet').click();
+	await screen.getByRole('radio', { name: /Custom/ }).click();
+	await button('Add a field').click();
+	await screen.getByRole('textbox', { name: 'Field label' }).fill('Crew');
+	await button('Choice').click();
+	await screen.getByRole('textbox', { name: 'Option 1' }).fill('Bard');
+	await screen.getByRole('textbox', { name: 'Option 2' }).fill(' bard ');
+	await button('Save changes').click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/Crew.*distinct/);
+	expect(requests).toHaveLength(1);
+	await button('Remove field').click();
+	await button('Save changes').click();
+	await expect.element(button('Retry save')).toBeVisible();
+	expect(requests[1]).toHaveProperty('details.config', { ...details.config, sheetFields: [] });
+});
+
 const archived = {
 	...privateWorld,
 	revision: 'archived',
@@ -427,6 +547,9 @@ it('keeps legacy settings editable without offering to archive a mixed audience'
 	replies(Response.json({ ...settings, public: false }));
 	const screen = await render(WorldManager, { world, actor });
 	await expect.element(screen.getByRole('textbox', { name: 'Table rules' })).toBeEnabled();
+	await expect
+		.element(screen.getByRole('button', { name: 'Character sheet' }))
+		.not.toBeInTheDocument();
 	await expect
 		.element(screen.getByRole('button', { name: 'Archive World' }))
 		.not.toBeInTheDocument();

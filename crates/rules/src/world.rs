@@ -91,6 +91,12 @@ pub enum Command {
         post: ReadBack,
         replaces: Option<Cid>,
     },
+    /// The signed scene and the verified post disagree on who is speaking.
+    /// Record the mismatch, not a second copy of the scene or private roles.
+    RefuseCharacter {
+        post: ReadBack,
+        replaces: Option<Cid>,
+    },
     /// The author deleted the post. A deletion is honoured without the tenor;
     /// closing the admission makes sure a later re-creation, even byte for
     /// byte, needs an admission of its own.
@@ -124,6 +130,8 @@ pub enum Refusal {
     SceneClosed,
     #[error("the author isn't in the scene's cast")]
     NotInCast,
+    #[error("the character does not match the scene cast")]
+    InvalidCharacter,
     #[error("the author is suspended from posting in this World")]
     Suspended,
     #[error("this version is already admitted")]
@@ -214,6 +222,10 @@ impl World {
     ) -> Option<Result<&Outcome, CommandError>> {
         self.operations.get(op).map(|recorded| match &recorded.command {
             Command::Admit {
+                post: read_back,
+                replaces: recorded_replaces,
+            }
+            | Command::RefuseCharacter {
                 post: read_back,
                 replaces: recorded_replaces,
             } if &read_back.author == author && &read_back.post == post && recorded_replaces.as_ref() == replaces => {
@@ -333,6 +345,11 @@ impl World {
                 Err(refusal) => Outcome::Refused(refusal),
                 Ok(()) => Outcome::Admitted(self.admit(post, replaces.clone())),
             },
+            Command::RefuseCharacter { post, replaces } => Outcome::Refused(
+                self.check(post, replaces.as_ref())
+                    .err()
+                    .unwrap_or(Refusal::InvalidCharacter),
+            ),
             Command::ObserveDeletion { post } => self.admitted.remove(post).map_or(Outcome::Unchanged, Outcome::Closed),
         }
     }

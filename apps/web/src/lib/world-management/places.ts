@@ -49,7 +49,9 @@ export function placesIssue(config: defs.Config) {
 		return 'Enter an announcement of up to 3,000 bytes.';
 
 	// The World reserves room for the profile reference and the public record’s JSON formatting.
-	if (byteLength(JSON.stringify(config)) > 94 * 1024)
+	const budget = config.sheetFields || config.sheetMappings ? 93 : 94;
+
+	if (byteLength(JSON.stringify(config)) > budget * 1024)
 		return 'These World settings are too long to save together. Shorten some descriptions or rules.';
 
 	return '';

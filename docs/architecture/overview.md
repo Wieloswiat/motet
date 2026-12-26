@@ -42,8 +42,9 @@ decisions live in [the ADRs](../adr/README.md).
   Tenor firehose subscriptions have no request deadline and a separate cap of
   64 connections. A timed-out shard call may already be queued: the shard writer
   still finishes it. Retry with the same operation ID, unchanged input and a
-  fresh service token. Retries for membership, applications,
-  turns, Away and World archiving or reopening return current state.
+  fresh service token. Retries for membership, applications, character listings,
+  members-only cards, turns, Away and World archiving or reopening check
+  current access and state, not just the original receipt.
 - **Workers**: `motet-render-worker` (`crates/render`) compiles untrusted Typst
   in a separate, restricted process, applying hard-ceiling OS `rlimit`s and a
   bounded `stdin` cap before reading or parsing the job
@@ -57,14 +58,19 @@ decisions live in [the ADRs](../adr/README.md).
   `/search` use public projections. `/settings` separates public profile
   edits, account settings and browser preferences. [Working screens](../screens.md)
   use real records, not the sample data at `/design`
-  ([ADR 0020](../adr/0020-appview-backed-web-screens.md)).
+  ([ADR 0020](../adr/0020-appview-backed-web-screens.md)). The public scene
+  reader uses the World returned by `getScene`. Reading does not wait for
+  `getSceneControls`. The browser applies a late permission result only to
+  the same visit and account. A failed check leaves editing unavailable.
 - **World appearance**: the web app compiles the projected public theme for
   the first paint. A theme can specify colours, typography, layout and
   ornaments, not arbitrary CSS, external images or uploaded backgrounds.
   `lexicons::world` and the web app check the allowed fields and limit
   custom ornaments to bounded path data. Reader cookies supply browser
   defaults and overrides keyed by World DID. A World cannot undo a reader’s
-  plain display or reduced decoration. In the embedded
+  plain display or reduced decoration. `rememberTheme` reuses the last
+  compilation in a mounted layout or card while the theme, reader options
+  and media settings match. In the embedded
   [Theme Creator](../../apps/theme-creator), **Apply** returns a theme to the
   settings form in the same browser. Only the settings save can publish it.
 
@@ -108,15 +114,24 @@ Each implementation contract has one home in the workspace:
      `MOTET_APPVIEW_SERVICE_DID` with a bare account `iss` (no service fragment)
      and `lxm` matching the exact NSID.
      `at.motet.pilot.auth.getSession` and `at.motet.pilot.getPostStatus` serve
-     both caller kinds directly (`getSession` resolves a verified handle or
-     returns `handle.invalid`).
+     both caller kinds directly. For browser sessions, `getSession` uses the
+     handle from the grant rather than resolving it on every page load.
+- **Sign-in suggestions**: as the player types a handle, the browser calls
+  `POST /oauth/sign-in-hints` without credentials. Motet searches its public
+  profiles from two characters. From three, the AppView also sends the
+  prefix to Bluesky’s public account search, without cookies or a return
+  path. The browser skips common code and app password formats and keeps
+  prefixes ending in `.test` local to Motet. Each source has a separate
+  concurrency limit and a three-second deadline. Selecting a result fills
+  the field. OAuth resolves the submitted handle independently.
 - **Browser accounts**: `appview::auth::accounts` keeps up to five sessions in
   one browser. Switching selects one account across tabs. Signing out of one
   leaves the others signed in. For multi-account writes, `X-Motet-Account`
   must match the active DID; a stale tab cannot select the writer by header.
   The hosted World directory, private scene reader and composer, signup
-  codes, World management, applications, turns, Away, player activity, Inbox
-  and moderation require a browser session at the AppView, not a service token.
+  codes, World management, applications, public listing changes, members-only
+  cards, turns, Away, player activity, Inbox and moderation require a browser
+  session at the AppView, not a service token.
 - **Sign out everywhere** ends one account’s Motet sessions across browsers,
   including saved sessions. It does not sign out at the PDS. Migration
   `0017_remote_sign_out.sql` gives each login attempt a sequence number.
@@ -128,7 +143,7 @@ Each implementation contract has one home in the workspace:
   transfer private retries to a new session.
 - **Renewing permissions**: an older session may lack an RPC permission for
   membership, World discovery, management, applications, player activity,
-  turns, Away or lore.
+  turns, Away, lore, character listings or members-only cards.
   Refreshing cannot add it. `auth::pds` checks the grant for the exact method and
   audience. A missing grant or PDS refusal to issue the token (403) yields
   `OAuthSessionRequired`, distinct from a World refusing the action.
@@ -137,7 +152,7 @@ Each implementation contract has one home in the workspace:
   not a pending operation. A switch invalidates the old callback. This is
   not the separate approval needed to read or post in private Spaces.
 - **AppView write grants and delegation**: ordinary OAuth sign-in requests
-  `atproto`, repo access for Motet posts, profiles and characters,
+  `atproto`, repo access for Motet posts, profiles, characters and themes,
   `blob:image/jpeg` for portraits and `rpc:` permissions with `aud=*` for
   specific tenor methods. This does not grant access to private scenes.
   AppView methods that delegate to a member's PDS or a World's tenor
@@ -273,10 +288,11 @@ prevents archiving: public clients cannot see the flag in the GM Space.
 
 Archiving preserves the audience, membership, invitations, scene states and
 turn deadlines. It blocks new admissions, scene and turn changes, settings
-and lore edits, new invitations and joins. Members can still leave or be
-removed. They can clear Away but not set it. Applications can be withdrawn
-or declined, not submitted, revised or approved. Reopening restores the
-saved policy, not revoked access.
+and lore edits, new character listings, members-only card changes, new
+invitations and joins. Authors and owners can still remove character listings.
+Members can still leave or be removed. They can clear
+Away but not set it. Applications can be withdrawn or declined, not submitted,
+revised or approved. Reopening restores the saved policy, not revoked access.
 
 The AppView checks the public configuration on the World host before queuing
 and sending a public post. It accepts a missing configuration for older Worlds.
@@ -335,24 +351,47 @@ recover a withdrawn answer or grant a new reviewer access to an old submission.
 
 Open joins, submissions and approvals must name the current terms. This
 revision covers the World, join policy, pace, post length, rules, content
-limits, recruiting title, notice and questions. Changes to the theme,
-announcement, locations or arcs do not invalidate a submission. The owner or
-an authorized reviewer can request changes, decline or accept. Approval
-requires the exact pending version and matching terms. It grants
-membership in that transaction, without publishing a character card or
-adding the player to a cast. Withdrawal, acceptance and refusal drop the
-answers from current state, not from earlier encrypted log entries.
+limits, recruiting title, notice, questions, character sheet template and
+answer mappings. Changing the theme, announcement, locations or arcs does
+not invalidate a submission. The owner or an authorized reviewer can request
+changes, decline or accept. Approval requires the exact pending version and
+matching terms. It grants membership without publishing a card or adding the
+player to a cast.
+
+**Character drafts** ([ADR 0036](../adr/0036-characters-and-casting.md)).
+On each submission the applicant chooses whether to keep a draft if accepted.
+This choice is separate from sharing answers with reviewers. With consent,
+`tenor::applications::draft` copies the name, template and mapped answers
+into the encrypted submission, never the posting pace. A request for changes
+drops the draft. Withdrawal and refusal drop both answers and draft.
+Acceptance drops the answers but keeps the agreed copy for the applicant
+alone. The applicant can discard it by version. Changing roles does not clear
+the draft if membership continues. Leaving or being removed does. None of
+these actions removes earlier encrypted log entries.
 
 **Posting.** In both kinds of World, posting requires membership, a place in
 the cast and an open scene. The World must not be archived. Publishing to
-the author's PDS does not guarantee admission.
-Both scene readers let players filter in-character and out-of-character posts.
-Bylines show the author's handle when available and let readers inspect the DID.
+the author's PDS does not guarantee admission. The cast lists players, not
+characters. A player with assignments must use one of them for each
+in-character post. A player without assignments can narrate or, in public,
+use one of their own cards. Out-of-character posts name only the player.
+
+The AppView checks host support before sending assignments: `characterCast`
+for public scenes, `memberCharacterCast` for members-only scenes. Older
+hosts could silently ignore the fields. `tenor::admission` checks the speaker
+on the exact author record against the scene on the shard writer. Neither a
+new assignment nor a retry changes an earlier decision. Both readers let
+players filter in-character and out-of-character posts.
 
 **Public play.** Anyone can read public scenes. Players with permission can
 open scenes, change casts and close scenes. The overview and Play use the
 published cast to identify the player's scenes, not to infer membership.
-Choosing a public character for the cast adds its player, not the card.
+A public assignment names a card URI. The author DID must be in the cast.
+A cast edit that omits `characters` keeps assignments for remaining players;
+an empty list clears them. If a cast change rules out a speaker during an
+unconfirmed public write, the outbox checks the original PDS record without
+sending again or blocking later posts.
+
 In a public, unarchived World, the owner can request the list of ordinary
 members while choosing the cast. Permission to edit the cast alone does not
 grant roster access.
@@ -388,11 +427,14 @@ active entries, including optional notes and return times. A membership
 write or the loss of the last active role clears that player’s entry. Restoring
 the role never restores the note. Returning does not reclaim a skipped turn.
 
-**Characters.** Even when started from a World or scene, a public card
-belongs to the player’s repo. Publishing it does not add it to a World.
-A public in-character post can name one of the author’s cards by URI.
-The byline links to the current card when available. Editing or deleting
-the card does not rewrite old posts.
+**Public characters.** Publishing a card writes to the player’s repo. Listing
+it in a World is a separate `manageCharacter` operation. The tenor publishes
+`at.motet.pilot.worldCharacter` with the author DID and record key, not a
+copy of the sheet. Members can list their own cards. The author or World
+owner can remove the exact listing, even after the author leaves. When
+publishing from an application, the web app requests draft removal after
+confirming the listing. Public bylines can link to the current card. Editing
+or deleting it does not rewrite old posts.
 
 `appview::writes::characters::portrait` decodes and re-encodes the cropped
 JPEG before upload to the author’s PDS. The AppView checks the returned blob
@@ -429,25 +471,57 @@ has joined or is invited to. A page with private Worlds requires an eligible
 roster session. The list includes no rosters or scenes and grants no access.
 Players can also enter a World DID at `/play/continue`.
 
-Owners can open members-only scenes and choose the cast. All current World
-members can read, not just the cast. An optional directory label is visible to
-all members and never inferred from the title. Motet requests separate consent
-for the roster, the selected scene and posting. The AppView rechecks the
-reader's access before releasing prose. Private bylines identify the player,
-not a character. Posts and their admissions go to Space repos, not the
-public firehose.
+**Members-only characters.** The AppView sends `memberCharacters` requests
+only to the configured tenor. Both `actor` and `X-Motet-Account` must match
+the active browser account. The AppView rechecks the private session and
+RPC grant before returning data. On every request, including retries,
+`tenor::member_characters` consumes the service token and checks
+current membership and read access to the members Space. The shard encrypts
+cards, the name index and receipts outside repos and Spaces. Listing returns
+names, IDs, authors and revisions. Each sheet needs a separate request.
+New sheets must match the World template. Edits keep the original fields.
+Edits and deletions require the current revision. Former members’ cards
+stay hidden unless they return.
+
+Owners can open members-only scenes and choose the cast. Opening checks the
+selected card revisions and authors, then copies IDs, authors and names into
+`memberRoles` in the private scene. An in-character post can name an assigned
+ID in `memberCharacter`, never a public card URI. The private reader checks
+that assignment and takes the character name from the scene, not a live sheet.
+
+All current World members can read, not just the cast. An optional directory
+label is visible to members and never inferred from the title. Motet requests
+separate consent for the roster, the selected scene and posting. The AppView
+rechecks access before releasing prose. Private posts and admissions go to
+Space repos, not the public firehose.
 
 ## Finding and filtering public content
 
 - **Search and discovery.** `appview::directory` and `appview::search` read
   public Worlds, scenes, admitted posts, lore, characters and people. A
   player’s list of Worlds with public posts is not a membership record.
-  World character lists derive from visible play, not applications. Profile
-  and card edits target the player’s PDS; public views follow ingestion.
-- **Lore.** The tenor checks editing permissions and parent and link targets
-  before publishing public `at.motet.pilot.page` records. The AppView serves
-  history only for a live page. Restoring content writes a new revision.
-  A reader’s suggested edit is a local copy to share, not a submitted change.
+  `writes::characters::directory` joins current, visible cards to World
+  listings and admitted public play. Only the posts count as appearances.
+  A cast assignment alone does not list a card. Profiles and direct card
+  links use current public records, never historical or private copies.
+  Edits target the player’s PDS; public views follow ingestion.
+- **Public links and formatting.** `apps/web/src/lib/links` renders named
+  links only to recognized Motet reader paths. It builds paths from DIDs,
+  record keys and optional place or revision data, not arbitrary URLs.
+  It renders text and elements, never author HTML. Public posts and Lore
+  also support emphasis and inline code. The picker searches public Motet data,
+  not Bluesky or private directories. It never uses selected prose as a
+  search query. A link neither sends a notification nor grants access.
+- **Lore.** The tenor checks editing permissions and parent and related page
+  targets before publishing public `at.motet.pilot.page` records. The editor
+  adds a related page when the prose links to another page in that World.
+  Links inside spoilers and links to specific revisions do not count.
+  Backlinks come from current pages, not an earlier version of the tree.
+  `appview::lore` requires a live public page to read its history. It lists
+  up to 50 observed versions. A direct revision link requires that exact URI
+  and CID even outside the list. A missing version never falls back to the
+  latest text. Restoring content writes a new revision. A suggested edit is
+  a local copy to share, not a submitted change.
 - **Player activity.** Home and Inbox ask `at.motet.pilot.listActivity` for
   the player’s turns, outstanding invitations and their own application
   status in public Worlds. This is separate from the hosted World directory

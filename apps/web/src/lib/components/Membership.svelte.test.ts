@@ -262,7 +262,7 @@ it('asks Bluesky only on request, then invites the verified DID without World da
 // A stray click must not end membership. A lost reply must not target a replacement membership.
 it('leaves only after confirmation and retries against the original membership', async () => {
 	const requests = replies(
-		Response.json({ status: 'member', revision: 'original' }),
+		Response.json({ status: 'member', membersOnly: false, revision: 'original' }),
 		Response.error(),
 		Response.json({ status: 'outside' })
 	);
@@ -270,6 +270,9 @@ it('leaves only after confirmation and retries against the original membership',
 	const screen = await render(Membership, { world, actor });
 	const leave = screen.getByRole('button', { name: 'Leave World' });
 	await leave.click();
+	await expect
+		.element(screen.getByRole('dialog'))
+		.toHaveAccessibleDescription(/lose.*private character draft/);
 	const stay = screen.getByRole('button', { name: 'Stay in World' });
 	await expect.element(stay).toHaveFocus();
 	await stay.click();

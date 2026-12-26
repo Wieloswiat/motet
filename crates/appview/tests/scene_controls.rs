@@ -3,10 +3,11 @@
 //! The author's PDS is a small HTTP fixture which stores the actual record and
 //! signs service tokens. AppView authentication, tenor authorization, rules,
 //! publication, archive and public reads use their production implementations.
+//! The account-switch test also holds a fixture World reply at the HTTP boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -42,7 +43,8 @@ use motet_tenor::world::{Status, WorldInfo};
 use object_store::memory::InMemory;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{Mutex, Notify};
 use tower::ServiceExt as _;
 
 const WORLD: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
@@ -161,6 +163,7 @@ async fn service_token(
             SUBMIT,
             MEMBERSHIP,
             "at.motet.pilot.play.manageWorld",
+            "at.motet.pilot.play.applications",
             "at.motet.pilot.play.deleteWorld",
             "at.motet.pilot.play.openScene",
             "at.motet.pilot.play.setSceneCast",
@@ -354,8 +357,10 @@ async fn host_reply(
             let fields = reply.as_object_mut().expect("scene controls object");
             if matches!(mode, HostReply::Legacy) {
                 fields.remove("orderedTurns");
+                fields.remove("characterCast");
             } else {
                 fields.insert("orderedTurns".into(), json!(false));
+                fields.insert("characterCast".into(), json!(false));
             }
             Json(reply).into_response()
         }
@@ -364,6 +369,308 @@ async fn host_reply(
         }
         _ => response,
     }
+}
+
+fn test_auth(
+    pool: &sqlx::PgPool,
+    pds_url: &str,
+    fetcher: &Fetcher,
+    resolver: &Arc<dyn IdentityResolver>,
+) -> Arc<auth::Server> {
+    let keys_dir = tempfile::tempdir().expect("temporary OAuth key directory");
+    let signing = keys_dir.path().join("signing");
+    let sealing = keys_dir.path().join("sealing");
+    std::fs::write(&signing, [1; 32]).expect("write the signing key");
+    std::fs::write(&sealing, [2; 32]).expect("write the sealing key");
+    auth::Server::new(
+        pool.clone(),
+        ORIGIN.into(),
+        pds_url.into(),
+        &signing,
+        &sealing,
+        fetcher.clone(),
+        Arc::clone(resolver),
+    )
+    .expect("construct the OAuth server")
+}
+
+fn author_grant(pds_url: &str) -> Grant {
+    Grant {
+        did: AUTHOR.into(),
+        handle: "author.motet.test".into(),
+        pds: pds_url.into(),
+        issuer: pds_url.into(),
+        token_endpoint: format!("{pds_url}/oauth/token"),
+        revocation_endpoint: None,
+        access_token: AUTHOR.into(),
+        refresh_token: "test-refresh-token".into(),
+        expires_at: Utc::now().timestamp() + 600,
+        scope: auth::login::SCOPE.into(),
+        dpop_private_key: vec![3; 32],
+    }
+}
+
+// Pause a successful token or World reply while the browser switches.
+// Waiting for the request, not the clock, orders the race.
+#[derive(Default)]
+struct Hold {
+    ready: Notify,
+    resume: Notify,
+    armed: AtomicBool,
+}
+
+impl Hold {
+    async fn pause(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.ready.notify_one();
+            self.resume.notified().await;
+        }
+    }
+
+    async fn during<T>(&self, request: impl Future<Output = T>, change: impl Future<Output = ()>) -> T {
+        self.armed.store(true, Ordering::SeqCst);
+        tokio::pin!(request);
+        tokio::select! {
+            () = self.ready.notified() => (),
+            _ = &mut request => panic!("the request ended before reaching the held response"),
+        }
+        change.await;
+        self.resume.notify_one();
+        request.await
+    }
+}
+
+#[derive(Default)]
+struct Delays {
+    token: Hold,
+    world: Hold,
+    posts: AtomicUsize,
+}
+
+async fn delay_reply(
+    State(delays): State<Arc<Delays>>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let procedure = request.method() == axum::http::Method::POST;
+    if procedure {
+        delays.posts.fetch_add(1, Ordering::SeqCst);
+    }
+    let token = request.uri().path() == "/xrpc/com.atproto.server.getServiceAuth"
+        && request.uri().query().is_some_and(|params| !params.contains(CONTROLS));
+    let reply = next.run(request).await;
+    if token && reply.status().is_success() {
+        delays.token.pause().await;
+    } else if procedure && reply.status().is_success() {
+        delays.world.pause().await;
+    }
+    reply
+}
+
+fn accepted() -> Json<Value> {
+    Json(json!({
+        "world": WORLD, "revision":"current", "closed":true, "member":true, "joinPolicy":"invite",
+        "details":{"displayName":"The watch","joinPolicy":"invite"}, "draft":{"name":"Tern"},
+        "applications":[{"member":AUTHOR,"version":"3jzfcijpj2z2b","revision":"old",
+            "status":"accepted","updatedAt":"2026-01-02T03:04:05Z"}]
+    }))
+}
+
+async fn switch_account(app: &axum::Router, cookie: &str) {
+    let request = Request::post("/oauth/switch")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, format!("__Host-motet_session={cookie}"))
+        .header("X-Motet-Account", AUTHOR)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!("did={OWNER}")))
+        .expect("build the switch request");
+    assert_eq!(
+        app.clone()
+            .oneshot(request)
+            .await
+            .expect("route the switch request")
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+}
+
+async fn pair(pool: &sqlx::PgPool, store: &SessionStore, endpoint: &str) -> String {
+    let mut grant = author_grant(endpoint);
+    let expires = Utc::now() + ChronoDuration::hours(1);
+    let author = store
+        .create_session(&grant, expires)
+        .await
+        .expect("create the author session");
+    grant.did = OWNER.into();
+    grant.handle = "owner.motet.test".into();
+    grant.access_token = OWNER.into();
+    let owner = store
+        .create_session(&grant, expires)
+        .await
+        .expect("create the owner session");
+    let cookie = format!("{author}.{owner}.initial");
+    let binding: [u8; 32] = Sha256::digest(cookie.as_bytes()).into();
+    sqlx::query("UPDATE service.oauth_sessions SET browser_binding = $1 WHERE browser_binding IS NULL")
+        .bind(binding.as_slice())
+        .execute(pool)
+        .await
+        .expect("bind both sessions to the test browser");
+    cookie
+}
+
+async fn delayed_world(
+    pool: &sqlx::PgPool,
+    delays: &Arc<Delays>,
+) -> (axum::Router, String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the World fixture");
+    let endpoint = format!(
+        "http://{}",
+        listener.local_addr().expect("read the World fixture address")
+    );
+    let key = generate_key(KeyType::K256Private).expect("generate the test signing key");
+    let world = document(
+        WORLD,
+        &key,
+        &json!([
+            {"id":"#motet_tenor", "type":"MotetTenor", "serviceEndpoint":endpoint}
+        ]),
+    );
+    let resolver: Arc<dyn IdentityResolver> = Arc::new(Directory(BTreeMap::from([
+        (WORLD.into(), world),
+        (AUTHOR.into(), document(AUTHOR, &key, &json!([]))),
+    ])));
+    let host = axum::Router::new()
+        .route("/xrpc/com.atproto.server.getServiceAuth", get(service_token))
+        .route("/xrpc/at.motet.pilot.play.applications", post(|| async { accepted() }))
+        .route(
+            "/xrpc/at.motet.pilot.play.openScene",
+            post(|| async {
+                Json(json!({
+                    "scene": SCENE, "uri": format!("at://{WORLD}/{SCENE_COLLECTION}/{SCENE}"),
+                    "cid": atproto_dasl::cid::compute_cid(b"scene").to_string()
+                }))
+            }),
+        )
+        .route(
+            "/xrpc/at.motet.pilot.play.getSceneControls",
+            get(|| async { Json(json!({"setCast":true,"close":true,"characterCast":true,"orderedTurns":true})) }),
+        )
+        .with_state(Arc::new(AuthorPds {
+            key,
+            posts: Mutex::new(BTreeMap::new()),
+            refreshes: AtomicUsize::new(0),
+        }))
+        .layer(axum::middleware::from_fn_with_state(Arc::clone(delays), delay_reply));
+    let task = tokio::spawn(async move { axum::serve(listener, host).await.expect("serve the delayed World") });
+    let fetcher = Fetcher::new(Policy::default().allow_private()).expect("construct the local fetcher");
+    let auth = test_auth(pool, &endpoint, &fetcher, &resolver);
+    let client = Arc::new(
+        writes::client::Client::new(fetcher, Arc::clone(&resolver), &endpoint, "did:web:tenor.example")
+            .expect("construct the World client"),
+    );
+    let fallback = motet_xrpc::service_auth::authenticate(resolver, Arc::new(|_| false));
+    let state = api::State {
+        pool: pool.clone(),
+        auth: Arc::clone(&auth),
+        client,
+    };
+    let app = api::router(Arc::new(state), auth.authenticate(fallback))
+        .expect("register the test RPCs")
+        .merge(auth.router());
+    (app, endpoint, task)
+}
+
+/// The saved session is still live after switching accounts. Checking just
+/// its ID would forward stale writes or release a previous player's draft.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn switching_accounts_blocks_delayed_scene_writes_and_application_drafts() {
+    let pool = motet_testkit::services::database().await;
+    MIGRATOR.run(&pool).await.unwrap();
+    let store = SessionStore::new(pool.clone(), [2; 32]);
+    let delays = Arc::new(Delays::default());
+    let (app, endpoint, task) = delayed_world(&pool, &delays).await;
+    let role = format!("at://{AUTHOR}/at.motet.pilot.character/3jzfcijpj2z2a");
+    let cid = atproto_dasl::cid::compute_cid(b"scene").to_string();
+    for (method, input) in [
+        (
+            "openScene",
+            json!({"world":WORLD,"op":"open","title":"Watch","cast":[AUTHOR],"characters":[role]}),
+        ),
+        (
+            "openScene",
+            json!({"world":WORLD,"op":"turns","title":"Watch","turnDays":7}),
+        ),
+        (
+            "setSceneCast",
+            json!({"world":WORLD,"op":"cast","scene":SCENE,"swapRecord":cid,"cast":[AUTHOR],"characters":[role]}),
+        ),
+        (
+            "applications",
+            json!({"actor":AUTHOR,"world":WORLD,"action":"discardDraft","version":"3jzfcijpj2z2b","op":"discard"}),
+        ),
+    ] {
+        let cookie = pair(&pool, &store, &endpoint).await;
+        let request = procedure(&app, &cookie, method, &input);
+        let (status, reply) = delays.token.during(request, switch_account(&app, &cookie)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}: {reply}");
+        assert_eq!(delays.posts.load(Ordering::SeqCst), 0, "{method} reached the World");
+    }
+    // A switch after dispatch must hide the receipt without suggesting
+    // that it is safe to open a second scene with a new operation ID.
+    let input = json!({"world":WORLD,"op":"late","title":"Watch","turnDays":7});
+    let cookie = pair(&pool, &store, &endpoint).await;
+    let request = procedure(&app, &cookie, "openScene", &input);
+    let (status, reply) = delays.world.during(request, switch_account(&app, &cookie)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(reply["error"], "UpstreamFailure");
+    assert!(!reply.to_string().contains(SCENE));
+
+    let input = json!({"actor":AUTHOR,"world":WORLD,"action":"status"});
+    let cookie = pair(&pool, &store, &endpoint).await;
+    let current = successful_procedure(&app, &cookie, "applications", &input).await;
+    assert_eq!(current.pointer("/draft/name"), Some(&json!("Tern")));
+    let request = procedure(&app, &cookie, "applications", &input);
+    let (status, reply) = delays.world.during(request, switch_account(&app, &cookie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!reply.to_string().contains("Tern"));
+    // A provider can remove the application grant on refresh without any switch.
+    let cookie = pair(&pool, &store, &endpoint).await;
+    let (author, _) = cookie.split_once('.').unwrap();
+    let request = procedure(&app, &cookie, "applications", &input);
+    let narrow = async {
+        let session = store.get_session::<Grant>(author).await.unwrap().unwrap();
+        let renewed = store
+            .refresh(author, session.generation, |mut grant: Grant| async move {
+                grant.scope = LEGACY_SCOPE.into();
+                Ok::<_, ()>(grant)
+            })
+            .await
+            .unwrap();
+        assert!(renewed.is_some());
+    };
+    let (status, reply) = delays.world.during(request, Box::pin(narrow)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reply["error"], "OAuthSessionRequired");
+    assert!(!reply.to_string().contains("Tern"));
+
+    let cookie = pair(&pool, &store, &endpoint).await;
+    let (author, _) = cookie.split_once('.').unwrap();
+    let request = procedure(&app, &cookie, "applications", &input);
+    let (status, reply) = delays
+        .world
+        .during(
+            request,
+            Box::pin(async {
+                store.revoke(author).await.unwrap();
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!reply.to_string().contains("Tern"));
+    task.abort();
 }
 
 /// Current authority governs scene changes and admission, even when retries carry an old swap.
@@ -467,34 +774,8 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
 
     let pool = motet_testkit::services::database().await;
     MIGRATOR.run(&pool).await.unwrap();
-    let keys_dir = tempfile::tempdir().unwrap();
-    let signing = keys_dir.path().join("signing");
-    let sealing = keys_dir.path().join("sealing");
-    std::fs::write(&signing, [1; 32]).unwrap();
-    std::fs::write(&sealing, [2; 32]).unwrap();
-    let oauth = auth::Server::new(
-        pool.clone(),
-        ORIGIN.into(),
-        pds_url.clone(),
-        &signing,
-        &sealing,
-        fetcher.clone(),
-        Arc::clone(&resolver),
-    )
-    .unwrap();
-    let mut grant = Grant {
-        did: AUTHOR.into(),
-        handle: "author.motet.test".into(),
-        pds: pds_url.clone(),
-        issuer: pds_url.clone(),
-        token_endpoint: format!("{pds_url}/oauth/token"),
-        revocation_endpoint: None,
-        access_token: AUTHOR.into(),
-        refresh_token: "test-refresh-token".into(),
-        expires_at: Utc::now().timestamp() + 600,
-        scope: auth::login::SCOPE.into(),
-        dpop_private_key: vec![3; 32],
-    };
+    let oauth = test_auth(&pool, &pds_url, &fetcher, &resolver);
+    let mut grant = author_grant(&pds_url);
     let cookie = SessionStore::new(pool.clone(), [2; 32])
         .create_session(&grant, Utc::now() + ChronoDuration::hours(1))
         .await
@@ -655,6 +936,7 @@ async fn scene_controls_refuse_unauthorized_actors_and_removed_or_closed_admissi
     *mode.lock().await = HostReply::Legacy;
     check_scene_places(&app, &other_cookie, &tenor_url).await;
     check_ordered_opening(&app, &other_cookie, &narrowed_cookie, &tenor_url, &handle, &mode).await;
+    check_character_cast(&app, &other_cookie, &cookie, &tenor_url, &mode, &pds, &mut indexer).await;
     check_deletion(&app, &other_cookie, &tenor_url).await;
     pds_task.abort();
     tenor_task.abort();
@@ -689,7 +971,9 @@ async fn procedure(app: &axum::Router, cookie: &str, method: &str, input: &Value
         .header(header::ORIGIN, ORIGIN)
         .header(header::COOKIE, format!("__Host-motet_session={cookie}"))
         .header(header::CONTENT_TYPE, "application/json");
-    let request = if matches!(method, "manageWorld" | "deleteWorld")
+    let request = if cookie.contains('.') {
+        request.header("X-Motet-Account", AUTHOR)
+    } else if matches!(method, "manageWorld" | "deleteWorld")
         || (method == "openScene" && input.get("turnDays").is_some())
     {
         request.header("X-Motet-Account", OWNER)
@@ -704,7 +988,7 @@ async fn procedure(app: &axum::Router, cookie: &str, method: &str, input: &Value
         .oneshot(request)
         .await
         .expect("fixture router is infallible");
-    if matches!(method, "membership" | "listMemberWorlds") {
+    if matches!(method, "membership" | "listMemberWorlds" | "applications") {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
     }
     json_response(response).await
@@ -775,6 +1059,101 @@ async fn check_ordered_opening(
     let value = published_opening(tenor, &opened).await;
     assert_eq!(value.get("turnDays"), Some(&json!(7)));
     assert_eq!(value.get("cast"), Some(&json!([AUTHOR, OWNER])));
+}
+
+// An older host could silently discard a role. A stale projection must not let
+// a player publish the wrong character or fill in a deleted card's old name.
+async fn check_character_cast(
+    app: &axum::Router,
+    owner: &str,
+    player: &str,
+    tenor: &str,
+    mode: &Mutex<HostReply>,
+    pds: &AuthorPds,
+    indexer: &mut Indexer,
+) {
+    let key = "3jzfcijpj2z2a";
+    let collection = "at.motet.pilot.character";
+    let uri = format!("at://{AUTHOR}/{collection}/{key}");
+    let open = json!({"op":"roles","world":WORLD,"title":"Harbour","cast":[AUTHOR],"characters":[uri]});
+    *mode.lock().await = HostReply::Legacy;
+    let (_, reply) = procedure(app, owner, "openScene", &open).await;
+    assert_eq!(reply.get("error"), Some(&json!("CharacterCastUnavailable")));
+    *mode.lock().await = HostReply::Current;
+    let opened = successful_procedure(app, owner, "openScene", &open).await;
+    let scene = opened.get("scene").and_then(Value::as_str).expect("scene record key");
+    let cid = opened.get("cid").and_then(Value::as_str).expect("scene receipt CID");
+    let value = published_opening(tenor, &opened).await;
+    assert_eq!(value.get("characters"), Some(&json!([uri])));
+
+    let clear = json!({"op":"clear","world":WORLD,"scene":scene,"cast":[AUTHOR],"characters":[],"swapRecord":cid});
+    *mode.lock().await = HostReply::Disabled;
+    let (_, reply) = procedure(app, owner, "setSceneCast", &clear).await;
+    assert_eq!(reply.get("error"), Some(&json!("CharacterCastUnavailable")));
+    *mode.lock().await = HostReply::Current;
+    let op = atproto_record::tid::Tid::new().to_string();
+    let post = json!({"op":op,"world":WORLD,"scene":scene,
+        "body":"Wait here.","register":"in-character"});
+    let (_, refused) = procedure(app, player, "createPost", &post).await;
+    assert_eq!(refused.get("error"), Some(&json!("InvalidCharacter")));
+    assert!(!pds.posts.lock().await.contains_key(&op));
+
+    let card = json!({"$type":collection,"name":"Tern","createdAt":"2026-10-26T00:00:00Z"});
+    let mut entry = RecordEvent {
+        did: AUTHOR.into(),
+        rev: key.into(),
+        collection: collection.into(),
+        rkey: key.into(),
+        action: Action::Create,
+        cid: Some(
+            atproto_dasl::compute_cid_from_json(&card)
+                .expect("valid character")
+                .to_string(),
+        ),
+        record: Some(card),
+    };
+    indexer
+        .ingest(&[
+            Event::Record(RecordEvent {
+                did: WORLD.into(),
+                rev: atproto_record::tid::Tid::new().to_string(),
+                collection: SCENE_COLLECTION.into(),
+                rkey: scene.into(),
+                action: Action::Create,
+                cid: Some(cid.into()),
+                record: Some(value),
+            }),
+            Event::Record(entry.clone()),
+        ])
+        .await
+        .expect("project signed scene and card");
+    let page = async || {
+        let request = Request::get(format!("/xrpc/at.motet.pilot.getScene?actor={WORLD}&scene={scene}"))
+            .body(Body::empty())
+            .expect("scene request");
+        let (status, page) = json_response(app.clone().oneshot(request).await.expect("scene response")).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page.pointer("/scene/value/characters"), Some(&json!([uri])));
+        page
+    };
+    assert_eq!(
+        page().await.get("characters"),
+        Some(&json!([{"uri":uri,"name":"Tern"}]))
+    );
+    entry.rev = "3jzfcijpj2z2b".into();
+    entry.action = Action::Delete;
+    entry.cid = None;
+    entry.record = None;
+    indexer.ingest(&[Event::Record(entry)]).await.expect("delete character");
+    assert!(page().await.get("characters").is_none());
+
+    successful_procedure(app, owner, "setSceneCast", &clear).await;
+    assert_eq!(
+        successful_procedure(app, player, "createPost", &post)
+            .await
+            .get("status"),
+        Some(&json!("admitted"))
+    );
 }
 
 // Dropping or swapping the selected IDs would misfile the public scene. A retry
@@ -972,7 +1351,10 @@ async fn check_controls(app: &axum::Router, cookie: Option<&str>, permitted: Opt
         );
         let (status, controls) = json_response(response).await;
         assert_eq!(status, StatusCode::OK, "{controls}");
-        assert_eq!(controls, json!({"setCast":permitted, "close":permitted}));
+        assert_eq!(
+            controls,
+            json!({"setCast":permitted, "close":permitted, "characterCast":true})
+        );
     } else {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }

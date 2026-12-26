@@ -1,10 +1,69 @@
 <script module lang="ts">
-	import { createContext } from 'svelte';
+	import { createContext, onMount } from 'svelte';
+	import { MediaQuery } from 'svelte/reactivity';
 	import { browserWorldReaders, forWorld } from '#lib/motet/theme-reader.js';
+	import { themeMedia } from '#lib/motet/theme.js';
+	import {
+		getPreferences,
+		subscribePreferences,
+		type StoredPreferences
+	} from '#lib/motet/preferences.js';
 	import type { CompileOptions, Mode } from '@motet/design/engine';
 
-	export const [getCardReaders, setCardReaders, hasCardReaders] =
-		createContext<typeof browserWorldReaders>();
+	const [getCardReaders, provideCardReaders, hasCardReaders] =
+		createContext<ReturnType<typeof cardReaders>>();
+
+	// All shelves share one cookie read and one subscription for this visit to Home.
+	function cardReaders(initial?: typeof browserWorldReaders) {
+		let local = $state.raw<StoredPreferences>();
+		let overrides = $state.raw<ReturnType<typeof browserWorldReaders>>();
+
+		onMount(() => {
+			function refresh() {
+				try {
+					local = getPreferences();
+					overrides = browserWorldReaders();
+				} catch {
+					// If cookies are blocked, keep the last known settings or the server's first paint.
+				}
+			}
+
+			function restore(event: PageTransitionEvent) {
+				if (event.persisted) refresh();
+			}
+
+			refresh();
+
+			const unsubscribe = subscribePreferences((value) => {
+				local = value;
+			});
+
+			document.addEventListener('visibilitychange', refresh);
+			window.addEventListener('pageshow', restore);
+
+			return () => {
+				unsubscribe();
+				document.removeEventListener('visibilitychange', refresh);
+				window.removeEventListener('pageshow', restore);
+			};
+		});
+
+		return {
+			dark: new MediaQuery('(prefers-color-scheme: dark)'),
+			contrast: new MediaQuery('(prefers-contrast: more)'),
+			media: themeMedia(),
+			get defaults() {
+				return local;
+			},
+			get overrides() {
+				return overrides ?? initial?.() ?? [];
+			}
+		};
+	}
+
+	export function setCardReaders(initial: typeof browserWorldReaders) {
+		provideCardReaders(cardReaders(initial));
+	}
 
 	export const membershipRoles = new Map([
 		['owner', { label: 'Owner', icon: 'shield_person' }],
@@ -37,20 +96,13 @@
 	import { resolve } from '$app/paths';
 	import type { HostedWorld } from '#lib/member-play/api.js';
 	import { worldPitch } from '#lib/world-management/recruiting.js';
-	import { onMount, type Snippet } from 'svelte';
-	import { MediaQuery } from 'svelte/reactivity';
+	import type { Snippet } from 'svelte';
 	import { compileWorld } from '@motet/design/engine';
 	import type { at_motet_pilot_querydefs as defs } from '@motet/lexicons';
 	import { languages } from '#lib/components/motet/LanguagePicker.svelte';
 	import { worldHandle, worldLabel, worldName } from '#lib/motet/world-name.js';
-	import { declarations, themeRecord } from '#lib/motet/theme.js';
-	import {
-		DEFAULT_PREFERENCES,
-		getPreferences,
-		subscribePreferences,
-		toCompileOptions,
-		type StoredPreferences
-	} from '#lib/motet/preferences.js';
+	import { declarations, rememberTheme, themeRecord } from '#lib/motet/theme.js';
+	import { DEFAULT_PREFERENCES, toCompileOptions } from '#lib/motet/preferences.js';
 
 	let {
 		entry,
@@ -68,23 +120,15 @@
 		children?: Snippet;
 	} = $props();
 
-	const dark = new MediaQuery('(prefers-color-scheme: dark)');
-	const contrast = new MediaQuery('(prefers-contrast: more)');
-	let local = $state.raw<StoredPreferences>();
-	const initialReaders = hasCardReaders() ? getCardReaders() : undefined;
-	let overrides = $derived(initialReaders?.() ?? []);
-	const defaults = $derived(local ?? reader);
+	const readers = hasCardReaders() ? getCardReaders() : cardReaders();
+	const compile = rememberTheme(compileWorld, readers.media);
 
-	const prefs = $derived(forWorld(defaults, overrides.find(({ did }) => did === entry.did) ?? {}));
-
-	onMount(() => {
-		local = getPreferences();
-		overrides = browserWorldReaders();
-
-		return subscribePreferences((value) => {
-			local = value;
-		});
-	});
+	const prefs = $derived(
+		forWorld(
+			readers.defaults ?? reader,
+			readers.overrides.find(({ did }) => did === entry.did) ?? {}
+		)
+	);
 
 	const config = $derived(entry.config);
 
@@ -93,10 +137,10 @@
 		const record = themeRecord(config.theme);
 		const options = toCompileOptions(prefs);
 
-		return compileWorld(record, {
+		return compile(record, {
 			...options,
-			mode: cardMode(options.mode, record.palette.mode, dark.current),
-			contrast: contrast.current ? 'high' : options.contrast
+			mode: cardMode(options.mode, record.palette.mode, readers.dark.current),
+			contrast: readers.contrast.current ? 'high' : options.contrast
 		});
 	});
 

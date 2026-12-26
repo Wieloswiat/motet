@@ -7,6 +7,7 @@ import { DEFAULT_PREFERENCES } from '#lib/motet/preferences.js';
 import { nextTid } from '#lib/tid.js';
 import { changeDraft, readDraft } from '../[scene]/public-draft.js';
 import NewScene from './+page.svelte';
+import SceneCast from '../SceneCast.svelte';
 import type { PageProps } from './$types';
 
 const owner = { did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa', handle: 'al.test' };
@@ -135,27 +136,104 @@ it('recovers the exact scene opening after archive without offering to publish i
 	expect(sent).toEqual([sent[0], sent[0]]);
 });
 
+function card(author: string, name: string) {
+	const rkey = nextTid();
+
+	return { name, rkey, uri: `at://${author}/at.motet.pilot.character/${rkey}`, cid: 'bafy-card' };
+}
+
+const safety = {
+	revision: 'v1',
+	muted: [],
+	blocked: [],
+	words: [],
+	content: 'warn',
+	spoilers: 'warn'
+};
+
+// Checking only names would let a muted phrase in a sheet load its portrait.
+// A later mute must also cover the selected label without dropping the assignment.
+it('checks World sheets before loading portraits and keeps a hidden selection in the opening', async () => {
+	const pending = Promise.withResolvers<Response>();
+	const portraits: string[] = [];
+	const sent: string[] = [];
+	const visible = card(guest.did, 'Marin');
+	const hidden = card(guest.did, 'Fern');
+	const muted = 'did:web:quiet.test';
+
+	const characters = [
+		{ author: owner.did, card: card(owner.did, 'My reef') },
+		{ author: guest.did, card: { ...visible, sheet: { affiliation: 'Guild' } } },
+		{ author: guest.did, card: { ...hidden, hasPortrait: true, sheet: { affiliation: 'Reef' } } },
+		{ author: muted, card: { ...card(muted, 'Scout'), hasPortrait: true } }
+	];
+
+	let checks = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('getSceneControls'))
+			return Response.json({ setCast: false, close: false, characterCast: true });
+
+		if (url.includes('moderationSafety')) {
+			checks++;
+
+			return checks === 1
+				? pending.promise
+				: Response.json({ ...safety, muted: [muted], words: ['reef', 'guild'] });
+		}
+
+		if (url.includes('listWorldCharacters')) return Response.json({ characters });
+
+		if (url.includes('getCharacterPortrait')) portraits.push(url);
+
+		if (url.includes('openScene')) sent.push(String(init?.body));
+
+		return Response.error();
+	});
+	const screen = await draft();
+	expect(checks).toBe(0);
+	await screen.getByRole('button', { name: 'World characters' }).click();
+	await expect.element(screen.getByRole('button', { name: /My reef/ })).toBeVisible();
+	await expect.element(screen.getByText(/Marin|Fern|Scout/)).not.toBeInTheDocument();
+	pending.resolve(Response.json({ ...safety, muted: [muted], words: ['reef'] }));
+	await screen.getByRole('button', { name: /Marin/ }).click();
+	await expect.element(screen.getByText(/Fern|Scout/)).not.toBeInTheDocument();
+	window.dispatchEvent(new Event('motet:safety-changed'));
+	await expect.poll(() => checks).toBe(2);
+	await expect.element(screen.getByText('Checking safety settings…')).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: /Remove Hidden character/ }))
+		.toBeVisible();
+	await expect.element(screen.getByText(/Marin|Fern|Scout/)).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Open scene', exact: true }).click();
+	await expect.poll(() => sent.length).toBe(1);
+	expect(JSON.parse(sent[0])).toMatchObject({
+		cast: [owner.did, guest.did],
+		characters: [visible.uri]
+	});
+	expect(portraits).toEqual([]);
+});
+
 // A retry must not use a new op or leak prose in scene metadata. Picking a character
 // includes their player only once even if they have other cards in the same World.
-it('opens once with active places and the selected author, then waits for a separate public post', async () => {
+it('opens once with multiple roles per player and reviews the opening as the selected character', async () => {
+	const own = card(owner.did, 'Marin');
+	const others = ['Fern', 'Poppy'].map((name) => card(guest.did, name));
 	const sent: string[] = [];
 	const writes: string[] = [];
 	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
 
-		if (url.includes('listWorldCharacters')) {
-			const characters = ['Fern', 'Poppy'].map((name, i) => ({
-				author: guest.did,
-				handle: guest.handle,
-				card: {
-					name,
-					cid: 'bafy-card',
-					rkey: `key${i}`,
-					uri: `at://${guest.did}/at.motet.pilot.character/key${i}`
-				}
-			}));
+		if (url.includes('getSceneControls'))
+			return Response.json({ setCast: false, close: false, characterCast: true });
 
-			return Response.json({ characters });
+		if (url.includes('moderationSafety')) return Response.json(safety);
+
+		if (url.includes('listCharacters')) return Response.json({ characters: [own] });
+
+		if (url.includes('listWorldCharacters')) {
+			return Response.json({
+				characters: others.map((card) => ({ author: guest.did, handle: guest.handle, card }))
+			});
 		}
 
 		if (url.includes('openScene')) {
@@ -177,9 +255,11 @@ it('opens once with active places and the selected author, then waits for a sepa
 	await expect.element(place).toHaveValue('');
 	await expect.element(screen.getByRole('option', { name: retired.name })).not.toBeInTheDocument();
 	await place.selectOptions(location.id);
-	await screen.getByRole('button', { name: 'Find by character' }).click();
+	await screen.getByRole('button', { name: 'World characters' }).click();
 	await screen.getByRole('button', { name: /Fern/ }).click();
-	await expect.element(screen.getByRole('button', { name: /Poppy/ })).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: /Poppy/ }).click();
+	await screen.getByRole('button', { name: 'My characters' }).click();
+	await screen.getByRole('button', { name: /Marin/ }).click();
 	await screen.getByRole('button', { name: 'Move @bea.test up' }).click();
 	const open = screen.getByRole('button', { name: 'Open scene', exact: true });
 	await open.click();
@@ -192,18 +272,93 @@ it('opens once with active places and the selected author, then waits for a sepa
 	await expect.element(place).toBeDisabled();
 	await open.click();
 	await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toHaveValue(prose);
+	await expect
+		.element(screen.getByRole('combobox', { name: 'Character', exact: true }))
+		.toHaveValue(own.uri);
+	await expect.element(screen.getByRole('option', { name: /Fern|Poppy/ })).not.toBeInTheDocument();
 	expect(sent).toEqual([sent[0], sent[0], sent[0]]);
 	expect(JSON.parse(sent[0])).toEqual({
 		world,
 		title: 'Night watch',
 		op: expect.any(String),
 		cast: [guest.did, owner.did],
+		characters: [others[0].uri, others[1].uri, own.uri],
 		turnDays: 7,
 		location: location.id,
 		arc: arc.id
 	});
 	expect(writes).toEqual([]);
 	expect(JSON.stringify(localStorage)).not.toContain(prose);
+});
+
+// A scene at its player limit can still take roles for those players.
+// A single capacity check either blocks those roles or overfills the cast.
+it('allows only existing players’ characters when the cast is full', async () => {
+	const cast = [owner.did, ...Array.from({ length: 99 }, (_, i) => `did:web:player${i}.test`)];
+
+	const characters = [
+		{ author: owner.did, handle: owner.handle, card: card(owner.did, 'Ivy') },
+		{ author: guest.did, handle: guest.handle, card: card(guest.did, 'Fern') }
+	];
+
+	vi.stubGlobal('fetch', async () => Response.json({ characters }));
+
+	const screen = await render(SceneCast, {
+		getFilters: () => safety,
+		actor: owner.did,
+		world,
+		cast,
+		characters: [],
+		characterCast: true,
+		name: (did: string) => did,
+		disabled: false
+	});
+
+	await screen.getByRole('button', { name: 'World characters' }).click();
+	const extra = screen.getByRole('button', { name: /Fern/ });
+	await expect.element(extra).toBeDisabled();
+	await screen.getByRole('button', { name: /Ivy/ }).click();
+	await expect.element(screen.getByRole('button', { name: /Remove Ivy/ })).toBeVisible();
+	await screen.getByRole('button', { name: 'Remove did:web:player0.test from cast' }).click();
+	await expect.element(extra).toBeEnabled();
+});
+
+// A host downgrade cannot silently turn a character scene into a player-only scene.
+it('keeps the assigned opener and prose until the player explicitly removes the role', async () => {
+	const sent: string[] = [];
+	const rkey = nextTid();
+	const uri = `at://${owner.did}/at.motet.pilot.character/${rkey}`;
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url.includes('getSceneControls'))
+			return Response.json({ setCast: false, close: false, characterCast: true });
+
+		if (url.includes('listCharacters'))
+			return Response.json({ characters: [{ name: 'Ivy', uri, rkey, cid: 'card' }] });
+
+		if (url.includes('openScene')) {
+			sent.push(String(init.body));
+
+			if (sent.length === 1)
+				return Response.json({ error: 'CharacterCastUnavailable' }, { status: 409 });
+
+			return Response.json(receipt);
+		}
+
+		return Response.json({ accounts: [owner] });
+	});
+	const screen = await draft();
+	await screen.getByRole('button', { name: 'My characters' }).click();
+	await screen.getByRole('button', { name: /Ivy/ }).click();
+	const open = screen.getByRole('button', { name: 'Open scene' });
+	await open.click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/doesn’t support character/);
+	await screen.getByRole('button', { name: /Remove Ivy/ }).click();
+	await open.click();
+	await expect.element(screen.getByRole('textbox', { name: 'Write a post' })).toHaveValue(prose);
+	expect(sent).toHaveLength(2);
+	expect(JSON.parse(sent[0])).toMatchObject({ cast: [owner.did], characters: [uri] });
+	expect(JSON.parse(sent[1])).toMatchObject({ cast: [owner.did] });
+	expect(JSON.parse(sent[1])).not.toHaveProperty('characters');
 });
 
 const unpicked = 'did:plc:dddddddddddddddddddddddd';

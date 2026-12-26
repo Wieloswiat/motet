@@ -102,7 +102,7 @@
 			{/if}
 			{#if current.revision !== result.revision}
 				<p>
-					The form or rules changed.
+					The form, character sheet or rules changed.
 					{#if intakeClosed}
 						Ask for changes so the player can resubmit.
 					{:else if !approvalsClosed}

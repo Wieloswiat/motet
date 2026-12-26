@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use axum::Json;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse as _, Response};
 use motet_lexicons::at_motet_pilot_play_applications::{ApplicationsInput, ApplicationsOutput};
 use motet_lexicons::at_motet_pilot_play_deleteworld::{DeleteWorldInput, DeleteWorldOutput};
@@ -50,25 +51,46 @@ pub(super) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
         .method(DELETION, delete)
 }
 
-pub(crate) async fn session(
+// A saved account keeps its session reference when the browser switches.
+// Keep the original cookie and selected actor alongside it for each World call.
+pub(crate) struct BrowserSession<'a> {
+    pub(crate) reference: SessionRef,
+    headers: &'a HeaderMap,
+    actor: &'a str,
+}
+
+impl BrowserSession<'_> {
+    async fn check(&self, state: &State, target: &Target, method: &str) -> Result<(), XrpcError> {
+        state
+            .auth
+            .check_browser_rpc(self.headers, self.actor, target.audience(), method)
+            .await
+    }
+}
+
+pub(crate) async fn session<'a>(
     state: &State,
-    caller: &Caller,
-    input: &Input,
+    caller: &'a Caller,
+    input: &'a Input,
     actor: &str,
-) -> Result<SessionRef, XrpcError> {
+) -> Result<BrowserSession<'a>, XrpcError> {
     let Caller::AppviewSession { did, .. } = caller else {
         return Err(XrpcError::AuthRequired);
     };
     if actor != did || !auth::matches_account(&input.headers, did, true) {
         return Err(forbidden());
     }
-    let (_, session) = state.auth.delegated_session(caller, &input.headers).await?;
-    Ok(session)
+    let (_, reference) = state.auth.delegated_session(caller, &input.headers).await?;
+    Ok(BrowserSession {
+        reference,
+        headers: &input.headers,
+        actor: did,
+    })
 }
 
 pub(crate) async fn send(
     state: &State,
-    session: &SessionRef,
+    session: &BrowserSession<'_>,
     world: &str,
     method: &str,
     request: &(impl Serialize + Sync),
@@ -79,7 +101,7 @@ pub(crate) async fn send(
 
 pub(super) async fn send_to(
     state: &State,
-    session: &SessionRef,
+    session: &BrowserSession<'_>,
     target: &Target,
     method: &str,
     request: &(impl Serialize + Sync),
@@ -87,11 +109,14 @@ pub(super) async fn send_to(
     let token = state
         .auth
         .pds()
-        .scoped_service_token_by_ref(session, target.audience(), method)
+        .scoped_service_token_by_ref(&session.reference, target.audience(), method)
         .await
         .map_err(service_token_error)?;
     let body = serde_json::to_value(request).map_err(|_| XrpcError::Internal)?;
-    state
+    // Either the PDS or the World can be slow. A switch during the first
+    // wait must prevent a write; one during the second must withhold answers.
+    session.check(state, target, method).await?;
+    let reply = state
         .client
         .post(target, &token, method, &body)
         .await
@@ -99,7 +124,14 @@ pub(super) async fn send_to(
             // Never echo a remote validation message that may contain an answer.
             ClientError::InvalidRequest(_) => invalid("the World refused this request"),
             other => client_error(other),
-        })
+        })?;
+    // The World may have committed the operation. A preflight refusal here
+    // would let the browser retry with a new ID and create a second copy.
+    match session.check(state, target, method).await {
+        Ok(()) => Ok(reply),
+        Err(_) if body.get("op").is_some() => Err(upstream()),
+        Err(error) => Err(error),
+    }
 }
 
 async fn manage(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
@@ -137,7 +169,7 @@ async fn manage(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
 
 pub(crate) async fn current_settings(
     state: &State,
-    session: &SessionRef,
+    session: &BrowserSession<'_>,
     input: &Input,
     actor: &str,
     world: &str,
@@ -163,7 +195,7 @@ pub(crate) async fn current_settings(
 
 async fn settings(
     state: &State,
-    session: &SessionRef,
+    session: &BrowserSession<'_>,
     target: &Target,
     request: &ManageWorldInput,
 ) -> Result<ManageWorldOutput, XrpcError> {
@@ -230,6 +262,7 @@ async fn apply(state: Arc<State>, caller: Caller, input: Input) -> Result<Respon
         version: form.version,
         member: form.member,
         answers: form.answers,
+        keep_draft: form.keep_draft,
         note: form.note,
         cursor: form.cursor,
         extra: form.extra,
@@ -315,6 +348,38 @@ mod tests {
         assert!(!matches_application(&request, reviewer, &reply));
         reply.reviewer = None;
         assert!(matches_application(&request, "did:web:owner.test", &reply));
+    }
+
+    /// The host might return the applicant's draft alongside the decision.
+    /// Reject it even if the application itself names the expected player.
+    #[test]
+    fn a_draft_belongs_only_in_the_accepted_players_status() {
+        let player = "did:web:player.test";
+        let status: ApplicationsInput =
+            serde_json::from_value(json!({"world":"did:web:game.test","action":"status"})).unwrap();
+        let decision = serde_json::from_value(json!({
+            "world":"did:web:game.test", "action":"accept", "member":player,
+            "op":"approve", "version":"3jzfcijpj2z2a", "revision":"current"
+        }))
+        .unwrap();
+        let mut reply: ApplicationsOutput = serde_json::from_value(json!({
+            "world":"did:web:game.test","revision":"current","closed":true,"member":true,"joinPolicy":"invite",
+            "details":{"displayName":"The watch","joinPolicy":"invite"}, "draft":{"name":"Tern"},
+            "applications":[{"member":player,"version":"3jzfcijpj2z2b","revision":"old",
+                "status":"accepted","updatedAt":"2026-01-02T03:04:05Z"}]
+        }))
+        .unwrap();
+        assert!(matches_application(&status, player, &reply));
+        assert!(!matches_application(&decision, "did:web:owner.test", &reply));
+        reply.applications[0].status = "withdrawn".into();
+        assert!(!matches_application(&status, player, &reply));
+        reply.applications[0].status = "accepted".into();
+        reply.draft = Some(
+            serde_json::from_value(json!({"name":"Tern", "fields":[],
+            "answers":[{"id":"pace","value":["Daily"]}]}))
+            .unwrap(),
+        );
+        assert!(!matches_application(&status, player, &reply));
     }
 
     /// An owner-only list accidentally returned to a status request would

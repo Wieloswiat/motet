@@ -4,7 +4,7 @@
 	import SafePost from '#lib/moderation/SafePost.svelte';
 	import Actions from './Actions.svelte';
 	import SceneTurn from './SceneTurn.svelte';
-	import ScenePost from './ScenePost.svelte';
+	import ScenePost, { postText } from './ScenePost.svelte';
 	import ReportForm from '#lib/moderation/ReportForm.svelte';
 	import type { Filters, ReportTarget } from '#lib/moderation/api.js';
 	import { recordObject } from '#lib/moderation/reading.js';
@@ -14,7 +14,7 @@
 	import WorldNav from '../../WorldNav.svelte';
 	import { Dialog } from '@ark-ui/svelte/dialog';
 	import { resolve } from '$app/paths';
-	import { flushSync, onMount, tick, untrack } from 'svelte';
+	import { flushSync, getAbortSignal, onDestroy, onMount, tick, untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import {
 		at_motet_pilot_createpost,
@@ -33,10 +33,17 @@
 	} from '#lib/motet/preferences.js';
 	import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
 	import { cursorBefore, readPlaces, setPlace, type Place } from '../reading.js';
-	import { decodePost, decodeScene } from '../records.js';
+	import {
+		characterLabel,
+		decodePost,
+		decodeScene,
+		visibleCharacter,
+		type CastCharacter
+	} from '../records.js';
 	import { subscribeAccounts } from '#lib/components/accounts.js';
 	import { playerLabels } from '#lib/components/players.js';
-	import CastPicker from '#lib/member-play/CastPicker.svelte';
+	import { sceneControls, type SceneControls } from '../scene-controls.js';
+	import SceneCast from '../SceneCast.svelte';
 	import PublicComposer from './PublicComposer.svelte';
 	import type { PageProps } from './$types';
 
@@ -52,7 +59,11 @@
 	);
 
 	let cursor = $state<string | undefined>(untrack(() => data.scenePage?.cursor));
-	let scene = $derived(scenePage ? decodeScene(scenePage.scene, data.world.did) : null);
+
+	let scene = $derived(
+		scenePage ? decodeScene(scenePage.scene, data.world.did, scenePage.characters) : null
+	);
+
 	let saved = $state<Place>();
 	let saveFailed = $state<Place>();
 	let sceneLoading = $state(false);
@@ -149,9 +160,15 @@
 	let postController: AbortController | null = null;
 	let moreController: AbortController | null = null;
 	let controlController: AbortController | null = null;
+	let controlScope: string | undefined;
+	let pageSignal: AbortSignal;
+
+	onDestroy(() => controlController?.abort());
+
 	let castVersion = $state<string>();
 	let cast = $state<string[]>([]);
-	let picker = $state<CastPicker>();
+	let characters = $state<CastCharacter[]>([]);
+	let picker = $state<SceneCast>();
 	let editForm = $state<HTMLFormElement>();
 	let editCastButton = $state<HTMLButtonElement | null>(null);
 	let controlPending = $state(false);
@@ -167,7 +184,36 @@
 				data.scenePage.world.config?.archived === true)
 	);
 
-	const readOnly = $derived(closed || archived);
+	const readOnly = $derived(scene?.state !== 'open' || closed || archived);
+
+	// Fetch grants after navigation. A post refresh can replace the record
+	// without changing the visit or interrupting an edit to the cast.
+	const currentScene = $derived(scene?.key);
+
+	const visit = $derived(
+		!hideTurns && turnPage === data && data.session && currentScene === data.sceneKey && !readOnly
+			? { actor: data.session.did, world: data.world.did }
+			: undefined
+	);
+
+	let access = $state.raw<{ visit: typeof visit; grants: SceneControls | null }>();
+	const grants = $derived(visit && access?.visit === visit ? access.grants : undefined);
+
+	$effect(() => {
+		const request = visit;
+
+		if (!request) return;
+		const controller = new AbortController();
+		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+		void sceneControls(request.actor, request.world, signal)
+			.catch(() => null)
+			.then((value) => {
+				if (!controller.signal.aborted && request === visit)
+					access = { visit: request, grants: value };
+			});
+
+		return () => controller.abort();
+	});
 
 	let controlOperation = $state<
 		| { kind: 'cast'; input: at_motet_pilot_setscenecast.SetSceneCastInput; cid?: string }
@@ -211,6 +257,7 @@
 	});
 
 	$effect(() => {
+		pageSignal = getAbortSignal();
 		const initialPage = data.scenePage;
 		const actor = data.world.did;
 		const sceneKey = data.sceneKey;
@@ -233,14 +280,23 @@
 		postStatus = '';
 		submitting = false;
 		moreLoading = false;
-		castVersion = undefined;
-		cast = [];
-		controlPending = false;
-		controlError = '';
-		controlStatus = '';
-		controlOperation = undefined;
-		closeAcknowledged = false;
-		closeDialogOpen = false;
+		// A link to another place in the same scene changes the page, not
+		// the identity of an unresolved cast change or close request.
+		const scope = JSON.stringify([data.session?.did, actor, sceneKey]);
+
+		if (controlScope !== scope) {
+			controlScope = scope;
+			controlController?.abort();
+			castVersion = undefined;
+			cast = [];
+			characters = [];
+			controlPending = false;
+			controlError = '';
+			controlStatus = '';
+			controlOperation = undefined;
+			closeAcknowledged = false;
+			closeDialogOpen = false;
+		}
 
 		if (!initialPage) startScenePoll(actor, sceneKey);
 
@@ -248,7 +304,6 @@
 			sceneController?.abort();
 			postController?.abort();
 			moreController?.abort();
-			controlController?.abort();
 		};
 	});
 
@@ -270,6 +325,9 @@
 		saved = next ?? undefined;
 	}
 
+	// Bind the original source only to posts actually revealed by SafePost.
+	const sources = new WeakMap<Element, string>();
+
 	function download() {
 		if (!stream || !scene) return;
 		// A muted, unopened or filtered post must not enter the file. Do not fetch extra pages.
@@ -277,13 +335,19 @@
 
 		for (const article of stream.querySelectorAll('article')) {
 			const prose = article.querySelector('.m-post__body');
+			const source = sources.get(article);
 
-			if (!prose || article.closest('details:not([open])') || !article.getClientRects().length)
+			if (
+				!prose ||
+				!source ||
+				article.closest('details:not([open])') ||
+				!article.getClientRects().length
+			)
 				continue;
 			lines.push(
 				'',
 				`${article.getAttribute('aria-label')} · ${article.querySelector('time')?.textContent}`,
-				prose.textContent ?? ''
+				source
 			);
 		}
 
@@ -422,6 +486,12 @@
 		}
 	}
 
+	function refusal(reason?: string) {
+		return reason === 'InvalidCharacter'
+			? 'The World refused this character. The post may still be public on your account.'
+			: `Refused: ${reason ?? 'No reason was provided.'}`;
+	}
+
 	async function waitForPost(
 		actor: string,
 		sceneKey: string,
@@ -458,7 +528,7 @@
 						throw new Error('Post status refers to a different version.');
 
 					if (status.status === 'refused') {
-						postStatus = `Refused: ${status.reason ?? 'No reason was provided.'}`;
+						postStatus = refusal(status.reason);
 
 						return;
 					}
@@ -558,6 +628,25 @@
 		return handle ? `@${handle}` : `Player · ${did.slice(-8)}`;
 	}
 
+	const roles = $derived(Map.groupBy(scene?.characters ?? [], (role) => role.author));
+
+	const safetyActor = $derived(
+		posts.length ||
+			(castVersion && grants?.characterCast) ||
+			scene?.characters?.some((role) => role.author !== data.session?.did)
+			? data.session?.did
+			: undefined
+	);
+
+	function castName(did: string, filters: Filters | undefined) {
+		const names = roles
+			.get(did)
+			?.filter((role) => visibleCharacter(role, data.session?.did, filters))
+			.map(characterLabel);
+
+		return names?.length ? `${names.join(', ')} · ${playerName(did)}` : playerName(did);
+	}
+
 	const prefs = localPreferences();
 
 	function editCast(): void {
@@ -565,11 +654,13 @@
 		// Posting can refresh the scene while the editor still shows the previous cast.
 		castVersion = scenePage.scene.cid;
 		cast = [...new Set(scene.cast)];
+		characters = scene.characters ?? [];
 		void tick().then(() => editForm?.querySelector('input')?.focus());
 	}
 
 	function cancelCastEdit(): void {
 		castVersion = undefined;
+		controlError = '';
 		void tick().then(() => editCastButton?.focus());
 	}
 
@@ -579,7 +670,7 @@
 		if (
 			readOnly ||
 			!castVersion ||
-			!data.sceneControls?.setCast ||
+			!grants?.setCast ||
 			controlOperation ||
 			controlPending ||
 			!picker?.includePlayer()
@@ -592,7 +683,8 @@
 				scene: data.sceneKey,
 				op: crypto.randomUUID(),
 				swapRecord: castVersion,
-				cast: [...cast]
+				cast: [...cast],
+				characters: grants.characterCast === true ? characters.map(({ uri }) => uri) : undefined
 			}
 		};
 		void runControl();
@@ -609,7 +701,7 @@
 		)
 			return;
 
-		if (!scenePage || !data.sceneControls?.close || controlOperation || controlPending) return;
+		if (!scenePage || !grants?.close || controlOperation || controlPending) return;
 		controlOperation = {
 			kind: 'close',
 			input: {
@@ -632,11 +724,12 @@
 		return procedure<typeof input, at_motet_pilot_closescene.CloseSceneOutput>(
 			method,
 			input,
-			AbortSignal.any([signal, AbortSignal.timeout(pollBudget)])
+			AbortSignal.any([signal, AbortSignal.timeout(pollBudget)]),
+			data.session?.did
 		);
 	}
 
-	async function runControl(): Promise<void> {
+	async function runControl(retry = false): Promise<void> {
 		const operation = controlOperation;
 
 		if (!operation || controlPending) return;
@@ -669,20 +762,29 @@
 			const deadline = Date.now() + pollBudget;
 
 			while (!controller.signal.aborted && Date.now() < deadline) {
-				const result = await getPage(
-					operation.input.world,
-					operation.input.scene,
-					undefined,
-					controller.signal,
-					deadline
-				);
+				// Navigation cancels only this read. Keep checking the saved CID at the new place.
+				const signal = AbortSignal.any([controller.signal, pageSignal]);
 
-				if (controller.signal.aborted) return;
+				let result: at_motet_pilot_getscene.GetSceneOutput;
+
+				try {
+					result = await getPage(
+						operation.input.world,
+						operation.input.scene,
+						undefined,
+						signal,
+						deadline
+					);
+				} catch (cause) {
+					if (signal.aborted) continue;
+					throw cause;
+				}
+
+				if (signal.aborted) continue;
 
 				if (result.scene.cid === operation.cid) {
+					// A cast edit or close must not rewind posts loaded beyond the first page.
 					scenePage = result;
-					posts = result.posts;
-					cursor = result.cursor;
 					controlOperation = undefined;
 					castVersion = undefined;
 					controlStatus = operation.kind === 'close' ? 'Scene closed.' : 'Cast updated.';
@@ -700,6 +802,21 @@
 		} catch (cause) {
 			if (!controller.signal.aborted) {
 				controlStatus = '';
+				// A refusal after a lost reply can't settle the original attempt.
+
+				if (
+					!retry &&
+					!operation.cid &&
+					cause instanceof XrpcError &&
+					cause.error === 'InvalidSwap' &&
+					cause.status === 400
+				) {
+					controlOperation = undefined;
+					controlError = 'The scene changed. Your changes weren’t saved.';
+
+					return;
+				}
+
 				const detail = cause instanceof Error ? cause.message : 'Could not update this scene.';
 				controlError = `${detail} ${operation.cid ? 'Retry checking the saved update.' : 'Retry sends the same scene change, not a new operation.'}`;
 			}
@@ -711,7 +828,7 @@
 	async function createPost(
 		draft: at_motet_pilot_createpost.CreatePostInput,
 		onadmitted: () => void,
-		onunsent: () => void
+		onunsent: (character?: boolean) => void
 	): Promise<void> {
 		if (
 			!data.session ||
@@ -719,6 +836,7 @@
 			draft.world !== data.world.did ||
 			draft.scene !== data.sceneKey ||
 			!writable ||
+			controlOperation ||
 			controlPending ||
 			submitting ||
 			moreLoading ||
@@ -736,12 +854,12 @@
 			const result = await procedure<
 				at_motet_pilot_createpost.CreatePostInput,
 				at_motet_pilot_createpost.CreatePostOutput
-			>(at_motet_pilot_createpost.CreatePostNsid, draft);
+			>(at_motet_pilot_createpost.CreatePostNsid, draft, controller.signal, draft.author);
 
 			if (controller.signal.aborted) return;
 
 			if (result.status === 'refused') {
-				postStatus = `Refused: ${result.reason ?? 'No reason was provided.'}`;
+				postStatus = refusal(result.reason);
 
 				return;
 			}
@@ -790,8 +908,14 @@
 
 			const error = cause instanceof XrpcError ? cause : undefined;
 
-			if (error?.status === 409 && error.error === 'PublicPostNotSent') {
-				onunsent();
+			if (
+				error?.status === 409 &&
+				['PublicPostNotSent', 'CharacterNotSent'].includes(error.error)
+			) {
+				onunsent(error.error === 'CharacterNotSent');
+			} else if (error?.status === 400 && error.error === 'InvalidCharacter') {
+				postStatus =
+					'The cast changed. Check for an earlier post before choosing an assigned character.';
 			} else if (error?.status === 503 && error.error === 'PublicPostQueued') {
 				postStatus =
 					'Your post is still queued. Motet will retry automatically. Don’t post it again.';
@@ -818,7 +942,10 @@
 {#snippet identity(did: string)}
 	<details class="account">
 		<summary><bdi>{playerName(did)}</bdi></summary>
-		<bdi>{did}</bdi>
+		<a
+			href={resolve('/profile/[author]', { author: encodeURIComponent(did) })}
+			data-sveltekit-preload-data="false"><bdi>{did}</bdi></a
+		>
 	</details>
 {/snippet}
 
@@ -840,17 +967,30 @@
 	</div>
 {/snippet}
 
-{#snippet face(member: string)}
+{#snippet face(member: string, filters: Filters | undefined)}
+	{@const label = castName(member, filters)}
 	<span
-		class="m-avatar m-avatar--kind_account m-avatar--size_sm"
+		class="m-avatar m-avatar--kind_{roles.has(member) ? 'character' : 'account'} m-avatar--size_sm"
 		aria-hidden="true"
-		title={playerName(member)}>{playerName(member).replace(/^@/, '')[0]?.toUpperCase()}</span
+		title={label}>{Array.from(label.replace(/^@/, ''))[0]?.toUpperCase()}</span
 	>
 {/snippet}
 
 <div class="m-world__root">
 	<main class="m-world__page scene-page" id="main-content" tabindex="-1">
 		<WorldNav world={data.world} {archived} current="All scenes" />
+		{#key data.session?.did}
+			<SafetyReader
+				actor={safetyActor}
+				page={data.scenePage}
+				items={posts}
+				onfailure={closeReport}
+				{children}
+			/>
+		{/key}
+	</main>
+
+	{#snippet children(checked: typeof posts | undefined, filters: Filters | undefined)}
 		{#if !scenePage}
 			<section class="state-card">
 				<h1>Scene is appearing</h1>
@@ -930,11 +1070,14 @@
 					{@render laneButtons()}
 				</div>
 				{#if !focusMode}<a class="cast-strip" href="#cast-heading">
-						{#each scene.cast.slice(0, 4) as member, index (index)}{@render face(member)}{/each}
+						{#each scene.cast.slice(0, 4) as member, index (index)}{@render face(
+								member,
+								filters
+							)}{/each}
 						{#if currentPlayer}
 							<span class="m-flag m-flag--kind_turn"
 								>{#if currentPlayer === data.session?.did}Your turn{:else}<bdi
-										>{playerName(currentPlayer)}</bdi
+										>{castName(currentPlayer, filters)}</bdi
 									> is up{/if}</span
 							>
 						{:else}Cast · {scene.cast.length}{/if}
@@ -980,78 +1123,71 @@
 							<p class="empty-note">No posts have been admitted yet.</p>
 						{/if}
 						{#if posts.length}
-							{#key data.session?.did}
-								<SafetyReader
-									actor={data.session?.did}
-									page={data.scenePage}
-									items={posts}
-									onfailure={closeReport}
+							{#if report && report.target.actor === data.session?.did}
+								<ReportForm
+									{...report.target}
+									checking={!filters}
+									showExcerpt={report.filters === filters}
+									close={closeReport}
+								/>
+							{/if}
+							{@const visible = checked === posts ? filtered : filterPosts(checked ?? [])}
+							{#if checked && !visible.length}<p class="empty-note">
+									No posts in this lane on this page.
+								</p>{/if}
+							{#each visible as { post, content }, index (`${post.uri}:${post.cid}:${index}`)}
+								<div
+									class="post-place"
+									id={index === visible.length - 1 ? 'latest-post' : undefined}
 								>
-									{#snippet children(checked, filters)}
-										{#if report && report.target.actor === data.session?.did}
-											<ReportForm
-												{...report.target}
-												checking={!filters}
-												showExcerpt={report.filters === filters}
-												close={closeReport}
-											/>
-										{/if}
-										{@const visible = checked === posts ? filtered : filterPosts(checked ?? [])}
-										{#if checked && !visible.length}<p class="empty-note">
-												No posts in this lane on this page.
-											</p>{/if}
-										{#each visible as { post, content }, index (`${post.uri}:${post.cid}:${index}`)}
-											<div
-												class="post-place"
-												id={index === visible.length - 1 ? 'latest-post' : undefined}
-											>
-												<SafePost
-													author={post.author}
-													text={`${post.authorName ?? ''} ${content?.characterKey && post.characterName ? post.characterName : ''} ${content?.body ?? ''}`}
-													record={post.value}
-												>
-													{#if atPlace(saved, post.place)}
-														<div class="new-line" role="separator">Your saved place</div>
-													{:else if index}
-														<div class="m-divider__root" role="separator">
-															<span class="m-divider__line"></span><span class="m-divider__motif"
-															></span><span class="m-divider__line"></span>
-														</div>
-													{/if}
-													{#if content}
-														<ScenePost
-															{post}
-															{content}
-															actor={data.session?.did}
-															{identity}
-															author={playerName(post.author)}
-															date={prefs.dateLabel(content.createdAt)}
-															marked={atPlace(saved, post.place)}
-															failed={atPlace(saveFailed, post.place)}
-															save={(unread) => togglePlace(post.place, unread)}
-															onreport={(target) => (report = { target, filters })}
-															path={`${scenePath}?from=${post.place.epoch}:${post.place.seq}`}
-															parent={replyPlace(post)}
-															target={{
-																world: worldParam,
-																scene: encodeURIComponent(data.sceneKey)
-															}}
-															reply={writable
-																? (quote) =>
-																		composer?.answer(post, quote ? content.body : undefined)
-																: undefined}
-														/>
-													{:else}
-														<p class="empty-note">
-															This admitted post cannot be displayed because its record is invalid.
-														</p>
-													{/if}
-												</SafePost>
+									<SafePost
+										author={post.author}
+										text={`${post.authorName ?? ''} ${content?.characterKey && post.characterName ? post.characterName : ''} ${content?.body ?? ''} ${content && filters?.words.length ? postText(content.body, content.register) : ''}`}
+										record={post.value}
+									>
+										{#if atPlace(saved, post.place)}
+											<div class="new-line" role="separator">Your saved place</div>
+										{:else if index}
+											<div class="m-divider__root" role="separator">
+												<span class="m-divider__line"></span><span class="m-divider__motif"
+												></span><span class="m-divider__line"></span>
 											</div>
-										{/each}
-									{/snippet}
-								</SafetyReader>
-							{/key}
+										{/if}
+										{#if content}
+											<ScenePost
+												{sources}
+												{post}
+												{content}
+												actor={data.session?.did}
+												{identity}
+												author={playerName(post.author)}
+												date={prefs.dateLabel(content.createdAt)}
+												marked={atPlace(saved, post.place)}
+												failed={atPlace(saveFailed, post.place)}
+												save={(unread) => togglePlace(post.place, unread)}
+												onreport={(target) => (report = { target, filters })}
+												path={`${scenePath}?from=${post.place.epoch}:${post.place.seq}`}
+												parent={replyPlace(post)}
+												target={{
+													world: worldParam,
+													scene: encodeURIComponent(data.sceneKey)
+												}}
+												reply={writable
+													? (quote) =>
+															composer?.answer(
+																post,
+																quote ? postText(content.body, content.register) : undefined
+															)
+													: undefined}
+											/>
+										{:else}
+											<p class="empty-note">
+												This admitted post cannot be displayed because its record is invalid.
+											</p>
+										{/if}
+									</SafePost>
+								</div>
+							{/each}
 						{/if}
 						{#if cursor}
 							<div class="more-wrap">
@@ -1086,6 +1222,8 @@
 							<p class="empty-note" role="status">
 								This scene is closed. New posts are not accepted.
 							</p>
+						{:else if scene.state !== 'open'}
+							<p class="empty-note" role="status">This scene isn't open for posting.</p>
 						{/if}
 						{#if !closed && controlOperation?.kind === 'close'}
 							<p class="empty-note" role="status">
@@ -1101,12 +1239,14 @@
 								<PublicComposer
 									bind:this={composer}
 									{placeOf}
+									characters={scene.characters}
 									requestedCharacter={data.requestedCharacter}
 									player={playerName(data.session.did)}
 									closed={!writable}
 									author={data.session.did}
 									world={data.world.did}
 									scene={data.sceneKey}
+									castPending={controlOperation?.kind === 'cast'}
 									blocked={submitting || moreLoading || controlPending}
 									onpost={createPost}
 								/>
@@ -1132,8 +1272,24 @@
 						<ul class="cast-list">
 							{#each scene.cast as member, index (`${member}:${index}`)}
 								<li class="cast-member">
-									{@render face(member)}
-									{@render identity(member)}
+									{@render face(member, filters)}
+									<div class="cast-names">
+										{#each roles.get(member) ?? [] as role (role.uri)}
+											{#if !visibleCharacter(role, data.session?.did, filters)}
+												<span>Hidden character</span>
+											{:else if role.name}
+												<a
+													href={resolve('/characters/public/[author]/[rkey]', {
+														author: encodeURIComponent(member),
+														rkey: role.uri.split('/')[4]
+													})}><bdi>{role.name}</bdi></a
+												>
+											{:else}
+												<span>{characterLabel(role)}</span>
+											{/if}
+										{/each}
+										{@render identity(member)}
+									</div>
 									{#if member === currentPlayer}
 										<span class="m-flag m-flag--kind_turn"
 											>{member === data.session?.did ? 'Your turn' : 'Up next'}</span
@@ -1154,7 +1310,7 @@
 									cid={scenePage.scene.cid}
 									days={scene.turnDays}
 									cast={scene.cast}
-									{playerName}
+									playerName={(did) => castName(did, filters)}
 									dateLabel={prefs.dateLabel}
 									disabled={!!controlOperation || controlPending || submitting}
 								/>
@@ -1171,19 +1327,22 @@
 							</p>
 						</section>
 					{/if}
-					{#if data.session && !readOnly && (data.sceneControls?.setCast || data.sceneControls?.close)}
+					{#if data.session && !readOnly && (grants?.setCast || grants?.close)}
 						<section
 							class="rail-card"
 							aria-labelledby="controls-heading"
 							aria-busy={controlPending}
 						>
 							<h2 id="controls-heading" class="rail-title">Scene controls</h2>
-							{#if data.session && data.sceneControls.setCast}
+							{#if data.session && grants.setCast}
 								{#if castVersion}
 									<form class="control-form" bind:this={editForm} onsubmit={saveCast}>
-										<CastPicker
+										<SceneCast
 											actor={data.session.did}
-											publicWorld={focusMode || hideTurns ? undefined : data.world.did}
+											world={focusMode || hideTurns ? undefined : data.world.did}
+											characterCast={grants.characterCast === true}
+											getFilters={() => filters}
+											bind:characters
 											opener={scene.openedBy}
 											bind:cast
 											bind:this={picker}
@@ -1215,7 +1374,7 @@
 									>
 								{/if}
 							{/if}
-							{#if data.sceneControls.close}
+							{#if grants.close}
 								<div class="close-block">
 									<p class="m-field__help">Closing this scene stops new posts.</p>
 									<Dialog.Root
@@ -1255,7 +1414,7 @@
 							{/if}
 						</section>
 					{/if}
-					{#if !readOnly && data.sceneControlsUnavailable && data.session && scene.cast.includes(data.session.did)}
+					{#if !readOnly && grants === null && data.session && scene.cast.includes(data.session.did)}
 						<p class="m-field__help" role="status">
 							Scene controls are unavailable. Reload to check again.
 						</p>
@@ -1272,8 +1431,11 @@
 							</div>
 						</div>
 						<p class="m-field__help">
-							Reload to check the current scene before starting a different change. Reloading does
-							not cancel a request already sent.
+							{#if controlOperation}
+								Reloading does not cancel a request already sent.
+							{:else}
+								Reload to see the current cast before making a new change.
+							{/if}
 						</p>
 						<div class="control-actions">
 							<button
@@ -1281,18 +1443,20 @@
 								class="m-button m-button--variant_outline m-button--size_sm"
 								onclick={() => window.location.reload()}>Reload current scene</button
 							>
-							<button
-								type="button"
-								class="m-button m-button--variant_filled m-button--size_sm"
-								onclick={() => void runControl()}
-								disabled={controlPending}>Retry scene change</button
-							>
+							{#if controlOperation}
+								<button
+									type="button"
+									class="m-button m-button--variant_filled m-button--size_sm"
+									onclick={() => void runControl(true)}
+									disabled={controlPending || hideTurns}>Retry scene change</button
+								>
+							{/if}
 						</div>
 					{/if}
 				</aside>
 			</div>
 		{/if}
-	</main>
+	{/snippet}
 </div>
 
 <style>
@@ -1375,7 +1539,7 @@
 		cursor: pointer;
 		color: var(--ink);
 	}
-	.account > bdi {
+	.account > a {
 		color: var(--ink-muted);
 		user-select: all;
 	}
@@ -1439,6 +1603,14 @@
 		font-size: 13px;
 		line-height: 18px;
 		color: var(--ink-muted);
+	}
+	.cast-names {
+		display: grid;
+		gap: 2px;
+	}
+	.cast-names a {
+		font-weight: 600;
+		color: var(--accent-ink);
 	}
 	.cast-member {
 		display: grid;

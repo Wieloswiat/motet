@@ -1,13 +1,16 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import { guardOwnerKey } from './guard.js';
 	import WorldDetails from './WorldDetails.svelte';
-	import { onDestroy, onMount, tick } from 'svelte';
+	import { flushSync, onDestroy, onMount, tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
 	import Membership from '#lib/components/Membership.svelte';
 	import WorldOwnerBackup from '#lib/components/WorldOwnerBackup.svelte';
 	import { followMemberConsent } from '#lib/member-play/api.js';
 	import MemberSceneOpen from '#lib/member-play/MemberSceneOpen.svelte';
+	import type MemberCharacters from '#lib/member-play/MemberCharacters.svelte';
+	import type WorldManager from '#lib/world-management/WorldManager.svelte';
 	import { didKey, generate, sign } from '#lib/owner-key/index.js';
 	import { signGenesis } from '#lib/plc/index.js';
 	import { forgetAttempt, keepAttempt, pauseAttempt, type ConsentHint } from './attempt.js';
@@ -66,6 +69,12 @@
 	let memberHandle = $state('');
 	let memberDid = $state('');
 	let invitationActor = $state('');
+	let panel = $state<'sheet' | 'characters'>();
+	let manager = $state<WorldManager>();
+	let sheets = $state<MemberCharacters>();
+	let scene = $state<MemberSceneOpen>();
+	let accessVersion = 0;
+	const player = $derived(page.data.session);
 	const invitations = $derived(invitationActor === actor);
 	let busy = $state(false);
 	let message = $state('');
@@ -113,6 +122,13 @@
 
 		if (resumeAttempt === null) void run(prepare);
 		else void run(restore, message);
+
+		const controller = new AbortController();
+		const { signal } = controller;
+		window.addEventListener('motet:stale-account', () => hideMember(true), { signal });
+		window.addEventListener('motet:leaving-account', () => hideMember(), { signal });
+
+		return () => controller.abort();
 	});
 
 	onDestroy(() => {
@@ -323,11 +339,41 @@
 		}
 	}
 
+	function hideMember(keepDraft = false) {
+		accessVersion++;
+
+		if (view !== 'member') return;
+		flushSync(() => {
+			memberHandle = '';
+			invitationActor = '';
+
+			// The paused editor checks the same account and current membership before recovery.
+			if (keepDraft && sheets?.suspend()) return;
+			panel = undefined;
+			memberDid = '';
+			show('created');
+		});
+	}
+
+	function openPanel(next: 'sheet' | 'characters') {
+		if (busy || scene?.isBusy() || (scene && !scene.canLeave())) return;
+		panel = next;
+		message = '';
+		heading?.focus();
+	}
+
+	function backToWorld() {
+		if (manager && !manager.canLeave()) return;
+		panel = undefined;
+		show(memberHandle ? 'member' : 'created');
+	}
+
 	async function enter(): Promise<void> {
+		const version = accessVersion;
 		const status = await membersWorldStatus(actor, attempt);
 		const world = status.world;
 
-		if (!active) return;
+		if (!active || version !== accessVersion) return;
 
 		if (
 			status.attempt !== attempt ||
@@ -338,7 +384,7 @@
 
 		const result = await reenterMembersWorld(world.did);
 
-		if (!active || followApproval(result.authorizeUrl)) return;
+		if (!active || version !== accessVersion || followApproval(result.authorizeUrl)) return;
 
 		if (
 			result.access !== 'member' ||
@@ -389,20 +435,11 @@
 	}
 </script>
 
-<svelte:window
-	onpageshow={(event) => {
-		if (event.persisted && view === 'member') {
-			memberHandle = '';
-			memberDid = '';
-			invitationActor = '';
-			show('created');
-		}
-	}}
-/>
+<svelte:window onpagehide={() => hideMember(true)} />
 
 <section class="cw-card" aria-labelledby="members-world-heading">
 	<h2 class="cw-h" id="members-world-heading" tabindex="-1" bind:this={heading}>
-		{view === 'member' ? `@${memberHandle}` : titles[view]}
+		{view === 'member' ? (memberHandle ? `@${memberHandle}` : 'World members') : titles[view]}
 	</h2>
 	{#if view === 'checking'}
 		<p role="status">This may take a moment.</p>
@@ -477,21 +514,68 @@
 			{/if}
 		</div>
 	{:else if view === 'created'}
-		<p>Open your World to manage scenes and invitations.</p>
+		<p>Open your World to set up character sheets, invite players and start a scene.</p>
 		<button
 			class="m-button m-button--variant_filled action"
 			type="button"
 			disabled={busy}
 			onclick={() => run(enter)}>Open World</button
 		>
+	{:else if view === 'member' && panel === 'sheet' && memberPlay === 'available'}
+		<button class="m-button m-button--variant_text action" type="button" onclick={backToWorld}>
+			<span class="m-icon" aria-hidden="true">arrow_back</span>Back to World
+		</button>
+		{#await import('#lib/world-management/WorldManager.svelte')}
+			<p role="status">Loading settings…</p>
+		{:then Manager}
+			<Manager.default bind:this={manager} initialSheet {actor} world={memberDid} />
+		{:catch}
+			<p role="alert">Couldn’t load the sheet editor. Return to the World and try again.</p>
+		{/await}
+	{:else if view === 'member' && panel === 'characters' && memberPlay === 'available' && player?.did === actor}
+		{#await import('#lib/member-play/MemberCharacters.svelte')}
+			<p role="status">Loading characters…</p>
+		{:then Characters}
+			<Characters.default bind:this={sheets} {player} world={memberDid} onback={backToWorld} />
+		{:catch}
+			<p role="alert">Couldn’t load characters.</p>
+			<button class="m-button m-button--variant_text action" type="button" onclick={backToWorld}
+				>Back to World</button
+			>
+		{/await}
+	{:else if view === 'member' && panel}
+		<p>Check member access again before continuing.</p>
+		<button
+			type="button"
+			class="m-button m-button--variant_text action"
+			onclick={() => hideMember()}>Back to setup</button
+		>
 	{:else if view === 'member'}
 		<p>Member access confirmed.</p>
 		<p>Who can read scenes: World members.</p>
 		{#if memberPlay === 'available'}
-			<a class="m-button m-button--variant_text action" href={resolve('/play/continue')}
-				>Member scenes</a
-			>
-			<MemberSceneOpen {actor} world={memberDid} onrecheck={() => run(enter)} />
+			{#if !invitations}
+				<div class="character-actions">
+					<button
+						class="m-button m-button--variant_outline"
+						type="button"
+						disabled={busy || scene?.isBusy()}
+						onclick={() => openPanel('sheet')}
+					>
+						<span class="m-icon" aria-hidden="true">badge</span>Set up character sheet
+					</button>
+					{#if player?.did === actor}
+						<button
+							class="m-button m-button--variant_outline"
+							type="button"
+							disabled={busy || scene?.isBusy()}
+							onclick={() => openPanel('characters')}
+						>
+							<span class="m-icon" aria-hidden="true">person</span>Characters
+						</button>
+					{/if}
+				</div>
+			{/if}
 			<button
 				class="m-button m-button--variant_outline"
 				type="button"
@@ -503,6 +587,12 @@
 			{#if invitations}
 				<Membership world={memberDid} {actor} />
 			{/if}
+			<MemberSceneOpen bind:this={scene} {actor} world={memberDid} onrecheck={() => run(enter)} />
+			<a
+				class="m-button m-button--variant_text action"
+				href={resolve('/play/continue')}
+				data-sveltekit-preload-data="false">Member scenes</a
+			>
 		{:else if memberPlay === 'unavailable'}
 			<p>Scene access checks are unavailable. Try again later.</p>
 		{/if}
@@ -546,12 +636,14 @@
 		>
 	{/if}
 	{#if message}<p role="alert">{message}</p>{/if}
-	{#if view === 'created' || view === 'member'}
+	{#if view === 'created' || (view === 'member' && !panel)}
 		<button
 			class="m-button m-button--variant_text action"
 			type="button"
-			disabled={busy}
-			onclick={leaveSetup}>Start another World</button
+			disabled={busy || scene?.isBusy()}
+			onclick={() => {
+				if (!scene || scene.canLeave()) leaveSetup();
+			}}>Start another World</button
 		>
 	{:else if (view === 'prepare' && attempt) || view === 'details' || view === 'finish'}
 		<button
@@ -562,3 +654,11 @@
 		>
 	{/if}
 </section>
+
+<style>
+	.character-actions {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(224px, 100%), 1fr));
+		gap: 8px;
+	}
+</style>

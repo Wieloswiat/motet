@@ -7,6 +7,11 @@
 		return value.match(/\P{White_Space}+/gu)?.length ?? 0;
 	}
 
+	// Rust trims Unicode white space, not the byte order mark.
+	export function trimAnswer(value: string) {
+		return value.replace(/^\p{White_Space}+|(?<!\p{White_Space})\p{White_Space}+$/gu, '');
+	}
+
 	export function invalidText(text: string, max: number, multiline = false) {
 		return (
 			byteLength(text) > max || /\p{Cc}/u.test(multiline ? text.replace(/[\t\n\r]/g, '') : text)
@@ -14,7 +19,7 @@
 	}
 
 	export function answerIssue(field: defs.Field, value: string[]) {
-		const first = value[0]?.trim();
+		const first = trimAnswer(value[0] ?? '');
 
 		if (!first) return field.required ? 'Answer this question.' : '';
 

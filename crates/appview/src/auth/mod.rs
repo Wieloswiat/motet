@@ -346,6 +346,7 @@ impl Server {
             .route("/oauth/client-metadata.json", get(metadata))
             .route("/oauth/jwks.json", get(jwks))
             .route("/oauth/sign-in", post(sign_in))
+            .route("/oauth/sign-in-hints", post(players::sign_in_hints))
             .route("/oauth/sign-up", post(sign_up))
             .route("/oauth/callback", get(callback))
             .route("/oauth/players", post(players::search))

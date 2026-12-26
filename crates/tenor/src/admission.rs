@@ -34,6 +34,8 @@ pub struct Fetched {
     pub world: Did,
     pub scene: SceneId,
     pub register: String,
+    pub character: Option<String>,
+    pub member_character: Option<String>,
     pub roll: Option<RollRequest>,
 }
 
@@ -160,37 +162,13 @@ async fn admit_inner(
     if actor.as_ref().is_some_and(|actor| actor.member != fetched.author) {
         return Err(AdmitError::ActorMismatch);
     }
-    let read_back = ReadBack {
-        post: request.post,
-        author: fetched.author,
-        scene: fetched.scene,
-    };
-    let applied = match actor {
-        Some(actor) => {
-            shard
-                .run(AdmitAs {
-                    register: fetched.register,
-                    roll: fetched.roll,
-                    actor,
-                    op: request.op,
-                    post: read_back,
-                    replaces: request.replaces,
-                })
-                .await??
-        }
-        None => {
-            shard
-                .run(AdmitPublic {
-                    register: fetched.register,
-                    roll: fetched.roll,
-                    world: request.world,
-                    op: request.op,
-                    post: read_back,
-                    replaces: request.replaces,
-                })
-                .await??
-        }
-    };
+    let applied = shard
+        .run(AdmitPublic {
+            request,
+            fetched,
+            actor,
+        })
+        .await??;
     Ok(Decision::Decided(applied))
 }
 
@@ -260,12 +238,41 @@ impl Op for CheckAutomatic {
 }
 
 struct AdmitPublic {
-    world: Did,
-    op: OperationId,
-    post: ReadBack,
-    replaces: Option<Cid>,
-    register: String,
-    roll: Option<RollRequest>,
+    request: Request,
+    fetched: Fetched,
+    actor: Option<Actor>,
+}
+
+fn command(post: ReadBack, replaces: Option<Cid>, valid_character: bool) -> Command {
+    if valid_character {
+        Command::Admit { post, replaces }
+    } else {
+        Command::RefuseCharacter { post, replaces }
+    }
+}
+
+impl Fetched {
+    async fn public_character(&self, txn: &Txn<'_>) -> Result<bool, AdmitError> {
+        #[derive(serde::Deserialize)]
+        struct Roles {
+            #[serde(default)]
+            characters: Vec<String>,
+        }
+        // Legacy command streams can predate a signed scene. A missing block
+        // for an indexed scene, however, must never waive its assignments.
+        let roles = match crate::scenes::current::<Roles>(txn, &self.world, &self.scene).await {
+            Ok((_, roles)) => roles.characters,
+            Err(SpaceError::NotFound) => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(self.member_character.is_none()
+            && motet_lexicons::valid_post_character(
+                self.author.as_str(),
+                &self.register,
+                self.character.as_deref(),
+                &roles,
+            ))
+    }
 }
 
 impl Op for AdmitPublic {
@@ -273,34 +280,65 @@ impl Op for AdmitPublic {
     type Error = AdmitError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Applied, AdmitError> {
-        match require_public_readback(txn, &self.world, None).await {
-            Ok(()) => {}
-            Err(AdmitError::SceneWritesClosing) => {
-                return recorded_admission(
-                    txn,
-                    &self.world,
-                    &self.post.author,
-                    &self.op,
-                    &self.post.post,
-                    self.replaces.as_ref(),
-                )?
-                .map(Ok)
-                .ok_or(AdmitError::SceneWritesClosing);
+        let Self {
+            request,
+            fetched,
+            actor,
+        } = self;
+        let Request {
+            op,
+            world,
+            post,
+            replaces,
+        } = request;
+        // The cast can change while the author read is in flight. A decision
+        // that won the race has priority over the new assignments.
+        if let Some(actor) = &actor {
+            actor.check_unused(txn).await?;
+            if let Some(outcome) = receipt(txn, actor, &op, &post, replaces.as_ref())? {
+                actor.consume(txn).await?;
+                return Ok(Ok(outcome));
             }
-            Err(error) => return Err(error),
+            require_public_readback(txn, &world, Some(actor)).await?;
+            actor.consume(txn).await?;
+        } else {
+            let check = require_public_readback(txn, &world, None).await;
+            if matches!(check, Ok(()) | Err(AdmitError::SceneWritesClosing))
+                && let Some(prior) = recorded_admission(txn, &world, &fetched.author, &op, &post, replaces.as_ref())?
+            {
+                return Ok(Ok(prior));
+            }
+            check?;
         }
-        Ok(txn
+        let valid_character = fetched.public_character(txn).await?;
+        let subject = actor.as_ref().map(|_| post.uri.clone());
+        let read_back = ReadBack {
+            post,
+            author: fetched.author,
+            scene: fetched.scene,
+        };
+        let applied = txn
             .command_with_post(
-                self.world,
-                self.op,
-                Command::Admit {
-                    post: self.post,
-                    replaces: self.replaces,
-                },
-                self.roll.as_ref(),
-                Some(&self.register),
+                world,
+                op,
+                command(read_back, replaces, valid_character),
+                fetched.roll.as_ref(),
+                Some(&fetched.register),
             )
-            .await?)
+            .await?;
+        if let (Some(actor), Some(subject)) = (actor, subject) {
+            let outcome = applied.map_err(AdmitError::Rejected)?;
+            let action = match &outcome {
+                Outcome::Admitted(_) => Some("admit"),
+                Outcome::Refused(_) => Some("refuseAdmission"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                actor.audit(txn, action, subject.as_str()).await?;
+            }
+            return Ok(Ok(outcome));
+        }
+        Ok(applied)
     }
 }
 
@@ -358,59 +396,5 @@ impl Op for CheckRequest {
         }
         require_public_readback(txn, &self.actor.world, Some(&self.actor)).await?;
         Ok(None)
-    }
-}
-
-struct AdmitAs {
-    actor: Actor,
-    op: OperationId,
-    post: ReadBack,
-    replaces: Option<Cid>,
-    register: String,
-    roll: Option<RollRequest>,
-}
-
-impl Op for AdmitAs {
-    type Output = Applied;
-    type Error = AdmitError;
-
-    async fn run(self, txn: &mut Txn<'_>) -> Result<Applied, AdmitError> {
-        self.actor.check_unused(txn).await?;
-        if let Some(outcome) = receipt(txn, &self.actor, &self.op, &self.post.post, self.replaces.as_ref())? {
-            self.actor.consume(txn).await?;
-            return Ok(Ok(outcome));
-        }
-        require_public_readback(txn, &self.actor.world, Some(&self.actor)).await?;
-        self.actor.consume(txn).await?;
-        let seen = txn
-            .world(&self.actor.world)
-            .is_some_and(|world| world.has_operation(&self.op));
-        let subject = (!seen).then(|| self.post.post.uri.clone());
-        let applied = txn
-            .command_with_post(
-                self.actor.world.clone(),
-                self.op,
-                Command::Admit {
-                    post: self.post,
-                    replaces: self.replaces,
-                },
-                self.roll.as_ref(),
-                Some(&self.register),
-            )
-            .await?
-            .map_err(AdmitError::Rejected)?;
-        // Refusals also consume an operation ID durably. Attribute the first
-        // decision, but never attribute a retry or a reused operation ID.
-        if let Some(subject) = subject {
-            let action = match &applied {
-                Outcome::Admitted(_) => Some("admit"),
-                Outcome::Refused(_) => Some("refuseAdmission"),
-                _ => None,
-            };
-            if let Some(action) = action {
-                self.actor.audit(txn, action, subject.as_str()).await?;
-            }
-        }
-        Ok(Ok(applied))
     }
 }

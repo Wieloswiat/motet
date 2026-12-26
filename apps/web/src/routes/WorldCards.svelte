@@ -78,7 +78,7 @@
 			<a
 				class="m-button m-button--variant_tonal m-button--size_sm"
 				href={resolve('/w/[world]/manage', { world: encodeURIComponent(entry.did) })}
-				data-sveltekit-preload-data="off"
+				data-sveltekit-preload-data="false"
 			>
 				<span class="m-icon" aria-hidden="true">shield_person</span>
 				Manage<span class="m-visually-hidden"> {worldLabel(entry)}</span>

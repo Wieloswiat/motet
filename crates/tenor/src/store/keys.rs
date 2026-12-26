@@ -20,7 +20,7 @@
 //! | `a/`        | private applications, pending index and receipts       |
 //! | `m/`        | pending World invitations by recipient                 |
 //! | `t/`        | spent member service tokens and their expiry order     |
-//! | `u/`        | suggested turns and member-only Away settings          |
+//! | `u/`        | suggested turns, Away and members-only cards           |
 //! | `z/`        | deleted Worlds whose data is still being removed       |
 //!
 //! DIDs contain no `/`, so they can be a path component as they are. A
@@ -205,6 +205,34 @@ pub(crate) fn membership_operation(world: &Did, actor: &Did, operation: &str) ->
     format!("c/membership/{world}/{actor}/{operation}").into_bytes()
 }
 
+pub(crate) fn character_listing_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    format!("c/character-listing/{world}/{actor}/{op}").into_bytes()
+}
+
+pub(crate) fn member_character(world: &Did, id: &str) -> Vec<u8> {
+    format!("u/{world}/character/{id}").into_bytes()
+}
+
+pub(crate) fn member_character_name(world: &Did, id: &str) -> Vec<u8> {
+    format!("u/{world}/character-name/{id}").into_bytes()
+}
+
+pub(crate) fn last_character_tid(world: &Did) -> Vec<u8> {
+    format!("u/{world}/last-character").into_bytes()
+}
+
+// Keep the player's DID and any free text in the operation key out of the log.
+pub(crate) fn member_character_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    use sha2::{Digest as _, Sha256};
+
+    let digest = Sha256::new()
+        .chain_update(actor.as_str())
+        .chain_update(b"/")
+        .chain_update(op)
+        .finalize();
+    join(&[format!("u/{world}/character-op/").as_bytes(), &digest])
+}
+
 pub(crate) fn scene_turn(world: &Did, scene: &str) -> Vec<u8> {
     format!("u/{world}/turn/{scene}").into_bytes()
 }
@@ -324,6 +352,7 @@ pub(crate) fn world_rows(world: &Did) -> Vec<Vec<u8>> {
         "a",
         "c/scene",
         "c/membership",
+        "c/character-listing",
         "c/turn",
         "c/away",
         "c/management",

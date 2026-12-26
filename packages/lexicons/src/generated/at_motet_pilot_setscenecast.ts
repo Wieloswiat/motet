@@ -5,6 +5,8 @@ export const SetSceneCastNsid = 'at.motet.pilot.setSceneCast' as const;
 
 export interface SetSceneCastInput {
   cast: string[];
+  /** Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. Omit to keep the roles of remaining players. An empty array removes all roles. */
+  characters?: string[];
   /** A caller-chosen operation ID, unique to this World and actor. */
   op: string;
   scene: string;

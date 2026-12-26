@@ -67,12 +67,17 @@
 					{#if entry.kind === 'post'}
 						{@const ooc = entry.register === 'out-of-character'}
 						{@const handle = handles?.get(entry.author)}
+						{@const role = scene.memberRoles?.find((item) => item.id === entry.memberCharacter)}
 						<div class="place" hidden={lane !== 'both' && ooc !== (lane === 'ooc')}>
-							<SafePost author={entry.author} text={`${handle ?? ''} ${entry.body}`}>
+							<SafePost
+								author={entry.author}
+								text={`${role?.name ?? ''} ${handle ?? ''} ${entry.body}`}
+							>
 								<article
 									class={`m-post__root ${ooc ? 'm-post__root--lane_ooc' : 'm-post__root--lane_ic'} admitted-post`}
 								>
 									<header class="post-register">
+										{#if role}<strong><bdi>{role.name}</bdi></strong>{/if}
 										<details>
 											<summary
 												><bdi>{handle ? `@${handle}` : `Player …${entry.author.slice(-6)}`}</bdi
@@ -173,6 +178,11 @@
 		flex-wrap: wrap;
 		align-items: baseline;
 		gap: 4px 16px;
+	}
+	strong {
+		font: 600 17px/24px var(--font-ui);
+		color: var(--ink);
+		overflow-wrap: anywhere;
 	}
 	details {
 		min-width: 0;

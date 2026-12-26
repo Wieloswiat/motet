@@ -26,10 +26,15 @@ pub struct Entry {
     pub card: super::at_motet_pilot_listcharacters::Card,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    pub first_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
-    pub last_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<String>,
+    /// Current World listing version. Absent for cards known only from posts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_cid: Option<String>,
     pub posts: i64,
     pub scene_count: i64,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
@@ -37,7 +42,7 @@ pub struct Entry {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Current public cards used in visible, admitted in-character posts in this World. Filter by author or search name and epithet. Supply both author and rkey to page the scenes for one character instead. Not a roster or approval list.
+/// Current public cards listed by their players or used in visible, admitted in-character posts here. Filter by author or search name and epithet. Supply author and rkey to page appearances in scenes. Not a membership list.
 pub const NSID: &str = "at.motet.pilot.listWorldCharacters";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

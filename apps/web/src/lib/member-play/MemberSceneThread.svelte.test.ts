@@ -94,11 +94,13 @@ it('labels only visible posts locally and keeps the pinned author inspectable', 
 		...props,
 		scene: {
 			title: 'A private scene',
+			memberRoles: [{ id: '3lkpm73o53k42', name: 'Birch', author }],
 			places: [
 				{
 					kind: 'post',
 					author,
 					createdAt,
+					memberCharacter: '3lkpm73o53k42',
 					register: 'in-character',
 					body: 'A private passage',
 					place: { epoch: 1, seq: 0 }
@@ -108,6 +110,7 @@ it('labels only visible posts locally and keeps the pinned author inspectable', 
 		}
 	});
 
+	await expect.element(screen.getByText('Birch')).toBeVisible();
 	const byline = screen.getByText('@river.test');
 	await expect.element(byline).toBeVisible();
 	expect(requests).toHaveLength(2);
@@ -133,11 +136,12 @@ const blocked = 'did:plc:dddddddddddddddddddddddd';
 
 const mixed = {
 	title: 'A private scene',
+	memberRoles: [{ id: '3lkpm73o53k42', name: 'Hidden role', author: blocked }],
 	places: [
 		{ author, body: 'Rain on the river' },
 		{ author, body: 'Spiders in the cellar' },
 		{ author: muted, body: 'A muted aside' },
-		{ author: blocked, body: 'A blocked passage' }
+		{ author: blocked, memberCharacter: '3lkpm73o53k42', body: 'A blocked passage' }
 	].map((post, seq) => ({
 		...post,
 		kind: 'post' as const,
@@ -166,7 +170,14 @@ it('withholds names and text until safety settings allow each private post', asy
 	await expect.element(screen.getByText('Hidden by safety settings')).toBeVisible();
 	expect(screen.getByRole('article').elements()).toHaveLength(1);
 
-	for (const secret of ['Spiders', 'A muted aside', 'A blocked passage', muted.slice(-6), blocked])
+	for (const secret of [
+		'Spiders',
+		'A muted aside',
+		'A blocked passage',
+		'Hidden role',
+		muted.slice(-6),
+		blocked
+	])
 		expect(document.body.textContent).not.toContain(secret);
 	await screen.getByRole('button', { name: 'Show', exact: true }).last().click();
 	await expect.element(screen.getByText('A muted aside')).toBeVisible();

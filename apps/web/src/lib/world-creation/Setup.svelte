@@ -11,6 +11,10 @@
 		recruitingIssue
 	} from '#lib/world-management/Recruiting.svelte';
 	import WorldLanguage from '#lib/world-management/WorldLanguage.svelte';
+	import CharacterSheet from '#lib/world-management/CharacterSheet.svelte';
+	import { trimFields } from '#lib/world-management/fields.js';
+	import { placesIssue } from '#lib/world-management/places.js';
+	import { sheetIssue, sheetMappings } from '#lib/world-management/sheet.js';
 	import ThemeEditor from '#lib/world-management/ThemeEditor.svelte';
 	import { worldHandle } from './handle.js';
 	import SetupPreview, { policyLabel } from './SetupPreview.svelte';
@@ -41,18 +45,45 @@
 	const id = $props.id();
 	const steps = ['The World', 'Table', 'Look', 'People', 'Review'];
 	let step = $state(0);
+	let sheetOpen = $state(false);
 	let choices = $state<TableChoices>({});
 	let heading: HTMLElement;
+	let sheetHeading = $state<HTMLElement>();
 	const handle = $derived(worldHandle(input, domain));
 
 	const normalized = $derived.by(() => {
 		const draft = buildDetails(details);
 		draft.config.recruiting = buildRecruiting(details);
+		draft.config.sheetFields = trimFields(draft.config.sheetFields);
 
 		return draft;
 	});
 
 	const call = $derived(normalized.config.recruiting);
+	const fields = $derived(normalized.config.sheetFields);
+
+	const sheet = $derived(
+		fields
+			? `Custom · ${fields.length} extra ${fields.length === 1 ? 'field' : 'fields'}`
+			: 'Classic'
+	);
+
+	const draftAnswers = $derived.by(() => {
+		if (!call?.fields?.length) return;
+		const mappings = sheetMappings(normalized.config);
+
+		return call.fields
+			.flatMap(({ id, label }) => {
+				if (id === 'name') return [`${label} → Name`];
+				const target = mappings.find(({ question }) => question === id)?.target;
+
+				const destination =
+					target === 'summary' ? 'Summary' : fields?.find((field) => field.id === target)?.label;
+
+				return destination ? [`${label} → ${destination}`] : [];
+			})
+			.join('\n');
+	});
 
 	const custom = $derived(
 		!!normalized.description ||
@@ -70,30 +101,35 @@
 
 	const table = $derived(aboutIssue(details));
 	const recruitment = $derived(recruitingIssue(details));
+	const issue = $derived(sheetIssue(normalized.config) || placesIssue(normalized.config));
 
 	const blocked = $derived.by(() => {
 		if (!handle || basics) return 0;
 
 		if (table) return 1;
 
-		if (recruitment) return 3;
+		if (recruitment || issue) return 3;
 
 		return 4;
 	});
 
-	function visit(index: number) {
+	function visit(destination: number | 'sheet') {
+		const index = destination === 'sheet' ? 3 : destination;
+
 		if (index > step && index > blocked) return;
+
+		if (destination === 'sheet') sheetOpen = true;
 		step = index;
-		void tick().then(() => heading?.focus());
+		void tick().then(() => (destination === 'sheet' ? sheetHeading : heading)?.focus());
 	}
 
 	function prepare() {
-		if (handle && blocked === 4 && (step === 4 || !custom))
+		if (!privateSetup && handle && blocked === 4 && (step === 4 || !custom))
 			onprepare(handle, custom ? normalized : undefined);
 	}
 </script>
 
-{#snippet row(label: string, value: string | undefined, index: number)}
+{#snippet row(label: string, value: string | undefined, index: number | 'sheet')}
 	{#if value}<div class="row">
 			<dt>{label}</dt>
 			<dd dir="auto">{value}</dd>
@@ -199,6 +235,30 @@
 			{:else if step === 3}
 				<p>World owner: <bdi>{owner}</bdi>. Anyone can read its scenes.</p>
 				<Recruiting bind:details />
+				{#if details.config}
+					<details
+						class="m-accordion__item m-accordion__item--variant_framed"
+						bind:open={sheetOpen}
+					>
+						<summary
+							class="m-accordion__trigger m-accordion__trigger--variant_framed"
+							bind:this={sheetHeading}
+						>
+							<span class="m-icon" aria-hidden="true">badge</span>
+							<span class="m-accordion__title">Character sheet</span>
+							<span class="m-field__help">{call?.fields?.length ? 'Application draft' : sheet}</span
+							>
+							<span class="m-icon m-accordion__indicator" aria-hidden="true">expand_more</span>
+						</summary>
+						{#if sheetOpen}<section
+								class="m-accordion__content m-accordion__content--variant_framed"
+								aria-label="Character sheet"
+							>
+								<CharacterSheet bind:config={details.config} isPublic />
+							</section>{/if}
+					</details>
+					{#if issue}<p role="alert" class="m-field__help" data-tone="danger">{issue}</p>{/if}
+				{/if}
 			{:else if step === 4}
 				<dl>
 					{@render row('Name', normalized.displayName, 0)}
@@ -228,11 +288,18 @@
 						3
 					)}
 					{@render row('Questions', call?.fields?.map((field) => field.label).join('\n'), 3)}
+					{@render row(
+						'Character sheet',
+						fields?.length ? fields.map((field) => field.label).join('\n') : sheet,
+						'sheet'
+					)}
+					{@render row('Player draft', draftAnswers, 'sheet')}
 				</dl>
 				<p>
 					After you save your key and choose <strong>Create World</strong>, <bdi>@{handle}</bdi> and
 					its settings will be public. Anyone can read the scenes.
-					{#if call?.fields?.length}Questions are public, but answers are private.{/if}
+					{#if call?.fields?.length}Answers stay private. Applicants can keep a draft after
+						acceptance. Only they can publish it.{/if}
 				</p>
 			{/if}
 			{#if step > 0}

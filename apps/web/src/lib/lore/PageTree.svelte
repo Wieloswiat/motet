@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import type { at_motet_pilot_loredefs as lore } from '@motet/lexicons';
+	import { untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { branches, type Branch } from './pages.js';
+	import { ancestors, branches, pageTitle, type Branch } from './pages.js';
 
 	let {
 		world,
@@ -13,15 +14,33 @@
 
 	const params = $derived({ world: encodeURIComponent(world) });
 	const suffix = $derived(q ? `&q=${encodeURIComponent(q)}` : '');
-	const roots = $derived(branches(q ? pages.filter((p) => p.matches) : pages));
+	const roots = $derived(branches(pages, !!q));
+	const index = $derived(new Map(pages.map((page) => [page.page, page])));
+	let browsing = $state(untrack(() => !!q));
 	const closed = new SvelteSet<string>();
 	let focused = $state<string>();
 
 	const stop = $derived(
-		[focused, active].find(
-			(id) => id && pages.some((page) => page.page === id && (!q || page.matches))
-		) ?? roots[0]?.page.page
+		[focused, active].find((id) => id && visible(roots, id)) ?? roots[0]?.page.page
 	);
+
+	function visible(nodes: Branch[], id: string): boolean {
+		return nodes.some(
+			({ page, children }) => page.page === id || (!closed.has(page.page) && visible(children, id))
+		);
+	}
+
+	// A link in the article can select a page inside a collapsed branch.
+	$effect(() => {
+		const selected = active && index.get(active);
+		focused = active;
+
+		if (!q) browsing = false;
+
+		if (selected) {
+			for (const parent of ancestors(selected, index)) closed.delete(parent.page);
+		}
+	});
 
 	function toggle(id: string) {
 		focused = id;
@@ -88,13 +107,14 @@
 	{#each nodes as { page, children } (page.page)}
 		{@const branch = children.length > 0}
 		{@const open = branch && !closed.has(page.page)}
+		{@const label = pageTitle(page, index)}
 		<li
 			class="m-tree__item"
 			role="treeitem"
 			aria-level={depth}
 			aria-selected={page.page === active}
 			aria-expanded={branch ? open : undefined}
-			aria-label={page.title + (page.stub ? ' (stub)' : '')}
+			aria-label={label + (page.stub ? ' (stub)' : '')}
 			data-page={page.page}
 			style:--level={Math.min(depth, 4)}
 			tabindex={stop === page.page ? 0 : -1}
@@ -105,7 +125,7 @@
 					<button
 						type="button"
 						class="m-tree__toggle"
-						aria-label={`${open ? 'Collapse' : 'Expand'} ${page.title}`}
+						aria-label={`${open ? 'Collapse' : 'Expand'} ${label}`}
 						tabindex="-1"
 						onclick={() => toggle(page.page)}
 					>
@@ -114,7 +134,9 @@
 				{/if}
 				<a
 					tabindex="-1"
-					title={page.title}
+					class:context={q && !page.matches}
+					title={label}
+					aria-current={page.page === active ? 'page' : undefined}
 					href={resolve(
 						`/w/[world]/lore?page=${encodeURIComponent(page.page)}${suffix}#article`,
 						params
@@ -123,7 +145,7 @@
 					{#if branch || depth === 1}<span class="m-icon m-tree__icon" aria-hidden="true"
 							>menu_book</span
 						>{/if}
-					<bdi class="m-tree__label">{page.title}</bdi>
+					<bdi class="m-tree__label">{label}</bdi>
 					{#if branch}<span class="m-tree__count">{children.length}</span>
 					{:else if page.stub}<span class="m-tree__count">stub</span>{/if}
 				</a>
@@ -136,7 +158,24 @@
 {/snippet}
 
 {#if roots.length}
-	<ul class="m-tree__root" role="tree" aria-label="Lore" onkeydown={move}>
+	<button
+		type="button"
+		class="browse m-button m-button--variant_outline m-button--size_sm"
+		aria-expanded={browsing}
+		onclick={() => (browsing = !browsing)}
+	>
+		<span class="m-icon" aria-hidden="true">menu_book</span>{browsing
+			? 'Hide pages'
+			: 'Browse pages'}
+		<span class="m-icon" aria-hidden="true">{browsing ? 'expand_less' : 'expand_more'}</span>
+	</button>
+	<ul
+		class="m-tree__root"
+		class:collapsed={!browsing}
+		role="tree"
+		aria-label="Lore"
+		onkeydown={move}
+	>
 		{@render rows(roots, 1)}
 	</ul>
 {/if}
@@ -160,7 +199,19 @@
 		color: inherit;
 		text-decoration: none;
 	}
+	.context:not([aria-current]) {
+		color: var(--ink-muted);
+	}
+	.browse {
+		display: none;
+	}
 	@media (max-width: 740px) {
+		.browse {
+			display: inline-flex;
+		}
+		.collapsed {
+			display: none;
+		}
 		.m-tree__root {
 			max-height: 34dvh;
 		}

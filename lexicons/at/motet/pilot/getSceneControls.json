@@ -26,6 +26,10 @@
 						},
 						"close": {
 							"type": "boolean"
+						},
+						"characterCast": {
+							"type": "boolean",
+							"description": "The host supports public character roles. This does not grant permission to change the cast."
 						}
 					}
 				}

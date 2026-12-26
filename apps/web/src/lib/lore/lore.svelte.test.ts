@@ -39,6 +39,7 @@ const current = {
 const lore = { pages: [current, places, guide], current, history: [latest, prior] };
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 });
 
@@ -68,6 +69,7 @@ it('keeps spoiler text out of the contents and inert on reveal, including unfini
 
 // Traversal after a collapse must not strand keyboard readers on a hidden child.
 it('returns to the selected page’s parent and can reopen it from the keyboard', async () => {
+	await page.viewport(1180, 800);
 	const screen = await render(Library, { world, lore, create: false });
 	const child = screen.getByRole('treeitem', { name: 'The mountain' });
 	const parent = screen.getByRole('treeitem', { name: /Places/ });
@@ -132,4 +134,142 @@ it('keeps a reader proposal local even when edit access returns', async () => {
 	await expect.element(screen.getByRole('link', { name: 'New page' })).toBeVisible();
 	await screen.getByRole('button', { name: 'Copy suggestion' }).click();
 	expect(requests).toHaveLength(2);
+});
+
+// Filtering to matches alone makes identically named leaves indistinguishable.
+// A link from another article can also select a child of a collapsed parent.
+it('keeps search matches under their parents and reopens the selected branch', async () => {
+	await page.viewport(1180, 800);
+	const context = { ...places, matches: false };
+	const other = { ...guide, body: 'Snow trail', info: [] };
+	const pages = [current, context, other];
+
+	const screen = await render(Library, {
+		world,
+		lore: { pages, current: other, history: [] },
+		create: false,
+		q: 'snow'
+	});
+
+	const parent = screen.getByRole('treeitem', { name: /Places/ });
+	const child = parent.getByRole('treeitem', { name: current.title });
+	await expect.element(child).toBeVisible();
+	await parent.getByRole('button', { name: 'Collapse Places' }).click();
+	await expect.element(child).not.toBeInTheDocument();
+	await screen.rerender({ lore: { pages, current, history: [] } });
+	await expect.element(child).toBeVisible();
+	await screen.getByRole('searchbox').click();
+	await userEvent.tab();
+	await userEvent.tab();
+	await expect.element(child).toHaveFocus();
+});
+
+// A stub still organizes its own subpages. An incoming link or a grandchild isn't a direct child.
+it('keeps subpages and both link directions navigable without opening the whole tree on a phone', async () => {
+	await page.viewport(390, 844);
+	replies(Response.json({ canEdit: true }));
+	const stub = { ...places, links: [guide.page], body: '', info: [] };
+
+	const summit = {
+		...latest,
+		title: 'Summit',
+		page: '3mbw7n5hz2225',
+		parent: current.page,
+		links: [places.page]
+	};
+
+	const pages = [stub, current, guide, summit];
+
+	const screen = await render(Library, {
+		world,
+		actor,
+		create: false,
+		lore: { current: stub, pages, history: [] }
+	});
+
+	const tree = screen.getByRole('tree', { includeHidden: true });
+	await expect.element(tree).not.toBeVisible();
+	const children = screen.getByRole('region', { name: 'Subpages' });
+	await expect.element(children.getByRole('link')).toHaveAccessibleName(current.title);
+	await expect
+		.element(screen.getByRole('region', { name: 'Related pages' }).getByRole('link'))
+		.toHaveAccessibleName(guide.title);
+	await expect
+		.element(screen.getByRole('region', { name: 'Mentioned in' }).getByRole('link'))
+		.toHaveAccessibleName(summit.title);
+	await expect
+		.element(screen.getByRole('link', { name: 'New subpage' }))
+		.toHaveAttribute(
+			'href',
+			`/w/${encodeURIComponent(world)}/lore?new&parent=${places.page}#article`
+		);
+	await screen.getByRole('button', { name: 'Browse pages' }).click();
+	await expect.element(tree.getByRole('treeitem', { name: summit.title })).toBeVisible();
+	await screen.rerender({ create: true, parent: places.page });
+	await expect
+		.element(screen.getByRole('combobox', { name: 'Parent page' }))
+		.toHaveValue(places.page);
+});
+
+// A browser URL can contain search terms or point to a different line after an edit.
+it('shares a clean page and pins a historical section to the displayed revision, not the latest', async () => {
+	if (navigator.clipboard)
+		vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(new Error());
+
+	const cid = 'bafyrei' + 'a'.repeat(52);
+	const older = { ...current, ...prior, cid };
+
+	const screen = await render(Library, {
+		world,
+		lore: { ...lore, current: older },
+		q: 'snow',
+		create: false
+	});
+
+	const url = `${location.origin}/w/${encodeURIComponent(world)}/lore?page=${pageId}`;
+	await screen.getByRole('button', { name: 'Share' }).click();
+	const field = screen.getByRole('textbox', { name: 'Copy this link' });
+	await screen.getByRole('button', { name: 'Copy page link' }).click();
+	await expect.element(field).toHaveValue(`${url}#article`);
+	await screen.getByRole('button', { name: 'Copy revision link' }).click();
+	await expect.element(field).toHaveValue(`${url}&version=${cid}#article`);
+	await screen.getByRole('button', { name: 'Copy section link: Routes' }).click();
+	await expect
+		.element(screen.getByRole('textbox', { name: 'Section link' }))
+		.toHaveValue(`${url}&version=${cid}#section-2`);
+});
+
+// Keying by observed CID drops a live draft. Rebinding the swap record silently overwrites another edit.
+it('retains the original draft and exact retry if a newer revision arrives while editing', async () => {
+	const requests = replies(
+		Response.json({ canEdit: true }),
+		Response.error(),
+		Response.json({ canEdit: true, page: pageId, cid: 'published' })
+	);
+
+	const screen = await render(Library, { world, actor, lore, create: false });
+	await screen.getByRole('button', { name: 'Edit page' }).click();
+	const body = screen.getByRole('textbox', { name: 'Page text' });
+	await body.fill('My unpublished route');
+
+	const incoming = { ...current, cid: 'newer', body: 'Another route' };
+	await screen.rerender({ lore: { ...lore, current: incoming, pages: [incoming, places, guide] } });
+	await expect.element(body).toHaveValue('My unpublished route');
+	await expect
+		.element(screen.getByRole('link', { name: /Read latest/ }))
+		.toHaveAttribute('href', `/w/${encodeURIComponent(world)}/lore?page=${pageId}#article`);
+	await screen.getByRole('button', { name: 'Publish publicly' }).click();
+	const retry = screen.getByRole('button', { name: 'Retry publication' });
+	await expect.element(retry).toBeVisible();
+	await screen.rerender({ lore });
+	await retry.click();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Page published.');
+	expect(requests[1]).toMatchObject({
+		actor,
+		world,
+		swapRecord: current.cid,
+		page: pageId,
+		content: { body: 'My unpublished route' }
+	});
+	expect(requests[2]).toEqual(requests[1]);
 });

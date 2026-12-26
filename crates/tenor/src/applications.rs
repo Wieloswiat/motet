@@ -1,19 +1,25 @@
 //! Only the applicant, the owner and explicitly approved reviewers see active
 //! answers. Keep answers and notes out of repos, Spaces, audits and receipts.
 
+mod draft;
 mod reviewers;
+
+use std::collections::BTreeSet;
 
 use atproto_lexicon::validation::syntax::validate_record_key;
 use atproto_record::{datetime::Datetime, tid::Tid};
+use atproto_space::{SpaceUri, space_repo::OpAction};
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use motet_lexicons::at_motet_pilot_play_applications::{ApplicationsInput, ApplicationsOutput, NSID, Reviewer};
-use motet_lexicons::at_motet_pilot_worlddefs::{Application, Config, Details, Recruiting, Settings};
+use motet_lexicons::at_motet_pilot_worlddefs::{Application, CharacterDraft, Config, Details, Recruiting, Settings};
+use motet_lexicons::group_opensocial_membership::Membership;
 use motet_rules::Did;
 use motet_xrpc::server::Service;
 use motet_xrpc::{Access, Kind, Method, XrpcError};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use self::reviewers::Reviewers;
@@ -111,7 +117,7 @@ fn terms(settings: &Settings) -> Result<String, SpaceError> {
         description: _,
         extra: _,
     } = &settings.details;
-    let config = config.as_ref().map(|config| {
+    let terms = config.as_ref().map(|config| {
         let Config {
             pace,
             post_length,
@@ -120,6 +126,8 @@ fn terms(settings: &Settings) -> Result<String, SpaceError> {
             off_screen,
             never,
             recruiting,
+            sheet_fields: _,
+            sheet_mappings: _,
             archived: _,
             announcement: _,
             locations: _,
@@ -146,7 +154,17 @@ fn terms(settings: &Settings) -> Result<String, SpaceError> {
         let lines = [content, off_screen, never].map(|labels| labels.as_deref().unwrap_or_default());
         (pace, post_length, rules, lines, recruiting)
     });
-    let source = serde_json::to_vec(&(&settings.world, join_policy, config))?;
+    // Keep existing terms valid for pending submissions with no sheet settings.
+    let source = match config {
+        Some(config) if config.sheet_fields.is_some() || config.sheet_mappings.is_some() => serde_json::to_vec(&(
+            &settings.world,
+            join_policy,
+            terms,
+            &config.sheet_fields,
+            &config.sheet_mappings,
+        ))?,
+        _ => serde_json::to_vec(&(&settings.world, join_policy, terms))?,
+    };
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(source)))
 }
 
@@ -252,17 +270,37 @@ impl Op for Manage {
             .change_once(txn, &actor, &mut request, target, &reviewers, visible)
             .await?;
         // Retries return current state, never withdrawn answers or revoked access.
+        let member = !spaces::access::roles_txn(txn, &actor.world, actor.member.as_str())
+            .await?
+            .is_empty();
+        let mut draft = None;
         let (applications, cursor) = if request.action == "list" {
             list(txn, &actor.world, request.cursor.as_deref(), delegated).await?
         } else if manage || !visible || (delegated.is_some() && request.action != "revise") {
             // A retry after another decision must not reveal a terminal note.
             (Vec::new(), None)
         } else {
-            (load(txn, &actor.world, target).await?.into_iter().collect(), None)
+            let stored = load(txn, &actor.world, target).await?;
+            // A receipt outlives the draft. It cannot authorize publication
+            // after discard, departure or a new application.
+            if request.action == "reserveCharacter" {
+                let current = stored.as_ref().is_some_and(|entry| {
+                    request.version.as_ref() == Some(&entry.application.version)
+                        && entry.draft.as_ref().and_then(|draft| draft.publication_key.as_ref()) == request.op.as_ref()
+                });
+                if !member || !current {
+                    return Err(SpaceError::Conflict);
+                }
+                crate::world::require_writable(txn, &actor.world).await?;
+            }
+            let application = stored.map(|stored| {
+                if member && request.action == "status" && stored.application.status == "accepted" {
+                    draft = stored.draft;
+                }
+                stored.application
+            });
+            (application.into_iter().collect(), None)
         };
-        let member = !spaces::access::roles_txn(txn, &actor.world, actor.member.as_str())
-            .await?
-            .is_empty();
         let invited = !member
             && txn
                 .get(&keys::invitation(&actor.world, actor.member.as_str()))
@@ -278,6 +316,7 @@ impl Op for Manage {
             reviewers
         };
         Ok(ApplicationsOutput {
+            draft,
             reviewer,
             review_revision: reviewers.revision,
             reviewers: (owner && (manage || matches!(request.action.as_str(), "status" | "list")))
@@ -319,7 +358,10 @@ impl Recruitment {
         if !visible {
             return Err(SpaceError::NotAuthorized);
         }
-        if !matches!(request.action.as_str(), "withdraw" | "decline" | "revoke") {
+        if !matches!(
+            request.action.as_str(),
+            "withdraw" | "decline" | "revoke" | "discardDraft"
+        ) {
             crate::world::require_writable(txn, &actor.world).await?;
         }
         if matches!(request.action.as_str(), "appoint" | "revoke") {
@@ -350,34 +392,39 @@ impl Recruitment {
                 .await;
         }
         let previous = load(txn, &actor.world, target).await?;
+        let current = previous.as_ref().map(|stored| &stored.application);
         if matches!(action, "submit" | "accept") {
-            self.require_open(txn, request, target, previous.as_ref()).await?;
+            self.require_open(txn, request, target, current).await?;
         }
-        if previous.as_ref().map(|app| &app.version) != request.version.as_ref() {
+        if current.map(|app| &app.version) != request.version.as_ref() {
             return Err(SpaceError::Conflict);
         }
-        let mut application = if action == "submit" {
-            let fields = form(&self.settings)
-                .and_then(|r| r.fields.as_ref())
-                .ok_or(SpaceError::Conflict)?;
+        let stored = if action == "submit" {
             // Only a submission replaces the audience. Asking for changes
             // preserves it, even if the owner has since added reviewers.
             let index = keys::pending_application(&actor.world, target);
             let consent = reviewers.consent(txn, &index, request.review_revision.as_deref())?;
             txn.put(index, consent);
-            Application {
-                member: target.into(),
-                revision: self.revision.clone(),
-                fields: Some(fields.clone()),
-                answers: request.answers.take(),
-                note: None,
-                status: "pending".into(),
-                version: Tid::new().to_string(),
-                updated_at: Datetime::now().into_string(),
-                extra: serde_json::Map::new(),
+            self.submit(request, target)?
+        } else if matches!(action, "discardDraft" | "reserveCharacter") {
+            let mut prior = previous
+                .filter(|stored| stored.application.status == "accepted")
+                .ok_or(SpaceError::Conflict)?;
+            let draft = prior.draft.as_mut().ok_or(SpaceError::Conflict)?;
+            if action == "discardDraft" {
+                prior.draft = None;
+            } else {
+                if draft.publication_key.is_some() {
+                    return Err(SpaceError::Conflict);
+                }
+                draft.publication_key.clone_from(&request.op);
             }
+            prior
         } else {
-            let mut app = previous.filter(active).ok_or(SpaceError::Conflict)?;
+            let mut prior = previous
+                .filter(|stored| active(&stored.application))
+                .ok_or(SpaceError::Conflict)?;
+            let app = &mut prior.application;
             app.version = Tid::new().to_string();
             app.updated_at = Datetime::now().into_string();
             app.note = request.note.take();
@@ -393,21 +440,75 @@ impl Recruitment {
                 _ => return Err(SpaceError::Conflict),
             }
             .into();
-            app
+            if app.status != "accepted" {
+                prior.draft = None;
+            }
+            if !active(app) {
+                app.fields = None;
+                app.answers = None;
+            }
+            prior
         };
-        if !active(&application) {
-            application.fields = None;
-            application.answers = None;
-        }
-        store(txn, &actor.world, &application).await?;
+        store(txn, &actor.world, &stored).await?;
         // An applicant acts for themselves. Audit World decisions without
         // disclosing the applicant's identity or private text to other GMs.
-        if matches!(action, "accept" | "decline" | "revise") {
+        if matches!(request.action.as_str(), "accept" | "decline" | "revise") {
             actor
-                .audit(txn, &format!("{NSID}.{action}"), &format!("at://{}", actor.world))
+                .audit(
+                    txn,
+                    &format!("{NSID}.{}", request.action),
+                    &format!("at://{}", actor.world),
+                )
                 .await?;
         }
         Ok(())
+    }
+
+    fn submit(&self, request: &mut ApplicationsInput, target: &str) -> Result<Stored, SpaceError> {
+        let config = self.settings.details.config.as_ref().ok_or(SpaceError::Conflict)?;
+        let fields = config
+            .recruiting
+            .as_ref()
+            .and_then(|r| r.fields.as_ref())
+            .ok_or(SpaceError::Conflict)?;
+        let answers = request.answers.take().ok_or(SpaceError::Conflict)?;
+        let draft = if request.keep_draft == Some(true) {
+            Some(draft::snapshot(config, &answers)?)
+        } else {
+            None
+        };
+        let application = Application {
+            member: target.into(),
+            revision: self.revision.clone(),
+            fields: Some(fields.clone()),
+            answers: Some(answers),
+            note: None,
+            status: "pending".into(),
+            version: Tid::new().to_string(),
+            updated_at: Datetime::now().into_string(),
+            extra: serde_json::Map::new(),
+        };
+        Ok(Stored { application, draft })
+    }
+}
+
+// Keep the legacy application shape when no draft exists. The optional draft
+// shares its encryption and lifetime, but is never part of a reviewable row.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    application: Application,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft: Option<CharacterDraft>,
+}
+
+impl Stored {
+    fn valid(&self) -> bool {
+        self.application.valid()
+            && self
+                .draft
+                .as_ref()
+                .is_none_or(|draft| matches!(self.application.status.as_str(), "pending" | "accepted") && draft.valid())
     }
 }
 
@@ -415,12 +516,55 @@ fn active(application: &Application) -> bool {
     matches!(application.status.as_str(), "pending" | "revise")
 }
 
-// A grant or removal (including a generic Space write) supersedes pending
-// requests. Reviewing a stale request must never undo a later removal.
-pub(crate) fn supersede(txn: &mut Txn<'_>, world: &Did, target: &str) {
+// Every membership write revokes review and supersedes pending requests.
+// A promotion does not end the applicant's membership or discard their draft.
+pub(crate) async fn supersede(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    target: &str,
+    action: OpAction,
+) -> Result<(), SpaceError> {
     txn.delete(keys::application_reviewer(world, target));
-    txn.delete(keys::application(world, target));
     txn.delete(keys::pending_application(world, target));
+    if action == OpAction::Update
+        && load(txn, world, target)
+            .await?
+            .is_some_and(|stored| stored.application.status == "accepted")
+        && !spaces::access::roles_txn(txn, world, target).await?.is_empty()
+    {
+        return Ok(());
+    }
+    txn.delete(keys::application(world, target));
+    Ok(())
+}
+
+// A role can be retired and restored without touching the membership record.
+// Check the bounded roster at retirement, not the history of applications.
+pub(crate) async fn reconcile_retired_roles(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    members: &SpaceUri,
+    retired: &BTreeSet<String>,
+) -> Result<(), SpaceError> {
+    if crate::world::members_only_scenes(txn, world).await? || !crate::management::configured(txn, world).await? {
+        return Ok(());
+    }
+    for (_, raw) in crate::membership::roster_rows(txn, world, members).await? {
+        let record = spaces::decode(&raw)?;
+        let membership: Membership = spaces::record_value(&record)?;
+        if !membership.roles.iter().any(|role| retired.contains(role)) {
+            continue;
+        }
+        let member = &membership.member;
+        if spaces::access::roles_txn(txn, world, member).await?.is_empty()
+            && load(txn, world, member)
+                .await?
+                .is_some_and(|stored| stored.application.status == "accepted")
+        {
+            txn.delete(keys::application(world, member));
+        }
+    }
+    Ok(())
 }
 
 // The activity list has no review target and never receives answers or notes.
@@ -431,28 +575,30 @@ pub(crate) async fn own_status(
 ) -> Result<Option<(String, String)>, SpaceError> {
     Ok(load(txn, world, actor.as_str())
         .await?
+        .map(|stored| stored.application)
         .filter(|app| matches!(app.status.as_str(), "pending" | "revise" | "accepted" | "declined"))
         .map(|app| (app.status, app.updated_at)))
 }
 
-async fn load(txn: &Txn<'_>, world: &Did, target: &str) -> Result<Option<Application>, SpaceError> {
+async fn load(txn: &Txn<'_>, world: &Did, target: &str) -> Result<Option<Stored>, SpaceError> {
     let key = keys::application(world, target);
     let Some(raw) = txn.get(&key).await? else {
         return Ok(None);
     };
-    let application: Application = spaces::decode(&txn.open_application(&key, &raw)?)?;
-    if application.member != target || !application.valid() {
+    let stored: Stored = spaces::decode(&txn.open_application(&key, &raw)?)?;
+    if stored.application.member != target || !stored.valid() {
         return Err(SpaceError::Conflict);
     }
-    Ok(Some(application))
+    Ok(Some(stored))
 }
 
-async fn store(txn: &mut Txn<'_>, world: &Did, application: &Application) -> Result<(), SpaceError> {
-    if !application.valid() {
+async fn store(txn: &mut Txn<'_>, world: &Did, stored: &Stored) -> Result<(), SpaceError> {
+    let application = &stored.application;
+    if !stored.valid() {
         return Err(SpaceError::Invalid("invalid application".into()));
     }
     let key = keys::application(world, &application.member);
-    let sealed = txn.seal_application(&key, &spaces::encode(application)?)?;
+    let sealed = txn.seal_application(&key, &spaces::encode(stored)?)?;
     txn.put(key, sealed.into());
     if active(application) {
         let pending = txn.scan(&keys::pending_application(world, ""), MAX_PENDING + 1).await?;
@@ -495,6 +641,7 @@ async fn list(
         applications.push(
             load(txn, world, target)
                 .await?
+                .map(|stored| stored.application)
                 .filter(active)
                 .ok_or(SpaceError::Conflict)?,
         );

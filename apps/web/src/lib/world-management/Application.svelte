@@ -7,11 +7,13 @@
 	} from '@motet/lexicons';
 	import { byteLength } from '#lib/text.js';
 	import { applicationSteps } from './recruiting.js';
+	import { sheetMappings } from './sheet.js';
+	import CharacterForm from '../../routes/characters/CharacterForm.svelte';
 	import type { Action } from './Applications.svelte';
 	import { guardProse } from '#lib/member-play/leave.js';
-	import ApplicationField, { answerIssue } from './ApplicationField.svelte';
+	import ApplicationField, { answerIssue, trimAnswer } from './ApplicationField.svelte';
 	import ApplicationAnswers from './ApplicationAnswers.svelte';
-	import ApplicationCharacter from './ApplicationCharacter.svelte';
+	import PublicCardPicker from '#lib/components/PublicCardPicker.svelte';
 
 	let {
 		result,
@@ -19,6 +21,8 @@
 		actor,
 		archived,
 		conflict,
+		uncertain = false,
+		suspended = false,
 		send
 	}: {
 		result: api.ApplicationsOutput;
@@ -26,6 +30,8 @@
 		actor: string;
 		archived: boolean;
 		conflict?: boolean;
+		uncertain?: boolean;
+		suspended?: boolean;
 		send: (body: Action) => void;
 	} = $props();
 
@@ -78,11 +84,19 @@
 	let withdrawing = $state(false);
 	let agreed = $state(false);
 	let sharedWith = $state<string>();
+	let keepDraft = $state(false);
+	let creating = $state(false);
+	let discarding = $state(false);
 	let step = $state(0);
 	let validate = $state(false);
 	let heading = $state<HTMLHeadingElement>();
 	let changed = $state(false);
-	const confirmLeave = guardProse(() => changed);
+
+	export function hasAnswers() {
+		return changed || keepDraft || !!sharedWith;
+	}
+
+	const confirmLeave = guardProse(() => hasAnswers() || uncertain);
 
 	// Never put an earlier answer under a replacement question, even if its ID was reused.
 	function initialAnswers() {
@@ -106,7 +120,7 @@
 
 	const answers = $derived(
 		draft.flatMap((answer) => {
-			const value = answer.value.map((entry) => entry.trim()).filter(Boolean);
+			const value = answer.value.map(trimAnswer).filter(Boolean);
 
 			return value.length ? [{ id: answer.id, value }] : [];
 		})
@@ -117,6 +131,21 @@
 	);
 
 	const last = $derived(step === sections.length - 1);
+
+	const copies = $derived(
+		sheetMappings(config).flatMap(({ question, target }) => {
+			const source = fields.find(({ id }) => id === question);
+
+			const label =
+				target === 'summary'
+					? 'Summary'
+					: config?.sheetFields?.find(({ id }) => id === target)?.label;
+
+			return source && label && answers.some(({ id }) => id === question)
+				? [`${source.label} → ${label}`]
+				: [];
+		})
+	);
 
 	function value(field: defs.Field) {
 		return draft.find(({ id }) => id === field.id)?.value ?? [];
@@ -130,6 +159,7 @@
 	async function show(index: number) {
 		step = index;
 		sharedWith = undefined;
+		keepDraft = false;
 		validate = false;
 		await tick();
 		heading?.focus();
@@ -164,6 +194,7 @@
 			revision: result.revision,
 			version: existing?.version,
 			answers,
+			keepDraft: keepDraft || undefined,
 			reviewRevision: sharedWith === result.reviewRevision ? sharedWith : undefined
 		});
 	}
@@ -175,12 +206,71 @@
 	>
 {/snippet}
 
-{#if result.member}
+{#snippet refresh()}
+	<button
+		class="m-button m-button--variant_text"
+		type="button"
+		onclick={() => {
+			if (confirmLeave()) send({ action: 'status' });
+		}}><span class="m-icon" aria-hidden="true">refresh</span>Refresh status</button
+	>
+{/snippet}
+
+{#if result.member && creating && result.draft && existing?.status === 'accepted'}
+	<CharacterForm
+		player={{ did: actor, handle: player }}
+		context={{ world: result.world }}
+		worldName={result.details.displayName}
+		application={{ draft: result.draft, version: existing.version }}
+		{archived}
+		{suspended}
+		onback={() => send({ action: 'status' })}
+	/>
+{:else if suspended}
+	<p>Keep this tab open to preserve your changes.</p>
+{:else if conflict && (editing || hasAnswers())}
+	<h2>Your draft</h2>
+	<ApplicationAnswers {player} {fields} {answers} />
+{:else if result.member}
 	<div class="pane m-pad m-ornamented">
 		<span class="m-flag m-flag--kind_done"
 			><span class="m-icon" aria-hidden="true">check_circle</span>Member</span
 		>
 		<h2 tabindex="-1">You’re a member of this World.</h2>
+		{#if result.draft && existing?.status === 'accepted'}
+			<div class="draft">
+				<h3>Character draft · <bdi>{result.draft.name}</bdi></h3>
+				<p>Only you can see this draft.</p>
+				<div class="actions">
+					{#if discarding}
+						<p>Discard this draft? Your membership and public cards won’t change.</p>
+						<button
+							class="m-button m-button--variant_outline m-button--tone_danger"
+							type="button"
+							onclick={() => send({ action: 'discardDraft', version: existing.version })}
+							>Confirm discard</button
+						>
+						<button
+							class="m-button m-button--variant_text"
+							type="button"
+							onclick={() => (discarding = false)}>Cancel</button
+						>
+					{:else}
+						{#if !archived}<button
+								class="m-button m-button--variant_filled"
+								type="button"
+								onclick={() => (creating = true)}>Review character draft</button
+							>{/if}
+						<button
+							class="m-button m-button--variant_text"
+							type="button"
+							onclick={() => (discarding = true)}>Discard draft</button
+						>
+					{/if}
+				</div>
+			</div>
+		{/if}
+		{#if existing?.status === 'accepted'}{@render refresh()}{/if}
 		{#if result.reviewer}
 			<button
 				class="m-button m-button--variant_tonal"
@@ -195,7 +285,7 @@
 		>
 		<a
 			class="m-button m-button--variant_text"
-			data-sveltekit-preload-data="off"
+			data-sveltekit-preload-data="false"
 			href={resolve('/w/[world]/characters?show=mine', params)}>Your characters here</a
 		>
 	</div>
@@ -212,11 +302,11 @@
 				</div>{/if}
 			{#if pending}
 				{#if existing.revision !== result.revision}<p>
-						The form or rules changed.
+						The form, character sheet or rules changed.
 						{#if intakeClosed}
 							You can resubmit if changes are requested.
 						{:else if !closed}
-							Review the current form and rules and resubmit for approval.
+							Check the changes and resubmit for approval.
 						{/if}
 					</p>{:else if !archived && existing.status === 'pending'}{#if intakeClosed}<p>
 							You can resubmit if changes are requested.
@@ -273,13 +363,7 @@
 					onclick={() => (withdrawing = false)}>Keep application</button
 				>
 			{:else}
-				<button
-					class="m-button m-button--variant_text"
-					type="button"
-					onclick={() => {
-						if (confirmLeave()) send({ action: 'status' });
-					}}><span class="m-icon" aria-hidden="true">refresh</span>Refresh status</button
-				>
+				{@render refresh()}
 				{#if !closed && !result.invited}
 					<button
 						class="m-button m-button--variant_tonal"
@@ -375,12 +459,12 @@
 		{#if !joining}
 			{#each sections[step].fields as field (field.id)}
 				{#if field.id === 'name' && !value(field)[0]}
-					<ApplicationCharacter
+					<PublicCardPicker
 						{actor}
-						includePitch={!!pitch && !value(pitch)[0]}
-						choose={(name, summary) => {
+						label={`Copy ${pitch && !value(pitch)[0] ? 'name and summary' : 'name'} from a public character`}
+						choose={({ name, summary }) => {
 							change(field, [name]);
-							if (summary && pitch) change(pitch, [summary]);
+							if (summary && pitch && !value(pitch)[0]) change(pitch, [summary]);
 						}}
 					/>
 				{/if}
@@ -393,6 +477,16 @@
 			{/each}
 			{#if last}
 				<ApplicationAnswers {fields} {answers} {player} />
+				<label class="m-checkbox__root">
+					<input class="m-checkbox__control" type="checkbox" bind:checked={keepDraft} />
+					<span class="m-checkbox__text">
+						<span class="m-checkbox__label">Keep a private character draft if I’m accepted.</span>
+						<span class="m-field__help"
+							>Copy the character name{#each copies as copy, i (i)}, <bdi>{copy}</bdi>{/each}. You
+							decide whether to publish. You lose the draft if you leave or are removed.</span
+						>
+					</span>
+				</label>
 				{#if result.reviewRevision && !conflict}
 					<label class="m-checkbox__root">
 						<input
@@ -485,6 +579,12 @@
 	p {
 		white-space: pre-wrap;
 		font: 16px/1.55 var(--font-reading);
+	}
+	.draft {
+		display: grid;
+		gap: 12px;
+		padding-block: 20px;
+		border-block: 1px solid var(--line);
 	}
 	.privacy,
 	ul li {

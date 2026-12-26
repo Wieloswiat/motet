@@ -21,6 +21,9 @@ pub struct Post {
     pub labels: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
+    /// The author’s assigned role in a members-only scene. Only for in-character posts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_character: Option<String>,
     pub register: String,
     /// The exact version this post answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]

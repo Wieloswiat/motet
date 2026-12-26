@@ -1,27 +1,27 @@
-import { redirect } from '@sveltejs/kit';
+import { error, redirect } from '@sveltejs/kit';
 import { resolve } from '$app/paths';
-import { personalCards } from '../../../characters/mine.server.js';
-import { publicWorld } from '../world.server.js';
-import { characters } from './directory.server.js';
+import { directoryPage } from './directory.server.js';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ request, params, parent, url }) => {
-	const [world, { session }] = await Promise.all([publicWorld(request, params.world), parent()]);
 	const mine = url.searchParams.get('show') === 'mine';
 	const q = url.searchParams.get('q')?.trim() ?? '';
-	const returnTo = url.pathname + url.search;
+	const filters = { q: q || undefined };
 
-	if (mine && !session) redirect(303, resolve(`/sign-in?returnTo=${encodeURIComponent(returnTo)}`));
+	async function ownCards() {
+		const { session, sessionUnavailable } = await parent();
 
-	const paged = url.searchParams.has('cursor');
+		if (sessionUnavailable) error(503, 'Could not check your account.');
 
-	const [listing, personal] = await Promise.all([
-		characters(request, world.did, url, {
-			author: mine ? session?.did : undefined,
-			q: q || undefined
-		}),
-		mine && session && !q && !paged ? personalCards(request, session.did) : undefined
-	]);
+		if (!session) {
+			const returnTo = url.pathname + url.search;
+			redirect(303, resolve(`/sign-in?returnTo=${encodeURIComponent(returnTo)}`));
+		}
 
-	return { world, listing, returnTo, mine, q, paged, personal };
+		return { ...filters, author: session.did };
+	}
+
+	const page = await directoryPage(request, params.world, url, mine ? ownCards() : filters);
+
+	return { ...page, mine, q };
 };

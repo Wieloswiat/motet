@@ -132,6 +132,8 @@ impl Records for AuthorRepo {
     fn fetch(&self, post: &StrongRef) -> impl Future<Output = Result<Option<Fetched>, FetchError>> + Send {
         std::future::ready(Ok(Some(Fetched {
             register: "in-character".into(),
+            character: None,
+            member_character: None,
             roll: self.0.clone(),
             cid: post.cid.clone(),
             author: Did::new(AUTHOR),

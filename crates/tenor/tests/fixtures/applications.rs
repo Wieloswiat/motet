@@ -166,6 +166,7 @@ async fn approval_requires_the_current_form_and_exact_submission() {
     let reply = call(&f, NSID, approve.clone(), OWNER).await;
     assert_eq!(reply["applications"][0]["status"], "accepted");
     assert!(reply["applications"][0].get("answers").is_none());
+    assert!(call(&f, NSID, status(), STRANGER).await.get("draft").is_none());
     assert_eq!(reply["remaining"], 0);
     let membership = call(&f, MEMBERSHIP, status(), STRANGER).await;
     assert_eq!(membership["status"], "member");
@@ -174,6 +175,232 @@ async fn approval_requires_the_current_form_and_exact_submission() {
     f.reopen().await;
     call(&f, NSID, approve, OWNER).await;
     assert_eq!(call(&f, MEMBERSHIP, status(), STRANGER).await["status"], "outside");
+}
+
+/// Copying by matching IDs could include private answers. Recomputing a draft
+/// on status or replay could use new terms or undo the applicant's discard.
+#[tokio::test]
+async fn only_the_accepted_applicant_gets_the_opted_in_snapshot_until_discard() {
+    let mut f = Fixture::public().await;
+    recruit(&f, "approval", "Your character", None).await;
+    let fields = json!([
+        {"id":"talent","label":"Talents","kind":"choice","options":["Sail","Sing"],"multiple":true,"required":true},
+        {"id":"contact","label":"Allies","kind":"short","required":true}
+    ]);
+    configure(&f, |details| {
+        let config = &mut details["config"];
+        config["sheetFields"] = fields.clone();
+        config["sheetMappings"] = json!([
+            {"question":"gift","target":"talent"}, {"question":"story","target":"summary"}
+        ]);
+        config["recruiting"]["fields"].as_array_mut().unwrap().extend([
+            json!({"id":"story","label":"Story","kind":"long","required":true}),
+            json!({"id":"contact","label":"Private contact","kind":"short","required":true}),
+            json!({"id":"gift","label":"Skills","kind":"choice",
+                "options":["Sing","Sail"],"multiple":true,"required":true}),
+        ]);
+    })
+    .await;
+    let revision = call(&f, NSID, status(), STRANGER).await["revision"].take();
+    let mut apply = submit(&revision);
+    apply["keepDraft"] = true.into();
+    apply["answers"].as_array_mut().unwrap().extend([
+        json!({"id":"story","value":["The heir"]}),
+        json!({"id":"contact","value":["Do not share"]}),
+        json!({"id":"gift","value":["Sing","Sail"]}),
+    ]);
+    let sent = call(&f, NSID, apply.clone(), STRANGER).await;
+    assert!(sent.get("draft").is_none());
+    assert!(call(&f, NSID, status(), STRANGER).await.get("draft").is_none());
+    assert!(call(&f, NSID, list(), OWNER).await.get("draft").is_none());
+    let mut changed = apply.clone();
+    changed["keepDraft"] = false.into();
+    assert_eq!(f.post(NSID, changed, STRANGER).await.0, StatusCode::CONFLICT);
+    let pending = &sent["applications"][0]["version"];
+    configure(&f, |details| {
+        details["config"]["sheetMappings"][1]["question"] = "contact".into();
+    })
+    .await;
+    let remapped = call(&f, NSID, list(), OWNER).await["revision"].take();
+    assert_eq!(
+        f.post(NSID, accept(&remapped, pending), OWNER).await.0,
+        StatusCode::CONFLICT
+    );
+    configure(&f, |details| {
+        details["config"]["sheetMappings"][1]["question"] = "story".into();
+    })
+    .await;
+    let approve = accept(&revision, pending);
+    let approved = call(&f, NSID, approve.clone(), OWNER).await;
+    assert!(approved.get("draft").is_none());
+    assert!(call(&f, NSID, apply, STRANGER).await.get("draft").is_none());
+    assert!(call(&f, NSID, approve, OWNER).await.get("draft").is_none());
+
+    recruit(&f, "invite", "New form", None).await;
+    f.reopen().await;
+    let accepted = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(
+        accepted["draft"],
+        json!({
+            "name":CHARACTER, "summary":"The heir", "fields":fields,
+            "answers":[{"id":"talent","value":["Sing","Sail"]}]
+        })
+    );
+    assert!(accepted["applications"][0].get("answers").is_none());
+    let mut discard = json!({"world":WORLD,"action":"discardDraft","op":"erase","version":pending});
+    assert_eq!(f.post(NSID, discard.clone(), STRANGER).await.0, StatusCode::CONFLICT);
+    discard["version"] = accepted["applications"][0]["version"].clone();
+    let mut targeted = discard.clone();
+    targeted["member"] = STRANGER.into();
+    assert_eq!(f.post(NSID, targeted, OWNER).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&f, NSID, status(), STRANGER).await["draft"], accepted["draft"]);
+    call(&f, NSID, discard.clone(), STRANGER).await;
+    f.reopen().await;
+    call(&f, NSID, discard, STRANGER).await;
+    let after = call(&f, NSID, status(), STRANGER).await;
+    assert!(after.get("draft").is_none());
+    assert_eq!(after["applications"], accepted["applications"]);
+    assert_eq!(after["member"], true);
+}
+
+async fn accepted_draft(f: &Fixture) -> Value {
+    let revision = recruit(f, "approval", "Your character", None).await;
+    let mut apply = submit(&revision);
+    apply
+        .as_object_mut()
+        .expect("application object")
+        .insert("keepDraft".into(), true.into());
+    let sent = call(f, NSID, apply, STRANGER).await;
+    let version = sent.pointer("/applications/0/version").expect("submitted application");
+    let approve = accept(&revision, version);
+    call(f, NSID, approve.clone(), OWNER).await;
+    approve
+}
+
+/// Two tabs can review the same draft before either publishes. A lost reply
+/// must not let a second tab create a second card, or resurrect a discarded draft.
+#[tokio::test]
+async fn only_one_publication_key_can_be_reserved_for_an_accepted_draft() {
+    let mut f = Fixture::public().await;
+    accepted_draft(&f).await;
+    let draft = call(&f, NSID, status(), STRANGER).await;
+    let version = draft.pointer("/applications/0/version").expect("accepted application");
+    let reserve = |key: &str| json!({"world":WORLD,"action":"reserveCharacter","version":version,"op":key});
+    let key = Tid::new().to_string();
+    assert_eq!(
+        f.post(NSID, reserve("not-a-tid"), STRANGER).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(f.post(NSID, reserve(&key), OWNER).await.0, StatusCode::CONFLICT);
+    let first = call(&f, NSID, reserve(&key), STRANGER).await;
+    assert!(first.get("draft").is_none());
+    assert!(!first.to_string().contains(&key));
+    f.reopen().await;
+    let other = reserve(&Tid::new().to_string());
+    assert_eq!(f.post(NSID, other, STRANGER).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&f, NSID, reserve(&key), STRANGER).await, first);
+    let current = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(
+        current.pointer("/draft/publicationKey").and_then(Value::as_str),
+        Some(key.as_str())
+    );
+    let discard = json!({"world":WORLD,"action":"discardDraft","version":version,"op":"discard"});
+    call(&f, NSID, discard, STRANGER).await;
+    assert_eq!(f.post(NSID, reserve(&key), STRANGER).await.0, StatusCode::CONFLICT);
+    assert!(call(&f, NSID, status(), STRANGER).await.get("draft").is_none());
+}
+
+/// Treating a promotion as a fresh grant loses the draft. Keeping everything
+/// would preserve a reviewer appointment or restore the draft on rejoining.
+#[tokio::test]
+async fn an_accepted_draft_survives_promotion_but_not_removal_and_rejoin() {
+    let mut f = Fixture::public().await;
+    let approve = accepted_draft(&f).await;
+    let before = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(before["draft"]["name"], CHARACTER);
+    let pin = call(&f, MEMBERSHIP, status(), STRANGER).await;
+    let appoint = json!({"world":WORLD,"action":"appoint","member":STRANGER,"revision":pin["revision"],"op":"appoint"});
+    call(&f, NSID, appoint, OWNER).await;
+    assert_eq!(call(&f, NSID, list(), STRANGER).await["reviewer"], true);
+
+    let mut grant = write(WRITE_MEMBERSHIP, STRANGER, &membership(STRANGER, &["gm"]));
+    grant.action = OpAction::Update;
+    f.admin(vec![grant.clone()]).await;
+    f.reopen().await;
+    let promoted = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(promoted["draft"], before["draft"]);
+    assert_eq!(promoted["applications"], before["applications"]);
+    assert_eq!(call(&f, NSID, status(), OWNER).await["reviewers"], json!([]));
+    assert_eq!(f.post(NSID, list(), STRANGER).await.0, StatusCode::FORBIDDEN);
+
+    let mut remove = grant.clone();
+    remove.action = OpAction::Delete;
+    remove.value = None;
+    f.admin(vec![remove]).await;
+    let removed = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(removed["member"], false);
+    assert_eq!(removed["applications"], json!([]));
+    assert!(removed.get("draft").is_none());
+    grant.action = OpAction::Create;
+    f.admin(vec![grant]).await;
+    call(&f, NSID, approve, OWNER).await;
+    let rejoined = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(rejoined["member"], true);
+    assert_eq!(rejoined["applications"], json!([]));
+    assert!(rejoined.get("draft").is_none());
+}
+
+/// Looking only at the roles named in an update would keep the draft even
+/// when the same commit retires the last one and the player loses access.
+#[tokio::test]
+async fn a_membership_update_with_no_surviving_role_ends_the_draft() {
+    let f = Fixture::public().await;
+    accepted_draft(&f).await;
+    assert_eq!(call(&f, NSID, status(), STRANGER).await["draft"]["name"], CHARACTER);
+    let mut grant = write(WRITE_MEMBERSHIP, STRANGER, &membership(STRANGER, &["member"]));
+    grant.action = OpAction::Update;
+    let role = write("group.opensocial.role", "member", &json!({"displayName":"Member"}));
+    let mut retire = role.clone();
+    retire.action = OpAction::Delete;
+    retire.value = None;
+    f.admin(vec![grant, retire]).await;
+    f.admin(vec![role]).await;
+    let restored = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(restored["member"], true);
+    assert!(restored.get("draft").is_none());
+}
+
+/// A role can disappear without a membership write. Forgetting this path
+/// revives a draft on role recreation; clearing on the first loss breaks
+/// players who still hold a second role.
+#[tokio::test]
+async fn only_retiring_the_last_live_role_prevents_a_draft_from_returning() {
+    let mut f = Fixture::public().await;
+    accepted_draft(&f).await;
+    let mut grant = write(WRITE_MEMBERSHIP, STRANGER, &membership(STRANGER, &["member", "player"]));
+    grant.action = OpAction::Update;
+    f.admin(vec![grant]).await;
+    let retire = |id| {
+        let mut role = write("group.opensocial.role", id, &json!({"displayName":"Member"}));
+        role.action = OpAction::Delete;
+        role.value = None;
+        role
+    };
+    f.admin(vec![retire("member")]).await;
+    let continuing = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(continuing["draft"]["name"], CHARACTER);
+
+    f.admin(vec![retire("player")]).await;
+    f.admin(vec![write(
+        "group.opensocial.role",
+        "player",
+        &json!({"displayName":"Player"}),
+    )])
+    .await;
+    f.reopen().await;
+    let restored = call(&f, NSID, status(), STRANGER).await;
+    assert_eq!(restored["member"], true);
+    assert!(restored.get("draft").is_none());
 }
 
 /// Hashing every setting would discard pending applications on a new theme.
@@ -186,6 +413,8 @@ async fn only_changes_to_what_the_applicant_agreed_to_need_a_new_application() {
     let version = &sent["applications"][0]["version"];
     for (term, value) in [
         ("/config/rules", json!("No killing without asking")),
+        ("/config/sheetFields", json!([])),
+        ("/config/sheetMappings", json!([])),
         ("/config/pace", json!("Daily")),
         ("/config/postLength", json!("Long")),
         ("/config/content", json!(["War"])),

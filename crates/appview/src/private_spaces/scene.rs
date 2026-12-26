@@ -12,7 +12,8 @@ use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
 use motet_lexicons::at_motet_pilot_dicedefs::Result as Roll;
 use motet_lexicons::at_motet_pilot_memberscenecontinuation::DirectoryEntry;
-use motet_lexicons::{Record, at_motet_pilot_scene::Scene};
+use motet_lexicons::at_motet_pilot_worlddefs::MemberRole;
+use motet_lexicons::{Record, at_motet_pilot_scene::Scene, valid_member_character, valid_member_roles};
 use motet_rules::world::Place;
 use serde::Serialize;
 use serde_json::Value;
@@ -248,11 +249,12 @@ impl<'pds> Client<'pds> {
         &self,
         session: &SessionRef,
         space: &SpaceUri,
-        generation: Option<u64>,
+        generation: u64,
         author: &str,
-    ) -> Result<u64, ReaderError> {
+        post: &Value,
+    ) -> Result<(), ReaderError> {
         let reader = self
-            .begin_scene_reader(session, space.clone(), generation, SceneUse::Post)
+            .begin_scene_reader(session, space.clone(), Some(generation), SceneUse::Post)
             .await?;
         let world = reader.world_snapshot().await?;
         let record = world
@@ -262,12 +264,15 @@ impl<'pds> Client<'pds> {
             .ok_or(ReaderError::NotFound)?;
         let config = DecodeConfig::default().with_no_floats(true).with_int64_range_only(true);
         let value = from_slice_to_json_with_config(&record.value, config).map_err(|_| ReaderError::Unavailable)?;
-        let scene: Scene = serde_json::from_value(value).map_err(|_| ReaderError::Unavailable)?;
+        let scene = parse_scene(value).ok_or(ReaderError::Unavailable)?;
         reader.recheck_world_snapshot(world.commit()).await?;
-        if scene.state != "open" || !scene.cast.iter().any(|did| did == author) {
+        if scene.state != "open"
+            || !scene.cast.iter().any(|did| did == author)
+            || !valid_speaker(post, author, scene.member_roles.as_deref().unwrap_or_default())
+        {
             return Err(ReaderError::NotFound);
         }
-        Ok(reader.audience().generation)
+        Ok(())
     }
 
     pub(crate) async fn recheck_post_scene(
@@ -447,9 +452,33 @@ struct Page {
     next: Option<Place>,
 }
 
+fn parse_scene(value: Value) -> Option<Scene> {
+    if value.get("memberRoles").is_some_and(Value::is_null) {
+        return None;
+    }
+    let scene: Scene = serde_json::from_value(value).ok()?;
+    let roles = scene.member_roles.as_deref().unwrap_or_default();
+    (scene.characters.is_none() && valid_member_roles(roles, &scene.cast)).then_some(scene)
+}
+
+fn valid_speaker(post: &Value, author: &str, roles: &[MemberRole]) -> bool {
+    let Some(register) = post.get("register").and_then(Value::as_str) else {
+        return false;
+    };
+    let character = match post.get("memberCharacter") {
+        None => None,
+        Some(Value::String(id)) => Some(id.as_str()),
+        _ => return false,
+    };
+    // Legacy posts could link a public card. Never resolve it or mix it with private roles.
+    (roles.is_empty() || post.get("character").is_none()) && valid_member_character(author, register, character, roles)
+}
+
 #[derive(Serialize)]
 struct PlayPage {
     title: String,
+    #[serde(rename = "memberRoles", skip_serializing_if = "Option::is_none")]
+    member_roles: Option<Vec<MemberRole>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     archived: bool,
     places: Vec<PlayPlace>,
@@ -459,24 +488,22 @@ struct PlayPage {
 
 impl PlayPage {
     fn from_page(
-        Page {
-            mut scene,
-            places,
-            next,
-        }: Page,
+        Page { scene, places, next }: Page,
         mut rolls: BTreeMap<Place, Roll>,
         archived: bool,
     ) -> Result<Self, SceneError> {
-        let title = take_text(&mut scene.value, "title")?;
+        let scene = parse_scene(scene.value).ok_or(SceneError::Unavailable)?;
+        let assignments = scene.member_roles.as_deref().unwrap_or_default();
         let places = places
             .into_iter()
             .map(|post| {
                 let roll = rolls.remove(&post.place);
-                PlayPlace::from_placed(post, roll)
+                PlayPlace::from_placed(post, roll, assignments)
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            title,
+            title: scene.title,
+            member_roles: scene.member_roles,
             archived,
             places,
             next: next.map(play_place).transpose()?,
@@ -490,8 +517,10 @@ enum PlayPlace {
     Post {
         place: Place,
         body: String,
-        register: PlayRegister,
+        register: String,
         author: String,
+        #[serde(rename = "memberCharacter", skip_serializing_if = "Option::is_none")]
+        member_character: Option<String>,
         #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
         created_at: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -503,18 +532,29 @@ enum PlayPlace {
 }
 
 impl PlayPlace {
-    fn from_placed(PlacedPost { place, post }: PlacedPost, roll: Option<Roll>) -> Result<Self, SceneError> {
+    fn from_placed(
+        PlacedPost { place, post }: PlacedPost,
+        roll: Option<Roll>,
+        roles: &[MemberRole],
+    ) -> Result<Self, SceneError> {
         let place = play_place(place)?;
         let Some(mut post) = post else {
             return Ok(Self::Withheld { place });
         };
+        // The archive pin fixes the author's repository. The record can claim any author.
+        let author = post.uri.author_did;
+        if !valid_speaker(&post.value, &author, roles) {
+            return Err(SceneError::Unavailable);
+        }
         let roll = roll.and_then(|result| crate::api::admitted_roll(&post.value, result));
         let body = take_text(&mut post.value, "body")?;
-        let register = match post.value.get("register").and_then(Value::as_str) {
-            Some("in-character") => PlayRegister::InCharacter,
-            Some("out-of-character") => PlayRegister::OutOfCharacter,
-            _ => return Err(SceneError::Unavailable),
-        };
+        let register = take_text(&mut post.value, "register")?;
+        let member_character = post
+            .value
+            .get("memberCharacter")
+            .is_some()
+            .then(|| take_text(&mut post.value, "memberCharacter"))
+            .transpose()?;
         let created_at = match post.value.get_mut("createdAt").map(Value::take) {
             None => None,
             Some(Value::String(stamp)) if validate_datetime(&stamp, ValidateFlags::empty()).is_ok() => Some(stamp),
@@ -524,19 +564,12 @@ impl PlayPlace {
             place,
             body,
             register,
-            // The archive pin fixes the author's repository. The record can claim any author.
-            author: post.uri.author_did,
+            author,
+            member_character,
             created_at,
             roll,
         })
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum PlayRegister {
-    InCharacter,
-    OutOfCharacter,
 }
 
 fn play_place(place: Place) -> Result<Place, SceneError> {
@@ -616,6 +649,8 @@ impl io::Write for BoundedPage {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const AUTHOR: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -629,6 +664,70 @@ mod tests {
             cid: "private-cid".into(),
             uri: RecordUri::parse(&uri).expect("private test URI"),
             value,
+        }
+    }
+
+    fn pinned_scene() -> PinnedRecord {
+        pinned(json!({"title":"A scene", "openedBy":AUTHOR, "state":"open", "createdAt":WRITTEN, "cast":[AUTHOR]}))
+    }
+
+    /// A signed role credits only its player. Trusting the post’s author field or
+    /// forwarding arbitrary card fields would let it change the byline or reveal a sheet.
+    #[test]
+    fn private_bylines_require_a_unique_role_for_the_pinned_author() {
+        let other = "did:plc:cccccccccccccccccccccccc";
+        let id = "3k5c5oqqa2224";
+        let theirs = "3k5c5oqqa2225";
+        let mine = json!({"id":id, "author":AUTHOR, "name":"Name at opening"});
+        let roles = json!([mine, {"id":theirs, "author":other, "name":"Other"}]);
+        let render = |roles, post| {
+            let mut scene = pinned_scene();
+            scene.value["cast"] = json!([AUTHOR, other]);
+            scene.value["memberRoles"] = roles;
+            let page = Page {
+                scene,
+                places: vec![
+                    PlacedPost {
+                        place: Place { epoch: 1, seq: 1 },
+                        post: Some(pinned(post)),
+                    },
+                    PlacedPost {
+                        place: Place { epoch: 1, seq: 2 },
+                        post: None,
+                    },
+                ],
+                next: None,
+            };
+            PlayPage::from_page(page, BTreeMap::new(), false).map(|p| serde_json::to_value(p).unwrap())
+        };
+        let ic = json!({"body":"A line", "register":"in-character", "memberCharacter":id, "author":other});
+        let page = render(roles.clone(), ic.clone()).expect("own role");
+        assert_eq!(page["memberRoles"], roles);
+        assert_eq!(page["places"][0]["memberCharacter"], id);
+        assert_eq!(page["places"][0]["author"], AUTHOR);
+        assert_eq!(
+            page["places"][1],
+            json!({"kind":"withheld", "place":{"epoch":1, "seq":2}})
+        );
+        let ooc = json!({"body":"A note", "register":"out-of-character"});
+        assert!(
+            render(roles.clone(), ooc).unwrap()["places"][0]
+                .get("memberCharacter")
+                .is_none()
+        );
+        for bad in [
+            json!({"body":"A line", "register":"in-character", "memberCharacter":theirs, "author":other}),
+            json!({"body":"A line", "register":"in-character"}),
+            json!({"body":"A line", "register":"out-of-character", "memberCharacter":id}),
+        ] {
+            assert!(render(roles.clone(), bad).is_err());
+        }
+        for bad in [
+            json!([mine, mine]),
+            json!([mine, {"id":theirs, "author":"did:plc:dddddddddddddddddddddddd", "name":"Not in cast"}]),
+            json!([{"id":id, "author":AUTHOR, "name":"Name at opening", "sheet":"hidden"}]),
+        ] {
+            assert!(render(bad, ic.clone()).is_err());
         }
     }
 
@@ -646,7 +745,7 @@ mod tests {
         let place = |seq| Place { epoch: 2, seq };
         let page = PlayPage::from_page(
             Page {
-                scene: pinned(serde_json::json!({"title":"A scene","openedBy":"hidden"})),
+                scene: pinned_scene(),
                 places: vec![
                     PlacedPost {
                         place: place(4),
@@ -681,7 +780,7 @@ mod tests {
         assert!(
             PlayPage::from_page(
                 Page {
-                    scene: pinned(serde_json::json!({"title":"A scene"})),
+                    scene: pinned_scene(),
                     places: vec![],
                     next: Some(place(MAX_PLAY_SEQUENCE + 1)),
                 },
@@ -696,8 +795,10 @@ mod tests {
     #[test]
     fn play_history_uses_the_reader_verdict_instead_of_scene_metadata() {
         let render = |archived: bool| {
+            let mut scene = pinned_scene();
+            scene.value["archived"] = json!(!archived);
             let page = Page {
-                scene: pinned(serde_json::json!({"title":"Earlier play", "archived": !archived})),
+                scene,
                 places: vec![PlacedPost {
                     place: Place { epoch: 1, seq: 0 },
                     post: None,
@@ -730,7 +831,7 @@ mod tests {
             }))),
         };
         let page = Page {
-            scene: pinned(serde_json::json!({"title":"A scene"})),
+            scene: pinned_scene(),
             places: vec![
                 PlacedPost {
                     place: place(1),
@@ -764,7 +865,7 @@ mod tests {
                 post: Some(pinned(value)),
             };
             assert!(matches!(
-                PlayPlace::from_placed(placed, None),
+                PlayPlace::from_placed(placed, None, &[]),
                 Err(SceneError::Unavailable)
             ));
         }

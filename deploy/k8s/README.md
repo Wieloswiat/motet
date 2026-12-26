@@ -104,20 +104,37 @@ still refuses anonymous requests. Do not apply every workload at once.
    Keep the protected store mounted by at most one AppView. Take a private
    PostgreSQL dump and check it with `pg_restore`. A readable local dump is
    not a recovery test or an off-node backup.
-2. Roll out tenor before starting the new AppView. An old tenor may
-   accept an ordered scene but discard its turn order. Never mix both
-   versions behind the same endpoint. Keep invited play enabled for
+2. Roll out tenor before starting the new AppView. Old hosts can silently
+   drop turn order or character assignments when opening a scene. Use one
+   writer per endpoint. In an authenticated check, call the tenor’s
+   `at.motet.pilot.play.getSceneControls` for the World. Look for `characterCast`
+   and, for private play, `memberCharacterCast`. The AppView response omits the
+   private flag. These flags do not grant permission. Keep invited play enabled for
    protected Worlds; do not substitute the loopback test switches.
 3. Start only the new AppView. Allow room for the previous projection and
-   its replacement. Check SQLx migrations through 0018, the sign-out table
+   its replacement. Check SQLx migrations through 0019, the sign-out table
    `service.oauth_sign_outs`, the contact and limit tables and projection v12.
-   Its archive sequence must reach at least the previous value. Check the
-   `projection.observed_versions.first_seq` column and the revision index,
-   and confirm the rebuild finished before starting the web adapter. Restart
-   interrupted logins.
+   Migration 0019 lets a sealed opening attempt in `service.members_scene_open_attempts`
+   hold the private cast (up to 14,336 bytes).
+   The projection’s archive sequence must reach at least the previous value.
+   Check `projection.observed_versions.first_seq` and the revision index.
+   Migration 0019 alone does not require rebuilding projection v12. Wait for any
+   rebuild to finish before starting the web adapter. Restart interrupted logins.
+   Check `/oauth/client-metadata.json` for `rpc:at.motet.pilot.play.manageCharacter?aud=*`
+   and `rpc:at.motet.pilot.play.memberCharacters?aud=*`. Players with older
+   grants need to renew account permissions before using the new controls.
+   Update pilot clients with the release. A listed card can have zero posts,
+   so `listWorldCharacters` can omit `firstAt` and `lastAt`. Clients publishing
+   an approved draft must reserve its card key before writing to the player’s
+   repo. A reservation is not a publication receipt.
 
-After migration, fix forward with compatible binaries. An older AppView does
-not honor sign-out across browsers. Older versions can reject World settings
+After migration, fix forward with compatible binaries. Do not mix AppView
+workers: older workers cannot handle `read_back` jobs. These check whether
+an uncertain post reached the player's PDS without sending it again. Once
+the new tenor writes character decisions, earlier versions may fail to
+replay the shard. A checkpoint does not remove a `RefuseCharacter` decision
+from a World snapshot. Older hosts may also reject saved sheets or drafts.
+An older AppView does not honor sign-out across browsers. Older versions can reject World settings
 or hide them after an owner saves places, an announcement or an advanced
 theme. After the first archive or ordered scene, older tenors can allow
 writes to archived Worlds or lose turn changes. Do not roll back tenor

@@ -1,21 +1,29 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { resolve } from '$app/paths';
+	import { page as current } from '$app/state';
 	import {
 		at_motet_pilot_listcharacters as list,
 		at_motet_pilot_character as character
 	} from '@motet/lexicons';
-	import { query } from '#lib/api.js';
+	import { query, XrpcError } from '#lib/api.js';
+	import RenewSession from './RenewSession.svelte';
 
 	let {
 		actor,
-		includePitch,
-		choose
-	}: { actor: string; includePitch: boolean; choose: (name: string, summary?: string) => void } =
-		$props();
+		label,
+		choose,
+		renewHere = false
+	}: {
+		actor: string;
+		label: string;
+		choose: (card: list.Card) => void;
+		renewHere?: boolean;
+	} = $props();
 
 	let page = $state.raw<list.ListCharactersOutput>();
 	let busy = $state(false);
-	let issue = $state('');
+	let issue = $state<'renew' | 'failed'>();
 	const controller = new AbortController();
 
 	onDestroy(() => controller.abort());
@@ -23,7 +31,7 @@
 	async function load(cursor?: string) {
 		if (busy) return;
 		busy = true;
-		issue = '';
+		issue = undefined;
 		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
 
 		try {
@@ -48,9 +56,14 @@
 				)
 			)
 				throw new Error('Character owner mismatch');
-			page = cards;
-		} catch {
-			issue = 'Could not load your characters. You can still enter a name.';
+
+			if (!signal.aborted) page = cards;
+		} catch (cause) {
+			if (controller.signal.aborted) return;
+
+			if (cause instanceof XrpcError && [401, 403].includes(cause.status)) page = undefined;
+			issue =
+				cause instanceof XrpcError && cause.error === 'OAuthSessionRequired' ? 'renew' : 'failed';
 		} finally {
 			busy = false;
 		}
@@ -65,7 +78,7 @@
 				type="button"
 				disabled={busy}
 				onclick={() => {
-					choose(card.name, includePitch ? card.summary : undefined);
+					choose(card);
 					page = undefined;
 				}}>{card.name}</button
 			>
@@ -90,13 +103,30 @@
 		type="button"
 		class="m-button m-button--variant_text m-button--size_sm"
 		disabled={busy}
-		onclick={() => load()}
-		><span class="m-icon" aria-hidden="true">person</span>Copy {includePitch
-			? 'name and summary'
-			: 'name'} from a public character</button
+		onclick={() => load()}><span class="m-icon" aria-hidden="true">person</span>{label}</button
 	>
 {/if}
-{#if issue}<p role="alert">{issue}</p>{/if}
+{#if issue === 'renew'}
+	{#if renewHere}
+		<p role="alert">Update permissions to load your public characters.</p>
+		<RenewSession {actor} />
+	{:else}
+		{@const world = current.data.world?.did}
+		<p role="alert">
+			Keep your answers here. In another tab, open
+			{#if world}
+				<a
+					href={resolve('/w/[world]/characters', { world: encodeURIComponent(world) })}
+					target="_blank"
+					rel="noopener noreferrer">World characters</a
+				>
+			{:else}World characters{/if}
+			and choose Add existing character, then Update permissions.
+		</p>
+	{/if}
+{:else if issue}
+	<p role="alert">Could not load your characters. Try again.</p>
+{/if}
 
 <style>
 	div {

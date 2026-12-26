@@ -33,7 +33,7 @@
 </script>
 
 <!-- Following a scene can ask its tenor for the player's controls. Don't do that on hover. -->
-<ul class="scene-list" aria-label="Scenes" data-sveltekit-preload-data="off">
+<ul class="scene-list" aria-label="Scenes" data-sveltekit-preload-data="false">
 	{#each scenes as scene, index (scene?.key ?? index)}
 		<li>
 			{#if scene}
@@ -80,6 +80,17 @@
 									? ' · You’re in the cast'
 									: ''}</span
 							>
+							{#if scene.characters?.length}
+								{@const assigned = mine
+									? scene.characters.filter((role) => role.author === actor).length
+									: 0}
+								<span class="m-meta"
+									><span class="m-icon" aria-hidden="true">theater_comedy</span>{scene.characters
+										.length}
+									{scene.characters.length === 1 ? 'character' : 'characters'}{#if assigned}
+										· {assigned} assigned to you{/if}</span
+								>
+							{/if}
 						</span>
 					</span>
 					<span class="m-scene-row__state" id="{id}-state-{index}">

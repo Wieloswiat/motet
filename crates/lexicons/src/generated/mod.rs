@@ -47,7 +47,9 @@ pub mod at_motet_pilot_listmyworlds;
 pub mod at_motet_pilot_listscenes;
 pub mod at_motet_pilot_listworldcharacters;
 pub mod at_motet_pilot_loredefs;
+pub mod at_motet_pilot_managecharacter;
 pub mod at_motet_pilot_manageworld;
+pub mod at_motet_pilot_membercharacters;
 pub mod at_motet_pilot_memberscenecontinuation;
 pub mod at_motet_pilot_membership;
 pub mod at_motet_pilot_moderation;
@@ -64,7 +66,9 @@ pub mod at_motet_pilot_play_editlore;
 pub mod at_motet_pilot_play_getscenecontrols;
 pub mod at_motet_pilot_play_listactivity;
 pub mod at_motet_pilot_play_listmemberworlds;
+pub mod at_motet_pilot_play_managecharacter;
 pub mod at_motet_pilot_play_manageworld;
+pub mod at_motet_pilot_play_membercharacters;
 pub mod at_motet_pilot_play_membership;
 pub mod at_motet_pilot_play_openmembersscene;
 pub mod at_motet_pilot_play_openscene;
@@ -102,6 +106,7 @@ pub mod at_motet_pilot_theme;
 pub mod at_motet_pilot_themehistory;
 pub mod at_motet_pilot_updatecharacter;
 pub mod at_motet_pilot_updateprofile;
+pub mod at_motet_pilot_worldcharacter;
 pub mod at_motet_pilot_worldconfig;
 pub mod at_motet_pilot_worlddefs;
 pub mod com_atproto_label_defs;
@@ -226,7 +231,9 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.listScenes", include_str!("../../../../lexicons/at/motet/pilot/listScenes.json")),
     ("at.motet.pilot.listWorldCharacters", include_str!("../../../../lexicons/at/motet/pilot/listWorldCharacters.json")),
     ("at.motet.pilot.loreDefs", include_str!("../../../../lexicons/at/motet/pilot/loreDefs.json")),
+    ("at.motet.pilot.manageCharacter", include_str!("../../../../lexicons/at/motet/pilot/manageCharacter.json")),
     ("at.motet.pilot.manageWorld", include_str!("../../../../lexicons/at/motet/pilot/manageWorld.json")),
+    ("at.motet.pilot.memberCharacters", include_str!("../../../../lexicons/at/motet/pilot/memberCharacters.json")),
     ("at.motet.pilot.memberSceneContinuation", include_str!("../../../../lexicons/at/motet/pilot/memberSceneContinuation.json")),
     ("at.motet.pilot.membership", include_str!("../../../../lexicons/at/motet/pilot/membership.json")),
     ("at.motet.pilot.moderation", include_str!("../../../../lexicons/at/motet/pilot/moderation.json")),
@@ -243,7 +250,9 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.play.getSceneControls", include_str!("../../../../lexicons/at/motet/pilot/play/getSceneControls.json")),
     ("at.motet.pilot.play.listActivity", include_str!("../../../../lexicons/at/motet/pilot/play/listActivity.json")),
     ("at.motet.pilot.play.listMemberWorlds", include_str!("../../../../lexicons/at/motet/pilot/play/listMemberWorlds.json")),
+    ("at.motet.pilot.play.manageCharacter", include_str!("../../../../lexicons/at/motet/pilot/play/manageCharacter.json")),
     ("at.motet.pilot.play.manageWorld", include_str!("../../../../lexicons/at/motet/pilot/play/manageWorld.json")),
+    ("at.motet.pilot.play.memberCharacters", include_str!("../../../../lexicons/at/motet/pilot/play/memberCharacters.json")),
     ("at.motet.pilot.play.membership", include_str!("../../../../lexicons/at/motet/pilot/play/membership.json")),
     ("at.motet.pilot.play.openMembersScene", include_str!("../../../../lexicons/at/motet/pilot/play/openMembersScene.json")),
     ("at.motet.pilot.play.openScene", include_str!("../../../../lexicons/at/motet/pilot/play/openScene.json")),
@@ -281,6 +290,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.themeHistory", include_str!("../../../../lexicons/at/motet/pilot/themeHistory.json")),
     ("at.motet.pilot.updateCharacter", include_str!("../../../../lexicons/at/motet/pilot/updateCharacter.json")),
     ("at.motet.pilot.updateProfile", include_str!("../../../../lexicons/at/motet/pilot/updateProfile.json")),
+    ("at.motet.pilot.worldCharacter", include_str!("../../../../lexicons/at/motet/pilot/worldCharacter.json")),
     ("at.motet.pilot.worldConfig", include_str!("../../../../lexicons/at/motet/pilot/worldConfig.json")),
     ("at.motet.pilot.worldDefs", include_str!("../../../../lexicons/at/motet/pilot/worldDefs.json")),
     ("com.atproto.label.defs", include_str!("../../../../lexicons/com/atproto/label/defs.json")),

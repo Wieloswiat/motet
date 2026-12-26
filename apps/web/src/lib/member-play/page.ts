@@ -1,4 +1,5 @@
 import { decodeRoll, type RollResult } from '../components/dice.js';
+import { validRole, type MemberRole } from './characters.js';
 import { playerDid } from '../components/players.js';
 
 const maxScenePlaces = 16;
@@ -19,6 +20,7 @@ export type MemberPlace = { place: Place } & (
 			body: string;
 			register: 'in-character' | 'out-of-character';
 			author: string;
+			memberCharacter?: string;
 			createdAt?: string;
 			roll?: RollResult;
 	  }
@@ -28,6 +30,7 @@ export type MemberPlace = { place: Place } & (
 export type MemberScenePage = {
 	title: string;
 	archived?: true;
+	memberRoles?: MemberRole[];
 	places: MemberPlace[];
 	next?: Place;
 };
@@ -66,7 +69,27 @@ function decodePlace(value: JsonValue | undefined): Place | null {
 	return { epoch, seq };
 }
 
-function decodeMemberPlace(value: JsonValue): MemberPlace | null {
+function decodeRoles(value: JsonValue | undefined): MemberRole[] | null {
+	if (!Array.isArray(value) || value.length > 100) return null;
+	const roles: MemberRole[] = [];
+	const ids = new Set<string>();
+
+	for (const role of value) {
+		if (
+			!isObject(role) ||
+			!hasFields(role, ['id', 'author', 'name']) ||
+			!validRole(role) ||
+			ids.has(role.id)
+		)
+			return null;
+		ids.add(role.id);
+		roles.push(role);
+	}
+
+	return roles;
+}
+
+function decodeMemberPlace(value: JsonValue, roles: MemberRole[]): MemberPlace | null {
 	if (!isObject(value)) return null;
 
 	const place = decodePlace(value.place);
@@ -76,9 +99,20 @@ function decodeMemberPlace(value: JsonValue): MemberPlace | null {
 	if (value.kind === 'withheld')
 		return hasFields(value, ['kind', 'place']) ? { kind: 'withheld', place } : null;
 
-	const { kind, register, body, author, createdAt } = value;
+	const { kind, register, body, author, createdAt, memberCharacter } = value;
 	const fields = ['kind', 'place', 'body', 'register', 'author'];
 	let roll: RollResult | undefined;
+
+	if (Object.hasOwn(value, 'memberCharacter')) {
+		if (
+			register !== 'in-character' ||
+			!roles.some((role) => role.id === memberCharacter && role.author === author)
+		)
+			return null;
+		fields.push('memberCharacter');
+	} else if (register === 'in-character' && roles.some((role) => role.author === author)) {
+		return null;
+	}
 
 	if (Object.hasOwn(value, 'roll')) {
 		if (!isObject(value.roll)) return null;
@@ -113,6 +147,8 @@ function decodeMemberPlace(value: JsonValue): MemberPlace | null {
 
 	if (isText(createdAt)) post.createdAt = createdAt;
 
+	if (isText(memberCharacter)) post.memberCharacter = memberCharacter;
+
 	if (roll) post.roll = roll;
 
 	return post;
@@ -131,6 +167,13 @@ export function decodeMemberScenePage(value: JsonValue, after?: Place): MemberSc
 	const hasNext = Object.hasOwn(value, 'next');
 	const fields = ['title', 'places'];
 
+	const hasRoles = Object.hasOwn(value, 'memberRoles');
+	const roles = hasRoles ? decodeRoles(value.memberRoles) : [];
+
+	if (!roles) return null;
+
+	if (hasRoles) fields.push('memberRoles');
+
 	if (hasNext) fields.push('next');
 
 	if (value.archived === true) fields.push('archived');
@@ -147,7 +190,7 @@ export function decodeMemberScenePage(value: JsonValue, after?: Place): MemberSc
 	let previous = after;
 
 	for (const raw of value.places) {
-		const entry = decodeMemberPlace(raw);
+		const entry = decodeMemberPlace(raw, roles);
 
 		if (!entry || (previous && !laterThan(entry.place, previous))) return null;
 
@@ -156,6 +199,8 @@ export function decodeMemberScenePage(value: JsonValue, after?: Place): MemberSc
 	}
 
 	const page: MemberScenePage = { title: value.title, places };
+
+	if (hasRoles) page.memberRoles = roles;
 
 	if (value.archived === true) page.archived = true;
 

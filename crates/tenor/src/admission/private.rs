@@ -9,7 +9,7 @@ use motet_lexicons::{Record, at_motet_pilot_post::Post, at_motet_pilot_scene::Sc
 use motet_rules::{Cid, SceneId};
 use sha2::{Digest as _, Sha256};
 
-use super::{Actor, AdmitError, Command, Decision, Handle, Op, Outcome, ReadBack, Request, RollRequest, Txn, receipt};
+use super::{Actor, AdmitError, Decision, Fetched, Handle, Op, Outcome, ReadBack, Request, Txn, command, receipt};
 use crate::pds::{Pds, PrivateReadFailure};
 use crate::publication::{self, PublicationError};
 use crate::spaces::{self, MEMBERS_SCENE, SpaceError, SpaceInfo, credentials};
@@ -73,7 +73,7 @@ impl PrivateRequest {
         }
     }
 
-    async fn authorized(&self, txn: &Txn<'_>) -> Result<SpaceInfo, AdmitError> {
+    async fn authorized(&self, txn: &Txn<'_>) -> Result<(SpaceInfo, atproto_space::storage::RecordRow), AdmitError> {
         if !crate::world::members_only_scenes(txn, &self.actor.world).await? {
             return Err(SpaceError::NotAuthorized.into());
         }
@@ -83,15 +83,14 @@ impl PrivateRequest {
                 SpaceError::NotFound | SpaceError::Deleted => SpaceError::NotAuthorized,
                 other => other,
             })?;
-        if state.deleted
-            || spaces::record_txn(txn, &self.uri.space, Scene::NSID, self.uri.space.space_key.as_str())
-                .await?
-                .is_none()
-        {
+        if state.deleted {
             return Err(SpaceError::NotAuthorized.into());
         }
+        let scene = spaces::record_txn(txn, &self.uri.space, Scene::NSID, self.uri.space.space_key.as_str())
+            .await?
+            .ok_or(SpaceError::NotAuthorized)?;
         self.actor.check_space_read(txn, &self.uri.space).await?;
-        Ok(state)
+        Ok((state, scene))
     }
 
     async fn prior(&self, txn: &mut Txn<'_>) -> Result<Option<Outcome>, AdmitError> {
@@ -147,7 +146,7 @@ impl Op for CompletePublication {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<bool, AdmitError> {
         let private = self.private;
-        let state = private.authorized(txn).await?;
+        let (state, _) = private.authorized(txn).await?;
         private.actor.check_fresh(txn).await?;
         let inconsistent = || PublicationError::Invariant("matching private admission decision missing");
         let decided = receipt(txn, &private.actor, &private.request.op, &private.request.post, None)
@@ -196,8 +195,8 @@ async fn decide(shard: &Handle, pds: &Pds, private: &PrivateRequest) -> Result<D
         jti: proof.claims.jti.clone(),
     };
     // The mint also queued timed retirement if the process stops here.
-    let roll = match verified {
-        Ok(roll) => roll,
+    let fetched = match verified {
+        Ok(fetched) => fetched,
         Err(failure) => {
             shard.run(retire).await??;
             return read_failed(shard, private, failure).await;
@@ -207,7 +206,7 @@ async fn decide(shard: &Handle, pds: &Pds, private: &PrivateRequest) -> Result<D
         .run(Decide {
             private: private.clone(),
             proof,
-            roll,
+            fetched,
         })
         .await
     {
@@ -249,7 +248,7 @@ impl Op for Preflight {
     type Error = AdmitError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, AdmitError> {
-        let state = self.0.authorized(txn).await?;
+        let (state, _) = self.0.authorized(txn).await?;
         if let Some(outcome) = self.0.prior(txn).await? {
             return Ok(Prepared::Done(Decision::Decided(Ok(outcome))));
         }
@@ -272,7 +271,7 @@ impl Op for Mint {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, AdmitError> {
         let private = self.private;
-        let state = private.authorized(txn).await?;
+        let (state, _) = private.authorized(txn).await?;
         if state.generation != self.generation {
             return Err(SpaceError::NotAuthorized.into());
         }
@@ -301,7 +300,7 @@ impl Op for Mint {
 struct Decide {
     private: PrivateRequest,
     proof: credentials::AdmissionProof,
-    roll: Option<RollRequest>,
+    fetched: Fetched,
 }
 
 impl Op for Decide {
@@ -310,7 +309,7 @@ impl Op for Decide {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Decision, AdmitError> {
         let private = self.private;
-        let state = private.authorized(txn).await?;
+        let (state, row) = private.authorized(txn).await?;
         if let Some(outcome) = private.prior(txn).await? {
             credentials::retire_admission(txn, &private.uri.space, &self.proof.claims.jti).await?;
             return Ok(Decision::Decided(Ok(outcome)));
@@ -328,12 +327,24 @@ impl Op for Decide {
         // Token consumption, decision, audit and the publication intent commit together.
         private.actor.consume(txn).await?;
         let post = private.read_back();
+        let scene: Scene = atproto_dasl::from_slice(&row.value).map_err(|_| AdmitError::PrivateReadInvariant)?;
+        let roles = scene.member_roles.as_deref().unwrap_or_default();
+        if scene.characters.is_some() || !motet_lexicons::valid_member_roles(roles, &scene.cast) {
+            return Err(AdmitError::PrivateReadInvariant);
+        }
+        let valid_character = self.fetched.character.is_none()
+            && motet_lexicons::valid_member_character(
+                post.author.as_str(),
+                &self.fetched.register,
+                self.fetched.member_character.as_deref(),
+                roles,
+            );
         let outcome = txn
             .command_with_post(
                 private.actor.world.clone(),
                 private.request.op,
-                Command::Admit { post, replaces: None },
-                self.roll.as_ref(),
+                command(post, None, valid_character),
+                self.fetched.roll.as_ref(),
                 None,
             )
             .await?

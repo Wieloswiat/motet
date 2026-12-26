@@ -2,12 +2,13 @@ import fc from 'fast-check';
 import { expect, it } from 'vitest';
 import { audit, compileWorld } from '@motet/design/engine';
 import { DEFAULT_PREFERENCES } from './preferences.js';
-import { chooseTheme, recordTheme, starts, themeRecord, worldSheet } from './theme.js';
+import { chooseTheme, createWorldSheet, recordTheme, starts, themeRecord } from './theme.js';
 import { forWorld, readWorldReaders } from './theme-reader.js';
 
 // Blindly spreading unknown lexicon fields would pass art URLs, CSS and even
 // property names inherited from Object.prototype through to the first paint.
 it('accepts only named treatments and six-digit colours from a projection', () => {
+	const worldSheet = createWorldSheet();
 	const injection = '</style><script>window.bad=true</script>';
 
 	const bad = {
@@ -28,6 +29,8 @@ it('accepts only named treatments and six-digit colours from a projection', () =
 
 // A reader's local mode must not replace the rest of their accessibility settings.
 it('switches just one World to dark while keeping global plain and high contrast', () => {
+	const worldSheet = createWorldSheet();
+
 	const [local] = readWorldReaders(
 		encodeURIComponent(
 			JSON.stringify([
@@ -47,6 +50,23 @@ it('switches just one World to dark while keeping global plain and high contrast
 			highContrast: true
 		})
 	);
+});
+
+// A cache keyed on the preset or World alone would hide nested edits or a reader change on navigation.
+it('gives a returning reader the same World appearance as a fresh visit after each change', () => {
+	const visit = createWorldSheet();
+	const theme = { preset: 'hollow', advanced: { typography: { tracking: 20 } } };
+	const reader = { ...DEFAULT_PREFERENCES };
+
+	visit(theme, reader);
+	theme.advanced.typography.tracking = 40;
+	expect(visit(theme, reader)).toEqual(createWorldSheet()(theme, reader));
+	reader.textSize = 125;
+	expect(visit(theme, reader)).toEqual(createWorldSheet()(theme, reader));
+	reader.highContrast = true;
+	expect(visit(theme, reader)).toEqual(createWorldSheet()(theme, reader));
+	const local = forWorld(reader, { plain: true, mode: 'dark' });
+	expect(visit(theme, local)).toEqual(createWorldSheet()(undefined, local));
 });
 
 // A very light custom seed cannot become the literal fill behind white text.
@@ -165,6 +185,7 @@ it('replaces conflicting settings on a quick change without mutating history', (
 // path.d, stroke and fill rule all enter a CSS data URL. The public projection must be
 // checked independently of the editor, including malformed path commands and fixed limits.
 it('refuses invalid vectors in drafts and never renders them from projections', () => {
+	const worldSheet = createWorldSheet();
 	const injected = `M0 0' /></svg></style><script>`;
 	const palette = { primary: '#123456' };
 	const fallback = worldSheet({ preset: 'motet', ...palette }, DEFAULT_PREFERENCES);
@@ -212,6 +233,7 @@ it('limits path bytes across all slots, not just each individual ornament', () =
 // Malformed values must not coerce to numbers or reach the compiler's ordinary object lookups.
 it('prevents bad messages from replacing a draft or adding image URLs', () => {
 	const palette = { primary: '#123456' };
+	const worldSheet = createWorldSheet();
 	const art = 'https://example.test/track';
 
 	for (const invalid of [

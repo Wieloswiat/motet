@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use atproto_dasl::{Cid, compute_cid_from_json};
+use atproto_lexicon::validation::syntax::validate_tid;
 use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
 use axum::http::{HeaderMap, StatusCode};
@@ -43,6 +44,8 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(60);
 pub struct Draft {
     body: String,
     register: Register,
+    #[serde(default, rename = "memberCharacter", deserialize_with = "decode_character")]
+    member_character: Option<String>,
     #[serde(default, deserialize_with = "decode_roll")]
     roll: Option<RollRequest>,
 }
@@ -92,7 +95,18 @@ impl Pin {
     }
 }
 
-fn validate_body(body: &str) -> Result<(), XrpcError> {
+fn decode_character<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let id = String::deserialize(input)?;
+    validate_tid(&id).map_err(|_| serde::de::Error::custom("invalid character ID"))?;
+    Ok(Some(id))
+}
+
+fn validate_send(body: &str, register: Register, character: Option<&str>) -> Result<(), XrpcError> {
+    if character.is_some() && register == Register::OutOfCharacter {
+        return Err(XrpcError::InvalidRequest(
+            "only in-character posts may use a role".into(),
+        ));
+    }
     if body.len() > MAX_POST_BYTES || body.trim().is_empty() {
         return Err(XrpcError::InvalidRequest("invalid private post length".into()));
     }
@@ -108,6 +122,9 @@ impl Draft {
             self.register,
             self.roll.as_ref(),
         );
+        if let Some(id) = &self.member_character {
+            record.insert("memberCharacter".into(), json!(id));
+        }
         record.insert("$type".into(), json!(POST));
         record.insert("createdAt".into(), json!(created_at));
         Value::Object(record)
@@ -145,6 +162,7 @@ pub enum Refusal {
     UnknownScene,
     SceneClosed,
     NotInCast,
+    InvalidCharacter,
     Suspended,
     AlreadyAdmitted,
     StaleEdit,
@@ -270,7 +288,7 @@ impl<'a> Request<'a> {
     }
 
     async fn send(&self, selection: &SceneSelection, draft: &Draft) -> Result<Progress, XrpcError> {
-        validate_body(&draft.body)?;
+        validate_send(&draft.body, draft.register, draft.member_character.as_deref())?;
         let (session, space, generation) = selection.consent_target().ok_or(XrpcError::NotFound)?;
         if session != self.binding.session {
             return Err(XrpcError::NotFound);
@@ -391,7 +409,13 @@ impl<'a> Request<'a> {
             .roster_client(self.state.auth.pds())
             .map_err(|_| unavailable())?;
         reader
-            .check_post_author(&self.binding.session, space, Some(pin.generation), self.binding.author)
+            .check_post_author(
+                &self.binding.session,
+                space,
+                pin.generation,
+                self.binding.author,
+                record,
+            )
             .await
             .map_err(|error| reader_error(&error))?;
         // If this marks an earlier miss, that request could still land. This

@@ -315,6 +315,8 @@
 					<h2 class="m-dialog__title" id="{id}-leave">Leave this World?</h2>
 					<p class="m-dialog__body" id="{id}-consequences">
 						Your posts will remain. You’ll lose member access until you rejoin.
+						{#if !result.membersOnly}You’ll also lose any private character draft from your
+							application.{/if}
 					</p>
 					<div class="m-dialog__actions">
 						<button

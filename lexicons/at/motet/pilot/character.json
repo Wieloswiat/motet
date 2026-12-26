@@ -1,7 +1,7 @@
 {
 	"lexicon": 1,
 	"id": "at.motet.pilot.character",
-	"description": "DRAFT. A character, in its player's repo. Where a World requires approval, it counts once an approval decision names this version.",
+	"description": "A public card in its player’s repository. World listings refer to its URI.",
 	"defs": {
 		"main": {
 			"type": "record",
@@ -70,6 +70,23 @@
 				"relationships": {
 					"type": "string",
 					"maxLength": 4096
+				},
+				"fields": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#field"
+					},
+					"maxLength": 12,
+					"description": "A copy of the sheet at creation, independent of later World edits. If present, include answers instead of the standard fields."
+				},
+				"answers": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "at.motet.pilot.worldDefs#answer"
+					},
+					"maxLength": 12
 				}
 			},
 			"description": "Optional public details about the fictional character. Relationships are the author’s own notes, not claims about other accounts."

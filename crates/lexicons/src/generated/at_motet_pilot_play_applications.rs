@@ -15,10 +15,14 @@ pub struct ApplicationsInput {
     pub answers: Option<Vec<super::at_motet_pilot_worlddefs::Answer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Submit only. Keep a private character draft for the applicant after approval. Discard it by version with discardDraft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_draft: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// For reserveCharacter, use the public card TID. Only the applicant can reserve one key for the accepted draft by version. This does not publish or list a card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
     /// Submit only. Share this submission with the exact current reviewers. Omit for owner-only review.
@@ -44,6 +48,9 @@ pub struct Result {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     pub details: super::at_motet_pilot_worlddefs::Details,
+    /// Only the accepted applicant may load their own draft, with status. It is not a public character.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<super::at_motet_pilot_worlddefs::CharacterDraft>,
     /// The caller already has an invitation. Accept it instead of applying for another seat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invited: Option<bool>,

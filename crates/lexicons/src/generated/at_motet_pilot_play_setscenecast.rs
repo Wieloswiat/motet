@@ -11,6 +11,9 @@ pub const NSID: &str = "at.motet.pilot.play.setSceneCast";
 #[serde(rename_all = "camelCase")]
 pub struct SetSceneCastInput {
     pub cast: Vec<String>,
+    /// Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. Omit to keep the roles of remaining players. An empty array removes all roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<Vec<String>>,
     /// A caller-chosen operation ID, unique to this World and actor.
     pub op: String,
     pub scene: String,

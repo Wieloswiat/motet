@@ -16,13 +16,22 @@
 	import DeleteWorld from './DeleteWorld.svelte';
 	import WorldAbout from './WorldAbout.svelte';
 	import Recruiting, { buildRecruiting, recruitingIssue } from './Recruiting.svelte';
+	import CharacterSheet from './CharacterSheet.svelte';
+	import { trimFields } from './fields.js';
+	import { sheetIssue } from './sheet.js';
 	import ThemeEditor from './ThemeEditor.svelte';
 	import Applications from './Applications.svelte';
 	import Places from './Places.svelte';
 	import PlacesAnnouncement from './PlacesAnnouncement.svelte';
 	import { buildPlaces, placesIssue } from './places.js';
 
-	let { world, actor }: { world: string; actor: string } = $props();
+	// Members-only setup opens just the sheet, without leaving the creation receipt.
+	let {
+		world,
+		actor,
+		initialSheet = false
+	}: { world: string; actor: string; initialSheet?: boolean } = $props();
+
 	const controller = new AbortController();
 
 	const desktop = new MediaQuery('(min-width: 900px)');
@@ -30,6 +39,7 @@
 	const review = { label: 'Applications', icon: 'how_to_reg', key: 'applications' } as const;
 	const members = { label: 'Members and invitations', icon: 'groups', key: 'members' } as const;
 
+	const sheet = { label: 'Character sheet', icon: 'badge', key: 'sheet' } as const;
 	const about = { label: 'About and rules', icon: 'gavel', key: 'about' } as const;
 	const archive = { label: 'Archive World', icon: 'archive', key: 'archive' } as const;
 	const reopen = { label: 'Reopen World', icon: 'play_arrow', key: 'archive' } as const;
@@ -39,6 +49,7 @@
 		overview,
 		review,
 		{ label: 'Recruiting', icon: 'person_add', key: 'recruiting' },
+		sheet,
 		members,
 		{ label: 'Locations', icon: 'location_on', key: 'locations' },
 		{ label: 'Story arcs', icon: 'auto_stories', key: 'arcs' },
@@ -73,6 +84,8 @@
 	const visible = $derived.by(() => {
 		const items: Section[] = isPublic ? [...sections] : [about];
 
+		if (settings?.membersOnly) items.push(sheet);
+
 		if (canArchive) items.push(archived ? reopen : archive);
 		items.push(removal);
 
@@ -80,7 +93,9 @@
 	});
 
 	const section = $derived(
-		visible.find((item) => item.key === selected?.key) ?? (isPublic ? overview : about)
+		initialSheet
+			? sheet
+			: (visible.find((item) => item.key === selected?.key) ?? (isPublic ? overview : about))
 	);
 
 	const dirty = $derived(!!details && JSON.stringify(details) !== original);
@@ -156,13 +171,14 @@
 		if (JSON.stringify(unchanged) !== original) {
 			const edited = buildDetails(details);
 			edited.config.recruiting = buildRecruiting(details);
+			edited.config.sheetFields = trimFields(edited.config.sheetFields);
 
 			if (isPublic) edited.config = { ...edited.config, ...buildPlaces(edited.config) };
 			draft = edited;
 		}
 
-		if (isPublic && draft.config) {
-			issue = placesIssue(draft.config);
+		if (draft.config) {
+			issue = sheetIssue(draft.config) || (isPublic ? placesIssue(draft.config) : '');
 
 			if (issue) return;
 		}
@@ -181,11 +197,13 @@
 		const result = await procedure<api.ManageWorldInput, api.ManageWorldOutput>(
 			api.ManageWorldNsid,
 			input,
-			controller.signal
+			controller.signal,
+			actor
 		);
 
 		if (
 			result.world !== world ||
+			(initialSheet && (result.public !== false || result.membersOnly !== true)) ||
 			(settings &&
 				(result.public !== settings.public || result.membersOnly !== settings.membersOnly)) ||
 			!result.revision ||
@@ -293,36 +311,41 @@
 
 <div class="manager" aria-busy={busy}>
 	{#if settings && details}
-		<div class="m-drill" data-pane={selected ? 'content' : 'nav'}>
-			<nav class="m-page__panel m-drill__nav" aria-label="Manage" bind:this={nav} tabindex="-1">
-				{#each visible as item (item.key)}
-					<button
-						class="m-page__navItem"
-						type="button"
-						disabled={changingArchive}
-						aria-current={section.key === item.key ? 'page' : undefined}
-						onclick={() => show(item)}
-					>
-						<span class="m-icon" aria-hidden="true">{item.icon}</span>{item.label}
-						<span class="m-icon m-icon--sm next" aria-hidden="true">chevron_right</span>
-					</button>
-				{/each}
-				{#if archived}<p class="m-field__help">Archived · Settings are read-only</p>{/if}
-				{#if dirty}<p class="m-field__help">Unsaved World settings</p>{/if}
-			</nav>
+		<div class="m-drill" data-pane={selected || initialSheet ? 'content' : 'nav'}>
+			{#if !initialSheet}<nav
+					class="m-page__panel m-drill__nav"
+					aria-label="Manage"
+					bind:this={nav}
+					tabindex="-1"
+				>
+					{#each visible as item (item.key)}
+						<button
+							class="m-page__navItem"
+							type="button"
+							disabled={changingArchive}
+							aria-current={section.key === item.key ? 'page' : undefined}
+							onclick={() => show(item)}
+						>
+							<span class="m-icon" aria-hidden="true">{item.icon}</span>{item.label}
+							<span class="m-icon m-icon--sm next" aria-hidden="true">chevron_right</span>
+						</button>
+					{/each}
+					{#if archived}<p class="m-field__help">Archived · Settings are read-only</p>{/if}
+					{#if dirty}<p class="m-field__help">Unsaved World settings</p>{/if}
+				</nav>{/if}
 			<section
 				class="m-drill__content"
 				aria-label={section.label}
 				bind:this={heading}
 				tabindex="-1"
 			>
-				<button
-					class="m-button m-button--variant_text m-button--size_sm m-drill__back"
-					type="button"
-					disabled={changingArchive}
-					onclick={() => show()}
-					><span class="m-icon" aria-hidden="true">arrow_back</span>Manage</button
-				>
+				{#if !initialSheet}<button
+						class="m-button m-button--variant_text m-button--size_sm m-drill__back"
+						type="button"
+						disabled={changingArchive}
+						onclick={() => show()}
+						><span class="m-icon" aria-hidden="true">arrow_back</span>Manage</button
+					>{/if}
 				{#if section.key !== 'applications'}<h2>
 						{section.key === 'recruiting' ? 'Recruiting and the join form' : section.label}
 					</h2>{/if}
@@ -375,12 +398,17 @@
 					<Applications {actor} {world} {archived} bind:this={applications} />
 				{:else}
 					<p class="m-field__help">
-						{#if isPublic}Saved settings are permanently public.
+						{#if initialSheet}
+							{archived
+								? 'Archived · Settings are read-only'
+								: 'Only World members can see these fields.'}
+						{:else if isPublic}Saved settings are permanently public.
 						{:else}
 							Invitation only. {settings.public
 								? 'The name and description are permanently public.'
-								: 'The name and description are shared with readers of World details.'} Other settings
-							are visible in the GM Space.
+								: 'The name and description are shared with readers of World details.'}
+							{#if settings.membersOnly}Members can see character sheet fields.{/if}
+							Other settings are visible in the GM Space.
 						{/if}
 					</p>
 					<form
@@ -403,6 +431,8 @@
 									/>
 								{:else if section.key === 'recruiting' && isPublic}
 									<Recruiting bind:details />
+								{:else if section.key === 'sheet' && details.config}
+									<CharacterSheet bind:config={details.config} isPublic={!!isPublic} />
 								{:else if section.key === 'announcement' && isPublic && details.config}
 									<PlacesAnnouncement bind:announcement={details.config.announcement} />
 								{:else if (section.key === 'locations' || section.key === 'arcs') && isPublic && details.config}

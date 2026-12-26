@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Popover } from '@ark-ui/svelte/popover';
+	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { accountReturn } from './account-return.js';
@@ -16,8 +17,13 @@
 	} = $props();
 
 	let open = $state(false);
+	let ready = $state(false);
 	const returnTo = $derived(accountReturn(page));
 	let panelTitle = $derived(session ? 'Account' : 'Reading and appearance');
+
+	onMount(() => {
+		ready = true;
+	});
 
 	function close() {
 		open = false;
@@ -44,6 +50,7 @@
 		positioning={{ placement: 'bottom-end', gutter: 8 }}
 	>
 		<Popover.Trigger
+			disabled={!ready}
 			class="m-icon-button m-icon-button--variant_standard account-trigger"
 			aria-label={session ? 'Account menu' : 'Appearance'}
 			title={session ? accountLabel(session) : 'Appearance'}
@@ -75,7 +82,12 @@
 									<a class="m-page__navItem" href={resolve('/settings#profile')} onclick={close}>
 										<span class="m-icon" aria-hidden="true">person</span> Profile
 									</a>
-									<a class="m-page__navItem" href={resolve('/characters')} onclick={close}>
+									<a
+										class="m-page__navItem"
+										data-sveltekit-preload-data="false"
+										href={resolve('/characters')}
+										onclick={close}
+									>
 										<span class="m-icon" aria-hidden="true">theater_comedy</span> Characters
 									</a>
 									<a class="m-page__navItem" href={resolve('/settings')} onclick={close}>

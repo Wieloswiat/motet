@@ -241,7 +241,7 @@
 					<div class="quiet">
 						<strong>Reported account</strong>
 						<a
-							data-sveltekit-preload-data="off"
+							data-sveltekit-preload-data="false"
 							href={resolve('/profile/[author]', { author: encodeURIComponent(item.subject) })}
 							>{item.subject}</a
 						>

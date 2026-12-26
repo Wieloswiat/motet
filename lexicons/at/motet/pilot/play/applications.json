@@ -27,7 +27,9 @@
 								"accept",
 								"decline",
 								"appoint",
-								"revoke"
+								"revoke",
+								"reserveCharacter",
+								"discardDraft"
 							]
 						},
 						"revision": {
@@ -42,7 +44,8 @@
 						"op": {
 							"type": "string",
 							"maxLength": 128,
-							"format": "record-key"
+							"format": "record-key",
+							"description": "For reserveCharacter, use the public card TID. Only the applicant can reserve one key for the accepted draft by version. This does not publish or list a card."
 						},
 						"member": {
 							"type": "string",
@@ -69,6 +72,10 @@
 							"minLength": 43,
 							"maxLength": 43,
 							"description": "Submit only. Share this submission with the exact current reviewers. Omit for owner-only review."
+						},
+						"keepDraft": {
+							"type": "boolean",
+							"description": "Submit only. Keep a private character draft for the applicant after approval. Discard it by version with discardDraft."
 						}
 					}
 				}
@@ -163,6 +170,11 @@
 					},
 					"maxLength": 100,
 					"description": "Only the owner can see these appointments."
+				},
+				"draft": {
+					"type": "ref",
+					"ref": "at.motet.pilot.worldDefs#characterDraft",
+					"description": "Only the accepted applicant may load their own draft, with status. It is not a public character."
 				}
 			}
 		},

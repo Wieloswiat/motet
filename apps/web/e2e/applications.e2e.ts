@@ -3,7 +3,11 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 import {
 	at_motet_pilot_admin_createinvite as createInvite,
 	at_motet_pilot_applications as applications,
-	at_motet_pilot_getworld as getWorld
+	at_motet_pilot_character as characterRecord,
+	at_motet_pilot_createcharacter as createCharacter,
+	at_motet_pilot_getworld as getWorld,
+	at_motet_pilot_listworldcharacters as directory,
+	at_motet_pilot_openscene as openScene
 } from '@motet/lexicons';
 import { expectActivity } from './activity-support.js';
 import {
@@ -11,7 +15,9 @@ import {
 	createWorld,
 	interactionTimeout,
 	pds,
+	post,
 	projectionTimeout,
+	sceneProjection,
 	signIn,
 	signUp,
 	uniqueLabel,
@@ -25,6 +31,7 @@ const tenor = 'https://tenor.motet.test';
 const inviteOnly = process.env.MOTET_E2E_ADMIN === 'enabled';
 
 const question = 'What happened to the ferry?';
+const portQuestion = 'Where did you train?';
 
 // Artifacts could keep the operator's password, an invite code or an applicant's answers.
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
@@ -104,6 +111,14 @@ async function saveWorld(page: Page): Promise<void> {
 	).toBeVisible({ timeout: interactionTimeout });
 }
 
+async function mapToSheet(owner: Page, source: string, label: string) {
+	await owner
+		.getByRole('combobox', { name: `Copy ${source} to` })
+		.selectOption({ label: 'New sheet field' });
+	await owner.getByRole('button', { name: source }).click();
+	await owner.getByRole('textbox', { name: 'Field label' }).fill(label);
+}
+
 async function appointReviewer(
 	owner: Page,
 	reviewer: Page,
@@ -148,7 +163,17 @@ async function sendApplication(page: Page, audience: 'owner' | 'reviewers'): Pro
 	const consent = page.getByRole('checkbox', { name: /current reviewers/ });
 	await expect(consent).toBeChecked({ checked: false });
 
-	if (audience === 'reviewers') await consent.check();
+	const keep = page.getByRole('checkbox', { name: /Keep a private character draft/ });
+	await expect(keep).not.toBeChecked();
+	await expect(keep).toHaveAccessibleName(/Character pitch → History/);
+	await expect(keep).toHaveAccessibleName(/Where did you train\? → Training port/);
+
+	if (audience === 'reviewers') {
+		await consent.check();
+		await expect(keep).not.toBeChecked();
+		await keep.check();
+	}
+
 	await page.getByRole('button', { name: 'Send application' }).click();
 	await expect(page.getByRole('heading', { name: 'Awaiting review' })).toBeVisible({
 		timeout: interactionTimeout
@@ -176,7 +201,7 @@ async function reviewerAction(
 		expect(body.includes(secret), `private text in reviewer response to ${name}`).toBe(false);
 }
 
-async function revokeDuringApproval(owner: Page, reviewer: Page, answer: string): Promise<void> {
+async function revokeDuringApproval(owner: Page, reviewer: Page, answers: string[]): Promise<void> {
 	await reviewer.getByRole('button', { name: 'Approve', exact: true }).click();
 	await expect(reviewer.getByRole('button', { name: 'Confirm approval' })).toBeVisible();
 
@@ -188,9 +213,12 @@ async function revokeDuringApproval(owner: Page, reviewer: Page, answer: string)
 		timeout: interactionTimeout
 	});
 
-	await reviewerAction(reviewer, 'Confirm approval', 403, [answer]);
+	await reviewerAction(reviewer, 'Confirm approval', 403, answers);
 	await expect(reviewer.getByRole('alert')).toContainText('can’t access these applications');
-	await expect(reviewer.getByText(answer, { exact: true })).toHaveCount(0);
+	await withoutDetails('Checking for answers after revocation', async () => {
+		for (const answer of answers)
+			await expect(reviewer.getByText(answer, { exact: true })).toHaveCount(0);
+	});
 	await reviewer.getByRole('button', { name: 'Refresh applications' }).click();
 	await expect(
 		reviewer.getByRole('heading', { name: 'You’re a member of this World.' })
@@ -238,6 +266,108 @@ async function expectPrivate(
 	});
 
 	expect(anonymous.status(), 'reading an application needs its own account').toBe(401);
+}
+
+type CardRecord = { uri: string; cid: string; value: characterRecord.Character };
+
+async function singlePublicCard(reader: APIRequestContext, repo: string, withheld: string[]) {
+	const response = await reader.get(`${pds}/xrpc/com.atproto.repo.listRecords`, {
+		params: { repo, collection: characterRecord.CharacterNsid }
+	});
+
+	expect(response.status()).toBe(200);
+	const { records }: { records: CardRecord[] } = await response.json();
+	const text = JSON.stringify(records);
+	expect(
+		withheld.some((secret) => text.includes(secret)),
+		'private data in public card'
+	).toBe(false);
+	expect(records.length).toBe(1);
+	const [{ uri, cid }] = records;
+
+	return { uri, cid };
+}
+
+type Assignment = { scene: string; title: string; entry: directory.Entry };
+
+// A listed character with no posts must still lead to an assigned scene. Adding just
+// the player to the cast would let them narrate but leave the sheet with no way in.
+async function castListedCharacter(
+	owner: Page,
+	world: World,
+	entry: directory.Entry
+): Promise<Assignment> {
+	const { name, uri } = entry.card;
+	const title = `First crossing ${uniqueLabel('s')}`;
+	await owner
+		.getByRole('navigation', { name: 'World', exact: true })
+		.getByRole('link', { name: 'Overview', exact: true })
+		.click();
+	await owner.getByRole('link', { name: 'Open scene', exact: true }).click();
+	await owner.getByLabel('Scene title').fill(title);
+	await owner.getByRole('button', { name: 'World characters', exact: true }).click();
+	await owner.getByRole('button', { name }).click();
+	await expect(owner.getByRole('group', { name: 'Assigned characters' })).toContainText(name);
+
+	const [created] = await Promise.all([
+		owner.waitForResponse(`${app}/xrpc/${openScene.OpenSceneNsid}`, {
+			timeout: interactionTimeout
+		}),
+		owner.getByRole('button', { name: 'Open scene', exact: true }).click()
+	]);
+
+	expect(created.status()).toBe(200);
+	const { scene }: openScene.OpenSceneOutput = await created.json();
+	await expect(owner.getByRole('heading', { name: title })).toBeVisible({
+		timeout: projectionTimeout
+	});
+	const opened = await sceneProjection(owner, world, scene);
+	expect(opened.scene.value).toMatchObject({
+		cast: expect.arrayContaining([entry.author]),
+		characters: [uri]
+	});
+
+	return { scene, title, entry };
+}
+
+async function playFromSheet(
+	owner: Page,
+	player: Page,
+	world: World,
+	{ scene, title, entry }: Assignment
+) {
+	const { name, uri } = entry.card;
+	const playerSheet = player.url();
+	await player.getByRole('button', { name: 'Scenes', exact: true }).click();
+	await expect(player.getByText('No public appearances yet.')).toBeVisible();
+	await player
+		.getByRole('region', { name: 'In the cast' })
+		.getByRole('link', { name: `Write as ${name} in ${title}` })
+		.click({ timeout: interactionTimeout });
+	const speaker = player.getByRole('combobox', { name: 'Character', exact: true });
+	await expect(speaker).toHaveValue(uri);
+	await expect(speaker.getByRole('option', { name: /Narrate/ })).toHaveCount(0);
+	const body = 'I cast off the last line.';
+	const sent = await post(player, body);
+	expect(['admitted', 'pending']).toContain(sent.status);
+	await expect
+		.poll(async () => (await sceneProjection(owner, world, scene)).posts, {
+			timeout: projectionTimeout
+		})
+		.toMatchObject([
+			{
+				uri: sent.uri,
+				cid: sent.cid,
+				author: entry.author,
+				characterName: name,
+				value: { body, register: 'in-character', character: uri }
+			}
+		]);
+	await owner.reload();
+	const article = owner.getByRole('region', { name: 'Admitted posts' }).getByRole('article');
+	await expect(article).toContainText(body);
+	await article.getByRole('link', { name, exact: true }).click();
+	await expect(owner).toHaveURL(playerSheet);
 }
 
 // Saving one panel could erase another, a theme change could strand an application under
@@ -293,6 +423,12 @@ test('an applicant shares only a revision with a reviewer and joins after owner 
 		await owner.getByRole('textbox', { name: 'Question', exact: true }).fill(question);
 		await owner.getByRole('button', { name: 'Long text', exact: true }).click();
 		await owner.getByRole('switch', { name: 'Required' }).last().click();
+		await owner.getByRole('button', { name: 'Add a field' }).click();
+		await owner.getByRole('textbox', { name: 'Question', exact: true }).fill(portQuestion);
+		await owner.getByRole('switch', { name: 'Required' }).last().click();
+		await openSection(owner, 'Character sheet');
+		await mapToSheet(owner, 'Character pitch', 'History');
+		await mapToSheet(owner, portQuestion, 'Training port');
 		await saveWorld(owner);
 		await expectAccountMenu(owner, host);
 
@@ -317,11 +453,17 @@ test('an applicant shares only a revision with a reviewer and joins after owner 
 				config: {
 					rules,
 					theme: { preset: 'vellum' },
+					sheetFields: [
+						{ label: 'History', kind: 'long' },
+						{ label: 'Training port', kind: 'short', required: true }
+					],
+					sheetMappings: [{ question: 'pitch' }, { question: expect.any(String) }],
 					recruiting: {
 						title,
 						seats: 2,
 						fields: expect.arrayContaining([
-							expect.objectContaining({ label: question, kind: 'long', required: true })
+							expect.objectContaining({ label: question, kind: 'long', required: true }),
+							expect.objectContaining({ label: portQuestion, kind: 'short', required: true })
 						])
 					}
 				}
@@ -351,29 +493,44 @@ test('an applicant shares only a revision with a reviewer and joins after owner 
 		const firstAnswer = `She sank the ferry. ${uniqueLabel('a')}`;
 		const revisedAnswer = `Her brother sank the ferry. ${uniqueLabel('b')}`;
 		const feedback = `Who else was aboard? ${uniqueLabel('n')}`;
-		const secrets = [character, pitch, firstAnswer, revisedAnswer, feedback];
+		const pace = 'About once a week';
+		const firstPort = `East Quay ${uniqueLabel('e')}`;
+		const revisedPort = `West Quay ${uniqueLabel('w')}`;
+
+		const secrets = [
+			character,
+			pitch,
+			firstAnswer,
+			revisedAnswer,
+			feedback,
+			firstPort,
+			revisedPort
+		];
 
 		const accept = player.getByRole('checkbox', { name: /^I’ve read the World’s rules/ });
 		const next = (name: string) => player.getByRole('button', { name, exact: true }).click();
 		const answer = player.getByRole('textbox', { name: question, exact: true });
+		const port = player.getByRole('textbox', { name: portQuestion, exact: true });
 		await player.getByRole('link', { name: 'Apply to join' }).click();
 		await expect(player.getByText('1 seat open', { exact: true })).toBeVisible({
 			timeout: interactionTimeout
 		});
 		await expect(player.getByText(rules, { exact: true })).toBeVisible();
 		await accept.check();
-		await player.getByRole('radio', { name: 'About once a week' }).check();
+		await player.getByRole('radio', { name: pace }).check();
 		await next('Character');
 		await player.getByRole('textbox', { name: 'Character name' }).fill(character);
 		await next('Story');
 		await player.getByRole('textbox', { name: /^Character pitch/ }).fill(pitch);
 		await answer.fill(firstAnswer);
+		await withoutDetails('Entering the training port', () => port.fill(firstPort));
 		await sendApplication(player, 'owner');
 
 		await reviewerAction(reviewer, 'Review applications', 200, [
 			applicant.did,
 			character,
 			pitch,
+			firstPort,
 			firstAnswer
 		]);
 		await expect(reviewer.getByText('No applications to review.')).toBeVisible();
@@ -428,13 +585,14 @@ test('an applicant shares only a revision with a reviewer and joins after owner 
 		await next('Story');
 		await expect(answer).toHaveValue(firstAnswer);
 		await answer.fill(revisedAnswer);
+		await withoutDetails('Revising the training port', () => port.fill(revisedPort));
 		await sendApplication(player, 'reviewers');
-		await reviewerAction(reviewer, 'Refresh applications', 200, [firstAnswer, feedback]);
+		await reviewerAction(reviewer, 'Refresh applications', 200, [firstAnswer, firstPort, feedback]);
 		await expect(reviewer.getByText(revisedAnswer, { exact: true })).toBeVisible({
 			timeout: interactionTimeout
 		});
 		await expect(reviewer.getByText(applicant.did, { exact: true })).toBeVisible();
-		await revokeDuringApproval(owner, reviewer, revisedAnswer);
+		await revokeDuringApproval(owner, reviewer, [revisedAnswer, revisedPort]);
 		await expectPrivate(request, world, applicant, secrets);
 
 		// The applicant agreed to the rules and questions, not to the World's appearance.
@@ -470,6 +628,138 @@ test('an applicant shares only a revision with a reviewer and joins after owner 
 			timeout: interactionTimeout
 		});
 		await expectPrivate(request, world, applicant, secrets);
+
+		// Copy only mapped answers from the accepted revision. Publishing the draft unchanged
+		// on approval, or copying by position, could expose private text in a public repo.
+		const directoryPath = `/w/${encodeURIComponent(world.did)}/characters`;
+		const publicName = `Kestrel ${uniqueLabel('k')}`;
+		const history = 'Pilots a ferry on the eastern route.';
+		const publicPort = 'North Harbour';
+
+		async function listings() {
+			const response = await request.get(`/xrpc/${directory.ListWorldCharactersNsid}`, {
+				params: { world: world.did, author: applicant.did }
+			});
+
+			expect(response.status()).toBe(200);
+			const result: directory.ListWorldCharactersOutput = await response.json();
+
+			const listing = JSON.stringify(result);
+			expect(
+				secrets.some((secret) => listing.includes(secret)),
+				'private answer in the directory'
+			).toBe(false);
+
+			return result.characters;
+		}
+
+		async function reviewDraft(tab: Page) {
+			await tab.getByRole('button', { name: 'Review character draft' }).click();
+			const name = tab.getByRole('textbox', { name: 'Name', exact: true });
+			const story = tab.getByRole('textbox', { name: /^History/ });
+			const training = tab.getByRole('textbox', { name: 'Training port', exact: true });
+			await expect(training).toHaveValue(revisedPort);
+			await expect(name).toHaveValue(character);
+			await expect(story).toHaveValue(pitch);
+			await expect(tab.getByRole('textbox', { name: /Summary/ })).toHaveValue('');
+			await expect(tab.getByRole('textbox', { name: question })).toHaveCount(0);
+			await name.fill(publicName);
+			await story.fill(history);
+			await training.fill(publicPort);
+			await tab.getByRole('button', { name: 'Review character', exact: true }).click();
+			await expect(tab.getByText(history, { exact: true })).toBeVisible();
+			const stored = await tab.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+			expect(secrets.some((secret) => stored.includes(secret))).toBe(false);
+		}
+
+		// If only the first tab remembers the key, losing its receipt can leave a second,
+		// unlisted card in the repo. Check the host, not just the World directory.
+		const publishUrl = `${app}/xrpc/${createCharacter.CreateCharacterNsid}`;
+		const reservations: applications.ApplicationsInput[] = [];
+		let attempts = 0;
+		playerContext.on('request', (req) => {
+			if (req.method() !== 'POST') return;
+
+			if (req.url() === publishUrl) attempts++;
+
+			if (req.url() !== `${app}/xrpc/${applications.ApplicationsNsid}`) return;
+			const input: applications.ApplicationsInput = req.postDataJSON();
+
+			if (input.action === 'reserveCharacter') reservations.push(input);
+		});
+
+		expect(await listings()).toHaveLength(0);
+		await withoutDetails('Reviewing the accepted draft', () => reviewDraft(inbox));
+		expect(reservations.length).toBe(0);
+		expect(attempts).toBe(0);
+		await inbox.route(
+			publishUrl,
+			async (route) => {
+				const response = await route.fetch();
+				expect(response.status(), 'publication must succeed before losing its reply').toBe(200);
+				await route.abort();
+			},
+			{ times: 1 }
+		);
+		await inbox.getByRole('button', { name: 'Publish character' }).click();
+		await expect(inbox.getByRole('alert')).toContainText('Publication was not confirmed', {
+			timeout: interactionTimeout
+		});
+		const [reservation] = reservations;
+
+		if (!reservation?.version || !reservation.op) throw new Error('Missing draft reservation');
+		const withheld = [...secrets, pace, reservation.version];
+
+		const card = await singlePublicCard(request, applicant.did, withheld);
+		expect(card.uri).toBe(
+			`at://${applicant.did}/${characterRecord.CharacterNsid}/${reservation.op}`
+		);
+		const draftUrl = inbox.url();
+		await inbox.close();
+		const retry = await playerContext.newPage();
+		await retry.goto(draftUrl);
+		await withoutDetails('Reviewing the draft in a fresh tab', () => reviewDraft(retry));
+		await expect(retry.getByText('Publication already started for this draft.')).toBeVisible();
+		expect(attempts, 'reopening a draft must not retry publication').toBe(1);
+		await retry.getByRole('button', { name: 'Publish character' }).click();
+		await expect(
+			retry.getByRole('heading', { name: publicName, exact: true, level: 1 })
+		).toBeVisible({
+			timeout: interactionTimeout
+		});
+		expect(attempts).toBe(2);
+		expect(await singlePublicCard(request, applicant.did, withheld)).toEqual(card);
+		await expect.poll(listings, { timeout: projectionTimeout }).toMatchObject([
+			{
+				author: applicant.did,
+				posts: 0,
+				sceneCount: 0,
+				listingCid: expect.any(String),
+				card: {
+					...card,
+					name: publicName,
+					sheet: {
+						fields: [{ label: 'History' }, { label: 'Training port' }],
+						answers: [{ value: [history] }, { value: [publicPort] }]
+					}
+				}
+			}
+		]);
+		await expectPrivate(request, world, applicant, secrets);
+		const [entry] = await listings();
+		const assignment = await castListedCharacter(owner, world, entry);
+		await player.goto(directoryPath);
+		await player.getByRole('link', { name: new RegExp(publicName) }).click();
+		await next('Biography');
+		await expect(player.getByText(history, { exact: true })).toBeVisible();
+		await expect(player.getByText(publicPort, { exact: true })).toBeVisible();
+		await playFromSheet(owner, player, world, assignment);
+		await expect(owner.getByText(history, { exact: true })).toBeVisible();
+		await player.goto(`/w/${encodeURIComponent(world.did)}/apply`);
+		await expect(
+			player.getByRole('heading', { name: 'You’re a member of this World.' })
+		).toBeVisible({ timeout: interactionTimeout });
+		await expect(player.getByRole('button', { name: 'Review character draft' })).toHaveCount(0);
 	} finally {
 		await Promise.all([playerContext.close(), reviewerContext.close()]);
 	}

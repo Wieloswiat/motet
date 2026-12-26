@@ -1,0 +1,71 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.manageCharacter",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "List one of your public cards in a public World, or remove a listing by its exact CID. The owner can also remove listings. Removing a listing does not remove any appearances in public scenes.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "action", "op", "author", "rkey"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["add", "remove"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"author": {
+							"type": "string",
+							"format": "did"
+						},
+						"rkey": {
+							"type": "string",
+							"format": "tid"
+						},
+						"swapRecord": {
+							"type": "string",
+							"format": "cid"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.play.manageCharacter#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

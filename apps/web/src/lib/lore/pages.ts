@@ -1,5 +1,7 @@
 import type { at_motet_pilot_loredefs as lore } from '@motet/lexicons';
 
+export const pageLimit = 256;
+
 export function ancestors(entry: lore.Summary, pages: Map<string, lore.Summary>) {
 	const seen = new Set([entry.page]);
 	const trail: lore.Summary[] = [];
@@ -17,6 +19,34 @@ export function ancestors(entry: lore.Summary, pages: Map<string, lore.Summary>)
 	return trail.reverse();
 }
 
+export function pageTitle(page: lore.Summary, index: Map<string, lore.Summary>): string {
+	for (const other of index.values()) {
+		if (other.title === page.title && other.page !== page.page)
+			return `${page.title} · ${page.page}`;
+	}
+
+	return page.title;
+}
+
+export function qualifiedTitle(page: lore.Summary, index: Map<string, lore.Summary>): string {
+	const path = ancestors(page, index).map((parent) => parent.title);
+	path.push(pageTitle(page, index));
+
+	return path.join(' › ');
+}
+
+export async function copyLink(path: string): Promise<{ path: string; manual?: string }> {
+	const url = new URL(path, location.origin).href;
+
+	try {
+		await navigator.clipboard.writeText(url);
+
+		return { path };
+	} catch {
+		return { path, manual: url };
+	}
+}
+
 export interface Branch {
 	page: lore.Summary;
 	children: Branch[];
@@ -24,7 +54,7 @@ export interface Branch {
 
 // A projection may be between updates. Keep orphans reachable, and break cycles
 // rather than recursing forever or hiding the entire branch.
-export function branches(pages: lore.Summary[]): Branch[] {
+export function branches(pages: lore.Summary[], filtered: boolean): Branch[] {
 	const children = Map.groupBy(pages, (p) => p.parent);
 	const ids = new Set(pages.map((p) => p.page));
 	const seen = new Set<string>();
@@ -33,9 +63,10 @@ export function branches(pages: lore.Summary[]): Branch[] {
 		if (seen.has(page.page)) return;
 		seen.add(page.page);
 		const branch: Branch = { page, children: [] };
-		result.push(branch);
 
 		for (const child of children.get(page.page) ?? []) add(branch.children, child);
+
+		if (!filtered || page.matches || branch.children.length) result.push(branch);
 	}
 
 	const roots: Branch[] = [];

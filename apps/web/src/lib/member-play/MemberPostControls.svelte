@@ -5,6 +5,7 @@
 	import { rollRequest, type RollRequest } from '#lib/components/dice.js';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
+	import type { MemberRole } from './characters.js';
 	import { guardProse, composerKeydown } from './leave.js';
 	import {
 		checkMemberPost,
@@ -20,6 +21,7 @@
 	let {
 		actor,
 		selection,
+		memberRoles,
 		archived = false,
 		pausedSelection,
 		onsenderror,
@@ -27,6 +29,7 @@
 	}: {
 		actor: string;
 		selection: string | null;
+		memberRoles?: MemberRole[];
 		archived?: boolean;
 		pausedSelection?: string;
 		onsenderror?: (selection: string, code: string) => void;
@@ -39,6 +42,8 @@
 	let recovery = $state('');
 	let roll = $state<RollRequest>();
 	let register = $state<Register>('in-character');
+	let character = $state('');
+	const roles = $derived(memberRoles?.filter((role) => role.author === actor) ?? []);
 	let sent = $state.raw<PostDraft | null>(null);
 	let sentSelection = $state<string | null>(null);
 	let progress = $state.raw<AuthorProgress | null>(null);
@@ -69,6 +74,7 @@
 	const refusal: Record<Refusal, string> = {
 		UnknownScene: 'This scene is no longer available.',
 		SceneClosed: 'This scene is closed.',
+		InvalidCharacter: 'Choose a character assigned to you in this scene.',
 		NotInCast: 'Only cast members can post in this scene.',
 		Suspended: 'This account cannot post in this World right now.',
 		AlreadyAdmitted: 'This version can’t be submitted again.',
@@ -118,6 +124,7 @@
 		previousSelection = target;
 		body = '';
 		register = 'in-character';
+		character = '';
 		roll = undefined;
 		sent = null;
 		sentSelection = null;
@@ -180,7 +187,7 @@
 	async function post(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 
-		if (busy || attempt !== null || !selection || archived) return;
+		if (busy || attempt !== null || !selection || archived || !active || document.hidden) return;
 
 		if (!body.trim()) {
 			issue = 'Write something before posting.';
@@ -202,33 +209,47 @@
 			return;
 		}
 
+		let memberCharacter: string | undefined;
+
+		if (register === 'in-character' && roles.length) {
+			memberCharacter =
+				roles.length === 1 ? roles[0].id : roles.find(({ id }) => id === character)?.id;
+
+			if (!memberCharacter) {
+				issue = refusal.InvalidCharacter;
+
+				return;
+			}
+		}
+
 		const id = crypto.randomUUID();
-		const draft = { attempt: id, selection, body, register, roll: request };
+		const draft = { attempt: id, selection, body, register, memberCharacter, roll: request };
 		attempt = id;
 		sent = draft;
 		sentSelection = selection;
 		storePostAttempt(actor, id);
-		await report(() => sendMemberPost(draft), draft.selection);
+		await report(() => sendMemberPost(actor, draft), draft.selection);
 	}
 
 	async function check(action: 'status' | 'retry'): Promise<void> {
-		if (!attempt || busy || (action === 'retry' && !canRetry)) return;
+		if (!attempt || busy || !active || document.hidden || (action === 'retry' && !canRetry)) return;
 
 		const id = attempt;
-		await report(() => checkMemberPost(action, id));
+		await report(() => checkMemberPost(actor, action, id));
 	}
 
 	async function resend(): Promise<void> {
-		if (!sent || busy || !canResend) return;
+		if (!sent || busy || !canResend || !active || document.hidden) return;
 
 		const draft = sent;
-		await report(() => sendMemberPost(draft), draft.selection);
+		await report(() => sendMemberPost(actor, draft), draft.selection);
 	}
 
 	function forget(): void {
 		if (busy) return;
 
 		attempt = null;
+		character = '';
 		progress = null;
 		sent = null;
 		sentSelection = null;
@@ -274,6 +295,23 @@
 						<option value="in-character">In character</option>
 						<option value="out-of-character">Out of character</option>
 					</select>
+					{#if register === 'in-character' && roles.length === 1}
+						<strong><bdi>{roles[0].name}</bdi></strong>
+					{:else if register === 'in-character' && roles.length}
+						<label class="m-field__label" for="member-post-character">Character</label>
+						<select
+							id="member-post-character"
+							class="m-field__control"
+							bind:value={character}
+							autocomplete="off"
+							required
+						>
+							<option value="">Choose a character</option>
+							{#each roles as role (role.id)}
+								<option value={role.id}>{role.name}</option>
+							{/each}
+						</select>
+					{/if}
 					<span class="m-meta"
 						><span class="m-icon" aria-hidden="true">lock</span>Members with scene access</span
 					>
@@ -404,6 +442,9 @@
 		flex-wrap: wrap;
 		gap: 8px;
 		padding: 10px 14px;
+	}
+	.composer-head strong {
+		overflow-wrap: anywhere;
 	}
 	.composer-head > select {
 		width: auto;

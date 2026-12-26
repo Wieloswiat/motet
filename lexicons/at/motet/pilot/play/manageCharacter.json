@@ -1,0 +1,83 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.manageCharacter",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "List one of your public cards in a public World, or remove a listing by its exact CID. The owner can also remove listings. Removing a listing does not remove any appearances in public scenes.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "action", "op", "author", "rkey"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["add", "remove"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"author": {
+							"type": "string",
+							"format": "did"
+						},
+						"rkey": {
+							"type": "string",
+							"format": "tid"
+						},
+						"swapRecord": {
+							"type": "string",
+							"format": "cid"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				}
+			]
+		},
+		"result": {
+			"type": "object",
+			"required": ["world", "author", "rkey"],
+			"properties": {
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"rkey": {
+					"type": "string",
+					"format": "tid"
+				},
+				"listingCid": {
+					"type": "string",
+					"format": "cid"
+				}
+			}
+		}
+	}
+}

@@ -70,7 +70,11 @@
 	<main class="m-page__main" id="main-content" tabindex="-1">
 		<h1 class="m-visually-hidden">Home</h1>
 		{#snippet startWorld()}
-			<a class="m-button m-button--variant_text" href={resolve('/new-world')}>
+			<a
+				class="m-button m-button--variant_text"
+				data-sveltekit-preload-data="false"
+				href={resolve('/new-world')}
+			>
 				<span class="m-icon" aria-hidden="true">add</span>Start a World
 			</a>
 		{/snippet}
@@ -83,7 +87,10 @@
 							<h2 id="yours-heading">Your Worlds</h2>
 							<nav aria-label="Play">
 								{#if data.memberPlayEnabled}<MemberAccess />{/if}
-								<a class="m-button m-button--variant_text" href={resolve('/characters')}
+								<a
+									class="m-button m-button--variant_text"
+									data-sveltekit-preload-data="false"
+									href={resolve('/characters')}
 									><span class="m-icon" aria-hidden="true">theater_comedy</span>Characters</a
 								>
 								{@render startWorld()}

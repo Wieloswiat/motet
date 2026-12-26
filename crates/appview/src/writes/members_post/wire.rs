@@ -15,7 +15,10 @@ use crate::auth::scene_continuation::SceneUse;
 use crate::private_spaces::continuation_wire;
 use crate::writes::post::{decode_input, decode_roll};
 
-use super::{Draft, MAX_POST_BYTES, Progress, Register, RollRequest, retry, send, status, unavailable, validate_body};
+use super::{
+    Draft, MAX_POST_BYTES, Progress, Register, RollRequest, decode_character, retry, send, status, unavailable,
+    validate_send,
+};
 
 const POST: Method = Method {
     nsid: at_motet_pilot_submitmemberspost::NSID,
@@ -44,6 +47,8 @@ enum Action {
         selection: OpaqueId,
         body: String,
         register: Register,
+        #[serde(default, rename = "memberCharacter", deserialize_with = "decode_character")]
+        member_character: Option<String>,
         #[serde(default, deserialize_with = "decode_roll")]
         roll: Option<RollRequest>,
     },
@@ -83,6 +88,7 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
             selection,
             body,
             register,
+            member_character,
             roll,
         } => {
             let selection = state
@@ -96,7 +102,12 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
                 headers,
                 attempt.0,
                 &selection,
-                Draft { body, register, roll },
+                Draft {
+                    body,
+                    register,
+                    member_character,
+                    roll,
+                },
             )
             .await?
         }
@@ -108,8 +119,14 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
 
 fn decode(input: &Input) -> Result<Action, XrpcError> {
     let action = decode_input(input, "invalid private post action")?;
-    if let Action::Send { body, .. } = &action {
-        validate_body(body)?;
+    if let Action::Send {
+        body,
+        register,
+        member_character,
+        ..
+    } = &action
+    {
+        validate_send(body, *register, member_character.as_deref())?;
     }
     Ok(action)
 }
@@ -146,6 +163,8 @@ mod tests {
             for roll in [Value::Null, json!({"count":1,"sides":20,"modifier":0})] {
                 assert!(decode(&input(&json!({"action":action, "attempt":ID, "roll":roll}))).is_err());
             }
+            let switched = json!({"action":action, "attempt":ID, "memberCharacter":"3k5c5oqqa2224"});
+            assert!(decode(&input(&switched)).is_err());
             for field in ["body", "selection", "world", "uri", "cid", "register"] {
                 let mut mixed = request.clone();
                 mixed
@@ -188,6 +207,31 @@ mod tests {
             .expect("fixture object")
             .insert("selection".into(), json!("00000000-0000-0000-0000-000000000000"));
         assert!(decode(&input(&wrong)).is_err());
+    }
+
+    /// A role is optional, but treating an invalid ID as omission would change the speaker.
+    #[test]
+    fn send_allows_only_a_private_role_on_an_in_character_post() {
+        let mut request = json!({"action":"send", "attempt":ID, "selection":ID, "body":"text",
+            "register":"in-character", "memberCharacter":"3k5c5oqqa2224"});
+        assert!(matches!(
+            decode(&input(&request)),
+            Ok(Action::Send {
+                member_character: Some(_),
+                ..
+            })
+        ));
+        request["register"] = json!("out-of-character");
+        assert!(decode(&input(&request)).is_err());
+        request["register"] = json!("in-character");
+        for invalid in [
+            Value::Null,
+            json!(""),
+            json!("at://public/at.motet.pilot.character/3k5c5oqqa2224"),
+        ] {
+            request["memberCharacter"] = invalid;
+            assert!(decode(&input(&request)).is_err());
+        }
     }
 
     /// Silently dropping a malformed or duplicate roll would publish a different post.
