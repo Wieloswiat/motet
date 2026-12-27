@@ -669,6 +669,18 @@ test('a cast member explicitly posts and a different member reads the exact admi
 			await approvePosting(other, aliceAccount, title);
 			expect(deviceUrls.includes(`${app}${draftMethod}`)).toBe(false);
 			await restoreProse(other, aliceAccount, reply);
+			// Quoting visible text must not replace the recovered draft or silently change its saved copy.
+			const writer = other.getByRole('textbox', { name: 'Write a post' });
+			const seen = deviceUrls.length;
+			await other
+				.getByRole('region', { name: 'Admitted posts' })
+				.getByRole('article')
+				.last()
+				.getByRole('button', { name: 'Quote', exact: true })
+				.click();
+			await expect(writer).toBeFocused();
+			expect((await writer.inputValue()) === `“${story}”\n\n${reply}`).toBe(true);
+			expectNoSceneRead(deviceUrls.slice(seen));
 			expect(deviceUrls.includes(`${app}${postMethod}`)).toBe(false);
 			deviceState = await browserState(other);
 		} finally {

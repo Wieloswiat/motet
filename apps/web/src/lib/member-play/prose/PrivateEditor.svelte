@@ -9,7 +9,7 @@
 	import { composerKeydown } from '../leave.js';
 	import type { Register } from '../post.js';
 	import PrivateProse from '../PrivateProse.svelte';
-	import { displayedProse } from './format.js';
+	import { displayedProse, quotePrefix } from './format.js';
 
 	let {
 		body = $bindable(),
@@ -52,6 +52,46 @@
 		editor.focus();
 	}
 
+	export function quote(text: string): void {
+		const { selectionStart, selectionEnd, selectionDirection } = editor;
+		focus();
+
+		if (document.activeElement !== editor || editor.value !== textareaValue()) {
+			issue = 'The editor changed. Check your text and quote again.';
+
+			return;
+		}
+
+		const prefix = quotePrefix(text);
+		const next = prefix + body;
+
+		// Literal marks from code in the original could format a different phrase here.
+		if (!prefix || displayedProse(prefix) !== prefix) {
+			issue = 'This quote wouldn’t read the same. Your text is unchanged.';
+
+			return;
+		}
+
+		if (byteLength(next) > 65_536) {
+			issue = 'Not enough room for the quote. Your text is unchanged.';
+
+			return;
+		}
+
+		issue = '';
+		editor.setSelectionRange(0, 0);
+
+		// Only insertText keeps the browser's undo stack. Keep the exact draft
+		// source even when the textarea's input event normalizes CRLF to LF.
+		if (!document.execCommand?.('insertText', false, prefix)) editor.setRangeText(prefix, 0, 0);
+		body = next;
+		editor.setSelectionRange(
+			selectionStart + prefix.length,
+			selectionEnd + prefix.length,
+			selectionDirection
+		);
+	}
+
 	function expand(): void {
 		panel.close();
 		expanded = !expanded;
@@ -70,6 +110,22 @@
 		}
 
 		return offset;
+	}
+
+	function textareaValue(): string {
+		return body.replace(/\r\n?/g, '\n');
+	}
+
+	function edit(text: string): void {
+		// Undo and Redo only supply the textarea value. For a prefix edit,
+		// keep the exact saved line endings in the untouched suffix.
+		const before = textareaValue();
+
+		if (body !== before && text.endsWith(before)) {
+			body = text.slice(0, -before.length) + body;
+		} else if (body !== before && before.endsWith(text)) {
+			body = body.slice(sourceOffset(before.length - text.length));
+		} else body = text;
 	}
 
 	function format(mark: string): void {
@@ -180,7 +236,7 @@
 			id="member-post-body"
 			class="m-composer__editor"
 			bind:this={editor}
-			bind:value={body}
+			bind:value={textareaValue, edit}
 			lang={prefs.writingLanguage || undefined}
 			style:font-family={prefs.current.mono ? 'var(--font-mono)' : undefined}
 			placeholder={ooc ? 'Talk to the table…' : 'Write a post…'}

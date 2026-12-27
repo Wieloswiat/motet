@@ -1742,7 +1742,7 @@ const motet = (function () {
     presets: PRESETS, defaultRecord: DEFAULT_RECORD,
     toStandardMode: toStandardMode, toDTCG: toDTCG, treatments: TREATMENTS, treatmentsOf: treatmentsOf,
     h: h, icon: icon, slot: slot, Button: Button, IconButton: IconButton, Chip: Chip, Flag: Flag, Avatar: Avatar, Divider: Divider, Meta: Meta,
-    Post: Post, DiceRoll: DiceRoll, SceneEvent: SceneEvent, SceneRow: SceneRow, InboxItem: InboxItem, CharacterCard: CharacterCard, Tabs: Tabs,
+    Post: Post, DiceRoll: DiceRoll, dieGlyph: dieGlyph, SceneEvent: SceneEvent, SceneRow: SceneRow, InboxItem: InboxItem, CharacterCard: CharacterCard, Tabs: Tabs,
     Masthead: Masthead, Chrome: Chrome, Composer: Composer, Segmented: Segmented, Switch: Switch, enhance: enhance,
     LaneFilter: LaneFilter, nextLane: nextLane, lanePolicy: LANE_POLICY,
     currentMode: currentMode, currentContrast: currentContrast, transition: transition
@@ -1751,7 +1751,7 @@ const motet = (function () {
   return api;
 })();
 
-export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLane } = motet;
+export const { compileWorld, presets, defaultRecord, buildPalette, audit, nextLane, dieGlyph } = motet;
 
 /* Motet kit: form, disclosure, navigation, overlay and feedback components.
    Each factory returns markup with the recipe classes and wires its behaviour. The same

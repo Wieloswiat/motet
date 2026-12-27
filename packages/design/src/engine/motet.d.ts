@@ -94,6 +94,7 @@ export declare function Chip(p: ChipProps): HTMLElement;
 export declare function Avatar(p: AvatarProps): HTMLElement;
 export declare function Divider(p?: DividerProps): HTMLElement;
 export declare function Post(p: PostProps): HTMLElement;
+export declare function dieGlyph(sides: number | 'F', value: number): string | null;
 export declare function DiceRoll(p: DiceRollProps & { caption?: boolean }): HTMLElement;
 export declare function SceneEvent(p: SceneEventProps): HTMLElement;
 export declare function SceneRow(p: SceneListProps): HTMLAnchorElement;

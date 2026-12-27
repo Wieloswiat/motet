@@ -184,6 +184,61 @@ it('withholds names and text until safety settings allow each private post', asy
 	expect(document.body.textContent).not.toContain('Spiders');
 });
 
+// A Quote button outside SafePost could copy an unavailable place, or turn a
+// one-time reveal into permission to repeat a muted player's words.
+it('offers quotes only for unmuted prose on the active page', async () => {
+	const settings = { ...safety, words: ['spiders'], muted: [muted], blocked: [blocked] };
+	const requests = respond(() => Response.json(settings));
+	const first = mixed.places[0];
+
+	const scene = {
+		...mixed,
+		places: [
+			{ ...first, body: 'Rain on _the river_' },
+			...mixed.places.slice(1),
+			{ kind: 'withheld' as const, place: { epoch: 1, seq: 4 } },
+			{ ...first, body: '  _\u200b_ ', place: { epoch: 1, seq: 5 } },
+			{ ...first, body: '\u200b\nThe next line', place: { epoch: 1, seq: 6 } }
+		]
+	};
+
+	const onquote = vi.fn();
+
+	const screen = await render(MemberSceneThread, {
+		...props,
+		scene,
+		selection: crypto.randomUUID(),
+		onquote
+	});
+
+	const quote = screen.getByRole('button', { name: 'Quote', exact: true });
+	await expect.element(quote).toBeVisible();
+	const show = screen.getByRole('button', { name: 'Show', exact: true });
+	await show.first().click();
+	await show.click();
+	await expect.element(screen.getByText('A muted aside')).toBeVisible();
+	await expect.element(screen.getByText('Spiders in the cellar')).toBeVisible();
+	const river = screen.getByRole('article').first();
+	await river.getByRole('button', { name: 'Show source' }).click();
+	await expect.element(river.getByText('Rain on _the river_')).toBeVisible();
+	await expect.element(quote).not.toBeInTheDocument();
+	await river.getByRole('button', { name: 'Show formatting' }).click();
+	await quote.click();
+	expect(onquote.mock.calls).toEqual([['Rain on the river']]);
+	expect(requests).toHaveLength(2);
+
+	await screen.rerender({ busy: true });
+	await expect.element(quote).not.toBeInTheDocument();
+	await screen.rerender({ busy: false });
+	await expect.element(quote).toBeVisible();
+	settings.words.push('rain');
+	window.dispatchEvent(new Event('motet:safety-changed'));
+	await expect.element(quote).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('article').filter({ hasText: 'Rain on the river' }))
+		.not.toBeInTheDocument();
+});
+
 // Treating an outage as empty settings would show every post the reader filtered.
 it('keeps private posts closed while safety settings are unavailable', async () => {
 	let available = false;

@@ -238,8 +238,10 @@ and choose a theme.
   language, genre, tags, game system, pace, post length, rules, content
   limits and theme. This includes future edits. Only the owner can manage
   these settings. There is no public theme library or version history here.
-- **Lore.** Search page titles and text. Open subpages and related pages
-  without leaving the World. Only the owner can edit. Preview changes and
+- **Lore.** Search titles and text, then follow links between pages. Use
+  **Back to last page** or **Back to results** to return without leaving
+  the World. Motet checks access again before showing the page or results.
+  Only the owner can edit. Preview changes and
   compare a conflicting edit with the latest page. There are no public
   links, suggestions or earlier versions.
 - **Characters.** Filter a page by name or player DID. Create, edit or remove
@@ -309,8 +311,9 @@ or removal. Owners confirm before leaving a draft or its review.
 At `/play/continue`, approve the scene list separately from reading a scene.
 If a scene is missing from **Shared scenes**, choose **Browse all scenes**.
 A short code distinguishes scenes with the same label or no label. It is not
-a link. Neither provider approval nor reloading opens the scene. Choose
-**View scene** to read it.
+a link. Filter the current page by label or code. **Previous scenes** and
+**More scenes** each fetch a page and apply the same filter. Choosing a scene,
+approving access and reloading do not open it. Choose **View scene** to read it.
 
 Use **Focus** or filter by lane. Posts stay closed until safety settings
 load. Mutes apply to both source and formatted text. Show both lanes and
@@ -318,8 +321,10 @@ choose **Mark as read** to save progress through the last place on the page.
 Your furthest mark follows your account across devices. Reading alone never
 moves it. It does not update the Inbox or send reminders.
 
-Approve posting separately. Format and preview text in the tab. Links in
-private prose stay inactive. Reloading loses unsaved changes.
+Approve posting separately. Use **Quote** on a visible, unmuted post to
+add a short excerpt above your draft without linking to the post. Check the
+preview before sending. Private links stay inactive. Reloading loses unsaved
+changes.
 
 **Protected drafts.** Choose **Save draft** to keep one encrypted copy of
 your text on Motet for this scene. Only your account can load it.

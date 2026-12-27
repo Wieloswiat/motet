@@ -157,6 +157,8 @@ Reapply these after a new export:
     instead of assigning `module.exports`, so SvelteKit can import them on
     the server. Browser imports still install `window.Motet` before the
     Theme Creator loads its demo records.
+  - Exposes `dieGlyph` as an ES module export so the live reader and the
+    design preview use the same DiceFont faces.
   - Applies authored ground/surface overrides before solving foregrounds (clamping
     grounds for readable headroom), re-verifies `on-accent` contrast against 8-bit
     quantized hex after boundary clamping and `accent` overrides, solves `status-ink`

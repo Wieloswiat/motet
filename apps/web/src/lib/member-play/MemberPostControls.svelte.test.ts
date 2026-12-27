@@ -13,6 +13,12 @@ const original = 'd7a35390-ad8f-4124-8e4f-2ac0a972e055';
 const decision = { status: 'admitted', epoch: 1, seq: 4 };
 const receipt = { ...decision, published: true };
 
+const memberRoles = [
+	{ author: actor, id: '3lkpm73o53k42', name: 'Birch' },
+	{ author: other, id: '3lkpm73o53k43', name: 'Maple' },
+	{ author: actor, id: '3lkpm73o53k44', name: 'Ash' }
+];
+
 function replies(
 	...reports: Array<
 		| Response
@@ -352,12 +358,6 @@ it('guards changes after a protected save and retries the exact edited post with
 it('offers only assigned roles, binds the chosen role to the attempt and omits it on OOC posts', async () => {
 	const requests = replies({ status: 'prepared' }, receipt, receipt);
 
-	const memberRoles = [
-		{ author: actor, id: '3lkpm73o53k42', name: 'Birch' },
-		{ author: other, id: '3lkpm73o53k43', name: 'Maple' },
-		{ author: actor, id: '3lkpm73o53k44', name: 'Ash' }
-	];
-
 	const screen = await render(MemberPostControls, { actor, selection, memberRoles });
 	const roles = screen.getByRole('combobox', { name: 'Character', exact: true });
 	const editor = screen.getByRole('textbox');
@@ -479,6 +479,145 @@ it('keeps the full UTF-8 draft when there is no room for formatting', async () =
 	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted and published.');
 	expect(requests).toHaveLength(1);
 	expect(requests[0]).toMatchObject({ body });
+});
+
+// Browser insertion replaces the selection unless we move it first. A plain
+// value assignment instead would make Undo discard earlier writing too.
+it('prepends a private quote as one undoable edit without changing the selection, role or roll', async () => {
+	await page.viewport(390, 844);
+	const requests = replies(receipt);
+
+	const screen = await render(MemberPostControls, {
+		actor,
+		selection,
+		memberRoles,
+		protectedDraft: true
+	});
+
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	const body = '🌘 At *midnight*';
+	const prefix = '“Last light 🌗…”\n\n';
+	await screen
+		.getByRole('combobox', { name: 'Character', exact: true })
+		.selectOptions(memberRoles[2].id);
+	await editor.fill(body);
+	const field = editor.element();
+
+	if (!(field instanceof HTMLTextAreaElement)) throw new Error('No prose editor');
+	field.setSelectionRange(3, 5, 'backward');
+	await screen.getByRole('button', { name: 'Add roll' }).click();
+	expect(screen.component.canQuote()).toBe(true);
+	screen.component.quote('  Last light 🌗\r\nAt the harbour');
+	await expect.element(editor).toHaveFocus();
+	await expect.element(editor).toHaveValue(prefix + body);
+	expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe('At');
+	expect(field.selectionDirection).toBe('backward');
+	await userEvent.keyboard('{Control>}z{/Control}');
+	await expect.element(editor).toHaveValue(body);
+	await userEvent.keyboard('{Control>}y{/Control}');
+	await expect.element(editor).toHaveValue(prefix + body);
+	expect(requests).toEqual([]);
+	expect(
+		JSON.stringify([localStorage, sessionStorage, history.state, location.href])
+	).not.toContain('Last light');
+	await screen.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted');
+	expect(requests).toHaveLength(1);
+	expect(requests[0]).toMatchObject({
+		body: prefix + body,
+		register: 'in-character',
+		memberCharacter: memberRoles[2].id,
+		roll: { count: 1, sides: 20, modifier: 0 }
+	});
+});
+
+// A rendered code span can itself contain emphasis marks. Re-parsing those
+// marks would misquote the speaker. Never cut a grapheme to fit an excerpt.
+it('refuses misleading quotes and marks a whole-character excerpt without rewriting a restored draft', async () => {
+	const body = 'Opening\r\n\r\nClosing';
+	const requests = replies(Response.json({ id: selection, revision: original, body }), receipt);
+	const screen = await render(MemberPostControls, { actor, selection, protectedDraft: true });
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	await screen.getByRole('button', { name: 'Load draft' }).click();
+	await expect.element(editor).toHaveValue('Opening\n\nClosing');
+	await screen.getByRole('combobox', { name: 'Posting as' }).selectOptions('out-of-character');
+	screen.component.quote('*literal*');
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(editor).toHaveValue('Opening\n\nClosing');
+	const line = '🌊'.repeat(159);
+	const prefix = `“${line}…”\n\n`;
+	screen.component.quote(`${line}👩🏾‍🚀`);
+	await expect.element(editor).toHaveValue(prefix + 'Opening\n\nClosing');
+	await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('differs');
+	await userEvent.keyboard('{Control>}z{/Control}');
+	await expect.element(editor).toHaveValue('Opening\n\nClosing');
+	expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+	await userEvent.keyboard('{Control>}y{/Control}');
+	await expect.element(editor).toHaveValue(prefix + 'Opening\n\nClosing');
+	expect(requests).toHaveLength(1);
+	await screen.getByRole('button', { name: 'Post', exact: true }).click();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted');
+	expect(requests[1]).toMatchObject({ body: prefix + body, register: 'out-of-character' });
+});
+
+// Counting UTF-16 units instead of bytes could make a sendable draft invalid.
+it('refuses an overflowing quote without shortening either text and accepts an exact fit', async () => {
+	const screen = await render(MemberPostControls, { actor, selection });
+	const editor = screen.getByRole('textbox');
+	const body = '🌘'.repeat(16_381);
+	await editor.fill(body);
+	screen.component.quote('🌊!');
+	await expect.element(screen.getByRole('alert')).toHaveTextContent('room');
+	await expect.element(editor).toHaveValue(body);
+	screen.component.quote('🌊');
+	await expect.element(editor).toHaveValue(`“🌊”\n\n${body}`);
+});
+
+// A delayed action can outlive the button that offered it. It must not
+// cancel a replacement decision, edit a concealed draft or affect a retry.
+it('rechecks draft, scene and account state before accepting a quote', async () => {
+	const load = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => load.promise);
+	const screen = await render(MemberPostControls, { actor, selection, protectedDraft: true });
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	const body = 'Do not replace';
+
+	const staleQuote = () => {
+		expect(screen.component.canQuote()).toBe(false);
+		screen.component.quote('Expired');
+	};
+
+	await editor.fill(body);
+	await screen.getByRole('button', { name: 'Load draft' }).click();
+	staleQuote();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	load.resolve(Response.json({ id: selection, revision: original, body: 'Remote' }));
+	const keep = screen.getByRole('button', { name: 'Keep editor text' });
+	await expect.element(keep).toBeVisible();
+	staleQuote();
+	await keep.click();
+	await screen.rerender({ readerBusy: true });
+	staleQuote();
+	await screen.rerender({ readerBusy: false, concealed: true });
+	staleQuote();
+	await screen.rerender({ concealed: false, actor: other });
+	staleQuote();
+	await screen.rerender({ actor, archived: true });
+	staleQuote();
+	await screen.rerender({ archived: false, selection: null, pausedSelection: selection });
+	staleQuote();
+	await screen.rerender({ selection, pausedSelection: undefined });
+	await expect.element(editor).toHaveValue(body);
+	expect(screen.component.canQuote()).toBe(true);
+	const requests = replies({ status: 'prepared' }, receipt);
+	await screen.getByRole('button', { name: 'Post', exact: true }).click();
+	const resend = screen.getByRole('button', { name: 'Send the same draft again' });
+	await expect.element(resend).toBeVisible();
+	staleQuote();
+	await resend.click();
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted');
+	expect(requests[1]).toMatchObject({ body });
 });
 
 // A legacy affirmative decision must not look like publication, or expose a second send.

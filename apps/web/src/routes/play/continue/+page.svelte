@@ -97,6 +97,10 @@
 		!!table && table.actor === data.session?.did && table.world === worldInput
 	);
 
+	const postingChoice = $derived(
+		scene && choice?.purpose === 'post' && choice.status === 'ready' ? choice : null
+	);
+
 	const canPreparePosting = $derived(
 		data.postingAvailable &&
 			scene &&
@@ -182,6 +186,33 @@
 	// Never reset an editor just because another part of the page refreshed.
 	const account = $derived(data.session?.did);
 	let writer = $state<string>();
+
+	const quoteTarget = $derived(
+		postingChoice &&
+			privatePlay &&
+			data.postingAvailable &&
+			writer === account &&
+			!hidden &&
+			!readOnly &&
+			!loading &&
+			(!data.tableAvailable || inWorld || scenesOnly) &&
+			!worldBusy &&
+			!roster?.isBusy() &&
+			composer?.canQuote()
+			? { account, scene, postingChoice, composer }
+			: undefined
+	);
+
+	const onquote = $derived.by(() => {
+		const target = quoteTarget;
+
+		if (!target) return;
+
+		// A previous page's button must never write to a replacement editor.
+		return (text: string) => {
+			if (active && !document.hidden && quoteTarget === target) target.composer.quote(text);
+		};
+	});
 
 	$effect(() => {
 		const did = account;
@@ -1144,6 +1175,7 @@
 				laterPage={reader.later}
 				busy={locked}
 				bookmark={reader.bookmark}
+				{onquote}
 				onback={() => {
 					if (composer && !composer.canLeave()) return;
 					forgetScene();
@@ -1522,8 +1554,7 @@
 			/>
 		{/if}
 		{#if (!hidden || keepDraft) && privatePlay && data.postingAvailable && data.session}
-			{@const selected =
-				scene && choice?.purpose === 'post' && choice.status === 'ready' ? choice : null}
+			{@const selected = postingChoice}
 			<div class="composer" hidden={hidden && !showDraft}>
 				{#key data.session.did}
 					<MemberPostControls

@@ -2,10 +2,20 @@ import { randomUUID } from 'node:crypto';
 import type {
 	at_motet_pilot_memberlore as loreApi,
 	at_motet_pilot_memberoverview as overviewApi,
+	at_motet_pilot_memberscenecontinuation as continuation,
 	at_motet_pilot_memberscenedirectory as scenes
 } from '@motet/lexicons';
 import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
-import { app, interactionTimeout, signUp, uniqueLabel, type Account } from './journey-support.js';
+import {
+	app,
+	currentSession,
+	interactionTimeout,
+	pds,
+	signOut,
+	signUp,
+	uniqueLabel,
+	type Account
+} from './journey-support.js';
 import { consent } from './members-world-support.js';
 import {
 	approveSceneRead,
@@ -50,17 +60,32 @@ function watch(page: Page) {
 	return { urls, count: (path: string) => counts.get(path) ?? 0 };
 }
 
-async function privateAction(control: Locator, method: string, actor: string, expected = 200) {
-	const [reply] = await Promise.all([
-		control.page().waitForResponse(`${app}${method}`, { timeout: interactionTimeout }),
-		control.click()
-	]);
+function expectMemberCalls(urls: URL[], ...methods: string[]) {
+	const calls = urls.filter(
+		(url) => url.origin === app && /^\/xrpc\/at\.motet\.pilot\.[^.]*member/i.test(url.pathname)
+	);
+
+	expect(calls.length).toBe(methods.length);
+	expect(calls.every((url, i) => url.pathname === methods[i])).toBe(true);
+}
+
+async function privateReply(page: Page, method: string, actor: string, expected = 200) {
+	const reply = await page.waitForResponse(`${app}${method}`, { timeout: interactionTimeout });
 
 	expect(reply.status(), method).toBe(expected);
 	expect(reply.headers()['cache-control']).toBe('private, no-store');
 	const request = reply.request();
 	expect(request.method()).toBe('POST');
 	expect((await request.headerValue('X-Motet-Account')) === actor).toBe(true);
+
+	return reply;
+}
+
+async function privateAction(control: Locator, method: string, actor: string, expected = 200) {
+	const [reply] = await Promise.all([
+		privateReply(control.page(), method, actor, expected),
+		control.click()
+	]);
 
 	return reply;
 }
@@ -105,6 +130,72 @@ async function continueToScenes(
 	await expect(page.getByRole('heading', { name: 'World scenes' })).toBeFocused();
 	await expect(page.getByText('Member access confirmed.', { exact: true })).toBeVisible();
 	await expect(page).toHaveURL(play);
+}
+
+function readSelection(pending?: Partial<continuation.Pending>) {
+	if (!pending?.id || pending.purpose !== 'read' || pending.status !== 'selected')
+		throw new Error('Expected a pending scene read');
+
+	return pending.id;
+}
+
+// A reply can be lost after the server saves a choice. Checking must not replay
+// the selection, start approval or read the scene. Cancel only that exact choice.
+async function recoverSelection(
+	button: Locator,
+	choice: string,
+	actor: string,
+	requests: ReturnType<typeof watch>
+) {
+	const page = button.page();
+	const start = requests.urls.length;
+	let lost = '';
+	await page.route(
+		`${app}${directory}`,
+		async (route) => {
+			const reply = await route.fetch({ maxRedirects: 0 });
+
+			try {
+				const input: scenes.MemberSceneDirectoryInput = route.request().postDataJSON();
+				expect(input.action === 'select' && input.choice === choice).toBe(true);
+				expect(reply.status()).toBe(200);
+				const result: scenes.MemberSceneDirectoryOutput = await reply.json();
+				lost = readSelection(result.pending);
+			} finally {
+				await reply.dispose();
+				await route.abort();
+			}
+		},
+		{ times: 1 }
+	);
+	await Promise.all([
+		page.waitForEvent('requestfailed', (request) => request.url() === `${app}${directory}`),
+		button.click()
+	]);
+
+	const check = page.getByRole('button', { name: 'Check pending request' });
+	const cancel = page.getByRole('button', { name: 'Cancel request' });
+	const view = page.getByRole('button', { name: 'View scene', exact: true });
+	await expect(check).toBeEnabled();
+	await expect(cancel).toHaveCount(0);
+	await expect(view).toHaveCount(0);
+	await check.click();
+	await expect(view).toBeEnabled();
+	await expect(cancel).toBeEnabled();
+	await expect(check).toHaveCount(0);
+	await expect(page.getByRole('button', { name: 'Allow scene reading' })).toHaveCount(0);
+	expectMemberCalls(requests.urls.slice(start), directory);
+
+	const cancelled = await privateAction(cancel, bridge, actor);
+	const target: continuation.MemberSceneContinuationInput = cancelled.request().postDataJSON();
+	expect(target.action === 'cancel' && readSelection(target) === lost).toBe(true);
+	expect((await cancelled.json()).pending === null).toBe(true);
+	await expect(page.getByLabel('World DID', { exact: true })).toBeVisible();
+	await expect(cancel).toHaveCount(0);
+	await expect(view).toHaveCount(0);
+	expectMemberCalls(requests.urls.slice(start), directory, bridge);
+
+	return lost;
 }
 
 async function expectPrivate(page: Page, urls: URL[], secrets: string[]) {
@@ -200,6 +291,142 @@ async function checkLore(
 	expect((await denied.json()).error).toBe('Forbidden');
 
 	return { secrets: [title, text, page], headers, data };
+}
+
+// Unlike a fresh sign-in, earlier member consent may leave the owner in
+// the PDS account picker without another password or approval prompt.
+async function signBackIn(page: Page, account: Account) {
+	await page.getByLabel('Your handle').fill(account.handle);
+	const next = page.getByRole('button', { name: 'Continue', exact: true });
+	await next.click();
+	const picker = page.getByRole('button', { name: /@/ }).and(page.locator('button[name="did"]'));
+	const password = page.getByLabel('Password', { exact: true });
+	const allow = page.getByRole('button', { name: /^Allow as @/ });
+	const menu = page.getByRole('button', { name: 'Account menu' });
+	const flow = password.or(allow).or(menu);
+	await expect(picker.or(flow).first()).toBeVisible();
+
+	if (await picker.isVisible()) {
+		expect(new URL(page.url()).origin).toBe(pds);
+		expect((await picker.getAttribute('value')) === account.did).toBe(true);
+		await picker.click();
+		await expect(flow.first()).toBeVisible();
+	}
+
+	if (await password.isVisible()) {
+		expect(new URL(page.url()).origin).toBe(pds);
+		await password.fill(account.password);
+		await next.click();
+	}
+
+	await expect(allow.or(menu).first()).toBeVisible();
+
+	if (await allow.isVisible()) {
+		expect(new URL(page.url()).origin).toBe(pds);
+		expect((await allow.innerText()).trim() === `Allow as @${account.handle}`).toBe(true);
+		await allow.click();
+	}
+
+	await expect(menu).toBeVisible();
+	const session = await currentSession(page);
+	expect(session.did === account.did && session.handle === account.handle).toBe(true);
+}
+
+// A modal alone leaves the old editor in the document. Reloading instead
+// would lose the owner's only copy. Neither sign-in nor World access grants Lore.
+async function recoverLore(
+	owner: Page,
+	account: Account,
+	book: Awaited<ReturnType<typeof checkLore>>,
+	requests: ReturnType<typeof watch>
+) {
+	const { world } = book.data;
+	await owner.getByRole('button', { name: 'Cancel request' }).click();
+	await selectListedWorld(owner, account, world, 'owner');
+	await privateAction(owner.getByRole('button', { name: 'Lore', exact: true }), lore, account.did);
+	const item = owner.getByRole('tree').getByRole('button');
+	const saved = await privateAction(item, lore, account.did);
+	const library: loreApi.MemberLoreOutput = await saved.json();
+	expect(library.current?.page === book.data.page && library.canEdit).toBe(true);
+	await owner.getByRole('button', { name: 'Edit page' }).click();
+	const editor = owner.getByRole('textbox', { name: 'Page text', exact: true });
+	expect((await editor.inputValue()) === library.current?.body).toBe(true);
+	const marker = uniqueLabel('u');
+	const edit = `  Unsent note ${marker}…\n`;
+	const secrets = [world, ...book.secrets, marker];
+	const start = requests.urls.length;
+	await editor.fill(edit);
+	const save = owner.getByRole('button', { name: 'Save page' });
+	await expect(save).toBeEnabled();
+
+	const concealed = async () => {
+		expect(await owner.locator('main textarea').count()).toBe(0);
+		const rendered = await owner.locator('main').textContent();
+		expect(secrets.some((value) => rendered?.includes(value))).toBe(false);
+		await expectPrivate(owner, requests.urls, secrets);
+		expectMemberCalls(requests.urls.slice(start));
+	};
+
+	const other = await owner.context().newPage();
+	const secondary = watch(other);
+
+	try {
+		await other.goto('/');
+		await signOut(other);
+		await owner.bringToFront();
+		const lock = owner.getByRole('dialog', { name: 'Check your account' });
+		await expect(lock.getByRole('alert')).toHaveText('You’re signed out.');
+		await concealed();
+		await other.bringToFront();
+		await signBackIn(other, account);
+		await owner.bringToFront();
+		await expect(lock).toBeHidden();
+		const check = owner.getByRole('button', { name: 'Check World access', exact: true });
+		await expect(check).toBeEnabled();
+		await concealed();
+
+		// Hold the real request to distinguish waiting for Lore from showing
+		// the edit immediately after the World check.
+		await owner.route(
+			`${app}${lore}`,
+			async (route) => {
+				try {
+					await expect(owner.getByRole('region', { name: 'Lore', exact: true })).toBeVisible();
+					expect(await owner.locator('main textarea').count()).toBe(0);
+				} finally {
+					await route.continue();
+				}
+			},
+			{ times: 1 }
+		);
+
+		const [listing, fresh] = await Promise.all([
+			privateReply(owner, lore, account.did),
+			privateAction(check, overview, account.did)
+		]);
+
+		const details: overviewApi.MemberOverviewOutput = await fresh.json();
+		expect(details.actor === account.did && details.world === world && details.owner).toBe(true);
+		const input: loreApi.MemberLoreInput = listing.request().postDataJSON();
+		expect(input.actor === account.did && input.world === world).toBe(true);
+		expect(input.action === 'list' && !input.op && !input.content).toBe(true);
+		expect(listing.request().postData()?.includes(marker)).toBe(false);
+		const result: loreApi.MemberLoreOutput = await listing.json();
+		expect(result.actor === account.did && result.world === world && result.canEdit).toBe(true);
+		await expect(editor).toBeVisible();
+		await expect(editor).toBeEditable();
+		expect((await editor.inputValue()) === edit).toBe(true);
+		await expect(save).toBeEnabled();
+		await expect(owner).toHaveURL(play);
+		await expectPrivate(owner, requests.urls, secrets);
+		await expectPrivate(other, secondary.urls, secrets);
+		expectMemberCalls(requests.urls.slice(start), overview, lore);
+		expectMemberCalls(secondary.urls);
+
+		return marker;
+	} finally {
+		await other.close();
+	}
 }
 
 // When disabled, even direct navigation cannot turn a misleading query hint into a private action.
@@ -435,11 +662,8 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await expect(unnamed).toHaveCount(0);
 		expect(bobRequests.count(directory)).toBe(0);
 
-		const listing = await privateAction(
-			bob.getByRole('button', { name: 'Browse all scenes' }),
-			directory,
-			bobAccount.did
-		);
+		const browse = bob.getByRole('button', { name: 'Browse all scenes' });
+		const listing = await privateAction(browse, directory, bobAccount.did);
 
 		const entries: scenes.MemberSceneDirectoryOutput = await listing.json();
 		const original = entries.choices?.find((entry) => !entry.label);
@@ -451,8 +675,15 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await expect(choices.getByRole('button', { name: label, exact: true })).toBeVisible();
 		await expect(unnamed).toContainText(original.code);
 
+		memberPlayStage(info, 'Check and cancel a scene request after losing its reply');
+		const lost = await recoverSelection(unnamed, original.choice, bobAccount.did, bobRequests);
+		memberPlayStage(info, 'Select the same scene again with a fresh request');
+		await checkKnownWorld(bob, world, 'authorized');
+		await privateAction(browse, directory, bobAccount.did);
 		const selected = await privateAction(unnamed, directory, bobAccount.did);
 		expect(selected.request().postDataJSON().choice === original.choice).toBe(true);
+		const fresh: scenes.MemberSceneDirectoryOutput = await selected.json();
+		expect(readSelection(fresh.pending) !== lost).toBe(true);
 		await approveSceneRead(bob, bobAccount);
 		expect(bobRequests.count(read)).toBe(2);
 		const view = bob.getByRole('button', { name: 'View scene', exact: true });
@@ -489,7 +720,7 @@ test('an owner opens a scene and a different member can find and explicitly read
 		const body = await denied.text();
 		expect(book.secrets.some((value) => body.includes(value))).toBe(false);
 
-		const secrets = [world, table.details.displayName, ...prose, original.choice, old.id];
+		const secrets = [world, table.details.displayName, ...prose, original.choice, lost, old.id];
 
 		for (const tab of [membership, bob]) {
 			const rendered = await tab.locator('main').textContent();
@@ -499,7 +730,9 @@ test('an owner opens a scene and a different member can find and explicitly read
 		await expectPrivate(alice, aliceRequests.urls, secrets);
 		await expectPrivate(bob, bobRequests.urls, secrets);
 		await expectPrivate(membership, home.urls, secrets);
-		await expectNotPublic(reader, world, [aliceAccount.did, bobAccount.did], prose);
+		memberPlayStage(info, 'Recover an unsaved Lore edit after signing out in another tab');
+		const marker = await recoverLore(alice, aliceAccount, book, aliceRequests);
+		await expectNotPublic(reader, world, [aliceAccount.did, bobAccount.did], [...prose, marker]);
 	} finally {
 		await bobContext.close();
 	}

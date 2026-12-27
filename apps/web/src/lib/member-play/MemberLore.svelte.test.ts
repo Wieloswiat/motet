@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { replies } from '../../../test/member-requests.js';
 import '../../app.css';
@@ -91,6 +92,147 @@ it('keeps archive searches and related pages inside the same private World, with
 		JSON.stringify([location.href, history.state, localStorage, sessionStorage])
 	).not.toContain(q);
 });
+
+// Back must not replay old text, reset the search, or leave keyboard users at a removed button.
+it('reads the renamed page and its search results afresh on a phone', async () => {
+	await page.viewport(375, 780);
+	const q = 'riddles';
+	const child = { ...second, parent: first.page, matches: false };
+	const book = { ...library, canEdit: false, pages: [first, child] };
+	const renamed = { ...first, title: 'The bronze door', revision: '3mbw7n5hz2226' };
+	const latest = { ...book, pages: [renamed, child] };
+	const body = 'Riddles in the stone.';
+
+	const requests = replies(
+		Response.json(book),
+		Response.json(book),
+		Response.json({ ...book, current }),
+		Response.json({ ...book, current: { ...child, body: 'Below the gate.', info: [] } }),
+		Response.json({ ...latest, current: { ...renamed, body, info: [] } }),
+		Response.json({ ...latest, pages: [renamed, { ...child, matches: true }] })
+	);
+
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('searchbox').fill(q);
+	await userEvent.keyboard('{Enter}');
+	await expect.element(screen.getByText('1 match')).toBeVisible();
+	await screen.getByRole('tree').getByText(first.title).click();
+	await screen.getByRole('article').getByRole('button', { name: child.title }).click();
+	const reader = screen.getByRole('region', { name: 'Lore reader' });
+	await expect.element(reader.getByText('Below the gate.')).toBeVisible();
+	await expect.element(reader).toHaveFocus();
+	await userEvent.tab();
+	await expect.element(screen.getByRole('button', { name: 'Back to last page' })).toHaveFocus();
+	await userEvent.keyboard('{Enter}');
+	await expect.element(reader.getByText(body)).toBeVisible();
+	await expect.element(reader.getByRole('heading', { name: renamed.title })).toBeVisible();
+	await expect.element(reader).toHaveFocus();
+	await userEvent.tab();
+	await expect.element(screen.getByRole('button', { name: 'Back to results' })).toHaveFocus();
+	await userEvent.keyboard('{Enter}');
+	await expect.element(screen.getByRole('navigation', { name: 'Lore pages' })).toHaveFocus();
+	await expect.element(screen.getByText('2 matches')).toBeVisible();
+	await expect.element(screen.getByRole('article')).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('searchbox')).toHaveValue(q);
+	expect(requests.slice(4)).toEqual([
+		{ actor, world, action: 'get', page: first.page, q },
+		{ actor, world, action: 'list', q }
+	]);
+	const stored = JSON.stringify([location.href, history.state, localStorage, sessionStorage]);
+
+	for (const value of [first.page, second.page, renamed.title, body, q])
+		expect(stored).not.toContain(value);
+});
+
+const gate = { ...first, links: [second.page] };
+const linked = { ...library, pages: [gate, second] };
+const gateRead = { ...linked, current: { ...current, ...gate } };
+const palaceRead = { ...linked, current: { ...second, body: 'The gardens below.', info: [] } };
+
+async function followLink(...responses: Response[]) {
+	const requests = replies(
+		Response.json(linked),
+		Response.json(gateRead),
+		Response.json(palaceRead),
+		...responses
+	);
+
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('tree').getByText(first.title).click();
+	await screen.getByRole('article').getByRole('button', { name: second.title }).click();
+	await expect.element(screen.getByText(palaceRead.current.body)).toBeVisible();
+	const back = screen.getByRole('button', { name: 'Back to last page' });
+
+	return { screen, requests, back };
+}
+
+// Pushing the page we just left on Back would trap readers in a two-page loop.
+it('unwinds a backlink cycle once and skips a page deleted from the new index', async () => {
+	const { screen, back } = await followLink(
+		Response.json(gateRead),
+		Response.json(palaceRead),
+		Response.json(gateRead),
+		Response.json({ ...palaceRead, pages: [second] })
+	);
+
+	const article = screen.getByRole('article');
+	await article.getByRole('button', { name: first.title }).click();
+	await expect.element(article.getByText(current.body)).toBeVisible();
+	await back.click();
+	await expect.element(article.getByText(palaceRead.current.body)).toBeVisible();
+	await back.click();
+	await expect.element(article.getByText(current.body)).toBeVisible();
+	await expect.element(back).not.toBeInTheDocument();
+	await article.getByRole('button', { name: second.title }).click();
+	await expect.element(article.getByText(palaceRead.current.body)).toBeVisible();
+	await expect.element(back).not.toBeInTheDocument();
+});
+
+// A tab switch should neither lose the current page nor bring back its cached text.
+it('rereads just the current page on tab return and clears the old trail', async () => {
+	const body = 'New steps descend into the gardens.';
+	const latest = { ...palaceRead, current: { ...palaceRead.current, body } };
+	const { screen, requests, back } = await followLink(Response.json(latest));
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(document.body.textContent).not.toContain(palaceRead.current.body);
+	hidden.mockReturnValue(false);
+	document.dispatchEvent(new Event('visibilitychange'));
+	await expect.element(screen.getByText(body)).toBeVisible();
+	await expect.element(back).not.toBeInTheDocument();
+	expect(requests.slice(3)).toEqual([{ actor, world, action: 'get', page: second.page }]);
+});
+
+// A known page ID is not a grant. A failed Back must close even the page we came from.
+it('conceals the reader after a refused Back and rechecks the list without a stale target', async () => {
+	const { screen, back, requests } = await followLink(
+		Response.json({ error: 'Forbidden' }, { status: 403 }),
+		Response.json(linked)
+	);
+
+	await back.click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(screen.getByRole('article')).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('tree')).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Check Lore access' }).click();
+	await expect.element(screen.getByRole('tree')).toBeVisible();
+	expect(requests.at(-1)).toEqual({ actor, world, action: 'list' });
+});
+
+// Restoring the old props alone must not bring back pages after switching accounts or Worlds.
+it.each(['actor', 'world'])(
+	'requires fresh access after switching %s and returning',
+	async (field) => {
+		const { screen, back, requests } = await followLink(Response.json(linked));
+		await screen.rerender({ [field]: 'did:plc:cccccccccccccccccccccccc' });
+		await expect.element(screen.getByRole('article')).not.toBeInTheDocument();
+		await screen.rerender(props);
+		await expect.element(back).not.toBeInTheDocument();
+		await screen.getByRole('button', { name: 'Check Lore access' }).click();
+		await expect.element(screen.getByRole('tree')).toBeVisible();
+		expect(requests.at(-1)).toEqual({ actor, world, action: 'list' });
+	}
+);
 
 // A new operation key after a timeout could create a second page; a public editor could persist the prose.
 it('previews locally and retries only the frozen page after losing a save receipt', async () => {

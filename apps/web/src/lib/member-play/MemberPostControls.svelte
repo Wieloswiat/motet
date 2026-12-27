@@ -59,7 +59,7 @@
 	let editor = $state<PrivateEditor>();
 	let drafts = $state<DraftControls>();
 	let active = true;
-	let previousSelection: string | null = null;
+	let previousSelection = $state<string | null>(null);
 
 	const viewer = untrack(() => actor);
 	const concealed = $derived(hidden || actor !== viewer);
@@ -86,6 +86,29 @@
 
 	export function isBusy(): boolean {
 		return busy || !!drafts?.isBusy();
+	}
+
+	function ready(): boolean {
+		return (
+			active &&
+			canWrite &&
+			selection === previousSelection &&
+			attempt === null &&
+			!readerBusy &&
+			!isBusy() &&
+			!document.hidden
+		);
+	}
+
+	export function canQuote(): boolean {
+		return !!editor && ready();
+	}
+
+	export function quote(text: string): void {
+		if (canQuote()) editor?.quote(text);
+		else if (active && canWrite && editor && attempt === null && !document.hidden) {
+			issue = 'Finish checking the scene or draft, then quote again.';
+		}
 	}
 
 	const refusal: Record<Refusal, string> = {
@@ -142,7 +165,7 @@
 		// A failed page read hides the editor without authorizing another send.
 		const target = selection ?? pausedSelection ?? null;
 
-		if (target === previousSelection) return;
+		if (target === untrack(() => previousSelection)) return;
 		previousSelection = target;
 		body = '';
 		register = 'in-character';
@@ -220,16 +243,7 @@
 	async function post(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 
-		if (
-			readerBusy ||
-			isBusy() ||
-			attempt !== null ||
-			!selection ||
-			!canWrite ||
-			!active ||
-			document.hidden
-		)
-			return;
+		if (!selection || !ready()) return;
 
 		if (!body.trim()) {
 			issue = 'Write something before posting.';
@@ -396,18 +410,21 @@
 			{canWrite ? 'Write a post' : 'Your last post'}
 		</h2>
 		{#if canWrite && attempt === null}
-			<PrivateEditor
-				bind:this={editor}
-				bind:body
-				bind:register
-				bind:character
-				bind:roll
-				bind:issue
-				{roles}
-				draft={protectedDraft ? draftActions : undefined}
-				draftBusy={readerBusy || drafts?.isBusy()}
-				onsubmit={post}
-			/>
+			<!-- Keep native undo history in the scene where the writer made the edit. -->
+			{#key selection}
+				<PrivateEditor
+					bind:this={editor}
+					bind:body
+					bind:register
+					bind:character
+					bind:roll
+					bind:issue
+					{roles}
+					draft={protectedDraft ? draftActions : undefined}
+					draftBusy={readerBusy || drafts?.isBusy()}
+					onsubmit={post}
+				/>
+			{/key}
 		{/if}
 		{#if attempt && !progress && !issue}
 			<p role="status">

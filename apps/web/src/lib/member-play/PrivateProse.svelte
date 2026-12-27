@@ -5,10 +5,10 @@
 	let {
 		body,
 		ooc = false,
-		preview = false
-	}: { body: string; ooc?: boolean; preview?: boolean } = $props();
+		preview = false,
+		source = $bindable(false)
+	}: { body: string; ooc?: boolean; preview?: boolean; source?: boolean } = $props();
 
-	let source = $state(false);
 	const formatted = $derived(displayedProse(body) !== body);
 </script>
 

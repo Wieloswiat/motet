@@ -2,6 +2,8 @@
 	import { untrack } from 'svelte';
 	import type { Lane } from '@motet/design/engine';
 	import { playerDid, playerLabels } from '#lib/components/players.js';
+	import type { Filters } from '#lib/moderation/api.js';
+	import { visibility } from '#lib/moderation/reading.js';
 	import SafePost from '#lib/moderation/SafePost.svelte';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
@@ -21,7 +23,8 @@
 		onpage,
 		onprevious,
 		onrefresh,
-		onmark
+		onmark,
+		onquote
 	}: {
 		actor: string;
 		scene: MemberScenePage;
@@ -34,6 +37,7 @@
 		onprevious?: () => void;
 		onrefresh?: () => void;
 		onmark?: (place: Place) => void;
+		onquote?: (text: string) => void;
 	} = $props();
 
 	const prefs = localPreferences();
@@ -82,7 +86,7 @@
 	});
 </script>
 
-{#snippet posts(checkWords: boolean)}
+{#snippet posts(filters: Filters)}
 	{#each visible as entry, index (`${entry.place.epoch}:${entry.place.seq}`)}
 		{#if index === unread}
 			<p class="unread" tabindex="-1" bind:this={marker}>Unread</p>
@@ -99,17 +103,23 @@
 			{@const character = scene.memberRoles?.find(
 				(role) => role.id === entry.memberCharacter && role.author === entry.author
 			)?.name}
-			<SafePost
-				author={entry.author}
-				text={checkWords
+			{@const item = {
+				author: entry.author,
+				text: filters.words.length
 					? `${character ?? ''} ${player} ${entry.author} ${privatePostText(entry.body)}`
-					: ''}
-			>
+					: ''
+			}}
+			<SafePost {...item}>
+				<!-- Revealing a muted post for reading doesn't make it quotable. -->
+				{@const unmuted = visibility(filters, item) === 'show'}
 				<ThreadPost
 					{entry}
 					{character}
 					{player}
 					{focus}
+					onquote={onquote && selection && !busy && !scene.archived && unmuted
+						? onquote
+						: undefined}
 					date={entry.createdAt && prefs.dateLabel(entry.createdAt)}
 				/>
 			</SafePost>
@@ -192,7 +202,7 @@
 						{#if filters?.words.length && !handles}
 							<p aria-live="polite">Checking bylines…</p>
 						{:else if checked && filters}
-							{@render posts(filters.words.length > 0)}
+							{@render posts(filters)}
 						{/if}
 					{/snippet}
 				</SafetyReader>

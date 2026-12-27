@@ -33,7 +33,9 @@
 	const sameWorld = $derived(scope.actor === actor && scope.world === world);
 	let requests = new AbortController();
 	let library = $state.raw<Library>();
-	let selected = $state<string>();
+	const selected = $derived(library?.current?.page);
+	let resumePage: string | undefined;
+	let trail = $state<string[]>([]);
 	let search = $state('');
 	let q = $state('');
 	let draft = $state<{ value: Content; original: string; page?: string; revision?: string }>();
@@ -45,6 +47,7 @@
 	let notice = $state('');
 	let renew = $state(false);
 	let reading = $state<HTMLElement>();
+	let navigation = $state<HTMLElement>();
 
 	const writable = $derived(
 		sameWorld && !archived && library?.canEdit === true && !library.archived
@@ -67,16 +70,22 @@
 		return () => requests.abort();
 	});
 
+	$effect(() => {
+		if (!sameWorld) conceal();
+	});
+
 	function focusPage() {
 		void tick().then(() => reading?.focus());
 	}
 
 	// Keep the draft and any uncertain write only in this tab. Even the editor
 	// must wait for a fresh Lore read before showing the author's work again.
-	function conceal() {
+	function conceal(page?: string) {
+		resumePage = page;
 		requests.abort();
 		requests = new AbortController();
 		library = undefined;
+		trail = [];
 		busy = false;
 		issue = '';
 		notice = '';
@@ -99,22 +108,37 @@
 	}
 
 	function checkAccess() {
-		if (!paused && !library && !busy && !document.hidden)
-			read(draft || retry ? undefined : selected);
+		if (!paused && !library && !busy && !document.hidden) read(resumePage);
 	}
 
-	function read(page?: string, query = '') {
+	function read(page?: string, query = '', direction?: 'back') {
 		if (byteLength(query) > 240) {
 			issue = 'Shorten your search to 240 bytes or fewer.';
 
 			return;
 		}
 
-		void send({ ...scope, action: page ? 'get' : 'list', page, q: query || undefined });
+		void send({ ...scope, action: page ? 'get' : 'list', page, q: query || undefined }, direction);
 	}
 
-	function open(page: string) {
-		if (!draft && !retry) read(page, q);
+	function open(page?: string, direction?: 'back') {
+		if (!draft && !retry) read(page, q, direction);
+	}
+
+	// Only the latest authorized index can tell us which stops still exist.
+	function visit({ current, pages }: Library, back: boolean) {
+		if (!current || draft || retry) {
+			trail = [];
+
+			return;
+		}
+
+		if (back) trail.pop();
+		else if (selected && selected !== current.page) trail.push(selected);
+
+		trail = trail.filter((id) => pages.some((page) => page.page === id)).slice(-12);
+
+		while (trail.at(-1) === current.page) trail.pop();
 	}
 
 	function reset() {
@@ -126,8 +150,7 @@
 	function cancel() {
 		if (!canLeave()) return;
 		reset();
-		library = undefined;
-		selected = undefined;
+		conceal();
 		read();
 	}
 
@@ -189,7 +212,7 @@
 		});
 	}
 
-	async function send(input: Change) {
+	async function send(input: Change, direction?: 'back') {
 		const { signal } = requests;
 		const writing = !!input.op;
 		const resending = !!retry;
@@ -210,14 +233,13 @@
 
 			if (!result) {
 				conceal();
-				selected = undefined;
 				issue = 'Couldn’t confirm Lore access.';
 
 				return;
 			}
 
+			visit(result, direction === 'back');
 			library = result;
-			selected = result.current?.page;
 			q = input.q ?? '';
 			search = q;
 
@@ -232,6 +254,7 @@
 			}
 
 			if (result.current || writing) focusPage();
+			else if (direction === 'back') void tick().then(() => navigation?.focus());
 		} catch (error) {
 			if (signal.aborted || !sameWorld) return;
 			const code = error instanceof XrpcError ? error.error : '';
@@ -248,7 +271,6 @@
 				['Forbidden', 'OAuthSessionRequired', 'NotFound'].includes(code)
 			) {
 				conceal();
-				selected = undefined;
 				renew = code === 'OAuthSessionRequired';
 				issue = 'Lore access could not be confirmed.';
 
@@ -273,7 +295,12 @@
 </script>
 
 <svelte:document
-	onvisibilitychange={() => (document.hidden ? flushSync(conceal) : checkAccess())}
+	onvisibilitychange={() => {
+		if (document.hidden) {
+			// Retain only the page ID for an ordinary tab switch, never an editor or search.
+			flushSync(() => conceal(draft || retry ? undefined : selected));
+		} else checkAccess();
+	}}
 />
 <svelte:window onpagehide={() => flushSync(conceal)} onpageshow={checkAccess} />
 
@@ -281,7 +308,7 @@
 	<section class="library" aria-label="Lore" aria-busy={busy}>
 		{#if library && !draft && !retry && !conflict}
 			{@const count = library.pages.filter((item) => item.matches).length}
-			<nav aria-label="Lore pages">
+			<nav aria-label="Lore pages" tabindex="-1" bind:this={navigation}>
 				<form
 					role="search"
 					method="post"
@@ -411,6 +438,26 @@
 						<Reader page={current} {pages} />
 					{/if}
 				{:else if current && !conflict && !retry}
+					<div class="line">
+						{#if trail.length}
+							<button
+								type="button"
+								class="m-button m-button--variant_text m-button--size_sm"
+								disabled={busy}
+								onclick={() => open(trail.at(-1), 'back')}
+								><span class="m-icon" aria-hidden="true">arrow_back</span>Back to last page</button
+							>
+						{/if}
+						<button
+							type="button"
+							class="m-button m-button--variant_text m-button--size_sm"
+							disabled={busy}
+							onclick={() => open(undefined, 'back')}
+							><span class="m-icon" aria-hidden="true">menu_book</span>{q
+								? 'Back to results'
+								: 'Back to pages'}</button
+						>
+					</div>
 					<Reader page={current} {current} {pages} onselect={open}>
 						{#snippet actions()}
 							{#if writable}
@@ -462,6 +509,7 @@
 		overflow-wrap: anywhere;
 	}
 	nav {
+		scroll-margin-top: calc(var(--chrome-offset, 72px) + 10px);
 		flex: 1 1 200px;
 		min-width: 0;
 		max-width: 100%;

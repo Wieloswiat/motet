@@ -1,6 +1,7 @@
 <script lang="ts">
 	import WorldRoll from '#lib/components/WorldRoll.svelte';
 	import type { MemberPlace } from '../api.js';
+	import { displayedProse, quotePrefix } from '../prose/format.js';
 	import PrivateProse from '../PrivateProse.svelte';
 
 	let {
@@ -8,15 +9,20 @@
 		character,
 		player,
 		date,
-		focus
+		focus,
+		onquote
 	}: {
 		entry: Extract<MemberPlace, { kind: 'post' }>;
 		character?: string;
 		player: string;
 		date?: string;
 		focus: boolean;
+		onquote?: (text: string) => void;
 	} = $props();
 
+	let source = $state(false);
+	const quoteText = $derived(displayedProse(entry.body));
+	const quotable = $derived(!source && !!quotePrefix(quoteText));
 	const ooc = $derived(entry.register === 'out-of-character');
 	const lane = $derived(ooc ? 'ooc' : 'ic');
 	const initial = $derived((character ?? player).replace(/^@/, '').match(/^./u)?.[0].toUpperCase());
@@ -72,9 +78,20 @@
 			{/if}
 		</header>
 		<div class="m-post__body m-post__body--lane_{lane}">
-			<PrivateProse body={entry.body} {ooc} />
+			<PrivateProse body={entry.body} {ooc} bind:source />
 		</div>
 		{#if entry.roll}<WorldRoll roll={entry.roll} />{/if}
+		{#if onquote && quotable}
+			<div class="m-post__actions m-post__actions--lane_{lane}">
+				<button
+					class="m-button m-button--variant_text m-button--size_sm"
+					type="button"
+					onclick={(event) => {
+						if (event.currentTarget.isConnected && quotable) onquote?.(quoteText);
+					}}><span class="m-icon" aria-hidden="true">format_quote</span>Quote</button
+				>
+			</div>
+		{/if}
 	</div>
 </article>
 
@@ -115,6 +132,9 @@
 		overflow-wrap: anywhere;
 	}
 	@container stream (max-width: 600px) {
+		.m-post__actions button {
+			min-height: 44px;
+		}
 		.m-post__header {
 			grid-template-areas: 'mini speaker meta' 'author author author';
 			column-gap: 6px;
