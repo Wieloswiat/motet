@@ -345,7 +345,7 @@ impl Op for Decide {
                 private.request.op,
                 command(post, None, valid_character),
                 self.fetched.roll.as_ref(),
-                None,
+                Some(&self.fetched.register),
             )
             .await?
             .map_err(AdmitError::Rejected)?;

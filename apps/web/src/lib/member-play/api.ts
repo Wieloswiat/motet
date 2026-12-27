@@ -26,7 +26,13 @@ export type MemberSceneChoice = {
 	status: (typeof phases)[number];
 };
 
-export type MemberSceneStatus = { pending: MemberSceneChoice | null; postingAvailable?: boolean };
+export type MemberSceneStatus = {
+	pending: MemberSceneChoice | null;
+	postingAvailable?: boolean;
+	tableAvailable?: boolean;
+	progressAvailable?: boolean;
+	draftAvailable?: boolean;
+};
 
 export type HostedWorld = import('@motet/lexicons').at_motet_pilot_play_listmemberworlds.World;
 
@@ -34,11 +40,19 @@ export type MemberDirectory = 'empty' | 'sole' | 'multiple' | 'incomplete';
 
 export function decodeMemberSceneStatus({
 	pending,
-	postingAvailable
+	postingAvailable,
+	tableAvailable,
+	progressAvailable,
+	draftAvailable
 }: MemberSceneStatus): MemberSceneStatus | null {
-	const available = postingAvailable === true;
+	const features = {
+		postingAvailable: postingAvailable === true,
+		...(tableAvailable === true && { tableAvailable: true }),
+		...(progressAvailable === true && { progressAvailable: true }),
+		...(draftAvailable === true && { draftAvailable: true })
+	};
 
-	if (pending === null) return { pending, postingAvailable: available };
+	if (pending === null) return { pending, ...features };
 
 	if (!pending) return null;
 
@@ -51,7 +65,7 @@ export function decodeMemberSceneStatus({
 	)
 		return null;
 
-	return { pending: { id, purpose, status }, postingAvailable: available };
+	return { pending: { id, purpose, status }, ...features };
 }
 
 export type DirectoryEntry = continuation.DirectoryEntry;
@@ -132,11 +146,12 @@ export function stageMemberScene(
 	title: string,
 	cast: string[],
 	directoryLabel?: string,
-	memberCharacters?: open.OpenMembersSceneInput['memberCharacters']
+	memberCharacters?: open.OpenMembersSceneInput['memberCharacters'],
+	turnDays?: number
 ) {
 	return procedure<open.OpenMembersSceneInput, open.OpenMembersSceneOutput>(
 		open.OpenMembersSceneNsid,
-		{ action: 'stage', world, title, cast, directoryLabel, memberCharacters },
+		{ action: 'stage', world, title, cast, directoryLabel, memberCharacters, turnDays },
 		undefined,
 		actor
 	);

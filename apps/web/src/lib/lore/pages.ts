@@ -1,10 +1,12 @@
 import type { at_motet_pilot_loredefs as lore } from '@motet/lexicons';
 
+export type TreePage = Pick<lore.Summary, 'page' | 'parent' | 'title' | 'stub' | 'matches'>;
+
 export const pageLimit = 256;
 
-export function ancestors(entry: lore.Summary, pages: Map<string, lore.Summary>) {
+export function ancestors(entry: TreePage, pages: ReadonlyMap<string, TreePage>) {
 	const seen = new Set([entry.page]);
-	const trail: lore.Summary[] = [];
+	const trail: TreePage[] = [];
 	let parent = entry.parent;
 
 	while (parent && !seen.has(parent)) {
@@ -19,7 +21,7 @@ export function ancestors(entry: lore.Summary, pages: Map<string, lore.Summary>)
 	return trail.reverse();
 }
 
-export function pageTitle(page: lore.Summary, index: Map<string, lore.Summary>): string {
+export function pageTitle(page: TreePage, index: ReadonlyMap<string, TreePage>): string {
 	for (const other of index.values()) {
 		if (other.title === page.title && other.page !== page.page)
 			return `${page.title} · ${page.page}`;
@@ -28,7 +30,7 @@ export function pageTitle(page: lore.Summary, index: Map<string, lore.Summary>):
 	return page.title;
 }
 
-export function qualifiedTitle(page: lore.Summary, index: Map<string, lore.Summary>): string {
+export function qualifiedTitle(page: TreePage, index: ReadonlyMap<string, TreePage>): string {
 	const path = ancestors(page, index).map((parent) => parent.title);
 	path.push(pageTitle(page, index));
 
@@ -48,18 +50,18 @@ export async function copyLink(path: string): Promise<{ path: string; manual?: s
 }
 
 export interface Branch {
-	page: lore.Summary;
+	page: TreePage;
 	children: Branch[];
 }
 
 // A projection may be between updates. Keep orphans reachable, and break cycles
 // rather than recursing forever or hiding the entire branch.
-export function branches(pages: lore.Summary[], filtered: boolean): Branch[] {
+export function branches(pages: TreePage[], filtered: boolean): Branch[] {
 	const children = Map.groupBy(pages, (p) => p.parent);
 	const ids = new Set(pages.map((p) => p.page));
 	const seen = new Set<string>();
 
-	function add(result: Branch[], page: lore.Summary) {
+	function add(result: Branch[], page: TreePage) {
 		if (seen.has(page.page)) return;
 		seen.add(page.page);
 		const branch: Branch = { page, children: [] };

@@ -20,7 +20,7 @@ use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{client_error, forbidden, invalid, service_token_error, upstream};
+use super::{Visibility, client_error, forbidden, invalid, service_token_error, upstream};
 use crate::api::{State, valid_did};
 use crate::auth::{self, store::SessionRef};
 use crate::writes::client::{ClientError, Target};
@@ -55,8 +55,8 @@ pub(super) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
 // Keep the original cookie and selected actor alongside it for each World call.
 pub(crate) struct BrowserSession<'a> {
     pub(crate) reference: SessionRef,
-    headers: &'a HeaderMap,
-    actor: &'a str,
+    pub(super) headers: &'a HeaderMap,
+    pub(super) actor: &'a str,
 }
 
 impl BrowserSession<'_> {
@@ -106,6 +106,22 @@ pub(super) async fn send_to(
     method: &str,
     request: &(impl Serialize + Sync),
 ) -> Result<Value, XrpcError> {
+    send_to_checked(state, session, target, method, request, &Visibility::Public, || async {
+        Ok(())
+    })
+    .await
+}
+
+/// Additional consent can change independently of the browser session and RPC grant.
+pub(super) async fn send_to_checked<F: Future<Output = Result<(), XrpcError>> + Send>(
+    state: &State,
+    session: &BrowserSession<'_>,
+    target: &Target,
+    method: &str,
+    request: &(impl Serialize + Sync),
+    visibility: &Visibility,
+    recheck: impl Fn() -> F + Send + Sync,
+) -> Result<Value, XrpcError> {
     let token = state
         .auth
         .pds()
@@ -115,21 +131,32 @@ pub(super) async fn send_to(
     let body = serde_json::to_value(request).map_err(|_| XrpcError::Internal)?;
     // Either the PDS or the World can be slow. A switch during the first
     // wait must prevent a write; one during the second must withhold answers.
-    session.check(state, target, method).await?;
-    let reply = state
-        .client
-        .post(target, &token, method, &body)
-        .await
-        .map_err(|error| match error {
-            // Never echo a remote validation message that may contain an answer.
-            ClientError::InvalidRequest(_) => invalid("the World refused this request"),
-            other => client_error(other),
-        })?;
+    let check = || async {
+        session.check(state, target, method).await?;
+        recheck().await
+    };
+    check().await?;
+    let result = state.client.post(target, &token, method, &body).await;
+    release_reply(visibility, result, body.get("op").is_some(), check).await
+}
+
+async fn release_reply<F: Future<Output = Result<(), XrpcError>>>(
+    visibility: &Visibility,
+    result: Result<Value, ClientError>,
+    write: bool,
+    recheck: impl FnOnce() -> F,
+) -> Result<Value, XrpcError> {
+    let reply = result.map_err(|error| match error {
+        ClientError::Unauthorized if matches!(visibility, Visibility::Private) => forbidden(),
+        // Never echo a remote validation message that may contain an answer.
+        ClientError::InvalidRequest(_) => invalid("the World refused this request"),
+        other => client_error(other),
+    })?;
     // The World may have committed the operation. A preflight refusal here
     // would let the browser retry with a new ID and create a second copy.
-    match session.check(state, target, method).await {
+    match recheck().await {
         Ok(()) => Ok(reply),
-        Err(_) if body.get("op").is_some() => Err(upstream()),
+        Err(_) if write => Err(upstream()),
         Err(error) => Err(error),
     }
 }
@@ -317,6 +344,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A private host's refusal means access was denied. An outage or a
+    /// switch after the host accepted a write must not imply it is safe to
+    /// submit the same intent under a new operation key.
+    #[tokio::test]
+    async fn private_writes_distinguish_denial_from_uncertain_delivery() {
+        let send = |result, access| release_reply(&Visibility::Private, result, true, || std::future::ready(access));
+        assert_eq!(send(Err(ClientError::Unauthorized), Ok(())).await, Err(forbidden()));
+        assert_eq!(send(Err(ClientError::Upstream), Ok(())).await, Err(upstream()));
+        assert_eq!(
+            send(Ok(json!({"revision":"changed"})), Err(forbidden())).await,
+            Err(upstream())
+        );
+    }
 
     /// A replayed decision can return a personal note to an owner but not to
     /// a delegate. A roster must never be bundled with a reviewer's result.

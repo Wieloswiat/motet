@@ -1,0 +1,95 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberDraft",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Load, save or delete your protected draft for the selected members-only scene. Saving never posts. After a lost reply, load the draft and compare before changing it.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "id", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"id": {
+							"type": "string",
+							"description": "A ready posting choice for the current browser session."
+						},
+						"action": {
+							"type": "string",
+							"enum": ["get", "save", "delete"]
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 36,
+							"maxLength": 36,
+							"description": "The current draft UUID. Required to replace or delete. Omit for get and to create only."
+						},
+						"body": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 65536,
+							"description": "Required only for save. Nonblank prose up to 65,536 UTF-8 bytes."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["id"],
+					"properties": {
+						"id": {
+							"type": "string",
+							"description": "A ready posting choice for the current browser session."
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 36,
+							"maxLength": 36,
+							"description": "The new revision after save, or the current revision when get finds a draft."
+						},
+						"body": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 65536,
+							"description": "The unchanged prose. Present only when get finds a draft."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest"
+				},
+				{
+					"name": "AuthRequired"
+				},
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "ConsentRequired"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "NotSupported"
+				},
+				{
+					"name": "Conflict",
+					"description": "The draft changed. Load it and compare before trying again."
+				},
+				{
+					"name": "Unavailable"
+				}
+			]
+		}
+	}
+}

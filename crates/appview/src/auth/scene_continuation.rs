@@ -85,6 +85,12 @@ pub(crate) enum SceneUse {
     Post,
 }
 
+#[derive(Clone, Copy)]
+enum SceneCheck {
+    Start,
+    Recheck,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ContinuationError {
     #[error("a live same-origin browser session is required")]
@@ -529,12 +535,34 @@ impl Server {
         })
     }
 
-    /// Rebuild the same selection, never an old grant or authority verdict.
+    /// Renew an expiring access token only to start work on the current choice.
+    pub(crate) async fn begin_scene_use(
+        &self,
+        headers: &HeaderMap,
+        id: Uuid,
+        usage: SceneUse,
+    ) -> Result<SceneSelection, ContinuationError> {
+        self.check_scene_continuation(headers, id, usage, SceneCheck::Start)
+            .await
+    }
+
+    /// Recheck before dispatch or release without renewing the grant.
     pub(crate) async fn resolve_scene_continuation(
         &self,
         headers: &HeaderMap,
         id: Uuid,
         usage: SceneUse,
+    ) -> Result<SceneSelection, ContinuationError> {
+        self.check_scene_continuation(headers, id, usage, SceneCheck::Recheck)
+            .await
+    }
+
+    async fn check_scene_continuation(
+        &self,
+        headers: &HeaderMap,
+        id: Uuid,
+        usage: SceneUse,
+        check: SceneCheck,
     ) -> Result<SceneSelection, ContinuationError> {
         let browser = self.scene_browser(headers).await?;
         let slot = self
@@ -546,21 +574,26 @@ impl Server {
                     && (matches!(usage, SceneUse::Read) || slot.stamp.purpose == Purpose::Post)
             })
             .ok_or(ContinuationError::Gone)?;
+        let stamp = slot.stamp;
         let selection = slot.into_selection(browser.session)?;
         let intent = Intent::for_scene_selection(&selection, id, matches!(usage, SceneUse::Post))
             .ok_or(ContinuationError::Gone)?;
+        // A writer can outlast the access token. Never renew a grant to release
+        // work staged under an earlier one. The PDS may narrow the replacement.
+        let grant = &browser.current.grant;
+        if matches!(check, SceneCheck::Start) && grant.scene_refresh_due() {
+            let requested = self.wanted_scene_scope(&intent, &grant.scope)?;
+            if !grant.has_scopes(&requested) {
+                return Err(ContinuationError::ConsentRequired);
+            }
+            self.refresh_scene_grant(&browser.session).await?;
+        }
         let live = self.scene_browser(headers).await?;
         let wanted = self.wanted_scene_scope(&intent, &live.current.grant.scope)?;
         if live.session != browser.session || !covers(&live.current.grant, &wanted) {
             return Err(ContinuationError::ConsentRequired);
         }
-        if !self
-            .slot(&live)
-            .await?
-            .is_some_and(|slot| slot.stamp.id == id && slot.stamp.status == Phase::Ready)
-        {
-            return Err(ContinuationError::Gone);
-        }
+        self.exact_slot(&live, stamp).await?;
         Ok(selection)
     }
 }

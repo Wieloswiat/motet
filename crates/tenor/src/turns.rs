@@ -1,12 +1,15 @@
 //! Suggested turns stay on the shard. Only the cast order and pace belong
-//! in the public scene. A deadline never suspends posting or passes a turn.
+//! in the scene record. A deadline never suspends posting or passes a turn.
 
 use atproto_dasl::Cid;
 use atproto_lexicon::validation::ValidateFlags;
 use atproto_lexicon::validation::syntax::{validate_cid, validate_datetime, validate_did, validate_record_key};
+use atproto_record::tid::Tid;
+use atproto_space::SpaceUri;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
 use chrono::{DateTime, Days, SecondsFormat, Utc};
 use motet_lexicons::Record;
 use motet_lexicons::at_motet_pilot_play_sceneturn::{NSID, SceneTurnOutput};
@@ -20,9 +23,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::authorization::{Actor, require_active_world};
+use crate::away::PlayerStatus;
 use crate::membership::Roster;
-use crate::publication::QueueError;
-use crate::scenes::{current, read_block};
+use crate::publication::{Destination, QueueError};
+use crate::scenes::{MembersChanged, current, read_block};
 use crate::shard::{Handle, Op, Txn};
 use crate::spaces::{self, SpaceError};
 use crate::store::keys;
@@ -112,13 +116,12 @@ impl Queue {
     async fn reconcile_live<'a>(
         &mut self,
         txn: &Txn<'_>,
-        world: &Did,
-        scene: &SceneId,
+        table: Table<'_>,
         cast: &'a [Did],
         days: u8,
         now: DateTime<Utc>,
     ) -> Result<Vec<&'a Did>, SpaceError> {
-        let eligible = eligible(txn, world, scene, cast, now).await?;
+        let eligible = table.eligible(txn, cast, now).await?;
         self.reconcile(cast, &eligible, days, now)?;
         Ok(eligible)
     }
@@ -136,45 +139,133 @@ fn successor<'a>(order: &'a [Did], player: &Did, eligible: &[&Did]) -> Option<&'
     after.iter().chain(before).find(|did| eligible.contains(did))
 }
 
-async fn can_take_turn(
-    txn: &Txn<'_>,
-    rules: &World,
-    world: &Did,
-    scene: &SceneId,
-    member: &Did,
-    now: DateTime<Utc>,
-) -> Result<bool, SpaceError> {
-    Ok(member != world
-        && rules.check_cast(scene, member).is_ok()
-        && !spaces::access::roles_txn(txn, world, member.as_str()).await?.is_empty()
-        && !crate::away::is_away(txn, world, member, now).await?)
+// Keep private queues outside the public activity scan, even at cutoff.
+// Derive the audience from the method or admission, never a request field.
+#[derive(Clone, Copy)]
+struct Table<'a> {
+    world: &'a Did,
+    scene: &'a SceneId,
+    space: Option<&'a SpaceUri>,
 }
 
-// Use the turn's decision time for the whole cast. Otherwise two players
-// returning at the same instant could become eligible on different turns.
-async fn eligible<'a>(
-    txn: &Txn<'_>,
-    world: &Did,
-    scene: &SceneId,
-    cast: &'a [Did],
-    now: DateTime<Utc>,
-) -> Result<Vec<&'a Did>, SpaceError> {
-    let rules = txn.world(world).ok_or(SpaceError::Conflict)?;
-    let mut players = Vec::with_capacity(cast.len());
-    for member in cast {
-        if can_take_turn(txn, rules, world, scene, member, now).await? {
-            players.push(member);
+impl<'a> Table<'a> {
+    fn public(world: &'a Did, scene: &'a SceneId) -> Self {
+        Self {
+            world,
+            scene,
+            space: None,
         }
     }
-    Ok(players)
-}
 
-async fn open(txn: &Txn<'_>, world: &Did, scene: &SceneId) -> Result<(String, Schedule), SpaceError> {
-    let (cid, record) = current::<Schedule>(txn, world, scene).await?;
-    if record.state != "open" {
-        return Err(SpaceError::NotFound);
+    fn queue_key(self) -> Vec<u8> {
+        if self.space.is_some() {
+            format!("u/{}/member-turn/{}", self.world, self.scene).into_bytes()
+        } else {
+            keys::scene_turn(self.world, self.scene.as_str())
+        }
     }
-    Ok((cid, record))
+
+    fn operation_key(self, actor: &Did, op: &str) -> Vec<u8> {
+        let key = keys::turn_operation(self.world, actor, op);
+        if self.space.is_none() {
+            return key;
+        }
+        // The operation ID is chosen by the client and may contain private text.
+        let mut private = format!("u/{}/member-turn-op/", self.world).into_bytes();
+        private.extend_from_slice(&Sha256::digest(key));
+        private
+    }
+
+    async fn read(self, txn: &Txn<'_>, key: &[u8]) -> Result<Option<Bytes>, SpaceError> {
+        let Some(raw) = txn.get(key).await? else {
+            return Ok(None);
+        };
+        if self.space.is_some() {
+            return Ok(Some(txn.open_application(key, &raw)?.into()));
+        }
+        Ok(Some(raw))
+    }
+
+    fn put(self, txn: &mut Txn<'_>, key: Vec<u8>, value: Bytes) -> Result<(), SpaceError> {
+        let value = if self.space.is_some() {
+            txn.seal_application(&key, &value)?.into()
+        } else {
+            value
+        };
+        txn.put(key, value);
+        Ok(())
+    }
+
+    async fn can_take_turn(
+        self,
+        txn: &Txn<'_>,
+        rules: &World,
+        member: &Did,
+        now: DateTime<Utc>,
+    ) -> Result<bool, SpaceError> {
+        if member == self.world || rules.check_cast(self.scene, member).is_err() {
+            return Ok(false);
+        }
+        let active = if let Some(space) = self.space {
+            crate::reader_access::eligible_reader(txn, self.world, member).await?
+                && crate::member_overview::reader_roles(txn, self.world, member.as_str())
+                    .await?
+                    .is_some()
+                && spaces::access::granted_access_txn(txn, space, member.as_str())
+                    .await?
+                    .read
+        } else {
+            !spaces::access::roles_txn(txn, self.world, member.as_str())
+                .await?
+                .is_empty()
+        };
+        Ok(active && !crate::away::is_away(txn, self.world, member, now).await?)
+    }
+
+    // Use the turn's decision time for the whole cast. Otherwise two players
+    // returning at the same instant could become eligible on different turns.
+    async fn eligible<'b>(
+        self,
+        txn: &Txn<'_>,
+        cast: &'b [Did],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<&'b Did>, SpaceError> {
+        let rules = txn.world(self.world).ok_or(SpaceError::Conflict)?;
+        let mut players = Vec::with_capacity(cast.len());
+        for member in cast {
+            if self.can_take_turn(txn, rules, member, now).await? {
+                players.push(member);
+            }
+        }
+        Ok(players)
+    }
+
+    async fn open(self, txn: &Txn<'_>) -> Result<(String, Schedule), SpaceError> {
+        let (cid, record) = if let Some(space) = self.space {
+            let row = spaces::record_txn(txn, space, Scene::NSID, self.scene.as_str())
+                .await?
+                .ok_or(SpaceError::NotAuthorized)?;
+            if row.collection != Scene::NSID
+                || row.rkey != self.scene.as_str()
+                || atproto_dasl::cid::compute_cid(&row.value).to_string() != row.cid
+            {
+                return Err(SpaceError::Conflict);
+            }
+            let record: Schedule = spaces::record_value(&row)?;
+            if !matches!(record.turn_days, None | Some(3 | 7 | 14))
+                || (record.turn_days.is_none() && txn.get(&self.queue_key()).await?.is_some())
+            {
+                return Err(SpaceError::Conflict);
+            }
+            (row.cid, record)
+        } else {
+            current::<Schedule>(txn, self.world, self.scene).await?
+        };
+        if record.state != "open" {
+            return Err(SpaceError::NotFound);
+        }
+        Ok((cid, record))
+    }
 }
 
 pub(crate) struct Suggestion {
@@ -217,17 +308,17 @@ pub(crate) async fn suggestion(
     let now = Utc::now();
     // Activity needs no assignment choices. Only check the rest of the cast
     // when the queue needs a new player, even if someone else is asking.
+    let table = Table::public(world, scene);
     let keep = if let Some(player) = queue.current() {
         let rules = txn.world(world).ok_or(SpaceError::Conflict)?;
-        record.cast.iter().any(|did| did == player.as_str())
-            && can_take_turn(txn, rules, world, scene, player, now).await?
+        record.cast.iter().any(|did| did == player.as_str()) && table.can_take_turn(txn, rules, player, now).await?
     } else {
         false
     };
     if !keep {
         let cast: Vec<_> = record.cast.into_iter().map(Did::new).collect();
         let before = queue.generation;
-        queue.reconcile_live(txn, world, scene, &cast, days, now).await?;
+        queue.reconcile_live(txn, table, &cast, days, now).await?;
         if queue.generation != before {
             txn.put(keys::scene_turn(world, scene.as_str()), spaces::encode(&queue)?);
         }
@@ -274,7 +365,7 @@ async fn update(
         return Ok(());
     }
     let days = record.turn_days.ok_or(SpaceError::Conflict)?;
-    let eligible = eligible(txn, world, scene, &record.cast, now).await?;
+    let eligible = Table::public(world, scene).eligible(txn, &record.cast, now).await?;
     let mut queue: Queue = match txn.get(&key).await? {
         None => Queue::new(cid.into()),
         Some(raw) => spaces::decode(&raw)?,
@@ -298,28 +389,68 @@ async fn update(
     Ok(())
 }
 
-/// Publication calls this only on a first public in-character admission,
+/// Members-only scenes have no cast edits. Start the turn once, in the
+/// transaction which created the private scene and its grants.
+pub(crate) async fn opened_members(
+    txn: &mut Txn<'_>,
+    actor: &Actor,
+    opened: &MembersChanged,
+) -> Result<(), SpaceError> {
+    actor.check_space_read(txn, &opened.space).await?;
+    let scene = SceneId::new(&opened.scene);
+    let table = Table {
+        world: &actor.world,
+        scene: &scene,
+        space: Some(&opened.space),
+    };
+    let (cid, record) = table.open(txn).await?;
+    let key = table.queue_key();
+    if cid != opened.cid || txn.get(&key).await?.is_some() {
+        return Err(SpaceError::Conflict);
+    }
+    let mut queue = Queue::new(cid);
+    let days = record.turn_days.ok_or(SpaceError::Conflict)?;
+    queue.reconcile_live(txn, table, &record.cast, days, Utc::now()).await?;
+    table.put(txn, key, spaces::encode(&queue)?)
+}
+
+/// Publication calls this only on a first in-character admission,
 /// never on replay, edits, closings or recreation of the same post URI.
-pub(crate) async fn admitted(txn: &mut Txn<'_>, world: &Did, admission: &Admission) -> Result<(), QueueError> {
+pub(crate) async fn admitted(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    admission: &Admission,
+    destination: &Destination,
+) -> Result<(), QueueError> {
     let scene = &admission.scene;
-    let key = keys::scene_turn(world, scene.as_str());
-    let Some(raw) = txn.get(&key).await? else {
+    let space = match destination {
+        Destination::Public => None,
+        Destination::Space { uri, .. } => Some(uri),
+        Destination::Unknown => return Ok(()),
+    };
+    let table = Table { world, scene, space };
+    let key = table.queue_key();
+    let Some(raw) = table.read(txn, &key).await? else {
+        if space.is_some() && table.open(txn).await?.1.turn_days.is_some() {
+            return Err(QueueError::State("Ordered scene has no queue"));
+        }
         return Ok(());
     };
-    if !matches!(world::scene_read_policy(txn, world).await?, SceneReadPolicy::Public) {
-        return Ok(());
+    match (space, world::scene_read_policy(txn, world).await?) {
+        (None, SceneReadPolicy::Public) | (Some(_), SceneReadPolicy::MembersOnly) => {}
+        _ => return Ok(()),
     }
-    let (cid, record) = open(txn, world, scene).await?;
+    let (cid, record) = table.open(txn).await?;
     let mut queue = Queue::load(&raw, &cid)?;
     let days = record.turn_days.ok_or(QueueError::State("Free scene has a queue"))?;
     let now = Utc::now();
     let before = queue.generation;
-    let eligible = queue.reconcile_live(txn, world, scene, &record.cast, days, now).await?;
+    let eligible = queue.reconcile_live(txn, table, &record.cast, days, now).await?;
     if queue.current() == Some(&admission.author) {
         queue.pass(&record.cast, &eligible, days, now)?;
     }
     if queue.generation != before {
-        txn.put(key, spaces::encode(&queue)?);
+        table.put(txn, key, spaces::encode(&queue)?)?;
     }
     Ok(())
 }
@@ -331,24 +462,40 @@ const METHOD: Method = Method {
     max_body: 8192,
 };
 
+pub(crate) const MEMBER_METHOD: Method = Method {
+    nsid: motet_lexicons::at_motet_pilot_play_memberturn::NSID,
+    ..METHOD
+};
+
 #[must_use]
 pub(crate) fn register<S: Clone + Send + Sync + 'static>(service: Service<S>, shard: &Handle) -> Service<S> {
+    register_turn(service, shard, METHOD)
+}
+
+#[must_use]
+pub(crate) fn register_member<S: Clone + Send + Sync + 'static>(service: Service<S>, shard: &Handle) -> Service<S> {
+    register_turn(service, shard, MEMBER_METHOD)
+}
+
+fn register_turn<S: Clone + Send + Sync + 'static>(service: Service<S>, shard: &Handle, method: Method) -> Service<S> {
     let shard = shard.clone();
-    service.method(METHOD, move |_, caller, input| {
+    let nsid = method.nsid;
+    service.method(method, move |_, caller, input| {
         let shard = shard.clone();
         async move {
-            if !matches!(&caller, Caller::Service { lxm, .. } if lxm == NSID) {
+            if !matches!(&caller, Caller::Service { lxm, .. } if lxm == nsid) {
                 return Err(XrpcError::AuthRequired);
             }
             if !input.params.is_empty() {
                 return Err(invalid());
             }
-            let request = Request::parse(caller, &input.body)?;
+            let request = Request::parse(caller, &input.body, nsid)?;
             let status = shard
                 .run(request)
                 .await
                 .map_err(|_| XrpcError::Internal)?
-                .map_err(error)?;
+                .map_err(error)?
+                .ok_or_else(crate::member_overview::not_supported)?;
             Ok(crate::api::no_store(status))
         }
     })
@@ -417,11 +564,12 @@ struct Change {
 struct Request {
     actor: Actor,
     scene: SceneId,
+    space: Option<SpaceUri>,
     change: Option<Change>,
 }
 
 impl Request {
-    fn parse(caller: Caller, body: &[u8]) -> Result<Self, XrpcError> {
+    fn parse(caller: Caller, body: &[u8], nsid: &str) -> Result<Self, XrpcError> {
         let Input { world, scene, action } = serde_json::from_slice(body).map_err(|_| invalid())?;
         validate_did(world.as_str()).map_err(|_| invalid())?;
         validate_record_key(scene.as_str()).map_err(|_| invalid())?;
@@ -460,7 +608,22 @@ impl Request {
             }
         }
         let actor = Actor::from_caller(caller, world).map_err(error)?;
-        Ok(Self { actor, scene, change })
+        let space = if nsid == MEMBER_METHOD.nsid {
+            Tid::decode(scene.as_str()).map_err(|_| invalid())?;
+            Some(
+                format!("at:space/{}/{}/{scene}", actor.world, spaces::MEMBERS_SCENE)
+                    .parse()
+                    .map_err(|_| invalid())?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            actor,
+            scene,
+            space,
+            change,
+        })
     }
 
     async fn authorize(&self, txn: &mut Txn<'_>) -> Result<bool, SpaceError> {
@@ -468,6 +631,23 @@ impl Request {
         // A token that read status could otherwise be reused with a write body.
         actor.consume(txn).await?;
         let info = require_active_world(txn, &actor.world).await?;
+        if let Some(space) = &self.space {
+            crate::member_overview::require_directory(txn, actor).await?;
+            let state = match spaces::info_txn(txn, space).await {
+                Ok(state) => state,
+                Err(SpaceError::NotFound) => return Err(SpaceError::NotAuthorized),
+                Err(other) => return Err(other),
+            };
+            if state.deleted
+                || state.space != *space
+                || state.allowed_clients.is_some()
+                || Tid::decode(&state.generation).is_err()
+            {
+                return Err(SpaceError::NotAuthorized);
+            }
+            actor.check_space_read(txn, space).await?;
+            return Ok(info.owner == actor.member && actor.member_can_rpc(txn, spaces::OWNER_ROLE, SET_CAST).await?);
+        }
         let role = if info.owner == actor.member {
             spaces::OWNER_ROLE
         } else {
@@ -481,34 +661,51 @@ impl Request {
 impl Change {
     // Receipts bind the entire intent, including the scene. The key already
     // binds the actor and World. Never store or replay a previous status.
-    async fn first(&self, txn: &mut Txn<'_>, actor: &Actor, scene: &SceneId) -> Result<bool, SpaceError> {
-        let key = keys::turn_operation(&actor.world, &actor.member, &self.op);
-        let intent = Sha256::digest(spaces::encode(&(scene, self))?);
-        if let Some(raw) = txn.get(&key).await? {
+    async fn first(&self, txn: &mut Txn<'_>, actor: &Actor, table: Table<'_>) -> Result<bool, SpaceError> {
+        let key = table.operation_key(&actor.member, &self.op);
+        let intent = Sha256::digest(spaces::encode(&(table.scene, self))?);
+        if let Some(raw) = table.read(txn, &key).await? {
             if raw.as_ref() != intent.as_slice() {
                 return Err(SpaceError::Conflict);
             }
             return Ok(false);
         }
-        txn.put(key, bytes::Bytes::copy_from_slice(&intent));
+        table.put(txn, key, Bytes::copy_from_slice(&intent))?;
         Ok(true)
     }
 }
 
 impl Op for Request {
-    type Output = SceneTurnOutput;
+    type Output = Option<PlayerStatus<SceneTurnOutput>>;
     type Error = SpaceError;
 
-    async fn run(self, txn: &mut Txn<'_>) -> Result<SceneTurnOutput, SpaceError> {
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, SpaceError> {
         let may_assign = self.authorize(txn).await?;
-        let Self { actor, scene, change } = self;
+        let Self {
+            actor,
+            scene,
+            space,
+            change,
+        } = self;
         let world = &actor.world;
-        let (cid, record) = open(txn, world, &scene).await?;
+        let table = Table {
+            world,
+            scene: &scene,
+            space: space.as_ref(),
+        };
+        if space.is_some() {
+            match crate::management::available(txn, world).await? {
+                Some(settings) if settings.members_only => {}
+                None if change.is_none() && table.open(txn).await?.1.turn_days.is_none() => return Ok(None),
+                _ => return Err(SpaceError::NotAuthorized),
+            }
+        }
+        let (cid, record) = table.open(txn).await?;
         let change = match change {
             Some(edit) if record.turn_days.is_none() || (edit.target.is_some() && !may_assign) => {
                 return Err(SpaceError::NotAuthorized);
             }
-            Some(edit) if edit.first(txn, &actor, &scene).await? => Some(edit),
+            Some(edit) if edit.first(txn, &actor, table).await? => Some(edit),
             _ => None,
         };
         let archived = world::archived(txn, world).await?;
@@ -518,8 +715,8 @@ impl Op for Request {
         let can_assign = !archived && may_assign && record.turn_days.is_some();
         let mut choices = None;
         let queue = if let Some(days) = record.turn_days {
-            let key = keys::scene_turn(world, scene.as_str());
-            let raw = txn.get(&key).await?.ok_or(SpaceError::Conflict)?;
+            let key = table.queue_key();
+            let raw = table.read(txn, &key).await?.ok_or(SpaceError::Conflict)?;
             let mut queue = Queue::load(&raw, &cid)?;
             let before = queue.generation;
             let now = Utc::now();
@@ -527,9 +724,7 @@ impl Op for Request {
             let eligible = if archived {
                 Vec::new()
             } else {
-                queue
-                    .reconcile_live(txn, world, &scene, &record.cast, days, now)
-                    .await?
+                queue.reconcile_live(txn, table, &record.cast, days, now).await?
             };
             if let Some(edit) = change {
                 if edit.swap_record != queue.cid || edit.revision != queue.revision(world, &scene)? {
@@ -541,11 +736,15 @@ impl Op for Request {
                     None if queue.current() == Some(&actor.member) => queue.pass(&record.cast, &eligible, days, now)?,
                     None => return Err(SpaceError::NotAuthorized),
                 }
-                let uri = format!("at://{world}/{}/{scene}", Scene::NSID);
-                actor.audit(txn, NSID, &uri).await?;
+                if space.is_some() {
+                    actor.audit(txn, MEMBER_METHOD.nsid, &format!("at://{world}")).await?;
+                } else {
+                    let uri = format!("at://{world}/{}/{scene}", Scene::NSID);
+                    actor.audit(txn, NSID, &uri).await?;
+                }
             }
             if before != queue.generation {
-                txn.put(key, spaces::encode(&queue)?);
+                table.put(txn, key, spaces::encode(&queue)?)?;
             }
             if can_assign {
                 choices = Some(eligible.into_iter().map(ToString::to_string).collect());
@@ -554,7 +753,7 @@ impl Op for Request {
         } else {
             Queue::new(cid)
         };
-        Ok(SceneTurnOutput {
+        let status = SceneTurnOutput {
             world: world.to_string(),
             scene: scene.to_string(),
             revision: queue.revision(world, &scene)?,
@@ -567,6 +766,10 @@ impl Op for Request {
             eligible: choices,
             days: record.turn_days.map(i64::from),
             extra: serde_json::Map::new(),
-        })
+        };
+        Ok(Some(PlayerStatus {
+            actor: space.is_some().then_some(actor.member),
+            status,
+        }))
     }
 }

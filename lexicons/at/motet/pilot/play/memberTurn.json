@@ -1,0 +1,124 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.memberTurn",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check a suggested turn in a members-only scene. Only a current reader can check the turn. Pass or assign at the displayed revision. The turn never limits posting.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "scene", "action"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "pass", "assign"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"swapRecord": {
+							"type": "string",
+							"format": "cid"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						},
+						"target": {
+							"type": "string",
+							"format": "did"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "scene", "sceneCid", "revision", "canAssign", "canPass"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"sceneCid": {
+							"type": "string",
+							"format": "cid"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						},
+						"canAssign": {
+							"type": "boolean"
+						},
+						"canPass": {
+							"type": "boolean"
+						},
+						"days": {
+							"type": "integer",
+							"minimum": 3,
+							"maximum": 14,
+							"description": "Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post."
+						},
+						"current": {
+							"type": "string",
+							"format": "did"
+						},
+						"dueAt": {
+							"type": "string",
+							"format": "datetime"
+						},
+						"eligible": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "string",
+								"format": "did"
+							}
+						},
+						"archived": {
+							"type": "boolean",
+							"description": "The World is archived. The previous turn is readable but cannot be passed or reassigned."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Conflict",
+					"description": "The requested change no longer matches current state."
+				},
+				{
+					"name": "Forbidden",
+					"description": "The current account cannot perform this action."
+				},
+				{
+					"name": "NotSupported",
+					"description": "This World has a public profile and members-only scenes."
+				}
+			]
+		}
+	}
+}

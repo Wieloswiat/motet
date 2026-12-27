@@ -10,6 +10,7 @@ import { changeDraft, draftKey, readDraft } from './w/[world]/play/[scene]/publi
 import { setPlace } from './w/[world]/play/reading.js';
 import '../app.css';
 import HomePage from './+page.svelte';
+import WorldCards from './WorldCards.svelte';
 import WorldSearch from './WorldSearch.svelte';
 
 const empty = {
@@ -513,6 +514,45 @@ it.each(['motet:stale-account', 'motet:leaving-account', 'pagehide'])(
 		expect(document.body.textContent).not.toContain(hiddenWorld.displayName);
 	}
 );
+
+// All private cards share one bare URL. Selecting by name or by that URL would open the wrong World.
+it('opens only the chosen private card and replaces its stale public shortcut', async () => {
+	const chosen: string[] = [];
+
+	const invite = {
+		...hiddenWorld,
+		did: origin.world,
+		status: 'invited',
+		handle: 'east.example.net'
+	};
+
+	const screen = await render(WorldCards, {
+		worlds: [{ did: origin.world, displayName: 'Old name' }],
+		memberships: [hiddenWorld, invite],
+		onprivate: (world) => chosen.push(world)
+	});
+
+	const card = screen.getByRole('link', { name: /east\.example\.net/ });
+	await expect.element(card).toHaveAttribute('href', '/play/continue');
+	await expect.element(screen.getByText('Old name')).not.toBeInTheDocument();
+	await card.hover();
+	expect(chosen).toEqual([]);
+	await card.click();
+	expect(chosen).toEqual([origin.world]);
+});
+
+// A last-wins merge of conflicting roles could put a members-only DID in a public link.
+it('refuses a directory that also calls the same private World public', async () => {
+	const { pages } = signedIn();
+	pages.push(Response.json({ worlds: [hiddenWorld, { ...hiddenWorld, membersOnly: false }] }));
+	const screen = await render(HomePage, { data: { ...empty, session, yours: { worlds: [] } } });
+	await screen.getByRole('button', { name: 'Show memberships and invitations' }).click();
+	await expect.element(screen.getByText('Couldn’t load memberships.')).toBeVisible();
+	await expect.element(screen.getByText(hiddenWorld.displayName)).not.toBeInTheDocument();
+	expect(Array.from(document.links, (link) => decodeURIComponent(link.href)).join()).not.toContain(
+		hiddenWorld.did
+	);
+});
 
 // Closing an in-flight check must not let a late page replace the next permission request.
 it('never auto-loads a hidden directory or restores cancelled memberships during renewal', async () => {

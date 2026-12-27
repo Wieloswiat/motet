@@ -176,6 +176,7 @@ impl Server {
                     context.nsid,
                     motet_lexicons::at_motet_pilot_getmembersworldcreationcapability::NSID
                         | motet_lexicons::at_motet_pilot_getmembersworldattempt::NSID
+                        | motet_lexicons::at_motet_pilot_resumememberroster::NSID
                 );
                 // Status and intent checks must not recover an interrupted refresh.
                 let session = accounts::authenticate(&store, cookie, creation_observation || members_play)

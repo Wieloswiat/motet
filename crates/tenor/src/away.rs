@@ -21,6 +21,7 @@ use crate::membership::Roster;
 use crate::shard::{Handle, Op, Txn, TxnError};
 use crate::spaces::{self, SpaceError};
 use crate::store::keys;
+use crate::{management, member_overview};
 
 const MAX_ENTRIES: usize = 256;
 
@@ -31,13 +32,59 @@ pub(crate) const METHOD: Method = Method {
     max_body: 8192,
 };
 
+pub(crate) const MEMBER_METHOD: Method = Method {
+    nsid: motet_lexicons::at_motet_pilot_play_memberaway::NSID,
+    ..METHOD
+};
+
+#[derive(Clone, Copy)]
+enum Audience {
+    Public,
+    MembersOnly,
+}
+
+impl Audience {
+    fn operation(self, world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+        if matches!(self, Self::Public) {
+            return keys::away_operation(world, actor, op);
+        }
+        // The client may have included private text in the operation ID.
+        let digest = Sha256::new()
+            .chain_update(actor.as_str())
+            .chain_update(b"/")
+            .chain_update(op)
+            .finalize();
+        let mut private = format!("u/{world}/member-away-op/").into_bytes();
+        private.extend_from_slice(&digest);
+        private
+    }
+}
+
 #[must_use]
 pub(crate) fn register<S: Clone + Send + Sync + 'static>(service: Service<S>, shard: &Handle) -> Service<S> {
+    register_for(service, shard, Audience::Public)
+}
+
+#[must_use]
+pub(crate) fn register_member<S: Clone + Send + Sync + 'static>(service: Service<S>, shard: &Handle) -> Service<S> {
+    register_for(service, shard, Audience::MembersOnly)
+}
+
+fn register_for<S: Clone + Send + Sync + 'static>(
+    service: Service<S>,
+    shard: &Handle,
+    audience: Audience,
+) -> Service<S> {
+    let method = match audience {
+        Audience::Public => METHOD,
+        Audience::MembersOnly => MEMBER_METHOD,
+    };
+    let nsid = method.nsid;
     let shard = shard.clone();
-    service.method(METHOD, move |_, caller, input| {
+    service.method(method, move |_, caller, input| {
         let shard = shard.clone();
         async move {
-            if !matches!(&caller, Caller::Service { lxm, .. } if lxm == NSID) {
+            if !matches!(&caller, Caller::Service { lxm, .. } if lxm == nsid) {
                 return Err(XrpcError::AuthRequired);
             }
             let request: AwayInput = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
@@ -55,7 +102,11 @@ pub(crate) fn register<S: Clone + Send + Sync + 'static>(service: Service<S>, sh
             }
             let actor = Actor::from_caller(caller, Did::new(&request.world)).map_err(error)?;
             let result = shard
-                .run(Manage { actor, request })
+                .run(Manage {
+                    actor,
+                    request,
+                    audience,
+                })
                 .await
                 .map_err(|_| XrpcError::Internal)?
                 .map_err(error)?;
@@ -113,26 +164,52 @@ fn error(error: SpaceError) -> XrpcError {
     }
 }
 
+// Both Away and turn replies depend on who asked, even when nobody is
+// Away or it is someone else's turn. Keep public responses unchanged.
+#[derive(serde::Serialize)]
+pub(crate) struct PlayerStatus<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) actor: Option<Did>,
+    #[serde(flatten)]
+    pub(crate) status: T,
+}
+
 struct Manage {
     actor: Actor,
     request: AwayInput,
+    audience: Audience,
 }
 
 impl Op for Manage {
-    type Output = AwayOutput;
+    type Output = PlayerStatus<AwayOutput>;
     type Error = SpaceError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, SpaceError> {
-        let Self { actor, mut request } = self;
+        let Self {
+            actor,
+            mut request,
+            audience,
+        } = self;
         let world = &actor.world;
         let member = actor.member.as_str();
         // Reads and writes share a method. Spend the token even on status.
         actor.consume(txn).await?;
-        Roster::public(txn, require_active_world(txn, world).await?).await?;
         if actor.world == actor.member || validate_record_key(member).is_err() {
             return Err(SpaceError::NotAuthorized);
         }
-        let roles = spaces::access::roles_txn(txn, world, member).await?;
+        let roles = match audience {
+            Audience::Public => {
+                Roster::public(txn, require_active_world(txn, world).await?).await?;
+                spaces::access::roles_txn(txn, world, member).await?
+            }
+            Audience::MembersOnly => {
+                let roles = member_overview::require_directory(txn, &actor).await?;
+                if !management::current(txn, world).await?.members_only {
+                    return Err(SpaceError::NotAuthorized);
+                }
+                roles
+            }
+        };
         let role = roles.first().ok_or(SpaceError::NotAuthorized)?;
         let grant = txn.get(&keys::away_role(world, role)).await?;
         let now = Utc::now();
@@ -145,7 +222,7 @@ impl Op for Manage {
         }
         let mut revision = revision(txn, world, member, grant.as_deref()).await?;
         if let Some(op) = &request.op {
-            let key = keys::away_operation(world, &actor.member, op);
+            let key = audience.operation(world, &actor.member, op);
             let digest = Sha256::digest(spaces::encode(&request)?);
             if let Some(previous) = txn.get(&key).await? {
                 if txn.open_application(&key, &previous)? != digest.as_slice() {
@@ -155,23 +232,27 @@ impl Op for Manage {
                 if request.revision.as_ref() != Some(&revision) {
                     return Err(SpaceError::Conflict);
                 }
-                own = change(txn, world, member, &mut request, now).await?;
+                own = change(txn, world, member, &mut request, now, audience).await?;
                 revision = rotate(txn, keys::away_revision(world, member), grant.as_deref())?;
                 let receipt = txn.seal_application(&key, &digest)?;
                 txn.put(key, receipt.into());
             }
         }
         let entries = if request.action == "list" {
-            Some(list(txn, world, now).await?)
+            Some(list(txn, world, now, audience).await?)
         } else {
             None
         };
-        Ok(AwayOutput {
+        let status = AwayOutput {
             world: request.world,
             revision,
             own,
             entries,
             extra: serde_json::Map::new(),
+        };
+        Ok(PlayerStatus {
+            actor: matches!(audience, Audience::MembersOnly).then_some(actor.member),
+            status,
         })
     }
 }
@@ -224,6 +305,7 @@ async fn change(
     member: &str,
     request: &mut AwayInput,
     now: DateTime<Utc>,
+    audience: Audience,
 ) -> Result<Option<Entry>, SpaceError> {
     let key = keys::away(world, member);
     if request.action == "clear" {
@@ -250,7 +332,7 @@ async fn change(
     txn.put(key, sealed.into());
     if txn.scan(&keys::away_prefix(world), MAX_ENTRIES + 1).await?.len() > MAX_ENTRIES {
         // At capacity, reclaim expired entries before refusing another player.
-        list(txn, world, now).await?;
+        list(txn, world, now, audience).await?;
     }
     Ok(Some(entry))
 }
@@ -307,20 +389,38 @@ pub(crate) async fn reconcile(txn: &mut Txn<'_>, world: &Did) -> Result<(), Spac
     Ok(())
 }
 
-async fn list(txn: &mut Txn<'_>, world: &Did, now: DateTime<Utc>) -> Result<Vec<Entry>, SpaceError> {
+async fn list(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    now: DateTime<Utc>,
+    audience: Audience,
+) -> Result<Vec<Entry>, SpaceError> {
     let prefix = keys::away_prefix(world);
     let rows = txn.scan(&prefix, MAX_ENTRIES + 1).await?;
     let mut entries = Vec::with_capacity(rows.len());
+    let mut retained = rows.len();
     for (key, value) in rows {
         let member = indexed_member(&prefix, &key)?;
         let entry = decode(txn, &key, &value, member)?;
-        if !expired(&entry, now)? && !spaces::access::roles_txn(txn, world, member).await?.is_empty() {
-            entries.push(entry);
-        } else {
+        // Private memberships cannot outlive their baseline role. Replacing
+        // the membership itself already clears Away in the same transaction.
+        if expired(&entry, now)?
+            || (matches!(audience, Audience::Public) && spaces::access::roles_txn(txn, world, member).await?.is_empty())
+        {
             reset(txn, world, member);
+            retained -= 1;
+            continue;
         }
+        // Losing directory access can hide a member without ending their
+        // membership. Hidden rows still count towards the shard limit.
+        if matches!(audience, Audience::MembersOnly)
+            && member_overview::reader_roles(txn, world, member).await?.is_none()
+        {
+            continue;
+        }
+        entries.push(entry);
     }
-    if entries.len() > MAX_ENTRIES {
+    if retained > MAX_ENTRIES {
         return Err(SpaceError::Conflict);
     }
     Ok(entries)

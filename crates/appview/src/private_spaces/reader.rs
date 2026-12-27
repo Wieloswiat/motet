@@ -360,14 +360,37 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
             .map_err(|_| ReaderError::Unavailable)
     }
 
-    pub(super) async fn author_snapshot(&self, author: &str) -> Result<(VerifiedSceneRepo, RepoHost), ReaderError> {
+    // A later post can advance the repo without changing any pin on this page.
+    // Refresh the complete set on advance, not on a fork or a rollback.
+    pub(super) async fn author_snapshot(
+        &self,
+        author: &str,
+        retained: Option<&SnapshotHead>,
+    ) -> Result<(Option<VerifiedSceneRepo>, RepoHost), ReaderError> {
         if author == self.space.space_did {
             return Err(ReaderError::Audience);
         }
-        self.client
+        let observed = if let Some(expected) = retained {
+            let source = self.author_source(author).await?;
+            let head = self.latest_commit(&source).await?;
+            if !author_advanced(expected, &head)? {
+                return Ok((None, source));
+            }
+            Some((source, head))
+        } else {
+            None
+        };
+        let (snapshot, source) = self
+            .client
             .snapshot_with_source(&self.session, self.scene_holder()?, &self.audience, author)
             .await
-            .map_err(snapshot_error)
+            .map_err(snapshot_error)?;
+        if let Some((host, head)) = observed
+            && (!source.same_source(&host) || snapshot.commit() != &head)
+        {
+            return Err(ReaderError::Stale);
+        }
+        Ok((Some(snapshot), source))
     }
 
     async fn author_source(&self, author: &str) -> Result<RepoHost, ReaderError> {
@@ -407,16 +430,6 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
         Ok(commit)
     }
 
-    pub(super) async fn observe_author_head(
-        &self,
-        author: &str,
-        expected: &SnapshotHead,
-    ) -> Result<RepoHost, ReaderError> {
-        let source = self.author_source(author).await?;
-        self.match_author_head(&source, expected).await?;
-        Ok(source)
-    }
-
     pub(super) async fn check_author_head(
         &self,
         source: &RepoHost,
@@ -426,12 +439,7 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
         if !current.same_source(source) {
             return Err(ReaderError::Stale);
         }
-        self.match_author_head(&current, expected).await
-    }
-
-    async fn match_author_head(&self, source: &RepoHost, expected: &SnapshotHead) -> Result<(), ReaderError> {
-        let Commit { rev, data, .. } = self.latest_commit(source).await?;
-        if rev != expected.rev || data.as_slice() != expected.digest.as_slice() {
+        if author_advanced(expected, &self.latest_commit(&current).await?)? {
             return Err(ReaderError::Stale);
         }
         Ok(())
@@ -555,6 +563,14 @@ impl From<PdsError> for ReaderError {
     }
 }
 
+fn author_advanced(expected: &SnapshotHead, head: &Commit) -> Result<bool, ReaderError> {
+    match head.rev.cmp(&expected.rev) {
+        std::cmp::Ordering::Greater => Ok(true),
+        std::cmp::Ordering::Equal if head.data.as_slice() == expected.digest.as_slice() => Ok(false),
+        _ => Err(ReaderError::Stale),
+    }
+}
+
 fn snapshot_error(error: snapshot::Error) -> ReaderError {
     match error {
         snapshot::Error::Credential(error) => acquisition_error(error),
@@ -604,6 +620,35 @@ fn elapsed_millis(started: Instant) -> u64 {
         .checked_duration_since(started)
         .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(u64::MAX)
+}
+
+/// A later, unadmitted post needs a fresh verified set, not a stale-page
+/// failure. A different set at the same revision is never an advance.
+#[tokio::test]
+async fn a_later_post_can_refresh_retained_prose_but_a_fork_cannot() {
+    use super::reader_tests::{fixture_audience, snapshot_post};
+
+    let audience = fixture_audience();
+    let author = "did:plc:cccccccccccccccccccccccc";
+    let key = audience.space.key.as_str();
+    let post = snapshot_post(key, "3k5c5oqqa2225", "Admitted prose");
+    let later = snapshot_post(key, "3k5c5oqqa2226", "Pending");
+    let rev = "3k5c5oqqa2232";
+    let first = snapshot::verified_fixture(&audience, author, rev, vec![post.clone()]).await;
+    let fork = snapshot::verified_fixture(&audience, author, rev, vec![later.clone()]).await;
+    let next = snapshot::verified_fixture(&audience, author, "3k5c5oqqa2233", vec![post, later]).await;
+    let retained = SnapshotHead::verified(&first).unwrap();
+    assert!(!author_advanced(&retained, first.commit()).unwrap());
+    assert!(author_advanced(&retained, next.commit()).unwrap());
+    assert!(matches!(
+        author_advanced(&retained, fork.commit()),
+        Err(ReaderError::Stale)
+    ));
+    let updated = SnapshotHead::verified(&next).unwrap();
+    assert!(matches!(
+        author_advanced(&updated, first.commit()),
+        Err(ReaderError::Stale)
+    ));
 }
 
 /// Ignoring the archive field could send new prose to the PDS. Treating it as a

@@ -26,6 +26,9 @@ pub struct OpenMembersSceneInput {
     /// Required for stage, prohibited for open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_days: Option<i64>,
     /// Required for stage, prohibited for open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world: Option<String>,

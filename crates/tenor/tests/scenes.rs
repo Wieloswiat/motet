@@ -63,6 +63,12 @@ mod management;
 #[path = "fixtures/member_characters.rs"]
 mod member_characters;
 
+#[path = "fixtures/member_lore.rs"]
+mod member_lore;
+
+#[path = "fixtures/member_overview.rs"]
+mod member_overview;
+
 #[path = "fixtures/member_worlds.rs"]
 mod member_worlds;
 

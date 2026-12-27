@@ -1,0 +1,62 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.memberOverview",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Return the name and player-facing details of one hosted members-only World to a current member.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "owner", "archived", "details"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"owner": {
+							"type": "boolean"
+						},
+						"archived": {
+							"type": "boolean"
+						},
+						"details": {
+							"type": "ref",
+							"ref": "at.motet.pilot.worldDefs#details"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "NotSupported",
+					"description": "This World has a public profile and members-only scenes."
+				}
+			]
+		}
+	}
+}

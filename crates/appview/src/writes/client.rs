@@ -8,7 +8,10 @@ use atproto_identity::resolve::{HickoryDnsResolver, InputType, parse_input, reso
 use atproto_identity::traits::IdentityResolver;
 use atproto_identity::validation::validate_service_endpoint;
 use atproto_lexicon::validation::{ValidateFlags, validate_record};
-use motet_lexicons::{Record as _, at_motet_pilot_worldconfig::WorldConfig};
+use motet_lexicons::{
+    Record as _, at_motet_pilot_play_memberoverview as overview, at_motet_pilot_play_memberturn as turn,
+    at_motet_pilot_worldconfig::WorldConfig,
+};
 use motet_net::Fetcher;
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -64,6 +67,8 @@ pub enum ClientError {
     SceneClosed,
     #[error("the tenor rejected the service token")]
     Unauthorized,
+    #[error("this World does not support a members-only table")]
+    TableNotSupported,
     #[error("the identity or tenor service is unavailable")]
     Upstream,
 }
@@ -329,7 +334,7 @@ impl Client {
     /// and the exact method; its issuer and permissions are checked by the tenor.
     pub async fn post(&self, target: &Target, bearer: &str, method: &str, body: &Value) -> Result<Value, ClientError> {
         let response = self.send_post(target, bearer, method, body).await?;
-        self.response(response).await
+        self.response(method, response).await
     }
 
     /// Look up the exact reserved intent at the configured creation authority.
@@ -400,13 +405,13 @@ impl Client {
             .send()
             .await
             .map_err(|_| ClientError::Upstream)?;
-        self.response(response).await
+        self.response(method, response).await
     }
 
-    async fn response(&self, response: reqwest::Response) -> Result<Value, ClientError> {
+    async fn response(&self, method: &str, response: reqwest::Response) -> Result<Value, ClientError> {
         let (status, value) = self.response_parts(response).await?;
         if !status.is_success() {
-            return Err(response_error(status, value.as_ref()));
+            return Err(response_error(method, status, value.as_ref()));
         }
         value.ok_or(ClientError::Upstream)
     }
@@ -472,35 +477,35 @@ fn endpoint(fetcher: &Fetcher, address: &str) -> Result<Url, ()> {
     Ok(url)
 }
 
-fn response_error(status: StatusCode, body: Option<&Value>) -> ClientError {
+fn response_error(method: &str, status: StatusCode, body: Option<&Value>) -> ClientError {
+    let code = body.and_then(|value| value.get("error")).and_then(Value::as_str);
     match status {
         StatusCode::UNAUTHORIZED => ClientError::Unauthorized,
         StatusCode::FORBIDDEN => ClientError::Forbidden,
         StatusCode::NOT_FOUND => ClientError::NotFound,
-        StatusCode::CONFLICT
-            if body.and_then(|value| value.get("error")).and_then(Value::as_str) == Some("Conflict") =>
+        StatusCode::CONFLICT if code == Some("Conflict") => ClientError::Conflict,
+        // A proxy failure or a missing method says nothing about the World’s policy.
+        StatusCode::NOT_IMPLEMENTED
+            if matches!(method, overview::NSID | turn::NSID) && code == Some("NotSupported") =>
         {
-            ClientError::Conflict
+            ClientError::TableNotSupported
         }
-        StatusCode::BAD_REQUEST => {
-            let code = body.and_then(|value| value.get("error")).and_then(Value::as_str);
-            match code {
-                Some("Forbidden") => ClientError::Forbidden,
-                Some("NotFound") => ClientError::NotFound,
-                Some("InvalidSwap") => ClientError::InvalidSwap,
-                Some("SceneClosed") => ClientError::SceneClosed,
-                _ => {
-                    let message = body
-                        .and_then(|value| value.get("message"))
-                        .and_then(Value::as_str)
-                        .map_or_else(
-                            || "the tenor rejected the request".into(),
-                            |message| message.chars().take(512).collect(),
-                        );
-                    ClientError::InvalidRequest(message)
-                }
+        StatusCode::BAD_REQUEST => match code {
+            Some("Forbidden") => ClientError::Forbidden,
+            Some("NotFound") => ClientError::NotFound,
+            Some("InvalidSwap") => ClientError::InvalidSwap,
+            Some("SceneClosed") => ClientError::SceneClosed,
+            _ => {
+                let message = body
+                    .and_then(|value| value.get("message"))
+                    .and_then(Value::as_str)
+                    .map_or_else(
+                        || "the tenor rejected the request".into(),
+                        |message| message.chars().take(512).collect(),
+                    );
+                ClientError::InvalidRequest(message)
             }
-        }
+        },
         _ => ClientError::Upstream,
     }
 }
@@ -517,6 +522,32 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+
+    /// A legacy World can have readable scenes without table controls. A
+    /// member refusal must still withdraw the scene, even with a stale error body.
+    #[test]
+    fn only_a_table_policy_response_can_disable_controls_without_refusing_access() {
+        let reply = serde_json::json!({"error":"NotSupported"});
+        let classify = |method, status| response_error(method, status, Some(&reply));
+        for method in [overview::NSID, turn::NSID] {
+            assert!(matches!(
+                classify(method, StatusCode::NOT_IMPLEMENTED),
+                ClientError::TableNotSupported
+            ));
+            assert!(matches!(
+                classify(method, StatusCode::FORBIDDEN),
+                ClientError::Forbidden
+            ));
+            assert!(matches!(
+                response_error(method, StatusCode::NOT_IMPLEMENTED, None),
+                ClientError::Upstream
+            ));
+        }
+        assert!(matches!(
+            classify(MEMBERS_CREATION_RECEIPT, StatusCode::NOT_IMPLEMENTED),
+            ClientError::Upstream
+        ));
+    }
 
     #[tokio::test]
     async fn only_an_explicit_authority_miss_is_classified_as_absent() {

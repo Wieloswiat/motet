@@ -14,7 +14,7 @@ import Writing from './Writing.svelte';
 import YourData from './YourData.svelte';
 import { exportRecords, localRecords } from './local-records.js';
 
-const author = 'did:plc:reader';
+const author = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
 const world = 'did:plc:public';
 const first = { author, world, scene: 'day' };
 const second = { author: `${author}2`, world, scene: 'night' };

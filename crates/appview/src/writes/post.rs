@@ -881,7 +881,7 @@ async fn record_admission_result(
             outbox::finish(pool, job, owner, true, &json!({"error": "upstream"})).await?;
             return Ok(());
         }
-        Err(ClientError::NotFound | ClientError::Upstream) => {
+        Err(ClientError::NotFound | ClientError::TableNotSupported | ClientError::Upstream) => {
             outbox::retry_admission(
                 pool,
                 job,

@@ -1,14 +1,18 @@
-import { expect, test, type APIRequestContext, type Page, type Response } from '@playwright/test';
+import { expect, test, type Page, type Response } from '@playwright/test';
 import {
 	type at_motet_pilot_dicedefs as dice,
+	at_motet_pilot_memberaway as away,
 	at_motet_pilot_membercharacters as characters,
+	at_motet_pilot_memberdraft as drafts,
+	at_motet_pilot_memberprogress as progress,
+	at_motet_pilot_memberturn as turns,
 	type at_motet_pilot_readmemberscene as scenes
 } from '@motet/lexicons';
 import { attachRoll, expectWorldRoll } from './roll-support.js';
 import {
 	app,
 	interactionTimeout,
-	pds,
+	signIn,
 	signUp,
 	uniqueLabel,
 	type Account
@@ -18,6 +22,7 @@ import {
 	approveSceneRead,
 	checkKnownWorld,
 	createMembersWorld,
+	expectNotPublic,
 	joinByInvitation,
 	assertMemberPlayAvailable,
 	memberPlayStage,
@@ -30,6 +35,10 @@ const play = `${app}/play/continue`;
 const postMethod = '/xrpc/at.motet.pilot.submitMembersPost';
 const readMethod = '/xrpc/at.motet.pilot.readMemberScene';
 const characterMethod = `/xrpc/${characters.MemberCharactersNsid}`;
+const draftMethod = `/xrpc/${drafts.MemberDraftNsid}`;
+const turnMethod = `/xrpc/${turns.MemberTurnNsid}`;
+const progressMethod = `/xrpc/${progress.MemberProgressNsid}`;
+const awayMethod = `/xrpc/${away.MemberAwayNsid}`;
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
 
@@ -48,29 +57,6 @@ async function requireOath(owner: Page, account: Account, world: string, label: 
 		timeout: interactionTimeout
 	});
 	await owner.getByRole('button', { name: 'Back to World', exact: true }).click();
-}
-
-// A server could publish a public card or cast record even if neither browser ever
-// visits a public page. Read both disposable repos independently, without a session.
-async function expectNotPublic(
-	reader: APIRequestContext,
-	world: string,
-	author: string,
-	secrets: string[]
-) {
-	for (const [origin, did] of [
-		[pds, author],
-		['https://tenor.motet.test', world]
-	]) {
-		const repo = await reader.get(`${origin}/xrpc/com.atproto.sync.getRepo`, { params: { did } });
-		expect(repo.status(), 'public repo must be readable').toBe(200);
-		const body = await repo.body();
-		expect(body.includes(did), 'public commit must identify the repository').toBe(true);
-		expect(
-			secrets.some((value) => body.includes(value)),
-			`private text at ${origin}`
-		).toBe(false);
-	}
 }
 
 async function findSceneThroughRoster(page: Page, account: Account, world: string): Promise<void> {
@@ -99,23 +85,165 @@ async function viewScene(page: Page, title: string): Promise<Response> {
 	return read;
 }
 
-function waitForPost(page: Page, action: 'send' | 'status'): Promise<Response> {
-	return page.waitForResponse(
+async function waitForAction(page: Page, method: string, action: string): Promise<Response> {
+	const reply = await page.waitForResponse(
 		(response) => {
 			const request = response.request();
 
 			return (
-				response.url() === `${app}${postMethod}` &&
+				response.url() === `${app}${method}` &&
 				request.method() === 'POST' &&
 				request.postDataJSON().action === action
 			);
 		},
 		{ timeout: interactionTimeout }
 	);
+
+	expect(reply.status(), `${method} ${action}`).toBe(200);
+	expect(reply.headers()['cache-control']).toBe('private, no-store');
+
+	return reply;
+}
+
+function expectNoSceneRead(urls: string[]) {
+	for (const method of [readMethod, turnMethod, progressMethod, draftMethod]) {
+		expect(urls.includes(`${app}${method}`), `unexpected ${method}`).toBe(false);
+	}
+}
+
+async function catchUp(page: Page, title: string) {
+	const [schedule, position, read] = await Promise.all([
+		waitForAction(page, turnMethod, 'status'),
+		waitForAction(page, progressMethod, 'status'),
+		viewScene(page, title)
+	]);
+
+	const turn: turns.MemberTurnOutput = await schedule.json();
+	const { id, bookmark }: progress.MemberProgressOutput = await position.json();
+	expect(turn.id === id && id === read.request().postDataJSON().id).toBe(true);
+
+	return { read, turn, bookmark };
+}
+
+async function approvePosting(page: Page, account: Account, title: string) {
+	await expect(page.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
+	await page.getByRole('button', { name: 'Enable posting' }).click();
+	await page.getByRole('button', { name: 'Allow reading and posting' }).click();
+	await consent(page, account, true, '/play/continue', false);
+	await expect(page.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
+
+	return viewScene(page, title);
+}
+
+async function reloadWithoutSaving(page: Page, title: string) {
+	const editor = page.getByRole('textbox', { name: 'Write a post' });
+	await editor.fill('A draft that must disappear on reload');
+	await editor.press('End');
+
+	const leave = page.waitForEvent('dialog').then(async (dialog) => {
+		await dialog.accept();
+
+		return dialog.type();
+	});
+
+	await page.reload();
+	expect(await leave).toBe('beforeunload');
+	const read = await viewScene(page, title);
+	await expect(editor).toHaveValue('');
+
+	return read;
+}
+
+async function saveDraft(page: Page, draft: string, marker: string) {
+	await page.getByLabel('Posting as').selectOption('out-of-character');
+	await page.getByRole('textbox', { name: 'Write a post' }).fill(draft);
+
+	const [stored] = await Promise.all([
+		waitForAction(page, draftMethod, 'save'),
+		page.getByRole('button', { name: 'Save draft', exact: true }).click()
+	]);
+
+	await expect(page.getByRole('status').filter({ hasText: 'Draft saved.' })).toBeVisible();
+	expect((await stored.body()).includes(marker)).toBe(false);
+	expect((await browserState(page)).includes(marker)).toBe(false);
+}
+
+async function loadDraft(page: Page) {
+	const [reply] = await Promise.all([
+		waitForAction(page, draftMethod, 'get'),
+		page.getByRole('button', { name: 'Load draft', exact: true }).click()
+	]);
+
+	return reply;
+}
+
+async function restoreProse(page: Page, account: Account, draft: string) {
+	const editor = page.getByRole('textbox', { name: 'Write a post' });
+	await expect(editor).toHaveValue('');
+	const reply = await loadDraft(page);
+	expect((await reply.request().headerValue('X-Motet-Account')) === account.did).toBe(true);
+	await expect(page.getByRole('status').filter({ hasText: 'Draft loaded.' })).toBeVisible();
+	await expect(editor).toHaveValue(draft);
+	await expect(page.getByLabel('Posting as')).toHaveValue('in-character');
+	await expect(page.getByRole('button', { name: 'Add roll' })).toBeVisible();
+}
+
+async function expectNoDraft(page: Page) {
+	const reply = await loadDraft(page);
+	expect(Object.keys(await reply.json())).toEqual(['id']);
+	await expect(page.getByRole('status').filter({ hasText: 'No saved draft.' })).toBeVisible();
+	await expect(page.getByRole('textbox', { name: 'Write a post' })).toHaveValue('');
+}
+
+function browserState(page: Page) {
+	return page.evaluate(() =>
+		JSON.stringify([localStorage, sessionStorage, history.state, location.href, document.referrer])
+	);
+}
+
+// A turn check can skip an absent player, but must not share the note with the cast.
+async function goAway(owner: Page, player: Page, playerDid: string) {
+	const note = `Camping until the weekend ${uniqueLabel('n')}`;
+	await owner.getByRole('button', { name: 'Away', exact: true }).click();
+	await owner.getByRole('switch', { name: 'Away', exact: true }).click();
+	await owner.getByLabel('Note to the table').fill(note);
+	await Promise.all([
+		waitForAction(owner, awayMethod, 'set'),
+		owner.getByRole('button', { name: 'Share Away status' }).click()
+	]);
+	await expect(owner.getByText('You’re away. Your turns are skipped.')).toBeVisible();
+
+	const [refreshed] = await Promise.all([
+		waitForAction(player, turnMethod, 'status'),
+		player.getByRole('button', { name: 'Refresh turn' }).click()
+	]);
+
+	const turn: turns.MemberTurnOutput = await refreshed.json();
+	expect(turn.current === playerDid).toBe(true);
+	expect((await refreshed.body()).includes(note)).toBe(false);
+	await expect(player.getByRole('button', { name: 'Pass this turn' })).toBeVisible();
+
+	const [own] = await Promise.all([
+		waitForAction(player, awayMethod, 'status'),
+		player.getByRole('button', { name: 'Away', exact: true }).click()
+	]);
+
+	expect((await own.body()).includes(note)).toBe(false);
+	const show = player.getByRole('button', { name: 'Show away players' });
+	await expect(show).toBeVisible();
+	await expect(player.getByText(note)).toHaveCount(0);
+	await Promise.all([waitForAction(player, awayMethod, 'list'), show.click()]);
+	await expect(
+		player.getByRole('region', { name: 'Away players' }).getByText(note, { exact: true })
+	).toBeVisible();
+
+	return note;
 }
 
 // A PDS send, reload, or grant callback must not create a visible post by itself.
 // Compare the exact tenor receipt to the independent member's released archive place.
+// A reader that marked on load could skip new prose. Advancing on every admission
+// would give the turn back before the current player even speaks in character.
 test('a cast member explicitly posts and a different member reads the exact admitted place', async ({
 	page: alice,
 	browser,
@@ -147,12 +275,16 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		const title = `A scene for author approval ${uniqueLabel('s')}`;
 		const text = `A private post ${uniqueLabel('p')}`;
 		const actions: string[] = [];
+		const draftActions: string[] = [];
 		const navigation: string[] = [];
 
 		bob.on('request', (request) => {
 			navigation.push(request.url());
 
 			if (request.url() === `${app}${postMethod}`) actions.push(request.postDataJSON().action);
+
+			if (request.url() === `${app}${draftMethod}`)
+				draftActions.push(request.postDataJSON().action);
 		});
 
 		memberPlayStage(info, 'Invite a player and accept with their own account');
@@ -180,17 +312,10 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		await oathField.fill(oath);
 
 		const [created] = await Promise.all([
-			bob.waitForResponse(
-				(response) =>
-					response.url() === `${app}${characterMethod}` &&
-					response.request().postDataJSON().action === 'create',
-				{ timeout: interactionTimeout }
-			),
+			waitForAction(bob, characterMethod, 'create'),
 			save.click()
 		]);
 
-		expect(created.status()).toBe(200);
-		expect(created.headers()['cache-control']).toBe('private, no-store');
 		const result: characters.MemberCharactersOutput = await created.json();
 		const { id, author } = result.entries[0];
 		expect(author === bobAccount.did && !result.owner).toBe(true);
@@ -200,7 +325,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		).toBe(true);
 
 		const privateSheet = [field, oath, id, summary, name];
-		await expectNotPublic(reader, world, author, privateSheet);
+		await expectNotPublic(reader, world, [author], privateSheet);
 
 		const anonymous = await reader.post(characterMethod, {
 			headers: { origin: app, 'sec-fetch-site': 'same-origin', 'X-Motet-Account': author },
@@ -218,6 +343,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		await alice.getByRole('button', { name: 'Check access to open scenes' }).click();
 		await alice.getByRole('button', { name: 'Open a scene', exact: true }).click();
 		await alice.getByLabel('Scene title').fill(title);
+		await alice.getByRole('radio', { name: 'In order' }).check();
 		await alice.getByRole('button', { name: 'Choose characters' }).click();
 		const choose = alice.getByRole('button', { name: /^Warden / });
 		await choose.click();
@@ -255,7 +381,18 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		await alice
 			.getByRole('link', { name: 'Continue to scene' })
 			.click({ timeout: interactionTimeout });
+		const ownerNavigation: string[] = [];
+		let marks = 0;
+
+		alice.on('request', (request) => {
+			ownerNavigation.push(request.url());
+
+			if (request.url() === `${app}${progressMethod}` && request.postDataJSON().action === 'mark')
+				marks++;
+		});
 		await approveSceneRead(alice, aliceAccount);
+		await expect(alice.getByRole('button', { name: 'View scene' })).toBeVisible();
+		expectNoSceneRead(ownerNavigation);
 		const firstRead = await viewScene(alice, title);
 		const scene: scenes.ReadMemberSceneOutput = await firstRead.json();
 		const role = scene.memberRoles?.[0];
@@ -264,6 +401,17 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		const alicePosts = alice.getByRole('region', { name: 'Admitted posts' });
 
 		await expect(alicePosts.getByRole('article')).toHaveCount(0);
+		memberPlayStage(info, 'Pass the opening turn to the other player');
+
+		const [passed] = await Promise.all([
+			waitForAction(alice, turnMethod, 'pass'),
+			alice.getByRole('button', { name: 'Pass this turn' }).click()
+		]);
+
+		const handoff: turns.MemberTurnOutput = await passed.json();
+		expect(handoff.current === bobAccount.did).toBe(true);
+		await expect(alice.getByRole('status').filter({ hasText: 'Up next' })).toBeVisible();
+
 		// Reading and speaking as a scene character must not depend on the live directory.
 		memberPlayStage(info, 'Rename and remove the character after casting');
 		await bob.getByRole('button', { name: 'Edit character' }).click();
@@ -281,42 +429,57 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		memberPlayStage(info, 'Discover the scene through the World list and approve reading');
 		await findSceneThroughRoster(bob, bobAccount, world);
 		await approveSceneRead(bob, bobAccount);
+		expectNoSceneRead(navigation);
 		await viewScene(bob, title);
-		await expect(bob.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
 		memberPlayStage(info, 'Approve posting without sending or restoring draft text');
-		await bob.getByRole('button', { name: 'Enable posting' }).click();
-		await bob.getByRole('button', { name: 'Allow reading and posting' }).click();
-		await consent(bob, bobAccount, true, '/play/continue', false);
-		await expect(bob.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
-		await viewScene(bob, title);
+		await approvePosting(bob, bobAccount, title);
 		const editor = bob.getByRole('textbox', { name: 'Write a post' });
+		await reloadWithoutSaving(bob, title);
+		expect(actions).toEqual([]);
+		expect(draftActions).toEqual([]);
 
-		await editor.fill('A draft that must disappear on reload');
-		await editor.press('End');
+		// Saving must not publish the text, even to another writer in this scene.
+		memberPlayStage(info, 'Save prose for the writer alone');
+		const marker = uniqueLabel('d');
+		const draft = `  *Unsent ${marker}*\n\nAprès la nuit…  `;
+		await saveDraft(bob, draft, marker);
+		await expectNotPublic(reader, world, [author, aliceAccount.did], [marker]);
 
-		const leave = bob.waitForEvent('dialog').then(async (dialog) => {
-			await dialog.accept();
+		memberPlayStage(info, 'Check the owner cannot load another player’s draft');
+		const ownerRead = await approvePosting(alice, aliceAccount, title);
+		expect((await ownerRead.body()).includes(marker)).toBe(false);
+		await expect(alicePosts.getByRole('article')).toHaveCount(0);
+		await expectNoDraft(alice);
 
-			return dialog.type();
-		});
+		// A later edit must not silently overwrite the saved copy on unload.
+		memberPlayStage(info, 'Reload blank and explicitly restore exact prose');
+		const writerRead = await reloadWithoutSaving(bob, title);
+		expect((await writerRead.body()).includes(marker)).toBe(false);
+		expect(draftActions).toEqual(['save']);
+		await restoreProse(bob, bobAccount, draft);
+		expect((await browserState(bob)).includes(marker)).toBe(false);
 
-		await bob.reload();
-		expect(await leave).toBe('beforeunload');
-		await viewScene(bob, title);
-		await expect(editor).toHaveValue('');
+		memberPlayStage(info, 'Delete the saved copy without sending or restoring it');
+		await bob.getByRole('button', { name: 'Delete saved draft', exact: true }).click();
+		expect(draftActions).toEqual(['save', 'get']);
+		await Promise.all([
+			waitForAction(bob, draftMethod, 'delete'),
+			bob.getByRole('button', { name: 'Confirm deletion', exact: true }).click()
+		]);
+		await expect(bob.getByRole('status').filter({ hasText: 'Saved draft deleted.' })).toBeVisible();
+		await editor.fill('');
+		await expectNoDraft(bob);
 		expect(actions).toEqual([]);
 		await bob.getByLabel('Posting as').selectOption('out-of-character');
 		await editor.fill(text);
 		const request = { count: 3, sides: 8, modifier: -2 };
 		await attachRoll(bob, request);
 		memberPlayStage(info, 'Send once and require a durable admission receipt');
-		const submitted = waitForPost(bob, 'send');
 
-		await editor.press('Control+Enter');
-		const response = await submitted;
-
-		expect(response.status()).toBe(200);
-		expect(response.headers()['cache-control']).toBe('private, no-store');
+		const [response] = await Promise.all([
+			waitForAction(bob, postMethod, 'send'),
+			editor.press('Control+Enter')
+		]);
 
 		const receipt: { status: string; epoch: number; seq: number; published?: boolean } =
 			await response.json();
@@ -340,7 +503,9 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		memberPlayStage(info, 'Read the exact admitted place with the separate account');
 		await alice.getByRole('button', { name: 'Back to scenes' }).click();
 
-		const readable = await viewScene(alice, title);
+		const { read: readable, turn, bookmark } = await catchUp(alice, title);
+		expect(bookmark).toBeUndefined();
+		expect(turn.current === bobAccount.did && turn.revision === handoff.revision).toBe(true);
 
 		const page: {
 			places: {
@@ -377,16 +542,38 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		await article.locator('summary').click();
 		await expect(article.getByText(bobAccount.did, { exact: true })).toBeVisible();
 
+		memberPlayStage(info, 'Mark through the first place and reload without opening the scene');
+		expect(marks, 'reading a page must not advance the bookmark').toBe(0);
+		const place = page.places[0].place;
+		const mark = alice.getByRole('button', { name: `Mark as read through place ${place.seq + 1}` });
+
+		const [marked] = await Promise.all([
+			waitForAction(alice, progressMethod, 'mark'),
+			mark.click()
+		]);
+
+		expect(marked.request().postDataJSON().place).toEqual(place);
+		const position: progress.MemberProgressOutput = await marked.json();
+		expect(position.id === turn.id).toBe(true);
+		expect(position.bookmark).toEqual(place);
+		await expect(mark).toHaveCount(0);
+		const ownerReload = ownerNavigation.length;
+		await alice.reload();
+		await expect(alice.getByRole('button', { name: 'View scene' })).toBeVisible();
+		await expect(alice.getByText(text, { exact: true })).toHaveCount(0);
+
 		memberPlayStage(info, 'Reload and check the same attempt explicitly');
+		const playerReload = navigation.length;
 		await bob.reload();
 		await expect(bob).toHaveURL(play);
 		await expect(editor).toHaveCount(0);
 		await expect(bob.getByRole('button', { name: 'Check post status' })).toBeVisible();
 		expect(actions).toEqual(['send']);
-		const status = waitForPost(bob, 'status');
 
-		await bob.getByRole('button', { name: 'Check post status' }).click();
-		const checked = await status;
+		const [checked] = await Promise.all([
+			waitForAction(bob, postMethod, 'status'),
+			bob.getByRole('button', { name: 'Check post status' }).click()
+		]);
 
 		expect(checked.request().postDataJSON()).toEqual({ action: 'status', attempt });
 		expect(await checked.json()).toEqual(receipt);
@@ -407,42 +594,120 @@ test('a cast member explicitly posts and a different member reads the exact admi
 
 		memberPlayStage(info, 'Post in character and verify the original byline');
 		await bob.getByRole('button', { name: 'Dismiss post result' }).click();
-		await viewScene(bob, title);
+		expectNoSceneRead(navigation.slice(playerReload));
+		const player = await catchUp(bob, title);
+		expect(player.bookmark, 'the other reader’s mark is private').toBeUndefined();
+		await expect(bob.getByRole('button', { name: 'Pass this turn' })).toBeVisible();
 		await expect(
 			bob.getByRole('region', { name: 'Write a post' }).getByText(name, { exact: true })
 		).toBeVisible();
+		await expect(editor).toHaveValue('');
 		const story = `In the forest ${uniqueLabel('s')}`;
 		await editor.fill(story);
-		const posting = waitForPost(bob, 'send');
-		await editor.press('Control+Enter');
-		const posted = await posting;
+		await editor.press('Control+a');
+		await editor.press('Control+b');
+		await bob.getByRole('button', { name: 'Full editor', exact: true }).click();
+		await bob.getByRole('button', { name: 'Preview post' }).click();
+		const preview = bob.getByRole('region', { name: 'Post preview' });
+		await expect(preview.locator('strong')).toHaveText(story);
+		await bob.getByRole('button', { name: 'Close full editor' }).click();
+		await expect(editor).toHaveValue(`*${story}*`);
+		expect((await browserState(bob)).includes(story)).toBe(false);
+		expect(actions).toEqual(['send', 'status']);
+
+		const [posted] = await Promise.all([
+			waitForAction(bob, postMethod, 'send'),
+			editor.press('Control+Enter')
+		]);
+
 		expect(posted.request().postDataJSON().memberCharacter === id).toBe(true);
 		expect((await posted.json()).published).toBe(true);
-		await alice.getByRole('button', { name: 'Back to scenes' }).click();
-		await viewScene(alice, title);
+		expect(actions).toEqual(['send', 'status', 'send']);
+
+		memberPlayStage(info, 'Resume after the read mark with one new post and the next turn');
+		expectNoSceneRead(ownerNavigation.slice(ownerReload));
+		const resumed = await catchUp(alice, title);
+		expect(resumed.turn.current === aliceAccount.did).toBe(true);
+		await expect(alice.getByRole('button', { name: 'Pass this turn' })).toBeVisible();
+		expect(resumed.bookmark).toEqual(place);
 		await expect(article).toHaveCount(2);
+		await alice.getByRole('button', { name: 'Jump to unread' }).click();
+		await expect(alicePosts.getByText('Unread', { exact: true })).toBeFocused();
 		await expect(article.first().getByText(name, { exact: true })).toHaveCount(0);
 		await expect(article.last().getByText(story, { exact: true })).toBeVisible();
 		await expect(article.last().getByText(name, { exact: true })).toBeVisible();
+		await expect(article.last().locator('strong')).toHaveText(story);
 
-		const current = await bob.evaluate(() =>
-			JSON.stringify([localStorage, sessionStorage, history.state])
-		);
+		// Reload alone would pass if drafts or marks were keyed to the browser session.
+		memberPlayStage(info, 'Resume the saved place and draft in a fresh browser');
+		const replyMarker = uniqueLabel('r');
+		const reply = `  A reply ${replyMarker}…\n`;
+		await attachRoll(alice, request);
+		await saveDraft(alice, reply, replyMarker);
+		const device = await browser.newContext({ baseURL: app });
+		const deviceUrls: string[] = [];
+		let deviceState: string;
 
-		const privatePlay = [...privateSheet, text, title, revised, story];
-		await expectNotPublic(reader, world, author, privatePlay);
+		try {
+			const other = await device.newPage();
+			observeMemberPlay(other, info);
+			other.on('request', (request) => deviceUrls.push(request.url()));
+			await other.goto('/sign-in');
+			await signIn(other, aliceAccount);
+			await assertMemberPlayAvailable(other, info, true);
+			await other.goto(play);
+			await selectListedWorld(other, aliceAccount, world, 'owner');
+			await other.getByRole('button', { name: 'Find scenes', exact: true }).click();
+			await other.getByRole('button', { name: 'Allow member access check' }).click();
+			await consent(other, aliceAccount, true, '/play/continue');
+			await other.getByRole('button', { name: 'Continue to scenes' }).click();
+			await approveSceneRead(other, aliceAccount);
+			expectNoSceneRead(deviceUrls);
+			const fresh = await catchUp(other, title);
+			expect(fresh.bookmark).toEqual(place);
+			await expect(other.getByRole('button', { name: 'Jump to unread' })).toBeVisible();
+			await approvePosting(other, aliceAccount, title);
+			expect(deviceUrls.includes(`${app}${draftMethod}`)).toBe(false);
+			await restoreProse(other, aliceAccount, reply);
+			expect(deviceUrls.includes(`${app}${postMethod}`)).toBe(false);
+			deviceState = await browserState(other);
+		} finally {
+			await device.close();
+		}
 
-		for (const value of [world, ...privatePlay]) {
-			expect(JSON.stringify(saved).includes(value)).toBe(false);
+		await expect(alice.getByRole('textbox', { name: 'Write a post' })).toHaveValue(reply);
+		expect(ownerNavigation.includes(`${app}${postMethod}`)).toBe(false);
+		memberPlayStage(info, 'Skip an Away turn without returning the note until requested');
+		const note = await goAway(alice, bob, bobAccount.did);
+		expect(marks, 'jumping to unread must not mark new posts as read').toBe(1);
+		const [current, ownerState] = await Promise.all([browserState(bob), browserState(alice)]);
+		expect(draftActions).toEqual(['save', 'get', 'delete', 'get']);
+		const privatePlay = [...privateSheet, text, title, revised, story, note, marker, replyMarker];
+		await expectNotPublic(reader, world, [author, aliceAccount.did], privatePlay);
+		const urls = [...ownerNavigation, ...navigation, ...deviceUrls];
+
+		const beforePosting = JSON.stringify(saved);
+
+		for (const value of [
+			world,
+			turn.id,
+			turn.sceneCid,
+			turn.revision,
+			player.turn.id,
+			...privatePlay
+		]) {
+			expect(beforePosting.includes(value)).toBe(false);
 			expect(current.includes(value)).toBe(false);
+			expect(ownerState.includes(value)).toBe(false);
+			expect(deviceState.includes(value)).toBe(false);
 			expect(
-				navigation.some((url) => url.includes(value) || url.includes(encodeURIComponent(value)))
+				urls.some((url) => url.includes(value) || url.includes(encodeURIComponent(value)))
 			).toBe(false);
 		}
 
 		expect(
-			navigation.some((url) =>
-				/\/w\/|\/xrpc\/at\.motet\.pilot\.(getWorld|listScenes|getScene|createPost|getPublicCharacter|listCharacters|listWorldCharacters|createCharacter)$/.test(
+			urls.some((url) =>
+				/\/w\/|\/xrpc\/at\.motet\.pilot\.(getWorld|listScenes|getScene|createPost|getPublicCharacter|listCharacters|listWorldCharacters|createCharacter|sceneTurn|away)$/.test(
 					new URL(url).pathname
 				)
 			)

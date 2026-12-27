@@ -2,10 +2,8 @@ use std::fmt;
 
 use atproto_oauth::scopes::{RpcAudience, RpcLexicon, Scope};
 use axum::http::HeaderMap;
-use chrono::Utc;
 
 use super::{ConsentError, OPEN_SCENE, Server, SessionRef, covers, exact_space_read_scope, members};
-use crate::auth::pds::{PdsError, REFRESH_MARGIN_SECS};
 
 pub(crate) struct SceneOpenToken {
     bearer: String,
@@ -32,11 +30,8 @@ impl Server {
         if current.grant.did != actor {
             return Err(ConsentError::Session);
         }
-        if current.grant.expires_at <= Utc::now().timestamp().saturating_add(REFRESH_MARGIN_SECS) {
-            self.pds.fresh_grant(&session).await.map_err(|error| match error {
-                PdsError::Session => ConsentError::Session,
-                _ => ConsentError::Unavailable,
-            })?;
+        if current.grant.scene_refresh_due() {
+            self.refresh_scene_grant(&session).await?;
             (_, _, current) = self.approved_owner_grant(headers, Some(session)).await?;
         }
         let audience = format!("{world}#motet_tenor");

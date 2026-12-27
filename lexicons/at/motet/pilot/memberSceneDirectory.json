@@ -1,0 +1,116 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberSceneDirectory",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "List one page of a current member’s scene directory or select a choice from that page for separate consent. Neither action grants access to the scene.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["action", "actor", "world"],
+					"properties": {
+						"action": {
+							"type": "string",
+							"enum": ["list", "select"]
+						},
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Cursor used to list this page. Omit for the first page, including when selecting."
+						},
+						"choice": {
+							"type": "string",
+							"minLength": 64,
+							"maxLength": 64,
+							"description": "Required only for select. Identifies a displayed entry on this page."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"choices": {
+							"type": "array",
+							"maxLength": 16,
+							"items": {
+								"type": "ref",
+								"ref": "#directoryEntry"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Next page, if any. Even an empty page can have a cursor."
+						},
+						"pending": {
+							"type": "ref",
+							"ref": "at.motet.pilot.memberSceneContinuation#pending"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest"
+				},
+				{
+					"name": "AuthRequired"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "NotSupported"
+				},
+				{
+					"name": "Unavailable"
+				},
+				{
+					"name": "ContinuationInUse"
+				},
+				{
+					"name": "ConsentRequired"
+				}
+			]
+		},
+		"directoryEntry": {
+			"type": "object",
+			"required": ["choice", "code"],
+			"properties": {
+				"choice": {
+					"type": "string",
+					"minLength": 64,
+					"maxLength": 64
+				},
+				"code": {
+					"type": "string",
+					"minLength": 10,
+					"maxLength": 10,
+					"description": "Short display code for distinguishing entries in this session. Not a scene key."
+				},
+				"label": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 320,
+					"maxGraphemes": 80,
+					"description": "Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title."
+				}
+			}
+		}
+	}
+}

@@ -21,6 +21,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chacha20poly1305::aead::{AeadInPlace as _, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use chrono::{DateTime, Utc};
+use motet_rules::world::Place;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -47,6 +48,9 @@ const RECEIPT_PROOF_SECONDS: i64 = 120;
 const MEMBERS_WORLD_PURPOSE: &[u8; 28] = b"motet/members-world-attempt\0";
 const MEMBERS_SCENE_OPEN_PURPOSE: &[u8; 28] = b"motet/members-scene-attempt\0";
 const MEMBERS_POST_PURPOSE: &[u8; 28] = b"motet/members-post-attempt1\0";
+const DIRECTORY_PURPOSE: &[u8; 28] = b"motet/member-directory/v1\0\0\0";
+const PROGRESS_PURPOSE: &[u8; 28] = b"motet/member-scene-progress\0";
+const DRAFT_PURPOSE: &[u8; 28] = b"motet/member-scene-draft/v1\0";
 const CONTACT_PURPOSE: &[u8; 28] = b"motet/appview/inbox/contact\0";
 const MAX_WAITERS_PER_SESSION: usize = 32;
 
@@ -251,6 +255,8 @@ pub struct SessionStore {
     waiters: Arc<Mutex<HashMap<RowId, usize>>>,
     cipher: XChaCha20Poly1305,
     contact_limit: hmac::Hmac<Sha256>,
+    progress_lookup: hmac::Hmac<Sha256>,
+    draft_lookup: hmac::Hmac<Sha256>,
 }
 
 impl fmt::Debug for SessionStore {
@@ -259,10 +265,20 @@ impl fmt::Debug for SessionStore {
     }
 }
 
-fn contact_limiter(key: &[u8; 32]) -> hmac::Hmac<Sha256> {
+// A database copy must not let anyone match a scene's readers by guessing DIDs.
+fn personal_scene_id(mut mac: hmac::Hmac<Sha256>, actor: &str, space: &str, generation: u64) -> RowId {
+    use hmac::Mac as _;
+    mac.update(actor.as_bytes());
+    mac.update(&[0]);
+    mac.update(space.as_bytes());
+    mac.update(&generation.to_be_bytes());
+    mac.finalize().into_bytes().into()
+}
+
+fn lookup_mac(key: &[u8; 32], purpose: &[u8]) -> hmac::Hmac<Sha256> {
     use hmac::Mac as _;
     let mut mac = <hmac::Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(b"motet/appview/inbox/rate-limit\0");
+    mac.update(purpose);
     mac
 }
 
@@ -281,7 +297,9 @@ impl SessionStore {
             locks,
             waiters: Arc::new(Mutex::new(HashMap::new())),
             cipher: XChaCha20Poly1305::new((&key).into()),
-            contact_limit: contact_limiter(&key),
+            contact_limit: lookup_mac(&key, b"motet/appview/inbox/rate-limit\0"),
+            progress_lookup: lookup_mac(&key, b"motet/appview/member-progress/lookup/v1\0"),
+            draft_lookup: lookup_mac(&key, b"motet/appview/member-draft/lookup/v1\0"),
         }
     }
 
@@ -1039,6 +1057,38 @@ impl SessionStore {
         sealed: Vec<u8>,
     ) -> Result<super::inbox_email::Contact, StoreError> {
         self.open(CONTACT_PURPOSE, &Sha256::digest(revision.as_bytes()).into(), sealed)
+    }
+
+    pub(crate) fn seal_directory<T: Serialize>(&self, id: &RowId, value: &T) -> Result<Vec<u8>, StoreError> {
+        self.seal(DIRECTORY_PURPOSE, id, value)
+    }
+
+    pub(crate) fn open_directory<T: DeserializeOwned>(&self, id: &RowId, sealed: Vec<u8>) -> Result<T, StoreError> {
+        self.open(DIRECTORY_PURPOSE, id, sealed)
+    }
+
+    pub(crate) fn draft_id(&self, actor: &str, space: &str, generation: u64) -> RowId {
+        personal_scene_id(self.draft_lookup.clone(), actor, space, generation)
+    }
+
+    pub(crate) fn seal_draft<T: Serialize>(&self, id: &RowId, value: &T) -> Result<Vec<u8>, StoreError> {
+        self.seal(DRAFT_PURPOSE, id, value)
+    }
+
+    pub(crate) fn open_draft<T: DeserializeOwned>(&self, id: &RowId, sealed: Vec<u8>) -> Result<T, StoreError> {
+        self.open(DRAFT_PURPOSE, id, sealed)
+    }
+
+    pub(crate) fn progress_id(&self, actor: &str, space: &str, generation: u64) -> RowId {
+        personal_scene_id(self.progress_lookup.clone(), actor, space, generation)
+    }
+
+    pub(crate) fn seal_progress(&self, id: &RowId, place: Place) -> Result<Vec<u8>, StoreError> {
+        self.seal(PROGRESS_PURPOSE, id, &place)
+    }
+
+    pub(crate) fn open_progress(&self, id: &RowId, sealed: Vec<u8>) -> Result<Place, StoreError> {
+        self.open(PROGRESS_PURPOSE, id, sealed)
     }
 
     pub(crate) fn seal_members_world<T: Serialize>(&self, id: uuid::Uuid, value: &T) -> Result<Vec<u8>, StoreError> {

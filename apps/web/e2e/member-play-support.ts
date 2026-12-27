@@ -1,8 +1,8 @@
 import type { at_motet_pilot_listmemberworlds as listing } from '@motet/lexicons';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { expect, type Page, type TestInfo } from '@playwright/test';
-import { app, interactionTimeout, uniqueLabel, type Account } from './journey-support.js';
+import { expect, type APIRequestContext, type Page, type TestInfo } from '@playwright/test';
+import { app, interactionTimeout, pds, uniqueLabel, type Account } from './journey-support.js';
 import { consent, toBackup, toDetails } from './members-world-support.js';
 
 export async function createMembersWorld(page: Page, account: Account): Promise<string> {
@@ -31,6 +31,29 @@ export async function createMembersWorld(page: Page, account: Account): Promise<
 	});
 
 	return worldDid;
+}
+
+// A private action can publish a record even when neither browser visits a public
+// page. Check the disposable public repos independently, without a session.
+export async function expectNotPublic(
+	reader: APIRequestContext,
+	world: string,
+	authors: string[],
+	secrets: string[]
+) {
+	for (const [origin, did] of [
+		...authors.map((did) => [pds, did]),
+		['https://tenor.motet.test', world]
+	]) {
+		const repo = await reader.get(`${origin}/xrpc/com.atproto.sync.getRepo`, { params: { did } });
+		expect(repo.status(), 'public repo must be readable').toBe(200);
+		const body = await repo.body();
+		expect(body.includes(did), 'public commit must identify the repository').toBe(true);
+		expect(
+			secrets.some((value) => body.includes(value)),
+			`private text at ${origin}`
+		).toBe(false);
+	}
 }
 
 const listPath = '/xrpc/at.motet.pilot.listMemberWorlds';

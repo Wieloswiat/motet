@@ -1,0 +1,79 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberOverview",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Return the name and player-facing details of one hosted members-only World to a current member. Supply a World or a ready scene choice, never both.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"id": {
+							"type": "string",
+							"description": "The current opaque scene choice, not a grant."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "owner", "archived", "details"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"owner": {
+							"type": "boolean"
+						},
+						"archived": {
+							"type": "boolean"
+						},
+						"details": {
+							"type": "ref",
+							"ref": "at.motet.pilot.worldDefs#details"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				},
+				{
+					"name": "ConsentRequired"
+				},
+				{
+					"name": "NotSupported",
+					"description": "This World has a public profile and members-only scenes."
+				}
+			]
+		}
+	}
+}

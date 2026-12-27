@@ -48,6 +48,8 @@ pub mod keys;
 mod lore;
 mod management;
 mod member_characters;
+mod member_lore;
+mod member_overview;
 mod member_worlds;
 mod membership;
 pub mod pds;

@@ -22,6 +22,12 @@ pub(super) struct Draft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_label: Option<String>,
     pub cast: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::super::turn_days",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub turn_days: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_characters: Vec<MemberSelection>,
 }

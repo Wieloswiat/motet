@@ -1,12 +1,13 @@
 <script lang="ts">
-	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
-	import WordCount from '#lib/components/WordCount.svelte';
-	import RollPicker from '#lib/components/RollPicker.svelte';
+	import { byteLength } from '#lib/text.js';
+	import DraftControls from './DraftControls.svelte';
+	import PrivateEditor from './prose/PrivateEditor.svelte';
+	import type { Place } from './api.js';
 	import { rollRequest, type RollRequest } from '#lib/components/dice.js';
-	import { onDestroy, onMount, tick } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
 	import type { MemberRole } from './characters.js';
-	import { guardProse, composerKeydown } from './leave.js';
+	import { guardProse } from './leave.js';
 	import {
 		checkMemberPost,
 		sendMemberPost,
@@ -23,6 +24,9 @@
 		selection,
 		memberRoles,
 		archived = false,
+		readerBusy = false,
+		concealed: hidden = false,
+		protectedDraft = false,
 		pausedSelection,
 		onsenderror,
 		onrefresh
@@ -31,13 +35,15 @@
 		selection: string | null;
 		memberRoles?: MemberRole[];
 		archived?: boolean;
+		readerBusy?: boolean;
+		concealed?: boolean;
+		protectedDraft?: boolean;
 		pausedSelection?: string;
-		onsenderror?: (selection: string, code: string) => void;
-		onrefresh?: () => Promise<void>;
+		onsenderror?: (selection: string, code: string, status: number) => void;
+		onrefresh?: (place?: Place) => Promise<void>;
 	} = $props();
 
 	let attempt = $state<string | null>(null);
-	const prefs = localPreferences();
 	let body = $state('');
 	let recovery = $state('');
 	let roll = $state<RollRequest>();
@@ -50,13 +56,16 @@
 	let busy = $state(false);
 	let issue = $state('');
 	let abandon = $state(false);
-	let editor = $state<HTMLTextAreaElement | null>(null);
+	let editor = $state<PrivateEditor>();
+	let drafts = $state<DraftControls>();
 	let active = true;
 	let previousSelection: string | null = null;
 
-	const canWrite = $derived(!!selection && !archived);
+	const viewer = untrack(() => actor);
+	const concealed = $derived(hidden || actor !== viewer);
+	const canWrite = $derived(!!selection && !archived && !concealed);
 	const draftText = $derived(recovery || (selection && archived ? body : ''));
-	const confirmLeave = guardProse(() => !!body.trim() || !!recovery);
+	const confirmLeave = guardProse(() => !!recovery || (!!body.trim() && !drafts?.matches(body)));
 
 	// Keep only the writer's text. A new selection cannot inherit a sendable draft.
 	export function recoverText(): void {
@@ -68,7 +77,15 @@
 	}
 
 	export function canLeave(): boolean {
-		return confirmLeave();
+		if (!confirmLeave()) return false;
+		// Cancelling a scene choice can await a reply before the editor unmounts.
+		drafts?.clear();
+
+		return true;
+	}
+
+	export function isBusy(): boolean {
+		return busy || !!drafts?.isBusy();
 	}
 
 	const refusal: Record<Refusal, string> = {
@@ -89,9 +106,14 @@
 		admissionUnconfirmed: 'We haven’t confirmed the World’s decision.'
 	};
 
-	const published = $derived(progress?.status === 'admitted' && progress.published === true);
+	const published = $derived(
+		progress?.status === 'admitted' && progress.published === true
+			? { epoch: progress.epoch, seq: progress.seq }
+			: undefined
+	);
+
 	const awaitingPublication = $derived(progress?.status === 'admitted' && !published);
-	const complete = $derived(published || progress?.status === 'refused');
+	const complete = $derived(!!published || progress?.status === 'refused');
 
 	const canRetry = $derived(
 		awaitingPublication ||
@@ -128,6 +150,8 @@
 		roll = undefined;
 		sent = null;
 		sentSelection = null;
+
+		if (!attempt) issue = '';
 	});
 
 	function validProgress(reply: AuthorProgress): boolean {
@@ -168,11 +192,20 @@
 		} catch (error) {
 			if (!active) return;
 
-			const code = error instanceof XrpcError ? error.error : '';
+			const fault = error instanceof XrpcError ? error : null;
+			const code = fault?.error;
 
-			if (sendingTo) onsenderror?.(sendingTo, code);
+			// An account mismatch also rejects body-free checks with no known scene.
+			if (fault?.status === 401 || code === 'AuthRequired') {
+				window.dispatchEvent(new Event('motet:stale-account'));
 
-			if (code === 'ConsentRequired' || code === 'AuthRequired') {
+				return;
+			}
+
+			if (fault && sendingTo && sendingTo === sentSelection)
+				onsenderror?.(sendingTo, fault.error, fault.status);
+
+			if (code === 'ConsentRequired') {
 				issue = 'Posting access could not be confirmed. Check your account and scene access.';
 			} else if (code === 'PrivatePostInUse') {
 				issue = 'This post is still being checked. Check its result in a moment.';
@@ -187,7 +220,16 @@
 	async function post(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 
-		if (busy || attempt !== null || !selection || archived || !active || document.hidden) return;
+		if (
+			readerBusy ||
+			isBusy() ||
+			attempt !== null ||
+			!selection ||
+			!canWrite ||
+			!active ||
+			document.hidden
+		)
+			return;
 
 		if (!body.trim()) {
 			issue = 'Write something before posting.';
@@ -195,7 +237,7 @@
 			return;
 		}
 
-		if (new TextEncoder().encode(body).length > 65_536) {
+		if (byteLength(body) > 65_536) {
 			issue = 'This post is too long. Shorten it before posting.';
 
 			return;
@@ -232,21 +274,57 @@
 	}
 
 	async function check(action: 'status' | 'retry'): Promise<void> {
-		if (!attempt || busy || !active || document.hidden || (action === 'retry' && !canRetry)) return;
+		if (
+			concealed ||
+			!attempt ||
+			busy ||
+			!active ||
+			document.hidden ||
+			(action === 'retry' && !canRetry)
+		)
+			return;
 
 		const id = attempt;
-		await report(() => checkMemberPost(actor, action, id));
+		// Only a retry checks live scene access. A restored UUID has no known scene.
+		const target = action === 'retry' && sentSelection ? sentSelection : undefined;
+		await report(() => checkMemberPost(actor, action, id), target);
 	}
 
 	async function resend(): Promise<void> {
-		if (!sent || busy || !canResend || !active || document.hidden) return;
+		if (!sent || readerBusy || busy || !canResend || !active || document.hidden) return;
 
 		const draft = sent;
 		await report(() => sendMemberPost(actor, draft), draft.selection);
 	}
 
+	async function refresh(): Promise<void> {
+		if (
+			!published ||
+			!selection ||
+			sentSelection !== selection ||
+			!onrefresh ||
+			concealed ||
+			readerBusy ||
+			isBusy() ||
+			!active ||
+			document.hidden
+		)
+			return;
+
+		busy = true;
+		issue = '';
+
+		try {
+			await onrefresh(published);
+		} catch {
+			if (active) issue = 'Your post was published. We couldn’t refresh the scene.';
+		} finally {
+			if (active) busy = false;
+		}
+	}
+
 	function forget(): void {
-		if (busy) return;
+		if (concealed || busy) return;
 
 		attempt = null;
 		character = '';
@@ -260,10 +338,35 @@
 	}
 </script>
 
-{#if draftText}
+{#snippet draftActions()}
+	{#if selection}
+		{#key selection}
+			<DraftControls
+				bind:this={drafts}
+				{actor}
+				id={selection}
+				{archived}
+				readerBusy={readerBusy || busy}
+				{body}
+				onrestore={(text) => {
+					body = text;
+					issue = '';
+					editor?.focus();
+				}}
+				ondenied={onsenderror}
+			/>
+		{/key}
+	{/if}
+{/snippet}
+
+{#if !concealed && draftText}
 	<section class="compose-section" aria-labelledby="recovery-title">
 		<h2 id="recovery-title">Your draft text</h2>
-		<p>{recovery ? 'Copy this text before checking access again. ' : ''}It’s only in this tab.</p>
+		<p>
+			{recovery ? 'Copy this text before checking access again. ' : ''}{protectedDraft
+				? 'Your latest edits may not be saved.'
+				: 'It’s only in this tab.'}
+		</p>
 		<textarea
 			class="m-composer__editor"
 			aria-labelledby="recovery-title"
@@ -284,64 +387,27 @@
 		{/if}
 	</section>
 {/if}
-{#if canWrite || attempt}
+{#if !concealed && archived && protectedDraft}
+	{@render draftActions()}
+{/if}
+{#if !concealed && (canWrite || attempt)}
 	<section aria-labelledby="private-composer" class="compose-section" aria-busy={busy}>
-		<h2 id="private-composer">{canWrite ? 'Write a post' : 'Your last post'}</h2>
+		<h2 id="private-composer" class:m-visually-hidden={canWrite && !attempt}>
+			{canWrite ? 'Write a post' : 'Your last post'}
+		</h2>
 		{#if canWrite && attempt === null}
-			<form method="post" class="m-composer__root" onsubmit={post}>
-				<div class="m-composer__head composer-head">
-					<label class="m-field__label" for="member-post-register">Posting as</label>
-					<select id="member-post-register" class="m-field__control" bind:value={register}>
-						<option value="in-character">In character</option>
-						<option value="out-of-character">Out of character</option>
-					</select>
-					{#if register === 'in-character' && roles.length === 1}
-						<strong><bdi>{roles[0].name}</bdi></strong>
-					{:else if register === 'in-character' && roles.length}
-						<label class="m-field__label" for="member-post-character">Character</label>
-						<select
-							id="member-post-character"
-							class="m-field__control"
-							bind:value={character}
-							autocomplete="off"
-							required
-						>
-							<option value="">Choose a character</option>
-							{#each roles as role (role.id)}
-								<option value={role.id}>{role.name}</option>
-							{/each}
-						</select>
-					{/if}
-					<span class="m-meta"
-						><span class="m-icon" aria-hidden="true">lock</span>Members with scene access</span
-					>
-				</div>
-				<label class="m-visually-hidden" for="member-post-body">Write a post</label>
-				<textarea
-					id="member-post-body"
-					class="m-composer__editor"
-					bind:this={editor}
-					bind:value={body}
-					lang={prefs.writingLanguage || undefined}
-					style:font-family={prefs.current.mono ? 'var(--font-mono)' : undefined}
-					spellcheck="false"
-					rows="8"
-					maxlength="65536"
-					required
-					autocomplete="off"
-					onkeydown={composerKeydown}
-					aria-describedby="private-draft-note"></textarea>
-				<RollPicker bind:roll disabled={busy} />
-				<div class="m-composer__foot composer-foot">
-					{#if prefs.current.words}<WordCount {body} language={prefs.writingLanguage} />{/if}
-					<p class="m-field__help" id="private-draft-note">
-						Draft not saved · Ctrl/⌘ + Enter to post
-					</p>
-					<button class="m-button m-button--variant_filled" type="submit" disabled={busy}
-						>Post</button
-					>
-				</div>
-			</form>
+			<PrivateEditor
+				bind:this={editor}
+				bind:body
+				bind:register
+				bind:character
+				bind:roll
+				bind:issue
+				{roles}
+				draft={protectedDraft ? draftActions : undefined}
+				draftBusy={readerBusy || drafts?.isBusy()}
+				onsubmit={post}
+			/>
 		{/if}
 		{#if attempt && !progress && !issue}
 			<p role="status">
@@ -359,7 +425,12 @@
 				{/if}
 			</p>
 		{/if}
-		{#if issue}<p role="alert" class="issue">{issue}</p>{/if}
+		{#if protectedDraft && published && canWrite && sentSelection === selection}
+			<p class="m-field__help">
+				Posting keeps any saved draft. To delete it, choose Write another post, then Load draft.
+			</p>
+		{/if}
+		{#if issue && attempt}<p role="alert" class="issue">{issue}</p>{/if}
 		{#if attempt}
 			<div class="post-actions">
 				{#if !complete}
@@ -384,15 +455,16 @@
 						class="m-button m-button--variant_outline"
 						type="button"
 						onclick={resend}
-						disabled={busy}>Send the same draft again</button
+						disabled={busy || readerBusy}>Send the same draft again</button
 					>
 				{/if}
 				{#if published && selection && sentSelection === selection && onrefresh}
 					<button
-						class="m-button m-button--variant_outline"
+						class="m-button m-button--variant_filled"
 						type="button"
-						onclick={onrefresh}
-						disabled={busy}>Refresh scene</button
+						onclick={refresh}
+						disabled={readerBusy || isBusy()}
+						><span class="m-icon" aria-hidden="true">refresh</span>Refresh scene</button
 					>
 				{/if}
 				{#if complete}
@@ -437,18 +509,10 @@
 		font: 600 15px/20px var(--font-ui);
 		color: var(--ink);
 	}
-	.composer-head,
-	.composer-foot {
-		flex-wrap: wrap;
-		gap: 8px;
-		padding: 10px 14px;
-	}
-	.composer-head strong {
-		overflow-wrap: anywhere;
-	}
-	.composer-head > select {
-		width: auto;
-		max-width: 100%;
+	.compose-section > textarea {
+		border: 1px solid var(--line);
+		border-radius: var(--radius-md);
+		resize: vertical;
 	}
 	.post-actions {
 		display: flex;

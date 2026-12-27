@@ -1,97 +1,98 @@
 <script lang="ts">
+	import { goto, onNavigate } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { onDestroy, type Snippet } from 'svelte';
-	import { at_motet_pilot_listmemberworlds as listing } from '@motet/lexicons';
-	import { procedure, XrpcError } from '#lib/api.js';
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import type { HostedWorld } from '#lib/member-play/api.js';
-	import { membershipRoles } from './HomeCard.svelte';
+	import { prepareWorld } from '#lib/member-play/handoff.js';
+	import { membershipDirectory } from '#lib/member-play/MemberWorlds.svelte';
 
 	let {
 		account,
 		children
 	}: {
 		account: string;
-		children: Snippet<[HostedWorld[] | undefined]>;
+		children: Snippet<[HostedWorld[] | undefined, (world: string) => void]>;
 	} = $props();
 
-	let page = $state.raw<listing.ListMemberWorldsOutput>();
-	let pending = $state.raw<AbortController>();
-	let issue = $state<'renew' | 'failed'>();
-	let cursor = $state<string>();
+	const directory = membershipDirectory(() => account);
+	const page = $derived(directory.page);
+	let opening: ReturnType<typeof prepareWorld>;
+	let failed = $state(false);
 
-	// Home destroys this subtree synchronously when the account leaves, including pagehide.
-	onDestroy(() => pending?.abort());
-
-	function hide() {
-		pending?.abort();
-		pending = undefined;
-		page = undefined;
-		cursor = undefined;
-		issue = undefined;
+	function cancel() {
+		opening?.cancel();
+		opening = undefined;
+		failed = false;
 	}
 
-	async function load(next?: string) {
-		if (pending) return;
-		const request = new AbortController();
-		pending = request;
-		cursor = next;
-		page = undefined;
-		issue = undefined;
+	onDestroy(cancel);
+
+	// Home unmounts before the next page mounts. Release the choice only when
+	// SvelteKit commits this navigation, not while it loads or preloads a page.
+	onNavigate(({ type, to, shallow }) => {
+		if (
+			type === 'goto' &&
+			!shallow &&
+			to?.route.id === '/play/continue' &&
+			!to.url.search &&
+			!to.url.hash
+		) {
+			opening?.arrive();
+			opening = undefined;
+		} else cancel();
+	});
+
+	async function open(world: string) {
+		cancel();
+
+		if (!page?.worlds.some((entry) => entry.membersOnly && entry.did === world)) return;
+		const choice = prepareWorld(account, world);
+		opening = choice;
 
 		try {
-			const result = await procedure<listing.ListMemberWorldsInput, listing.ListMemberWorldsOutput>(
-				listing.ListMemberWorldsNsid,
-				{ cursor: next },
-				AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-				account
-			);
-
-			if (request.signal.aborted) return;
-
-			if (
-				result.worlds.some(
-					({ membersOnly, status }) =>
-						(membersOnly !== true && membersOnly !== false) || !membershipRoles.has(status)
-				)
-			)
-				throw new Error('Unconfirmed World membership');
-			page = result;
-		} catch (error) {
-			if (request.signal.aborted) return;
-
-			if (error instanceof XrpcError && error.status === 401) {
-				window.dispatchEvent(new Event('motet:stale-account'));
-
-				return;
-			}
-
-			issue =
-				error instanceof XrpcError && error.error === 'OAuthSessionRequired' ? 'renew' : 'failed';
+			await goto(resolve('/play/continue'), { refreshAll: true });
+		} catch {
+			if (opening === choice) failed = true;
 		} finally {
-			if (!request.signal.aborted) pending = undefined;
+			choice?.cancel();
+
+			if (opening === choice) opening = undefined;
 		}
+	}
+
+	function load(next?: string) {
+		cancel();
+		void directory.load(next);
+	}
+
+	function hide() {
+		cancel();
+		directory.hide();
 	}
 </script>
 
 <div class="controls">
-	{#if pending}
+	{#if directory.busy}
 		<span role="status">Checking memberships…</span>
-	{:else if issue === 'renew'}
+	{:else if directory.issue === 'renew'}
 		<span role="status">Update permissions to see memberships and invitations.</span>
 		<RenewSession actor={account} />
-	{:else if issue === 'failed'}
+	{:else if directory.issue === 'failed'}
 		<span role="alert">Couldn’t load memberships.</span>
-		<button class="m-button m-button--variant_outline" type="button" onclick={() => load(cursor)}
-			>Try again</button
+		<button
+			class="m-button m-button--variant_outline"
+			type="button"
+			onclick={() => load(directory.cursor)}>Try again</button
 		>
 	{:else if page}
 		{#if !page.worlds.length}
 			<span role="status"
 				>{page.cursor
 					? 'No Worlds on this page.'
-					: cursor
+					: directory.cursor
 						? 'No more memberships or invitations.'
-						: 'No memberships or invitations here.'}</span
+						: 'No memberships or invitations yet.'}</span
 			>
 		{/if}
 		{#if page.cursor}
@@ -102,21 +103,22 @@
 			>
 		{/if}
 		<button class="m-button m-button--variant_text" type="button" onclick={() => load()}
-			>{cursor ? 'First page' : 'Refresh memberships'}</button
+			>{directory.cursor ? 'First page' : 'Refresh memberships'}</button
 		>
 	{:else}
-		<button class="m-button m-button--variant_outline" type="button" onclick={() => load()}>
+		<button class="m-button m-button--variant_tonal" type="button" onclick={() => load()}>
 			<span class="m-icon" aria-hidden="true">lock</span>Show memberships and invitations
 		</button>
 	{/if}
-	{#if page || pending || issue}
+	{#if page || directory.busy || directory.issue}
 		<button class="m-button m-button--variant_text" type="button" onclick={hide}
-			>{pending ? 'Cancel' : 'Hide memberships'}</button
+			>{directory.busy ? 'Cancel' : 'Hide memberships'}</button
 		>
 	{/if}
+	{#if page && failed}<span role="alert">Couldn’t open that World. Try again.</span>{/if}
 </div>
 
-{@render children(page?.worlds)}
+{@render children(page?.worlds, open)}
 
 <style>
 	.controls {

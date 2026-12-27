@@ -281,6 +281,168 @@ it.each(['motet:stale-account', 'motet:leaving-account', 'pagehide'])(
 	}
 );
 
+function memberRequests(...responses: (Response | Promise<Response>)[]) {
+	const requests: Request[] = [];
+	vi.stubGlobal('fetch', (input: string, init: RequestInit) => {
+		requests.push(new Request(new URL(input, location.origin), init));
+
+		return responses.shift() ?? Response.error();
+	});
+
+	return requests;
+}
+
+// A hidden tab can lose the write response after the tenor commits it. A status check on
+// return must not resend the note, expose it in the URL or retry through public play.
+it('keeps an interrupted private change off screen until access returns, then retries it unchanged', async () => {
+	const stale = Promise.withResolvers<Response>();
+	const current = Promise.withResolvers<Response>();
+
+	const requests = memberRequests(
+		Response.json(status),
+		stale.promise,
+		current.promise,
+		Response.json({ ...status, revision: 'confirmed', own })
+	);
+
+	const screen = await render(Away, { world, actor, membersOnly: true });
+	const toggle = screen.getByRole('switch', { name: 'Away' });
+	const note = screen.getByRole('textbox', { name: 'Note to the table' });
+	await toggle.click();
+	await note.fill(own.note);
+	await screen.getByRole('button', { name: 'Share Away status' }).click();
+	const first = await requests[1].json();
+	const resume = backgroundTab();
+	expect(note.elements()).toHaveLength(0);
+	expect(requests[1].signal.aborted).toBe(true);
+	resume();
+	stale.resolve(Response.json({ ...status, revision: 'late', own }));
+	await new Promise<number>(requestAnimationFrame);
+	expect(note.elements()).toHaveLength(0);
+	current.resolve(Response.json(status));
+	await expect.element(note).toHaveValue(own.note);
+	await expect.element(note).toBeDisabled();
+	expect(requests).toHaveLength(3);
+	await screen.getByRole('button', { name: 'Retry change' }).click();
+	await expect.element(toggle).toBeEnabled();
+	await expect.element(note).toHaveValue(own.note);
+	expect(requests).toHaveLength(4);
+
+	for (const request of requests) {
+		expect(request.url).toBe(`${location.origin}/xrpc/at.motet.pilot.memberAway`);
+		expect(request.method).toBe('POST');
+		expect(request.headers.get('X-Motet-Account')).toBe(actor);
+		expect(request.redirect).toBe('error');
+	}
+
+	expect(await requests[2].json()).toEqual({ actor, world, action: 'status' });
+
+	expect(first).toEqual({
+		...status,
+		actor,
+		action: 'set',
+		note: own.note,
+		op: expect.any(String)
+	});
+	expect(await requests[3].json()).toEqual(first);
+});
+
+// A fresh membership check is not permission to overwrite an edit from another tab.
+it('preserves a paused private draft on conflict but clears it on denial', async () => {
+	const requests = replies(
+		Response.json({ ...status, own }),
+		Response.json({ ...status, revision: 'newer' }),
+		Response.json({ error: 'Forbidden' }, { status: 403 })
+	);
+
+	const screen = await render(Away, { world, actor, membersOnly: true });
+	const note = screen.getByRole('textbox', { name: 'Note to the table' });
+	await note.fill('Staying longer');
+	const resume = backgroundTab();
+	expect(note.elements()).toHaveLength(0);
+	resume();
+	await expect.element(screen.getByText(/Your Away status changed/)).toBeVisible();
+	await expect.element(note).toHaveValue('Staying longer');
+	await expect.element(note).toBeDisabled();
+	vi.stubGlobal('confirm', () => false);
+
+	const canSignOut = () =>
+		window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }));
+
+	expect(canSignOut()).toBe(false);
+	const returnAgain = backgroundTab();
+	returnAgain();
+	await expect.element(screen.getByText(/Only current World members/)).toBeVisible();
+	await expect.element(note).not.toBeInTheDocument();
+	expect(canSignOut()).toBe(true);
+	const check = { actor, world, action: 'status' };
+	expect(requests).toEqual([check, check, check]);
+});
+
+// A failed account check while saving must also remove other players’ notes,
+// even though the list did not make the request.
+it('drops the list and keeps an uncertain private edit concealed until the account returns', async () => {
+	const requests = memberRequests(
+		Response.json({ ...status, own }),
+		Response.json({ ...status, entries: [{ did: other, note: 'Travelling' }] }),
+		new Response(null, { status: 401 }),
+		Response.json({ ...status, own })
+	);
+
+	const onDenied = vi.fn();
+	const props = { world, actor, membersOnly: true, onDenied };
+	const editor = await render(Away, props);
+	const note = editor.getByRole('textbox', { name: 'Note to the table' });
+	await note.fill('Staying longer');
+	const list = await render(Away, { ...props, list: true });
+	await list.getByRole('button', { name: 'Show away players' }).click();
+	const otherNote = list.getByText('Travelling');
+	await expect.element(otherNote).toBeVisible();
+	await editor.getByRole('button', { name: 'Save changes' }).click();
+	await expect.element(otherNote).not.toBeInTheDocument();
+	await expect.element(note).not.toBeInTheDocument();
+	expect(onDenied).not.toHaveBeenCalled();
+	const resumeTab = backgroundTab();
+	resumeTab();
+	expect(requests).toHaveLength(3);
+	await expect.element(editor.getByRole('button')).not.toBeInTheDocument();
+	await expect.element(list.getByRole('button')).not.toBeInTheDocument();
+	editor.component.resume();
+	list.component.resume();
+	await expect.element(note).toHaveValue('Staying longer');
+	await expect.element(note).toBeDisabled();
+	await expect.element(editor.getByRole('button', { name: 'Retry change' })).toBeVisible();
+	await expect.element(list.getByRole('button', { name: 'Show away players' })).toBeVisible();
+	await expect.element(otherNote).not.toBeInTheDocument();
+	expect(requests).toHaveLength(4);
+	expect(await requests[3].json()).toEqual({ actor, world, action: 'status' });
+});
+
+// A list belongs to the reader who requested it. Another account must explicitly ask again.
+it('drops the private Away list on account change and never falls back to public play', async () => {
+	const requests = memberRequests(
+		Response.json({ ...status, entries: [{ did: other, note: 'Travelling' }] }),
+		Response.json({ error: 'OAuthSessionRequired' }, { status: 403 })
+	);
+
+	const screen = await render(Away, { world, actor, membersOnly: true, list: true });
+	const show = screen.getByRole('button', { name: 'Show away players' });
+	expect(requests).toHaveLength(0);
+	await show.click();
+	await expect.element(screen.getByText('Travelling')).toBeVisible();
+	await screen.rerender({ actor: other });
+	await expect.element(screen.getByText('Travelling')).not.toBeInTheDocument();
+	expect(requests).toHaveLength(1);
+	await show.click();
+	await expect.element(screen.getByRole('button', { name: 'Update permissions' })).toBeVisible();
+	expect(requests).toHaveLength(2);
+	expect(requests[1].headers.get('X-Motet-Account')).toBe(other);
+
+	for (const request of requests) {
+		expect(request.url).toBe(`${location.origin}/xrpc/at.motet.pilot.memberAway`);
+	}
+});
+
 // A valid-looking revision from another World or player must not unlock an unrelated draft.
 it.each([
 	{ world: other, own },

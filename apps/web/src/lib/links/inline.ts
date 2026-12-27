@@ -47,7 +47,7 @@ function link(label: string, path: string): Part | null {
 
 // A failed match must stop at the next possible opener, not scan to the end
 // from every '[' or '*'. Sticky patterns consume only the current candidate.
-export function inline(text: string, rich: boolean): Part[] {
+export function inline(text: string, rich: boolean, links = true): Part[] {
 	const parts: Part[] = [];
 	const marks = /\\.|[\r\n[\]]|`+|\*+|_+/gu;
 	const candidate = /\[((?:[^\\[\]\r\n]|\\[\\[\]])*)\]\(([^)\r\n]*)(\))?/y;
@@ -90,7 +90,7 @@ export function inline(text: string, rich: boolean): Part[] {
 			marks.lastIndex = candidate.lastIndex;
 
 			// Don't reparse an unfinished or nested URL as more markup.
-			if (!match[3]) continue;
+			if (!match[3] || !links) continue;
 			const parsed = link(match[1], match[2]);
 
 			if (!parsed) continue;
@@ -159,8 +159,8 @@ export function insertionIssue(
 }
 
 /** Extract visible prose for moderation and excerpts without creating nested links. */
-export function plainText(text: string, rich = true): string {
-	return inline(text, rich)
+export function plainText(text: string, rich = true, links = true): string {
+	return inline(text, rich, links)
 		.map((part) => part.text)
 		.join('');
 }

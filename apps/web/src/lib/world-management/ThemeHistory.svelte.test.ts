@@ -103,15 +103,22 @@ it('rejects history for a different World or an earlier settings revision', asyn
 it('keeps public themes and their history out of the members-only editor', async () => {
 	await page.viewport(390, 844);
 	const requests = replies(Response.json({ ...settings, public: false, membersOnly: true }));
-	const screen = await render(WorldManager, { world, actor });
-	await expect.element(screen.getByRole('button', { name: 'About and rules' })).toBeVisible();
-	await expect
-		.element(screen.getByRole('button', { name: 'Theme', exact: true }))
-		.not.toBeInTheDocument();
+	// Count GETs too: the public theme library reads account records without a body.
+	const fetches = vi.fn(fetch);
+	vi.stubGlobal('fetch', fetches);
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
 	await screen.getByRole('button', { name: 'About and rules' }).click();
 	await expect.element(screen.getByRole('textbox', { name: 'About' })).toBeVisible();
+	await screen.getByRole('button', { name: 'Manage', exact: true }).click();
+	await screen.getByRole('button', { name: 'Theme', exact: true }).click();
+	await screen.getByRole('combobox', { name: 'Title face' }).selectOptions('cormorant');
+	await expect.element(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
+	await expect
+		.element(screen.getByRole('button', { name: 'Save as new theme' }))
+		.not.toBeInTheDocument();
 	await expect
 		.element(screen.getByRole('button', { name: 'Earlier versions' }))
 		.not.toBeInTheDocument();
+	expect(fetches).toHaveBeenCalledTimes(1);
 	expect(requests).toEqual([{ world, actor, action: 'get' }]);
 });

@@ -24,7 +24,10 @@ use url::Url;
 use uuid::Uuid;
 
 use super::login::{self, SCOPE};
-use super::pds::{Grant, exact_space_post_scope, exact_space_read_scope, space_delegation, validate_endpoint};
+use super::pds::{
+    Grant, PdsError, REFRESH_MARGIN_SECS, exact_space_post_scope, exact_space_read_scope, space_delegation,
+    validate_endpoint,
+};
 use super::{
     CallbackQuery, Error, Server, SessionRef, login_cookie_name, no_store, set_cookie, stage_login, trusted_origin,
     unique_cookie,
@@ -281,6 +284,48 @@ fn management_scope(world: &str) -> String {
     format!("rpc:{OPEN_SCENE}?aud=* rpc:{CHECK_READER}?aud=* space:{MEMBERS}?authority={world}&skey=self&action=read")
 }
 
+// An ordinary login or refresh can also return Space scopes. Only a verified
+// roster callback seals this marker. Replacing the Grant drops it; switching
+// accounts advances the generation even if the player switches back.
+#[derive(Serialize, Deserialize)]
+struct RosterReturn {
+    attempt: Uuid,
+    generation: i64,
+    world: String,
+}
+
+impl RosterReturn {
+    fn matches_scope(&self, config: &Config, scope: &str) -> bool {
+        let Some(space) = members(&self.world) else {
+            return false;
+        };
+        single_space(scope) && exact_grant(scope, &Target::Roster(space).scope(config, scope))
+    }
+}
+
+#[derive(Serialize)]
+struct RosterGrant<'a> {
+    #[serde(flatten)]
+    grant: &'a Grant,
+    roster_return: RosterReturn,
+}
+
+impl<'a> RosterGrant<'a> {
+    fn approved(grant: &'a Grant, space: &SpaceUri, attempt: Uuid, previous: i64) -> Option<Self> {
+        if !single_space(&grant.scope) {
+            return None;
+        }
+        Some(Self {
+            grant,
+            roster_return: RosterReturn {
+                attempt,
+                generation: previous.checked_add(1)?,
+                world: space.space_did.clone(),
+            },
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct PendingConsent {
     owner: Vec<u8>,
@@ -305,16 +350,32 @@ fn scope_set(scope: &str) -> BTreeSet<&str> {
     scope.split_ascii_whitespace().collect()
 }
 
+fn single_space(scope: &str) -> bool {
+    scope
+        .split_ascii_whitespace()
+        .filter(|token| token.starts_with("space:"))
+        .count()
+        == 1
+}
+
 fn exact_grant(returned: &str, requested: &str) -> bool {
     scope_set(returned) == scope_set(requested)
 }
 
-pub(super) fn covers(grant: &Grant, requested: &str) -> bool {
-    if grant.expires_at <= Utc::now().timestamp() {
-        return false;
+impl Grant {
+    pub(super) fn scene_refresh_due(&self) -> bool {
+        self.expires_at <= Utc::now().timestamp().saturating_add(REFRESH_MARGIN_SECS)
     }
-    let granted = scope_set(&grant.scope);
-    requested.split_ascii_whitespace().all(|scope| granted.contains(scope))
+
+    // Expiry can be repaired. A missing permission needs new consent instead.
+    pub(super) fn has_scopes(&self, requested: &str) -> bool {
+        let granted = scope_set(&self.scope);
+        requested.split_ascii_whitespace().all(|scope| granted.contains(scope))
+    }
+}
+
+pub(super) fn covers(grant: &Grant, requested: &str) -> bool {
+    grant.expires_at > Utc::now().timestamp() && grant.has_scopes(requested)
 }
 
 /// Why an explicit consent start could not be made. No provider data escapes.
@@ -346,6 +407,14 @@ impl CreationToken {
 }
 
 impl Server {
+    pub(super) async fn refresh_scene_grant(&self, session: &SessionRef) -> Result<(), ConsentError> {
+        self.pds.fresh_grant(session).await.map_err(|error| match error {
+            PdsError::Session => ConsentError::Session,
+            _ => ConsentError::Unavailable,
+        })?;
+        Ok(())
+    }
+
     /// Enable the private scope ceiling only for one configured PDS/AS origin.
     ///
     /// Pass the default creation target's bare host DID, not a World service
@@ -514,6 +583,15 @@ impl Server {
         headers: &HeaderMap,
         did: &str,
     ) -> Result<SessionRef, ConsentError> {
+        let (_, session, _) = self.roster_grant(headers, did).await?;
+        Ok(session)
+    }
+
+    async fn roster_grant(
+        &self,
+        headers: &HeaderMap,
+        did: &str,
+    ) -> Result<(&Config, SessionRef, super::store::Session<Grant>), ConsentError> {
         if !self.members_world_read_is_same_origin(headers) {
             return Err(ConsentError::Session);
         }
@@ -522,7 +600,41 @@ impl Server {
         if current.grant.did != did || !config.accepts(&current.grant) {
             return Err(ConsentError::Session);
         }
-        Ok(session)
+        Ok((config, session, current))
+    }
+
+    /// Return a selector only. Reading the roster still needs fresh membership.
+    pub(crate) async fn resume_member_roster(
+        &self,
+        headers: &HeaderMap,
+        did: &str,
+        attempt: Uuid,
+    ) -> Result<Option<String>, ConsentError> {
+        #[derive(Deserialize)]
+        struct Marker {
+            roster_return: Option<RosterReturn>,
+        }
+
+        let (config, owner, current) = self.roster_grant(headers, did).await?;
+        let live = self
+            .store
+            .stable_session::<Marker>(&owner)
+            .await
+            .map_err(|_| ConsentError::Unavailable)?
+            .ok_or(ConsentError::Session)?;
+        let Some(marker) = live.grant.roster_return else {
+            return Ok(None);
+        };
+        if live.generation != current.generation
+            || marker.generation != live.generation
+            || marker.attempt != attempt
+            || current.grant.expires_at <= Utc::now().timestamp()
+        {
+            return Ok(None);
+        }
+        Ok(marker
+            .matches_scope(config, &current.grant.scope)
+            .then_some(marker.world))
     }
 
     /// Check the browser owner and return the configured PDS/AS origin pin.
@@ -660,6 +772,14 @@ impl Server {
             };
             self.store
                 .install_receipt_consent(&reference, consent.generation, &candidate, &scope)
+                .await
+                .unwrap_or(false)
+        } else if let Target::Roster(space) = &consent.target {
+            let Some(installed) = RosterGrant::approved(&candidate, space, consent.attempt, consent.generation) else {
+                return false;
+            };
+            self.store
+                .install_consent(&reference, consent.generation, &installed)
                 .await
                 .unwrap_or(false)
         } else {

@@ -43,9 +43,19 @@ created receipt followed by successful owner reentry with a current member
 grant returns a member receipt. Neither receipt grants management rights or
 makes the World discoverable via the public World page.
 
-The controlled AppView can stage an opening with a title and up to 99 cast
-account DIDs, then open it explicitly by opaque attempt ID. It stores only the
-sealed request, not a second copy of the tenor receipt. A staged draft expires
+The controlled AppView can stage an opening with a title, up to 99 other
+players, 100 character assignments, an optional label and a suggested turn
+length. If absent from the cast, the opener goes first. For ordered scenes,
+preserve the submitted order and require `memberOrderedTurns` from the host.
+For assignments, require `memberCharacterCast`. Neither grants permission.
+
+After trimming, the title must contain 1 to 120 extended grapheme clusters
+and fit in 1,200 UTF-8 bytes. The browser checks both limits before review.
+The AppView checks them before staging and again before sending to the tenor.
+Reject an overlong title even on retry. Never truncate it.
+
+The player opens the scene explicitly by opaque attempt ID. The AppView
+stores the sealed request, not another tenor receipt. A staged draft expires
 in 30 minutes or with its original browser session, whichever comes first.
 Once it may have been sent, its exact request can be retried under that session
 until the session expires. The same operation ID goes to the same World each
@@ -54,10 +64,10 @@ receipt. A receipt names the new Space and generation; it gives no reader or
 posting permissions.
 
 The limits are per browser session, not per account: eight unsent drafts, 128
-live attempts, and 8 KiB of sealed data per attempt. A full session rejects new
-staging without evicting an uncertain send. Each stage request removes at most
-64 expired rows; expired rows cannot be replayed, and cleanup makes progress
-only while new stages arrive. A new login cannot take over an earlier attempt.
+live attempts and 8 KiB of sealed data per attempt (14 KiB with character
+assignments). A full session refuses new drafts rather than evict an uncertain
+send. Each stage request clears at most 64 expired rows. Expired attempts
+cannot be replayed. A new login cannot take over an earlier attempt.
 An expired or missing attempt is not evidence that no scene was opened.
 
 Scene readership is fixed by the reservation and is separate from profile
@@ -235,13 +245,25 @@ That entry records both observed repo heads. It does not advance the author’s
 revision. Replay checks these facts in archive order and never fetches a body.
 
 A controlled read plans one page from at most 512 distinct World decisions,
-with one extra row to detect overflow. It returns at most 16 places, checks at
-most four authors and does not fetch the continuation place or retry upstream.
-One 40-second deadline covers the request. Rechecks use the pinned page and
-scoped repo heads, not a second decision search. The 16-attempt retention
-budget is separate: V3 planning and apply can each reread up to 513 decision
-rows for each retain, in addition to the initial page plan and the bounded
-checkpoint and pin checks. These are not limits on total physical reads.
+with one extra row to detect overflow. Plan up to 16 places in order. Stop
+before a fifth author needs checking. The planner uses the first excluded
+place only to detect another page. It never loads that candidate’s body.
+
+The response can contain fewer places than planned. The scene and raw
+records must fit in 1 MiB. The encoded JSON must also fit in 1 MiB after
+escaping. If necessary, shorten the page and continue after the last place
+actually returned. If even the first record cannot fit, refuse the page
+rather than skipping it.
+
+One 40-second deadline covers the request, without upstream retries. Rechecks
+use the pinned page and scoped repo heads, not a second decision search. For
+retained posts, a newer author revision requires a fresh verified snapshot.
+Reject an older revision or a different digest at the same revision.
+
+Retention has a separate limit of 16 attempts. For each attempt, V3 planning
+and apply can each reread up to 513 decision rows, in addition to the initial
+page plan and the bounded checkpoint and pin checks. These limits do not
+bound total physical reads.
 A retained pin reads its existing body. A missing or damaged body or wrapped
 key means unavailable, not erased. An observed removal permanently suppresses
 that scoped address, even if identical bytes return. Intentional erasure would
@@ -345,21 +367,26 @@ reconciliation** (matching public `createPost`: persist `publishing` before
 `at.motet.pilot.play.submitAdmission` with the pinned `(uri, cid)`). Conditional
 personal-PDS Space edits (`swapRecord`/`swapCommit`) wait for upstream
 `atproto-crates` support rather than a local `pds-rs` fork; unsupported
-in-place private edit and draft paths stay disabled. Project exact admitted
-versions and serve private scene routes through `PrivateResponse`, filtering
+in-place edits and drafts in a Space stay disabled. A protected draft lives
+in AppView service storage, not a Space. Project exact admitted versions and
+serve private scene routes through `PrivateResponse`, filtering
 authorized audiences in SQL before counting or paging and keeping public routes
 public-only.
 
-The internal reader adapter requires consent for the exact selected scene. It
-uses that reader's own app-attested Space credential to check the current
-generation before staging and again before release. It also checks a separate
-sync credential before release. The roster supplies keys, not titles or reader
-rights. A missing key in a partial roster does not prove that the scene is
-absent. The opener can pass a selection from the same validated tenor result;
-Motet never reconstructs that selection from the JSON reply. A selection is
-short-lived and lives only inside the current process. The consent callback
-cannot resume it after restart or serve a page.
-Both the isolated reader and invited mode use these checks.
+For a browser read the AppView uses the reader's own app-attested Space
+credential. It checks the current generation before staging and checks the
+World commit, reader and grant again before release. The reader also supplies
+the sync credential here. The 60-second lease starts before verification and
+applies to one request. It does not revoke material in an open tab. Both
+modes use these checks.
+
+Each AppView scene runtime allows one refresh at a time. Scene reads,
+progress requests and draft actions share the same queue. Up to four
+requests can wait in arrival order for at most two seconds. That wait
+counts towards the 40-second request deadline. A full queue or expired
+wait means temporary unavailability, not an empty page. Cancelling a waiter
+frees its place. An archive append already in progress keeps the active
+slot until it finishes, even if the browser disconnects.
 
 The controlled browser bridge keeps one pending scene choice per original
 AppView session in PostgreSQL. AppView stores the verified choice sealed and
@@ -375,33 +402,25 @@ not grant access. AppView checks current permissions on every read and send.
 After expiry, a player can copy their unsent text or discard it. Motet does
 not transfer it to a new scene.
 
-A complete roster with one scene needs no label. With multiple scenes, the
-reader can select only an unambiguous label explicitly shared by the opener.
-The signed members index can include `motetDirectoryLabel` at scene creation.
-All current World members can read that label, even without scene consent.
-It is separate from the title, never filled from prose, and remains in the
-signed index while the entry exists. Former readers may keep copies. AppView
-returns labels and opaque choices, not scene keys, on this browser path. It
-checks a fresh complete roster before accepting a choice for the same session,
-World, scene and label. Listing requests no scene permissions. A label never
-authorizes content. An authenticated opener can choose its own result
-independently. If storing that choice fails after
-a confirmed open, AppView still reports that the scene opened. Bridge storage
-never renews the original selection window or stores private prose or a holder
-key. Losing a choice requires explicit selection again.
+The opener can select the verified opening result without reading the roster.
+If saving the choice fails after a confirmed open, the scene is still open.
+The saved choice cannot extend the original window and contains no prose or
+credential key. Losing it requires explicit selection again.
 
 The internal private post adapter keeps an accepted attempt's exact destination,
 record key, timestamp, and expected CID under the original browser session. It
-never stores draft prose, including in the private archive. The composer must not
-save private drafts in browser storage or restore them after a reload. An explicit
-retry can check whether the author's original PDS has the exact version and ask
+never stores draft prose, including in the private archive. The composer keeps
+unsaved text only in memory. Tab storage can hold opaque attempt IDs by
+account for opening and posting, not prose or a scene key. An explicit retry
+can check whether the author's original PDS has the exact version and ask
 the tenor for the same admission. It cannot create a record without the original
 text. A miss does not prove a disconnected PDS request cannot still commit. An
 explicit resend must use the same text and create-only key on the original PDS.
 The adapter limits each session to 128 accepted attempts and keeps their IDs until
-that session expires, so a replay cannot silently become a new post. A saved admission gives the author a place, not proof
-that its signed record was published. An explicit retry uses the same operation
-and exact post reference, without retrieving or submitting the draft again.
+that session expires, so a replay cannot silently become a new post. A saved
+admission gives the author a place, not proof of publication. An explicit
+retry uses the same operation and exact post reference, without retrieving
+or submitting the draft again.
 Only affirmative publication for the same place adds `published: true`.
 Reading the post still needs a current reader grant and matching archive data.
 
@@ -444,6 +463,111 @@ Alice cuts off her reads immediately on observed removal and within 60 seconds
 when unobserved while Bob keeps syncing, a delayed pre-removal check loses to a
 cross-instance invalidation generation, and nothing private reaches the public
 firehose or public API. **Running stack:** yes.
+
+### Returning to a members-only World
+
+This path uses the same default-off controls as the reader. It is not general
+Space ingestion. See [ADR 0037](../adr/0037-members-only-play.md).
+
+**Table access.** `memberOverview`, `memberLore`, `memberAway` and `memberTurn`
+are same-origin browser POSTs. Match `actor` and `X-Motet-Account` to the
+active session. Ordinary login requests each corresponding `play` method
+separately with `aud=*`. A missing permission needs renewal. A private
+approval replaces the previous Space scope and cannot add missing methods.
+
+Use a new service token for the exact method and World on the configured
+tenor, even to retry. Check the session and grant before sending and before
+releasing the result. The tenor checks current membership and roster read
+access on the shard. This check is not OAuth consent to fetch the roster.
+Overview accepts either a World or a ready scene choice. Return the World’s
+player-facing details to every current member, not the GM settings record.
+The AppView checks the fields, account and World before releasing them.
+For private turns and Away, the tenor includes the authenticated `actor`
+in its reply. The AppView verifies and removes that field before returning
+the result to the browser.
+
+Turns require a ready choice and current scene access. Neither a turn nor
+the overview grants posting rights. The shard writer checks the cast, World
+roles, roster and scene read grants, and Away status without making network
+calls. A turn choice does not confirm that the player’s PDS account is active.
+
+**Choosing a scene.** After roster approval, `resumeMemberRoster` returns
+only the selected World. It needs the matching attempt, browser account and
+grant generation. It cannot restore an older grant. `memberSceneDirectory`
+uses the member's exact roster approval to list up to 16 index entries
+under a 12-second deadline. The AppView verifies each record against its
+listed CID and checks that the roster head did not change. Even an empty
+page can have a continuation.
+
+The opener can share `motetDirectoryLabel` with all current members in the
+signed index. Never copy the title automatically. Members can still choose
+scenes with missing or duplicate labels. Each entry has
+a short display code for this session, not a key or link. To select, send the
+opaque choice and the cursor used to load that page. The AppView checks the
+session, actor, World, roster head and page again. Restart listing after a
+change. Listing never requests scene access. The earlier single-page
+`memberSceneContinuation` selector still requires a complete roster and,
+for multiple scenes, a unique label.
+
+**World changes.** For these methods the AppView reports a `401` from the
+tenor as `403 Forbidden`. If the reply is lost or the final access check
+fails after a successful write, report `UpstreamFailure` instead. The
+write may have committed. Retry with the same operation ID and input.
+The tenor returns current turn and Away status on an authorized retry.
+Archiving freezes turns and allows players to clear Away, not set it.
+Only a list request returns other players’ notes (up to 256 entries).
+
+The Lore tree holds up to 128 live pages. A search checks titles and bodies,
+not receipts or old versions. A result includes the tree and at most one
+full page (16 KiB of prose, eight facts, 16 related pages). Changes must
+avoid broken links and parent cycles. Archiving blocks edits, including
+retries. Deleting a page removes it from the live tree, not earlier shard
+log segments.
+
+**Reading progress.** `memberProgress` accepts `status` or `mark` for the
+selected scene. Both check the reader and current World snapshot under a
+40-second deadline, without fetching author prose. A mark must name a
+retained place or a tombstone. Only an advance updates it.
+Before commit the AppView checks the session, grant generation, choice and
+expiry again. A late request cannot rewind another device. Resuming starts
+after the saved place. Fetch previous pages again rather than showing an
+old copy of a withdrawn post.
+
+**Protected drafts.** `memberDraft` is a same-origin browser POST. Check the
+active account against `actor` and `X-Motet-Account`. Every action requires
+the exact ready posting choice (`id`) and a live scene access check. The
+choice belongs to this session. It does not identify a saved version.
+Archiving blocks saves. Getting or deleting a draft still requires a
+posting choice and current read access. In an archived World, load the saved
+copy only on request. Show it as read-only, separate from paused edits. Ask
+before deleting it.
+
+- `get` returns `id` alone if absent. Otherwise it also returns the exact
+  `body` and a `revision` UUID.
+- `save` takes nonblank prose up to 65,536 UTF-8 bytes. Preserve whitespace
+  and markup. Omit `revision` to create only. To replace, supply the current
+  revision. Return `id` and the new revision, not the text.
+- `delete` requires the current revision. Return only `id`.
+
+Recheck the revision under a row lock, even on `get`. Return `409 Conflict`
+if the draft changed or a create would overwrite one. After a conflict or
+lost reply, request the current draft and compare before changing either
+copy. Never retry with a newer revision without asking. A draft has no post
+CID, character, lane or roll. Posting does not consume the draft. Post
+recovery uses the original attempt.
+
+**Storage and restore.** Migrations `0020_members_scene_progress.sql` and
+`0021_members_scene_drafts.sql` add separate service tables. Each uses a
+keyed lookup of player DID, Space URI and generation. Encrypt the mark in
+one table and the prose and revision together in the other. Keep draft
+text out of logs, browser storage and the archive.
+
+Both survive sign-out and projection rebuild. The archive cannot recreate
+either. Back up the AppView session key and tenor master key separately
+from the data. Restoring old service state can lose a newer mark or draft,
+or bring back a deleted draft. Check for these changes before serving data.
+Keep private play off until the host can verify current membership, grants
+and scene generations. Neither a mark nor a saved draft authorizes access.
 
 ## 5. Reconcile missed first writes and former writers' deletions
 
@@ -533,6 +657,9 @@ stack:** yes, against isolated test storage.
 
 ## Release gates
 
+- Disclose how long backups can retain personal marks and drafts. Check the
+  service tables and keys in a restore drill. Reading a scene must not save
+  a mark. Typing must not save a draft.
 - Closed alpha and invite-only beta may launch with live S3 ciphertext/key
   deletion, archive tombstones, a disclosed fixed backup TTL and a restore
   checklist, before slice 6's `erasures/` compaction log lands; never restore

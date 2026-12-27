@@ -21,10 +21,11 @@ mod creation;
 mod creation_capability;
 pub(crate) mod management;
 pub(crate) mod member_characters;
+pub(crate) mod member_table;
 mod member_worlds;
 pub(crate) mod members_scene;
 mod membership;
-mod turns;
+pub(crate) mod turns;
 
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
 const CREATE_WORLD: &str = "at.motet.pilot.tenor.createWorld";
@@ -474,6 +475,8 @@ struct Controls {
     #[serde(default, skip_serializing)]
     member_character_cast: Option<bool>,
     #[serde(default, skip_serializing)]
+    member_ordered_turns: Option<bool>,
+    #[serde(default, skip_serializing)]
     ordered_turns: bool,
 }
 
@@ -605,6 +608,11 @@ fn client_error(error: ClientError) -> XrpcError {
     match error {
         ClientError::NotFound => XrpcError::NotFound,
         ClientError::Forbidden => forbidden(),
+        ClientError::TableNotSupported => XrpcError::Protocol {
+            status: StatusCode::NOT_IMPLEMENTED,
+            name: "NotSupported",
+            message: "This World has a public profile and members-only scenes.".into(),
+        },
         ClientError::InvalidRequest(message) => XrpcError::InvalidRequest(message),
         ClientError::Conflict => XrpcError::Protocol {
             status: StatusCode::CONFLICT,

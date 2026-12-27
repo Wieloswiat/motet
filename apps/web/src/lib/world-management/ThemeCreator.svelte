@@ -8,11 +8,13 @@
 	let {
 		theme,
 		title,
+		draft,
 		dirty = $bindable(false),
 		finish
 	}: {
 		theme?: defs.Theme;
 		title?: string;
+		draft?: defs.Theme;
 		dirty?: boolean;
 		finish: (edited?: defs.Theme) => void;
 	} = $props();
@@ -27,8 +29,36 @@
 		if (!dirty || window.confirm('Discard your changes in Theme Creator?')) finish();
 	}
 
+	const id = crypto.randomUUID();
+
+	interface PauseRequest {
+		id: string;
+		draft?: unknown;
+	}
+
+	export function pause() {
+		const detail: PauseRequest = { id };
+
+		if (frame.contentDocument)
+			frame.contentWindow?.dispatchEvent(new CustomEvent('motet:pause-theme', { detail }));
+
+		// Clone into this realm and apply the same allowlist as Apply. Never keep a frame reference.
+		const saved = structuredClone(detail.draft);
+
+		if (!fields(saved)) return { draft, incomplete: dirty && !loading };
+
+		const edited =
+			saved.changed && isString(saved.basedOn)
+				? recordTheme(saved.record, saved.basedOn)
+				: undefined;
+
+		return {
+			draft: edited,
+			incomplete: saved.incomplete === true || (saved.changed === true && !edited)
+		};
+	}
+
 	onMount(() => {
-		const id = crypto.randomUUID();
 		const controller = new AbortController();
 		const { signal } = controller;
 
@@ -54,6 +84,8 @@
 						type: 'init',
 						id,
 						title: title ?? '',
+						canPause: title === undefined,
+						draft: draft && { record: $state.snapshot(themeRecord(draft)), basedOn: draft.preset },
 						record: $state.snapshot(themeRecord(theme)),
 						basedOn: theme?.preset ?? 'motet'
 					},

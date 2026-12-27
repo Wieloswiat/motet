@@ -18,6 +18,7 @@ const details = {
 const settings = { world, revision: 'first', public: true, membersOnly: false, details };
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 });
 
@@ -215,7 +216,7 @@ it('retries only the owner’s original save with the same operation and revisio
 		Response.json(saved)
 	);
 
-	const screen = await render(WorldManager, { world, actor });
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
 	const save = screen.getByRole('button', { name: 'Save changes' });
 	await expect.element(save).toBeDisabled();
 	await screen.getByRole('textbox', { name: 'About' }).fill('First light');
@@ -249,7 +250,7 @@ it('shows the latest settings when another tab saved before a retry', async () =
 		Response.json({ ...controlled, revision: 'fourth', details: { ...newer, displayName: 'Port' } })
 	);
 
-	const screen = await render(WorldManager, { world, actor });
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
 	const save = screen.getByRole('button', { name: 'Save changes' });
 	const about = screen.getByRole('textbox', { name: 'About' });
 	await about.fill('First light');
@@ -273,11 +274,12 @@ it('keeps unsaved text after conflict and asks before switching accounts', async
 	await page.viewport(1120, 800);
 
 	const requests = replies(
-		Response.json({ ...settings, public: false, membersOnly: true }),
-		Response.json({ error: 'Conflict' }, { status: 409 })
+		Response.json(privateWorld),
+		Response.json({ error: 'Conflict' }, { status: 409 }),
+		Response.json(privateWorld)
 	);
 
-	const screen = await render(WorldManager, { world, actor });
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
 	await expect
 		.element(screen.getByRole('button', { name: /Recruiting|Locations|Story arcs|Announcement/ }))
 		.not.toBeInTheDocument();
@@ -294,9 +296,16 @@ it('keeps unsaved text after conflict and asks before switching accounts', async
 	);
 	await screen.getByRole('button', { name: 'Reload settings' }).click();
 	expect(requests).toHaveLength(2);
-	// Once another tab actually changes accounts, private text cannot stay behind the lock.
+	// A stale-account signal while hidden must override the ordinary tab resume.
+	const visible = leaveTab();
 	window.dispatchEvent(new Event('motet:stale-account'));
+	visible();
 	await expect.element(about).not.toBeInTheDocument();
+	expect(requests).toHaveLength(2);
+	screen.component.resume();
+	await expect.element(about).toHaveValue('Private description');
+	await expect.element(save).toBeDisabled();
+	expect(requests.slice(2)).toEqual([{ world, actor, action: 'get' }]);
 });
 
 // A missing grant is not the same as a denied role. Neither may expose the editor.
@@ -319,6 +328,230 @@ it('offers renewal only for the missing management grant', async () => {
 });
 
 const privateWorld = { ...settings, public: false, membersOnly: true };
+
+function leaveTab() {
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+
+	return () => {
+		hidden.mockRestore();
+		document.dispatchEvent(new Event('visibilitychange'));
+	};
+}
+
+// A CSS-only lock can leave a modal, frame and preview readable after the owner's grant is revoked.
+it('removes private Theme Creator immediately and never restores the preview after denial', async () => {
+	await page.viewport(1120, 800);
+
+	const requests = replies(
+		Response.json(privateWorld),
+		Response.json({ error: 'Forbidden' }, { status: 403 })
+	);
+
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
+	await screen.getByRole('button', { name: 'Theme', exact: true }).click();
+	await screen.getByRole('radio', { name: 'Fantasy' }).click();
+	await screen.getByRole('button', { name: 'Open Theme Creator' }).click();
+	const dialog = screen.getByRole('dialog', { name: 'Theme Creator' }).element();
+	const resume = leaveTab();
+	expect(dialog.isConnected).toBe(false);
+	expect(screen.container.querySelector('iframe, form')).toBeNull();
+	expect(screen.container.textContent).not.toContain(details.displayName);
+	resume();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	expect(screen.container.querySelector('iframe, form')).toBeNull();
+	expect(requests).toEqual([
+		{ world, actor, action: 'get' },
+		{ world, actor, action: 'get' }
+	]);
+});
+
+// A failed refresh must neither expose nor discard a draft. Rebasing it could overwrite another tab's changes.
+it('keeps unsaved owner text concealed until a successful recheck and blocks a stale save', async () => {
+	await page.viewport(1120, 800);
+
+	const requests = replies(
+		Response.json(privateWorld),
+		Response.error(),
+		Response.json({ ...privateWorld, revision: 'newer' })
+	);
+
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
+	const about = screen.getByRole('textbox', { name: 'About' });
+	await about.fill('Secret harbour');
+	const resume = leaveTab();
+	expect(screen.container.querySelector('textarea')).toBeNull();
+	resume();
+	const check = screen.getByRole('button', { name: 'Check owner access' });
+	await expect.element(check).toBeVisible();
+	expect(screen.container.querySelector('textarea')).toBeNull();
+	await check.click();
+	await expect.element(about).toHaveValue('Secret harbour');
+	await expect.element(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+	await expect.element(screen.getByRole('button', { name: 'Reload settings' })).toBeVisible();
+	const get = { world, actor, action: 'get' };
+	expect(requests).toEqual([get, get, get]);
+});
+
+// A save can commit before the tab hides. Neither a late response nor a new grant permits another write.
+it('requires an explicit identical retry after switching tabs during a private save', async () => {
+	await page.viewport(1120, 800);
+	replies(Response.json(privateWorld));
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
+	const about = screen.getByRole('textbox', { name: 'About' });
+	const changed = { ...details, description: 'First light' };
+	await about.fill(changed.description);
+	const pending = Promise.withResolvers<Response>();
+	const sent = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() => pending.promise);
+	vi.stubGlobal('fetch', sent);
+	await screen.getByRole('button', { name: 'Save changes' }).click();
+	expect(screen.component.isBusy()).toBe(true);
+	const write = sent.mock.calls[0][1];
+	const original = await new Request(location.href, write).json();
+	const resume = leaveTab();
+	expect(write.signal?.aborted).toBe(true);
+	const saved = { ...privateWorld, revision: 'second', details: changed };
+	const requests = replies(Response.json(saved), Response.json(saved), Response.json(saved));
+	resume();
+	pending.resolve(Response.json(saved));
+	const retry = screen.getByRole('button', { name: 'Retry save' });
+	await expect.element(retry).toBeVisible();
+	await expect.element(about).toHaveValue(changed.description);
+	const get = { world, actor, action: 'get' };
+	expect(requests).toEqual([get]);
+	await retry.click();
+	await expect.element(screen.getByText('World saved.')).toBeVisible();
+	expect(original).toMatchObject({
+		actor,
+		world,
+		op: expect.any(String),
+		revision: 'first',
+		details: changed
+	});
+	expect(requests).toEqual([get, original, get]);
+});
+
+// Shared cookie changes can fail a save before another tab signals. A visibility event is not a new grant.
+it('rechecks account and owner after a refused private save before offering the exact retry', async () => {
+	await page.viewport(1120, 800);
+	const changed = { ...details, description: 'Only draft' };
+	const saved = { ...privateWorld, revision: 'second', details: changed };
+
+	const requests = replies(
+		Response.json(privateWorld),
+		Response.json({ error: 'AuthRequired' }, { status: 403 }),
+		new Response(null, { status: 401 }),
+		Response.json(privateWorld),
+		Response.json(saved),
+		Response.json(saved)
+	);
+
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
+	const about = screen.getByRole('textbox', { name: 'About' });
+	await about.fill(changed.description);
+	const stale = vi.fn();
+	window.addEventListener('motet:stale-account', stale);
+
+	try {
+		await screen.getByRole('button', { name: 'Save changes' }).click();
+		await expect.poll(() => stale.mock.calls.length).toBe(1);
+		expect(screen.container.querySelector('form')).toBeNull();
+		screen.component.resume();
+		await expect.poll(() => stale.mock.calls.length).toBe(2);
+		const visible = leaveTab();
+		visible();
+		await expect.element(about).not.toBeInTheDocument();
+		expect(requests).toHaveLength(3);
+	} finally {
+		window.removeEventListener('motet:stale-account', stale);
+	}
+
+	screen.component.resume();
+	await expect.element(about).toHaveValue(changed.description);
+	const get = { world, actor, action: 'get' };
+	const original = requests[1];
+	expect(original).toMatchObject({ action: 'save', op: expect.any(String), details: changed });
+	expect(requests).toEqual([get, original, get, get]);
+	await screen.getByRole('button', { name: 'Retry save' }).click();
+	await expect.element(screen.getByText('World saved.')).toBeVisible();
+	expect(requests).toEqual([get, original, get, get, original, get]);
+});
+
+// Rebuilding a private table from the form could trim untouched rules or restore the classic sheet.
+it('keeps the original table settings when saving a members-only theme', async () => {
+	await page.viewport(1120, 800);
+	const config = { rules: '  Ask first.  ', never: ['Fire'], sheetFields: [] };
+	const previous = { ...details, description: 'After the storm', config };
+	const themed = { ...previous, config: { ...config, theme: { preset: 'vellum' } } };
+
+	const requests = replies(
+		Response.json({ ...privateWorld, details: previous }),
+		Response.json({ ...privateWorld, details: previous }),
+		Response.json({ ...privateWorld, revision: 'second', details: themed })
+	);
+
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
+	const save = screen.getByRole('button', { name: 'Save changes' });
+	await screen.getByRole('button', { name: 'Theme', exact: true }).click();
+	await screen.getByRole('radio', { name: 'Fantasy' }).click();
+	const resume = leaveTab();
+	resume();
+	await expect.element(screen.getByRole('radio', { name: 'Fantasy' })).toBeChecked();
+	await save.click();
+	await expect.element(screen.getByText('World saved.')).toBeVisible();
+	expect(requests.at(-1)).toEqual({
+		world,
+		actor,
+		action: 'save',
+		op: expect.any(String),
+		revision: 'first',
+		details: themed
+	});
+});
+
+// A legacy World can have no configuration. A denied save must clear even a guarded draft.
+it('guards the first private theme but removes the preview when the owner loses access', async () => {
+	await page.viewport(1120, 800);
+	const old = { displayName: 'Quay', joinPolicy: 'invite' };
+
+	const requests = replies(
+		Response.json({ ...privateWorld, details: old }),
+		Response.json({ error: 'OAuthSessionRequired' }, { status: 403 })
+	);
+
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
+	await screen.getByRole('button', { name: 'Theme', exact: true }).click();
+	await screen.getByRole('radio', { name: 'Fantasy' }).click();
+	const title = screen.getByRole('heading', { name: /Quay/i });
+	await expect.element(title).toBeVisible();
+	vi.stubGlobal('confirm', () => false);
+	expect(window.dispatchEvent(new Event('motet:before-sign-out', { cancelable: true }))).toBe(
+		false
+	);
+	await screen.getByRole('button', { name: 'Save changes' }).click();
+	await expect.element(screen.getByRole('button', { name: 'Update permissions' })).toBeVisible();
+	await expect.element(title).not.toBeInTheDocument();
+	expect(requests[1]).toHaveProperty('details', {
+		...old,
+		config: { theme: { preset: 'vellum' } }
+	});
+});
+
+// A stale audience check must neither render private settings on a public page nor enable publication here.
+it('rejects settings for the other audience before opening the editor', async () => {
+	const requests = replies(Response.json(privateWorld), Response.json(settings));
+
+	for (const membersOnly of [false, true]) {
+		const screen = await render(WorldManager, { world, actor, membersOnly });
+		await expect.element(screen.getByRole('alert')).toBeVisible();
+		await expect
+			.element(screen.getByRole('navigation', { name: 'Manage' }))
+			.not.toBeInTheDocument();
+		await screen.unmount();
+	}
+
+	expect(requests).toHaveLength(2);
+});
 
 const roles = {
 	id: 'roles',
@@ -422,7 +655,8 @@ it('blocks a narrower destination and forgets a removed question without restori
 it('keeps a minimal members-only sheet distinct from a classic one', async () => {
 	await page.viewport(1120, 800);
 	const requests = replies(Response.json(privateWorld), Response.error());
-	const screen = await render(WorldManager, { world, actor });
+
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
 	const button = (name: string) => screen.getByRole('button', { name, exact: true });
 	await button('Character sheet').click();
 	await screen.getByRole('radio', { name: /Custom/ }).click();
@@ -459,7 +693,7 @@ it('keeps unsaved rules across panels and requires explicit confirmation to arch
 		Response.json(reopened)
 	);
 
-	const screen = await render(WorldManager, { world, actor });
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
 	const button = (name: string) => screen.getByRole('button', { name, exact: true });
 	const rules = screen.getByRole('textbox', { name: 'Table rules' });
 	await rules.fill('Ask first.');
@@ -563,7 +797,7 @@ it('clears private settings and offers renewal instead of a fresh reopen when th
 		Response.json(privateWorld),
 		Response.json({ error: 'OAuthSessionRequired' }, { status: 403 })
 	);
-	const screen = await render(WorldManager, { world, actor });
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
 	const button = (name: string) => screen.getByRole('button', { name, exact: true });
 	await button('Reopen World').click();
 	await button('Reopen').click();
@@ -574,10 +808,10 @@ it('clears private settings and offers renewal instead of a fresh reopen when th
 });
 
 // A reply racing an account change cannot put the old owner's private rules or actions back.
-it('aborts the private archive check on account change and forgets the pending operation', async () => {
+it('aborts the private archive check on deliberate sign-out and forgets the pending operation', async () => {
 	await page.viewport(1120, 800);
 	replies(Response.json(privateWorld));
-	const screen = await render(WorldManager, { world, actor });
+	const screen = await render(WorldManager, { world, actor, membersOnly: true });
 	const button = (name: string) => screen.getByRole('button', { name, exact: true });
 	await button('Archive World').click();
 	await button('Archive').click();
@@ -596,7 +830,7 @@ it('aborts the private archive check on account change and forgets the pending o
 	await button('Confirm archive').click();
 	await expect.poll(() => signal?.aborted).toBe(false);
 	const nav = screen.getByRole('navigation', { name: 'Manage' }).element();
-	window.dispatchEvent(new Event('motet:stale-account'));
+	window.dispatchEvent(new Event('motet:leaving-account'));
 	expect(signal?.aborted).toBe(true);
 	expect(nav.isConnected).toBe(false);
 	check.resolve(Response.json(archived));

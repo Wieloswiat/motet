@@ -4,7 +4,7 @@
 		at_motet_pilot_themehistory as versions,
 		at_motet_pilot_worlddefs as defs
 	} from '@motet/lexicons';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import ThemeCreator from './ThemeCreator.svelte';
 	import ThemeHistory from './ThemeHistory.svelte';
@@ -29,6 +29,7 @@
 	let {
 		theme = $bindable(),
 		creatorDirty = $bindable(false),
+		creatorDraft = $bindable(),
 		name,
 		description,
 		history,
@@ -36,6 +37,7 @@
 	}: {
 		theme: defs.Theme | undefined;
 		creatorDirty?: boolean;
+		creatorDraft?: defs.Theme;
 		name?: string;
 		description?: string;
 		history?: versions.ThemeHistoryInput;
@@ -75,7 +77,8 @@
 
 	let mode = $state<'world' | 'light' | 'dark'>('world');
 	let reader = $state.raw(import.meta.env.SSR ? DEFAULT_PREFERENCES : getPreferences());
-	let editing = $state(false);
+	let creator = $state<ThemeCreator>();
+	let editing = $state(untrack(() => !!creatorDraft));
 	const dark = new MediaQuery('(prefers-color-scheme: dark)');
 	const more = new MediaQuery('(prefers-contrast: more)');
 	const record = $derived(themeRecord(theme));
@@ -118,10 +121,15 @@
 		theme = chooseTheme(theme, key, value);
 	}
 
+	export function pause() {
+		return creator?.pause();
+	}
+
 	function finish(edited?: defs.Theme) {
 		if (edited) theme = edited;
 		editing = false;
 		creatorDirty = false;
+		creatorDraft = undefined;
 	}
 
 	onMount(() => {
@@ -168,7 +176,15 @@
 		</button>
 	</div>
 	{#if editing}
-		<ThemeCreator {theme} title={name} bind:dirty={creatorDirty} {finish} />
+		<!-- Only public editors receive a publishing account. Private titles stay out of the frame. -->
+		<ThemeCreator
+			bind:this={creator}
+			{theme}
+			title={actor ? name : undefined}
+			draft={creatorDraft}
+			bind:dirty={creatorDirty}
+			{finish}
+		/>
 	{/if}
 	{#if actor}
 		{#key actor}<ThemeLibrary {actor} {theme} {tile} choose={(saved) => (theme = saved)} />{/key}

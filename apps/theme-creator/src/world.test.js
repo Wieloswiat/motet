@@ -73,6 +73,34 @@ test('dirty and cancel disclose no title or record, even when cancellation is de
 	]);
 });
 
+// A stale dialog must not recover a later edit. Restoring it cannot count as Apply.
+test('only the current private dialog can pause a draft and it stays dirty when reopened', () => {
+	for (const canPause of [false, true]) {
+		const { frame, initialize, messages } = dialog();
+		const id = 'editing';
+		const record = { palette: { primary: '#123456' } };
+		connectWorld(
+			frame,
+			(data, session) => {
+				session.onPause(() => ({ record }));
+				session.dirty(!!data.draft);
+			},
+			assert.fail
+		);
+		initialize(id, {
+			data: { id, channel, type: 'init', canPause, draft: canPause && { record } }
+		});
+
+		for (const key of ['old', id]) {
+			const detail = { id: key };
+			frame.dispatchEvent(new CustomEvent('motet:pause-theme', { detail }));
+			assert.deepEqual(detail.draft, canPause && key === id ? { record } : undefined);
+		}
+
+		assert.deepEqual(messages.slice(1), [{ channel, type: 'dirty', id, dirty: canPause }]);
+	}
+});
+
 test('a failed initialization cannot acknowledge or leak a rejected record', () => {
 	const { frame, initialize, messages } = dialog();
 	let failed = false;

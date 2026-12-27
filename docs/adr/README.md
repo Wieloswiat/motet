@@ -50,3 +50,4 @@ prefer concrete actions and examples to new jargon.
 | [0034](0034-deleting-worlds.md)                 | Delete Worlds from their host                                         | Accepted; log and archive copies remain                            |
 | [0035](0035-saved-themes.md)                    | Keep saved themes in the player's repo                                | Accepted                                                           |
 | [0036](0036-characters-and-casting.md)          | Keep character drafts, listings and scene roles separate              | Accepted; amends 0021 and 0031                                     |
+| [0037](0037-members-only-play.md)               | Keep members-only play out of public records                          | Accepted                                                           |

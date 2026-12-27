@@ -1,22 +1,25 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import type { at_motet_pilot_loredefs as lore } from '@motet/lexicons';
 	import { untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { ancestors, branches, pageTitle, type Branch } from './pages.js';
+	import { ancestors, branches, pageTitle, type Branch, type TreePage } from './pages.js';
+
+	type Navigation =
+		{ world: string; onselect?: never } | { world?: never; onselect: (page: string) => void };
 
 	let {
 		world,
+		onselect,
 		pages,
 		active,
 		q
-	}: { world: string; pages: lore.Summary[]; active?: string; q?: string } = $props();
+	}: Navigation & { pages: TreePage[]; active?: string; q?: string } = $props();
 
-	const params = $derived({ world: encodeURIComponent(world) });
-	const suffix = $derived(q ? `&q=${encodeURIComponent(q)}` : '');
+	const params = $derived(world && { world: encodeURIComponent(world) });
+	const suffix = $derived(world && q ? `&q=${encodeURIComponent(q)}` : '');
 	const roots = $derived(branches(pages, !!q));
 	const index = $derived(new Map(pages.map((page) => [page.page, page])));
-	let browsing = $state(untrack(() => !!q));
+	let browsing = $state(untrack(() => !!q || (!!onselect && !active)));
 	const closed = new SvelteSet<string>();
 	let focused = $state<string>();
 
@@ -35,7 +38,7 @@
 		const selected = active && index.get(active);
 		focused = active;
 
-		if (!q) browsing = false;
+		if (!q) browsing = !!onselect && !active;
 
 		if (selected) {
 			for (const parent of ancestors(selected, index)) closed.delete(parent.page);
@@ -88,7 +91,9 @@
 			case ' ':
 			case 'Enter':
 				if (event.target instanceof HTMLButtonElement) return;
-				item.querySelector('a')?.click();
+
+				if (onselect) onselect(id);
+				else item.querySelector('a')?.click();
 				break;
 			default:
 				if (event.key.length !== 1) return;
@@ -132,23 +137,38 @@
 						<span class="m-icon" aria-hidden="true">chevron_right</span>
 					</button>
 				{/if}
-				<a
-					tabindex="-1"
-					class:context={q && !page.matches}
-					title={label}
-					aria-current={page.page === active ? 'page' : undefined}
-					href={resolve(
-						`/w/[world]/lore?page=${encodeURIComponent(page.page)}${suffix}#article`,
-						params
-					)}
-				>
+				{#snippet contents()}
 					{#if branch || depth === 1}<span class="m-icon m-tree__icon" aria-hidden="true"
 							>menu_book</span
 						>{/if}
 					<bdi class="m-tree__label">{label}</bdi>
 					{#if branch}<span class="m-tree__count">{children.length}</span>
 					{:else if page.stub}<span class="m-tree__count">stub</span>{/if}
-				</a>
+				{/snippet}
+				{#if onselect}
+					<button
+						class="select"
+						type="button"
+						tabindex="-1"
+						class:context={q && !page.matches}
+						title={label}
+						aria-current={page.page === active ? 'page' : undefined}
+						onclick={() => onselect(page.page)}>{@render contents()}</button
+					>
+				{:else if params}
+					<a
+						tabindex="-1"
+						class:context={q && !page.matches}
+						title={label}
+						aria-current={page.page === active ? 'page' : undefined}
+						href={resolve(
+							`/w/[world]/lore?page=${encodeURIComponent(page.page)}${suffix}#article`,
+							params
+						)}
+					>
+						{@render contents()}</a
+					>
+				{/if}
 			</div>
 			{#if open}
 				<ul class="m-tree__group" role="group">{@render rows(children, depth + 1)}</ul>
@@ -189,7 +209,11 @@
 		padding-block: 8px;
 		cursor: pointer;
 	}
-	a {
+	.select {
+		text-align: start;
+	}
+	a,
+	.select {
 		display: flex;
 		align-items: center;
 		gap: 6px;

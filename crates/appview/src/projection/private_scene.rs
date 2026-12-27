@@ -21,6 +21,7 @@ use crate::private_spaces::snapshot::VerifiedSceneRepo;
 // A ceiling on World decision history examined, not just on replies returned.
 const DECISION_LIMIT: i64 = 512;
 const PAGE_SIZE: usize = 16;
+pub(crate) const MAX_AUTHORS: usize = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -104,6 +105,7 @@ pub(crate) struct RefreshPlan {
     scene: BodyRef,
     // Includes at most one continuation candidate, which is not hydrated.
     candidates: Vec<Candidate>,
+    visible: usize,
 }
 
 impl RefreshPlan {
@@ -119,7 +121,7 @@ impl RefreshPlan {
         Ok(self
             .candidates
             .iter()
-            .take(PAGE_SIZE)
+            .take(self.visible)
             .filter(|candidate| !candidate.closed)
             .filter_map(|candidate| candidate.roll(world).map(|roll| (candidate.admission.place, roll)))
             .collect())
@@ -182,18 +184,26 @@ pub(crate) async fn plan_refresh(
     let observations = observe_posts(&mut tx, &space_ref, &generation, &candidates).await?;
     let mut selected = Vec::new();
     let mut places = Vec::new();
+    let mut authors = BTreeSet::new();
+    let mut visible = 0;
     for (candidate, observation) in candidates.into_iter().zip(observations) {
         let Some(place) = observation.place(audience, &candidate)? else {
             continue;
         };
+        // Keep the first excluded place for lookahead, not hydration. Never
+        // skip a fifth author to fit later posts from an earlier author.
+        if !matches!(place.state, RefreshState::Tombstone) && !authors.contains(&candidate.post.author_did) {
+            authors.insert(candidate.post.author_did.clone());
+        }
         selected.push(candidate);
         places.push(place);
-        if places.len() > PAGE_SIZE {
+        if places.len() > PAGE_SIZE || authors.len() > MAX_AUTHORS {
             break;
         }
+        visible += 1;
     }
     tx.commit().await.map_err(db)?;
-    let view = refresh_view(scene.clone(), places);
+    let view = refresh_view(scene.clone(), places, visible);
     Ok((
         RefreshPlan {
             audience: audience.clone(),
@@ -201,6 +211,7 @@ pub(crate) async fn plan_refresh(
             world_head: world_head.clone(),
             scene,
             candidates: selected,
+            visible,
         },
         view,
     ))
@@ -227,7 +238,7 @@ pub(crate) async fn resolve_refresh_checked(
     plan: &RefreshPlan,
     touched: &[(&str, &AuthorCheckpoint)],
 ) -> Result<RefreshView, RefreshError> {
-    if touched.len() > PAGE_SIZE {
+    if touched.len() > MAX_AUTHORS {
         return Err(RefreshError::Budget);
     }
     let mut tx = read_snapshot(pool).await?;
@@ -240,7 +251,7 @@ pub(crate) async fn resolve_refresh_checked(
         &plan.candidates,
     )
     .await?;
-    let selected = plan.candidates.iter().zip(&observations).take(PAGE_SIZE);
+    let selected = plan.candidates.iter().zip(&observations).take(plan.visible);
     for &(author, expected) in touched {
         let (_, observed) = selected
             .clone()
@@ -258,12 +269,12 @@ pub(crate) async fn resolve_refresh_checked(
         .map(|(candidate, observation)| observation.place(&plan.audience, candidate)?.ok_or(RefreshError::Stale))
         .collect::<Result<Vec<_>, _>>()?;
     tx.commit().await.map_err(db)?;
-    Ok(refresh_view(scene, places))
+    Ok(refresh_view(scene, places, plan.visible))
 }
 
-fn refresh_view(scene: BodyRef, mut places: Vec<RefreshPlace>) -> RefreshView {
-    let next = if places.len() > PAGE_SIZE {
-        places.truncate(PAGE_SIZE);
+fn refresh_view(scene: BodyRef, mut places: Vec<RefreshPlace>, visible: usize) -> RefreshView {
+    let next = if places.len() > visible {
+        places.truncate(visible);
         places.last().map(|place| place.place)
     } else {
         None

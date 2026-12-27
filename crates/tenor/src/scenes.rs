@@ -66,20 +66,24 @@ const METHODS: [Method; 4] = [
 pub(crate) fn register<S: Clone + Send + Sync + 'static>(
     mut service: Service<S>,
     shard: &Handle,
-    member_character_cast: bool,
+    member_opening: bool,
 ) -> Service<S> {
     for method in METHODS {
         let shard = shard.clone();
         let nsid = method.nsid;
         service = service.method(method, move |_, caller, input| {
-            dispatch(shard.clone(), nsid, caller, input, member_character_cast)
+            dispatch(shard.clone(), nsid, caller, input, member_opening)
         });
     }
     service
 }
 
 #[must_use]
-pub(crate) fn register_members<S: Clone + Send + Sync + 'static>(service: Service<S>, shard: &Handle) -> Service<S> {
+pub(crate) fn register_members<S: Clone + Send + Sync + 'static>(
+    service: Service<S>,
+    shard: &Handle,
+    members_play: bool,
+) -> Service<S> {
     let shard = shard.clone();
     let method = Method {
         nsid: OPEN_MEMBERS,
@@ -90,7 +94,11 @@ pub(crate) fn register_members<S: Clone + Send + Sync + 'static>(service: Servic
     service.method(method, move |_, caller, input| {
         let shard = shard.clone();
         async move {
-            let input = serde_json::from_slice(&input.body).map_err(|_| invalid("invalid members scene request"))?;
+            let input: OpenRequest =
+                serde_json::from_slice(&input.body).map_err(|_| invalid("invalid members scene request"))?;
+            if input.turn_days.is_some() && !members_play {
+                return Err(invalid("ordered members scenes are not enabled"));
+            }
             let changed = shard
                 .run(OpenMembersScene::from_request(caller, input)?)
                 .await
@@ -200,9 +208,6 @@ impl OpenMembersScene {
         if input.characters.is_some() {
             return Err(invalid("public characters are not available in members-only scenes"));
         }
-        if input.turn_days.is_some() {
-            return Err(invalid("turnDays is only available in public scenes"));
-        }
         if input
             .directory_label
             .as_deref()
@@ -211,7 +216,7 @@ impl OpenMembersScene {
             return Err(invalid("invalid members scene directory label"));
         }
         let request = serde_json::to_value(&input).map_err(internal)?;
-        let (world, op, change) = parse_open(input.scene, None, None, input.member_characters)?;
+        let (world, op, change) = parse_open(input.scene, input.turn_days, None, input.member_characters)?;
         let actor = Actor::from_caller(caller, world).map_err(space_error)?;
         Ok(Self {
             request: MutationRequest {
@@ -240,12 +245,31 @@ impl Op for OpenMembersScene {
         if !matches!(mode, MembersOnly) {
             return Err(scene_write_forbidden());
         }
+        let ordered = matches!(change, Change::Open { turn_days: Some(_), .. });
+        if ordered {
+            // Public profiles can host private scenes, but not a queue that memberTurn cannot read.
+            crate::member_overview::table(txn, &request.actor)
+                .await
+                .map_err(space_error)?;
+        }
         let receipt_key = request.receipt_key();
-        if let Some(result) = request.replay(txn, &receipt_key).await? {
+        if let Some(result) = request.replay::<MembersChanged>(txn, &receipt_key).await? {
+            if ordered {
+                request
+                    .actor
+                    .check_space_read(txn, &result.space)
+                    .await
+                    .map_err(space_error)?;
+            }
             return Ok(result);
         }
         let (scene, _, encoded, _) = request.prepare(change, txn).await?;
         let result = write_members(txn, &request.actor.world, scene, encoded, directory_label).await?;
+        if ordered {
+            crate::turns::opened_members(txn, &request.actor, &result)
+                .await
+                .map_err(space_error)?;
+        }
         request.finish(txn, receipt_key, &result.uri, &result).await?;
         Ok(result)
     }
@@ -427,7 +451,7 @@ async fn dispatch(
     method: &'static str,
     caller: Caller,
     input: Input,
-    member_character_cast: bool,
+    member_opening: bool,
 ) -> Result<Response, XrpcError> {
     if method == CONTROLS {
         let [(name, target)] = input.params.as_slice() else {
@@ -438,7 +462,8 @@ async fn dispatch(
         }
         let actor = Actor::from_caller(caller, world(target.clone())?).map_err(space_error)?;
         let mut controls = shard.run(Controls(actor)).await.map_err(internal)??;
-        controls.member_character_cast = member_character_cast.then_some(true);
+        controls.member_character_cast = member_opening.then_some(true);
+        controls.member_ordered_turns = member_opening.then_some(true);
         return Ok(Json(controls).into_response());
     }
     let request: Value = serde_json::from_slice(&input.body).map_err(invalid)?;
@@ -521,6 +546,7 @@ impl Op for Controls {
             ordered_turns: Some(true),
             character_cast: Some(true),
             member_character_cast: None,
+            member_ordered_turns: None,
             extra: serde_json::Map::new(),
         })
     }
@@ -884,11 +910,19 @@ impl MutationRequest {
         let Some(raw) = txn.get(key).await.map_err(internal)? else {
             return Ok(None);
         };
-        let receipt: Receipt<String, Value, Value> = serde_json::from_slice(&raw).map_err(internal)?;
+        // Older private openings stored a JSON object just like public ones.
+        let raw = if self.method == OPEN_MEMBERS && !raw.starts_with(b"{") {
+            Bytes::from(txn.open_application(key, &raw).map_err(internal)?)
+        } else {
+            raw
+        };
+        let receipt: Receipt<String, Value, Value> = serde_json::from_slice(&raw).map_err(|_| XrpcError::Internal)?;
         if receipt.method != self.method || receipt.request != self.request {
             return Err(invalid("operation ID was already used for a different request"));
         }
-        serde_json::from_value(receipt.result).map(Some).map_err(internal)
+        serde_json::from_value(receipt.result)
+            .map(Some)
+            .map_err(|_| XrpcError::Internal)
     }
 
     async fn prepare(
@@ -927,7 +961,13 @@ impl MutationRequest {
             request: self.request,
             result,
         };
-        txn.put(key, serde_json::to_vec(&receipt).map_err(internal)?.into());
+        let raw = serde_json::to_vec(&receipt).map_err(internal)?;
+        let value = if self.method == OPEN_MEMBERS {
+            txn.seal_application(&key, &raw).map_err(internal)?
+        } else {
+            raw
+        };
+        txn.put(key, value.into());
         Ok(())
     }
 }

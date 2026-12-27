@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { invalidateAll, replaceState } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { flushSync, onDestroy, onMount, tick } from 'svelte';
+	import { flushSync, onDestroy, onMount, tick, untrack } from 'svelte';
 	import Membership from '#lib/components/Membership.svelte';
 	import WorldManager from '#lib/world-management/WorldManager.svelte';
 	import MemberCharacters from '#lib/member-play/MemberCharacters.svelte';
@@ -16,7 +16,7 @@
 		type HostedWorld,
 		decodeMemberSceneStatus,
 		followMemberConsent,
-		readMemberScene,
+		isOpaqueMemberId,
 		selectMemberRoster,
 		startRosterConsent,
 		directoryEntries,
@@ -24,13 +24,28 @@
 		type MemberDirectory,
 		type MemberSceneChoice,
 		type MemberSceneOpening,
-		type MemberScenePage,
 		type MemberSceneStatus,
 		type Place
 	} from '#lib/member-play/api.js';
 	import MemberPostControls from '#lib/member-play/MemberPostControls.svelte';
 	import MemberSceneThread from '#lib/member-play/MemberSceneThread.svelte';
-	import { world } from '#lib/motet/world.js';
+	import MemberNav, { type Panel } from '#lib/member-play/MemberNav.svelte';
+	import MemberTheme from '#lib/member-play/MemberTheme.svelte';
+	import MemberOverview from '#lib/member-play/MemberOverview.svelte';
+	import MemberLore from '#lib/member-play/MemberLore.svelte';
+	import MemberTurn from '#lib/member-play/MemberTurn.svelte';
+	import Away from '#lib/away/Away.svelte';
+	import AllScenes from '#lib/member-play/AllScenes.svelte';
+	import RenewSession from '#lib/components/RenewSession.svelte';
+	import { consumeWorld } from '#lib/member-play/handoff.js';
+	import { reading, type Move } from '#lib/member-play/reading.svelte.js';
+	import {
+		hostedWorld,
+		readOverview,
+		resumeRoster,
+		type Overview,
+		type Target
+	} from '#lib/member-play/table.js';
 	import { worldHandle, worldLabel } from '#lib/motet/world-name.js';
 	import type { PageProps } from './$types';
 
@@ -58,20 +73,54 @@
 	let rosterApproval = $state('');
 	let sceneApproval = $state(false);
 	let composer = $state<MemberPostControls>();
-	let scene = $state.raw<MemberScenePage | null>(null);
+	const reader = reading();
+	const scene = $derived(reader.page);
+	let panel = $state<Panel>('Overview');
+	let table = $state.raw<Overview>();
+	let scenesOnly = $state(false);
+	let loading = $state.raw<AbortController>();
+	let resumeAttempt = $state<string>();
+	let waitingWorld = $state<string>();
+	let renew = $state(false);
+	let resumeReader = false;
+	let checkPending = $state(false);
+	let pausedPanel = $state(false);
+	let awayList = $state<Away>();
+	let lore = $state<MemberLore>();
+	let away = $state<Away>();
+	let turn = $state<MemberTurn>();
+	let allScenes = $state<AllScenes>();
+	let turnArchived = $state(false);
+	const readOnly = $derived(scene?.archived || table?.archived || turnArchived);
+
+	const inWorld = $derived(
+		!!table && table.actor === data.session?.did && table.world === worldInput
+	);
 
 	const canPreparePosting = $derived(
 		data.postingAvailable &&
 			scene &&
-			!scene.archived &&
+			(!readOnly || data.draftAvailable) &&
 			choice?.purpose === 'read' &&
 			choice.status === 'ready'
 	);
 
-	let laterPage = $state(false);
 	let pausedSelection = $state<string>();
 	let busy = $state(false);
-	const worldBusy = $derived(busy || !!sceneSetup?.isBusy());
+
+	const worldBusy = $derived(
+		busy ||
+			!!sceneSetup?.isBusy() ||
+			!!manager?.isBusy() ||
+			!!sheets?.isBusy() ||
+			!!composer?.isBusy() ||
+			!!turn?.isBusy() ||
+			!!allScenes?.isBusy() ||
+			!!lore?.isBusy() ||
+			!!away?.isBusy() ||
+			!!awayList?.isBusy()
+	);
+
 	let issue = $state('');
 	let hidden = $state(false);
 	let keepDraft = $state(false);
@@ -80,8 +129,6 @@
 	let main = $state<HTMLElement | null>(null);
 	let active = true;
 	let sceneGeneration = 0;
-
-	const pageRef = { world: 'motet' };
 
 	const directoryNote: Record<MemberDirectory, string> = {
 		empty: 'No scenes yet.',
@@ -92,16 +139,29 @@
 
 	function forgetScene(): void {
 		pausedSelection = undefined;
-		scene = null;
-		laterPage = false;
+		reader.clear();
+		turnArchived = false;
 		sceneApproval = false;
 	}
 
 	function canLeaveWorld(): boolean {
-		return !worldBusy && (!sceneSetup || sceneSetup.canLeave());
+		return (
+			!worldBusy &&
+			!roster?.isBusy() &&
+			(!sceneSetup || sceneSetup.canLeave()) &&
+			(!manager || manager.canLeave()) &&
+			(!sheets || sheets.canLeave()) &&
+			(!lore || lore.canLeave()) &&
+			(!away || away.canLeave())
+		);
 	}
 
 	function forgetWorld(keepSheet = false): void {
+		clearTable();
+		resumeReader = false;
+		pausedPanel = false;
+		resumeAttempt = undefined;
+		panel = 'Overview';
 		forgetScene();
 		worldInput = '';
 		invitationActor = '';
@@ -118,17 +178,63 @@
 		directory = null;
 	}
 
-	$effect(() => {
-		// New page data can belong to the next account. Only a reload opens this view again.
-		if (hidden) return;
+	// A layout refresh can supply a new object for the same session and choice.
+	// Never reset an editor just because another part of the page refreshed.
+	const account = $derived(data.session?.did);
+	let writer = $state<string>();
 
-		// Fresh AppView status may only prepare a visible choice, never take it.
-		openingAttempt = data.session ? opening.read(data.session.did) : null;
-		choice = data.session && privatePlay ? data.pending : null;
-		forgetWorld();
+	$effect(() => {
+		const did = account;
+		const pending = did && privatePlay ? data.pending : null;
+
+		untrack(() => {
+			if (hidden) {
+				if (writer !== did) forgetWorld();
+
+				return;
+			}
+
+			if (writer === did && privatePlay && (worldInput || choice || checkPending)) return;
+
+			installStatus(did, pending);
+		});
 	});
 
+	function installStatus(did: string | undefined, pending: MemberSceneChoice | null) {
+		writer = did;
+		sceneGeneration++;
+		forgetWorld();
+		checkPending = false;
+		openingAttempt = did ? opening.read(did) : null;
+		choice = pending;
+		waitingWorld = undefined;
+
+		if (choice) panel = 'Play';
+	}
+
+	async function checkRequest() {
+		const did = account;
+		const generation = sceneGeneration;
+
+		await invalidateAll();
+
+		if (!active || document.hidden || !did || did !== account || generation !== sceneGeneration)
+			return;
+
+		if (!privatePlay) {
+			issue = 'Couldn’t check your request. Try again.';
+
+			return;
+		}
+
+		installStatus(did, data.pending);
+
+		if (!choice) notice = 'No scene request is waiting.';
+		focusHeading();
+	}
+
 	onMount(() => {
+		const arriving = consumeWorld(data.session?.did ?? '');
 		const url = new URL(location.href);
 		const outcome = url.searchParams.get('consent');
 
@@ -136,10 +242,15 @@
 			replaceState(resolve('/play/continue'), {});
 
 			if (outcome === 'denied' || outcome === 'retry') notice = 'Approval didn’t complete.';
-			else if (outcome === 'granted' && !data.pending)
-				notice = 'Approval received. Choose your World again.';
+			else if (outcome === 'granted' && !data.pending) {
+				const attempt = url.searchParams.get('consentAttempt');
+
+				if (data.tableAvailable && attempt && isOpaqueMemberId(attempt)) resumeAttempt = attempt;
+				else notice = 'Approval received. Choose your World again.';
+			}
 		}
 
+		if (arriving && !outcome) fromHome(arriving);
 		const controller = new AbortController();
 		const { signal } = controller;
 		window.addEventListener('motet:stale-account', () => hidePrivateView(true), { signal });
@@ -150,12 +261,15 @@
 
 	onDestroy(() => {
 		active = false;
+		loading?.abort();
+		reader.clear();
 	});
 
 	// Another tab can change the account without asking about this draft. Keep the text out
 	// of sight until the account guard confirms the same writer and they ask for it.
 	function hidePrivateView(keep = false): void {
 		active = false;
+		sceneGeneration++;
 		flushSync(() => {
 			if (keep) composer?.recoverText();
 			keepDraft = keep && !!composer;
@@ -164,17 +278,26 @@
 			busy = false;
 			issue = '';
 			notice = '';
-			forgetWorld(keep && sheets?.suspend());
+
+			if (keep && (lore || away || manager)) {
+				checkPending ||= !!choice;
+				pausePanel();
+			} else forgetWorld(keep && sheets?.suspend());
+
 			choice = null;
 		});
 	}
 
 	function focusHeading(): void {
-		void tick().then(() => main?.querySelector<HTMLElement>('[data-member-heading]')?.focus());
+		void tick().then(() => {
+			if (!main || document.hidden) return;
+			const target = main.querySelector<HTMLElement>('[data-member-heading]');
+			(target ?? main).focus();
+		});
 	}
 
 	async function run(action: () => Promise<void>): Promise<void> {
-		if (busy || !active) return;
+		if (busy || !active || document.hidden) return;
 
 		busy = true;
 		issue = '';
@@ -189,10 +312,314 @@
 		}
 	}
 
+	function clearTable() {
+		loading?.abort();
+		loading = undefined;
+		table = undefined;
+		scenesOnly = false;
+		renew = false;
+	}
+
+	// These components own the only in-tab copies. Never restore an editor
+	// from the roster or a cookie alone. Each needs its own fresh grant.
+	function pausePanel() {
+		clearTable();
+		forgetScene();
+		pausedPanel = true;
+		selectedWorld = undefined;
+		lore?.suspend();
+		away?.conceal();
+		awayList?.conceal();
+		manager?.pause();
+		sheets?.suspend();
+		sceneSetup?.suspend();
+	}
+
+	function denied() {
+		if (!active) return;
+		sceneGeneration++;
+		checkPending ||= !!choice;
+		composer?.recoverText();
+		choice = null;
+
+		if (lore || away || manager || sheets || sceneSetup) pausePanel();
+		else forgetWorld();
+
+		issue = 'World access could not be confirmed. Check your account and membership.';
+		focusHeading();
+	}
+
+	// A selector from Home, a roster reply or a scene is never a membership grant.
+	async function showTable(target: Target) {
+		const actor = data.session?.did;
+
+		const restoring = hidden && pausedPanel && actor === writer && target.world === worldInput;
+
+		if (!actor || !privatePlay || (!active && !restoring) || document.hidden) return;
+
+		if (!data.tableAvailable) {
+			// Older hosts have no member overview. The owner editor checks its own grant.
+			if (restoring && manager) {
+				hidden = false;
+				active = true;
+				pausedPanel = false;
+				manager.resume();
+			}
+
+			return;
+		}
+
+		loading?.abort();
+		const request = new AbortController();
+		loading = request;
+
+		// Enabling posting replaces the read choice while its overview may still be in flight.
+		const current = () =>
+			!request.signal.aborted &&
+			(target.id === undefined || target.id === choice?.id) &&
+			(active || restoring) &&
+			!document.hidden &&
+			actor === data.session?.did;
+
+		try {
+			const fresh = await readOverview(actor, target, request.signal);
+
+			if (!current()) return;
+
+			if (restoring) {
+				hidden = false;
+				active = true;
+			}
+
+			if ((worldInput && worldInput !== fresh.world) || ((manage || canOpen) && !fresh.owner)) {
+				denied();
+
+				return;
+			}
+
+			if (pausedPanel) {
+				pausedPanel = false;
+				issue = '';
+				lore?.resume();
+				away?.resume();
+				awayList?.resume();
+				manager?.resume();
+			}
+
+			scenesOnly = false;
+			table = fresh;
+			worldInput = fresh.world;
+			membership = fresh.owner ? 'owner' : 'member';
+			membersOnly = true;
+			archived = fresh.archived;
+			renew = false;
+		} catch (error) {
+			if (!current()) return;
+			table = undefined;
+			// Some older Worlds have public profiles and members-only scenes, but no private overview.
+			scenesOnly =
+				!pausedPanel &&
+				(panel === 'Overview' || panel === 'Play') &&
+				error instanceof XrpcError &&
+				error.status === 501 &&
+				error.error === 'NotSupported';
+
+			if (scenesOnly) {
+				selectedWorld = undefined;
+				renew = false;
+			} else if (error instanceof XrpcError && error.error === 'OAuthSessionRequired') renew = true;
+			else if (
+				error instanceof XrpcError &&
+				(error.status === 401 || error.error === 'AuthRequired')
+			)
+				window.dispatchEvent(new Event('motet:stale-account'));
+			else if (restoring)
+				issue = 'Couldn’t confirm World access. Check your account and try again.';
+			else if (error instanceof XrpcError && [403, 404].includes(error.status)) denied();
+			else issue = 'Couldn’t load World details. Check access again.';
+		} finally {
+			if (loading === request) loading = undefined;
+		}
+	}
+
+	function changePanel(next: Panel) {
+		if (!table || !active || document.hidden || !data.session || !canLeaveWorld()) return;
+
+		if (next === panel && (next !== 'Play' || choice || directory !== null)) return;
+
+		if (next === 'Manage World' && !table.owner) return;
+		const did = table.world;
+		issue = '';
+		notice = '';
+		canOpen = false;
+		characters = undefined;
+		manage = false;
+		const reopen = !!pausedSelection || resumeReader;
+
+		if (scene) {
+			resumeReader = true;
+			pauseScene();
+		}
+
+		panel = next;
+
+		if (next === 'Play') {
+			invitationActor = '';
+			const pending = choice;
+
+			if (pending) {
+				if (pending.status === 'ready' && reopen) void run(() => viewScene(pending));
+				else focusHeading();
+			} else void run(() => checkWorld(did));
+
+			return;
+		}
+
+		// Only a deliberate trip to Play may reserve the sole scene.
+		directory = null;
+		labels = [];
+		invitationActor = data.session.did;
+
+		if (next === 'Characters') characters = { actor: invitationActor, world: did };
+
+		if (next === 'Manage World') manage = true;
+		focusHeading();
+	}
+
+	function returnToWorld() {
+		if (table) changePanel('Overview');
+		else if (pausedPanel) goBack();
+		else {
+			if (!canLeaveWorld()) return;
+			setMembership('');
+			manage = false;
+			characters = undefined;
+			panel = 'Overview';
+			focusHeading();
+		}
+	}
+
+	function goBack() {
+		if (!canLeaveWorld() || (composer && !composer.canLeave())) return;
+
+		if (choice) {
+			panel = 'Play';
+			characters = undefined;
+			manage = false;
+			canOpen = false;
+			forgetScene();
+			clearTable();
+		} else forgetWorld();
+		focusHeading();
+	}
+
+	function fromHome(did: string) {
+		if (!data.session || !active || !hostedWorld(did)) return;
+
+		if (choice) {
+			waitingWorld = did;
+			notice = 'Finish or cancel your current scene request before opening another World.';
+
+			return;
+		}
+
+		worldInput = did;
+		invitationActor = data.session.did;
+		panel = 'Overview';
+		focusHeading();
+	}
+
+	async function returnToScenes() {
+		const actor = data.session?.did;
+
+		if (!actor || !resumeAttempt || choice) return;
+		const attempt = resumeAttempt;
+		const current = sceneGeneration;
+
+		try {
+			const did = await resumeRoster(actor, attempt);
+
+			if (!active || data.session?.did !== actor || current !== sceneGeneration || document.hidden)
+				return;
+			resumeAttempt = undefined;
+			await checkWorld(did);
+		} catch {
+			if (active && current === sceneGeneration)
+				issue = 'Couldn’t resume that request. Choose your World below.';
+		}
+	}
+
+	function chooseDirectoryEntry(selected: MemberSceneChoice) {
+		if (!active || document.hidden || choice) return;
+		checkPending = false;
+		labels = [];
+		choice = selected;
+		focusHeading();
+	}
+
+	function directoryError(did: string, fault: XrpcError | null) {
+		if (!active || document.hidden) return;
+
+		if (fault?.status === 401 || fault?.error === 'AuthRequired') {
+			window.dispatchEvent(new Event('motet:stale-account'));
+
+			return;
+		}
+
+		forgetWorld();
+		checkPending = false;
+
+		if (fault?.status === 403 && fault.error === 'ConsentRequired') rosterApproval = did;
+		else if (fault?.status === 409 && fault.error === 'ContinuationInUse') {
+			checkPending = true;
+			issue = 'Finish or cancel your other member access request before trying again.';
+		} else if (fault && fault.status >= 400 && fault.status < 500) {
+			issue = 'This directory is no longer available. Check member access again.';
+		} else {
+			checkPending = true;
+			issue = 'We couldn’t confirm your scene request. Check whether it went through.';
+		}
+
+		focusHeading();
+	}
+
+	function visibilityChanged() {
+		if (!active) return;
+
+		if (!document.hidden) {
+			// Membership refreshes its own roster. A directory lookup, by
+			// contrast, can select a scene, so wait for an explicit action.
+			if (
+				worldInput &&
+				membership &&
+				membersOnly &&
+				(panel !== 'Overview' || canOpen) &&
+				(!choice || panel !== 'Play') &&
+				!pausedPanel
+			)
+				void showTable({ world: worldInput });
+
+			return;
+		}
+
+		sceneGeneration++;
+		flushSync(() => {
+			clearTable();
+			selectedWorld = undefined;
+			waitingWorld = undefined;
+			checkPending ||= !choice && (!!allScenes?.isBusy() || busy);
+			labels = [];
+			directory = null;
+
+			if (choice?.status === 'ready') pauseScene();
+		});
+	}
+
 	function selectWorld(item: HostedWorld): void {
 		if (busy || !data.session || !active) return;
 		issue = '';
 		notice = '';
+		resumeAttempt = undefined;
 		worldInput = item.did;
 		selectedWorld = item;
 		invitationActor = data.session.did;
@@ -209,10 +636,26 @@
 				: undefined;
 
 		if (status !== 'owner' || !membersOnly) canOpen = false;
+
+		if (status === 'outside') {
+			const pending = choice;
+
+			if (pending) {
+				composer?.recoverText();
+				checkPending = true;
+			}
+
+			choice = null;
+			forgetWorld();
+			notice = 'You’re not a member of this World.';
+		} else if (membersOnly && (status === 'owner' || status === 'member')) {
+			void showTable({ world: worldInput });
+		} else clearTable();
 	}
 
 	async function checkOpeningAccess(): Promise<void> {
 		const did = worldInput;
+		const generation = sceneGeneration;
 
 		if (archived || roster?.isBusy() || membership !== 'owner' || !membersOnly || !privatePlay)
 			return;
@@ -222,6 +665,8 @@
 		if (
 			!active ||
 			actor !== data.session?.did ||
+			generation !== sceneGeneration ||
+			document.hidden ||
 			worldInput !== did ||
 			archived ||
 			membership !== 'owner' ||
@@ -290,7 +735,7 @@
 	async function enterWorld(findScenes: boolean): Promise<void> {
 		const did = worldInput.trim();
 
-		if (!/^did:plc:[2-7a-z]{24}$/.test(did)) {
+		if (!hostedWorld(did)) {
 			issue = 'Enter the World DID you were given.';
 
 			return;
@@ -310,64 +755,71 @@
 	async function checkWorld(did: string, labelChoice?: string): Promise<void> {
 		const actor = data.session?.did;
 
+		if (!actor || choice || document.hidden) return;
+		const generation = sceneGeneration;
+
+		const current = () =>
+			active &&
+			generation === sceneGeneration &&
+			privatePlay &&
+			actor === data.session?.did &&
+			!document.hidden;
+
 		forgetWorld();
 
 		try {
 			const result = await selectMemberRoster(did, labelChoice);
 
-			if (!active || !privatePlay || actor !== data.session?.did) return;
-
+			if (!current()) return;
+			checkPending = false;
 			const pending = decodeMemberSceneStatus({ pending: result.pending ?? null })?.pending;
 
 			if (
 				!Object.hasOwn(directoryNote, result.directory) ||
 				(labelChoice !== undefined && result.directory !== 'sole') ||
-				(result.directory === 'sole' && !pending)
+				(result.directory === 'sole') !== !!pending
 			)
 				throw new Error('Unconfirmed directory');
 
-			forgetWorld();
-
-			if (result.directory === 'multiple' && result.choices?.length) {
+			if (result.directory === 'multiple' && result.choices?.length)
 				labels = directoryEntries(result.choices);
-				worldInput = did;
-			}
-
+			worldInput = did;
 			directory = result.directory;
+			panel = 'Play';
 
-			if (result.directory === 'sole' && pending) choice = pending;
+			if (pending) choice = pending;
+
+			if (data.tableAvailable) void showTable({ world: did });
 			focusHeading();
 		} catch (error) {
-			if (!active || !privatePlay || actor !== data.session?.did) return;
-
-			const fault = error instanceof XrpcError ? error : null;
-
-			if (fault?.status === 403 && fault.error === 'ConsentRequired') {
-				rosterApproval = did;
-				focusHeading();
-			} else if (fault?.status === 404 && fault.error === 'NotFound') {
-				issue = labelChoice
-					? 'This scene is no longer available. Check member access again.'
-					: 'Member access could not be confirmed for that World.';
-			} else if (fault?.status === 409 && fault.error === 'ContinuationInUse') {
-				issue = 'Finish or cancel your other member access request before trying again.';
-			} else {
-				issue = 'We couldn’t check member access. Try again later.';
-			}
+			if (!current()) return;
+			directoryError(did, error instanceof XrpcError ? error : null);
 		}
 	}
 
 	async function approveRoster(did: string): Promise<void> {
 		const reply = await startRosterConsent(did);
 
-		if (!active || followMemberConsent(reply.authorizeUrl)) return;
+		if (
+			!active ||
+			document.hidden ||
+			rosterApproval !== did ||
+			followMemberConsent(reply.authorizeUrl)
+		)
+			return;
 		await checkWorld(did);
 	}
 
 	async function approveScene(selected: MemberSceneChoice): Promise<void> {
 		const reply = await changeMemberChoice('consent', selected);
 
-		if (!active || followMemberConsent(reply.authorizeUrl)) return;
+		if (
+			!active ||
+			choice !== selected ||
+			document.hidden ||
+			followMemberConsent(reply.authorizeUrl)
+		)
+			return;
 		const status = decodeMemberSceneStatus(reply);
 
 		if (!status?.pending) throw new Error('Unconfirmed approval');
@@ -385,7 +837,7 @@
 		} catch (error) {
 			if (!active || choice !== selected) return;
 
-			if (error instanceof XrpcError && expireScene(selected.id, error.error)) return;
+			if (error instanceof XrpcError && expireScene(selected.id, error.error, error.status)) return;
 			throw error;
 		}
 
@@ -432,21 +884,37 @@
 		}
 
 		if (!active || choice !== selected || actor !== data.session?.did) return;
+		checkPending = false;
 
 		if (selected.status === 'opening' && actor && attempt) clearOpening(actor, attempt);
 		choice = null;
 		forgetWorld();
+
+		if (waitingWorld) {
+			const target = waitingWorld;
+			waitingWorld = undefined;
+			fromHome(target);
+		}
+
 		focusHeading();
 	}
 
-	function expireScene(id: string, code: string): boolean {
+	function expireScene(id: string, code: string, status = 0): boolean {
+		if (code === 'AuthRequired' || status === 401) {
+			window.dispatchEvent(new Event('motet:stale-account'));
+
+			return true;
+		}
+
 		if (
 			choice?.id !== id ||
-			!['NotFound', 'ConsentRequired', 'AuthRequired', 'NotSupported'].includes(code)
+			(![403, 404].includes(status) &&
+				!['NotFound', 'Forbidden', 'ConsentRequired', 'NotSupported'].includes(code))
 		)
 			return false;
 
 		if (choice.purpose === 'post') composer?.recoverText();
+		checkPending = true;
 		choice = null;
 		forgetWorld();
 
@@ -463,7 +931,24 @@
 		if (choice?.purpose === 'post') pausedSelection = choice.id;
 	}
 
-	async function viewScene(selected: MemberSceneChoice, after?: Place): Promise<void> {
+	async function mark(selected: MemberSceneChoice, place: Place) {
+		const actor = data.session?.did;
+
+		if (!actor || !data.progressAvailable || selected !== choice || !scene || document.hidden)
+			return;
+
+		try {
+			await reader.update(actor, selected.id, place);
+		} catch (error) {
+			if (active && selected === choice && error instanceof XrpcError)
+				expireScene(selected.id, error.error, error.status);
+		}
+	}
+
+	async function viewScene(
+		selected: MemberSceneChoice,
+		move: Move = { kind: 'first' }
+	): Promise<void> {
 		if (selected.status === 'selected') {
 			sceneApproval = true;
 			focusHeading();
@@ -471,45 +956,47 @@
 			return;
 		}
 
-		if (selected.status !== 'ready' || document.hidden) return;
+		const actor = data.session?.did;
+
+		if (!actor || selected.status !== 'ready' || choice !== selected || document.hidden) return;
 		const generation = sceneGeneration;
 
-		try {
-			const result = await readMemberScene(selected.id, after);
+		const current = () =>
+			active &&
+			choice === selected &&
+			generation === sceneGeneration &&
+			actor === data.session?.did;
 
-			if (!active || choice !== selected || generation !== sceneGeneration) return;
-			scene = result;
+		try {
+			const loaded = await reader.load(actor, selected, data.progressAvailable === true, move);
+
+			if (!current() || !loaded) return;
 			pausedSelection = undefined;
-			laterPage = after !== undefined;
+			resumeReader = false;
+			turnArchived = false;
+			panel = 'Play';
+
+			if (data.tableAvailable) void showTable({ id: selected.id });
 			focusHeading();
 		} catch (error) {
-			if (!active || choice !== selected || generation !== sceneGeneration) return;
+			if (!current()) return;
 			const code = error instanceof XrpcError ? error.error : '';
 
-			if (expireScene(selected.id, code)) return;
+			if (error instanceof XrpcError && expireScene(selected.id, error.error, error.status)) return;
 			pauseScene();
 
-			if (code === 'ContinuationInUse') {
+			if (move.kind === 'published')
+				issue = 'Your post was published. We couldn’t refresh the scene.';
+			else if (code === 'ContinuationInUse')
 				issue = 'Another member access request is in progress.';
-			} else {
-				issue = 'We couldn’t load the scene. Try again later.';
-			}
-
+			else issue = 'We couldn’t load the scene. Try again later.';
 			focusHeading();
 		}
 	}
 </script>
 
 <svelte:head><title>Member access · Motet</title></svelte:head>
-<svelte:document
-	onvisibilitychange={() => {
-		// The account guard checks identity on return, not current scene access.
-		if (document.hidden && choice?.status === 'ready') {
-			sceneGeneration++;
-			flushSync(pauseScene);
-		}
-	}}
-/>
+<svelte:document onvisibilitychange={visibilityChanged} />
 <svelte:window
 	onpagehide={() => hidePrivateView()}
 	onpageshow={(event) => {
@@ -517,17 +1004,41 @@
 	}}
 />
 
-<div {@attach world(pageRef)} class="m-world__root">
+<MemberTheme details={inWorld ? table?.details : undefined}>
 	<main
 		class="m-world__page member-page"
 		id="main-content"
 		tabindex="-1"
 		bind:this={main}
 		aria-busy={worldBusy}
+		class:table-page={inWorld}
 	>
+		{#if !hidden && inWorld && table}
+			<MemberNav
+				world={table.world}
+				name={table.details.displayName}
+				handle={selectedWorld && worldHandle(selectedWorld)}
+				active={panel}
+				owner={table.owner}
+				archived={table.archived}
+				disabled={worldBusy || !!roster?.isBusy()}
+				onchange={changePanel}
+				onleave={goBack}
+			/>
+		{/if}
 		{#if hidden}
 			<h1 class="m-world__sceneTitle">Member access</h1>
-			<p role="alert">Reload to check your account.</p>
+			{#if pausedPanel}
+				<p>Sign back in to the same account to continue editing in this tab.</p>
+				<button
+					type="button"
+					class="m-button m-button--variant_filled"
+					disabled={!!loading || account !== writer}
+					onclick={() => showTable({ world: worldInput })}>Check World access</button
+				>
+			{:else}
+				<p role="alert">Reload to check your account.</p>
+			{/if}
 			<button
 				class="m-button m-button--variant_outline"
 				type="button"
@@ -540,38 +1051,138 @@
 					onclick={() => (showDraft = true)}>Show draft text</button
 				>
 			{/if}
+		{/if}
+		{#if panel === 'Lore' && data.session && invitationActor === account && worldInput}
+			{#if !hidden}<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>Lore</h1>{/if}
+			{#key `${data.session.did}/${worldInput}`}
+				<MemberLore
+					bind:this={lore}
+					actor={data.session.did}
+					world={worldInput}
+					{archived}
+					onDenied={denied}
+				/>
+			{/key}
+		{:else if panel === 'Away' && data.session && invitationActor === account && worldInput}
+			{#if !hidden}<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>Away</h1>{/if}
+			{#key `${data.session.did}/${worldInput}`}
+				<Away
+					bind:this={away}
+					actor={data.session.did}
+					world={worldInput}
+					{archived}
+					membersOnly
+					onDenied={denied}
+				/>
+				<Away
+					bind:this={awayList}
+					list
+					actor={data.session.did}
+					world={worldInput}
+					{archived}
+					membersOnly
+					onDenied={denied}
+				/>
+			{/key}
+		{:else if manage && data.session && invitationActor === data.session.did && membership === 'owner' && membersOnly && privatePlay}
+			{#if !hidden}<header class="m-world__sceneHeader">
+					<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>Manage World</h1>
+				</header>
+				<button
+					class="m-button m-button--variant_text"
+					type="button"
+					onclick={returnToWorld}
+					disabled={worldBusy}
+				>
+					<span class="m-icon" aria-hidden="true">arrow_back</span> Back to World
+				</button>{/if}
+			<div class="private-manager">
+				{#key `${data.session.did}/${worldInput}`}
+					<WorldManager
+						bind:this={manager}
+						world={worldInput}
+						actor={data.session.did}
+						membersOnly
+						onDenied={denied}
+						onSaved={() => showTable({ world: worldInput })}
+					/>
+				{/key}
+			</div>
+		{:else if hidden}
+			<!-- No other private view can outlive the account guard. -->
 		{:else if scene && choice && data.session}
 			{@const selected = choice}
+			{@const locked = worldBusy || !!roster?.isBusy()}
+			{#if data.tableAvailable && !scenesOnly}
+				{#key scene}
+					<MemberTurn
+						bind:this={turn}
+						actor={data.session.did}
+						id={selected.id}
+						archived={!!readOnly}
+						disabled={busy || !!composer?.isBusy()}
+						onArchive={() => (turnArchived = true)}
+						onDenied={() => expireScene(selected.id, 'Forbidden')}
+					/>
+				{/key}
+			{/if}
+			{#if reader.warning}<p role="alert">{reader.warning}</p>{/if}
+			{#if reader.beyondPage}
+				{@const after = reader.beyondPage}
+				<button
+					class="m-button m-button--variant_outline"
+					type="button"
+					disabled={locked}
+					onclick={() => run(() => viewScene(selected, { kind: 'next', after }))}
+					>Continue from saved place</button
+				>
+			{/if}
 			<MemberSceneThread
 				actor={data.session.did}
+				selection={selected.id}
 				{scene}
-				{laterPage}
-				{busy}
+				laterPage={reader.later}
+				busy={locked}
+				bookmark={reader.bookmark}
 				onback={() => {
 					if (composer && !composer.canLeave()) return;
 					forgetScene();
 					focusHeading();
 				}}
-				onpage={(after) => run(() => viewScene(selected, after))}
+				onpage={(after) =>
+					run(() => viewScene(selected, after ? { kind: 'next', after } : { kind: 'first' }))}
+				onprevious={reader.previous
+					? () => run(() => viewScene(selected, { kind: 'previous' }))
+					: undefined}
+				onrefresh={() => run(() => viewScene(selected, { kind: 'refresh' }))}
+				onmark={data.progressAvailable ? (place) => run(() => mark(selected, place)) : undefined}
 			/>
 			{#if canPreparePosting}
+				{#if readOnly}<p class="m-field__help">
+						To copy or delete a saved draft, approve reading and posting for this scene. You can’t
+						post while the World is archived.
+					</p>{/if}
 				<button
 					class="m-button m-button--variant_outline"
 					type="button"
 					onclick={() => run(() => preparePosting(selected))}
-					disabled={busy}>Enable posting</button
+					disabled={locked}>{readOnly ? 'Access saved draft' : 'Enable posting'}</button
 				>
 			{/if}
 		{:else}
-			<header class="m-world__sceneHeader">
-				<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>
-					{directory !== null
-						? 'World scenes'
-						: selectedWorld
-							? worldLabel(selectedWorld)
-							: 'Member access'}
-				</h1>
-			</header>
+			{#if !inWorld || panel !== 'Overview'}
+				<header class="m-world__sceneHeader">
+					<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>
+						{panel === 'Characters'
+							? panel
+							: panel === 'Play' && (directory !== null || inWorld)
+								? 'World scenes'
+								: selectedWorld
+									? worldLabel(selectedWorld)
+									: 'Member access'}
+					</h1>
+				</header>
+			{/if}
 			{#if data.sessionUnavailable}
 				<p>We couldn’t check your sign-in. Try again later.</p>
 			{:else if !data.session}
@@ -584,7 +1195,7 @@
 				<p>Member access isn’t available here.</p>
 			{:else if composer?.recovering()}
 				<p role="alert">Scene access could not be confirmed.</p>
-			{:else if choice}
+			{:else if choice && panel === 'Play'}
 				{@const selected = choice}
 				{#if directory !== null}<p>Member access confirmed.</p>{/if}
 				{#if sceneApproval && selected.status === 'selected'}
@@ -614,7 +1225,7 @@
 					<button
 						class="m-button m-button--variant_outline"
 						type="button"
-						onclick={() => run(invalidateAll)}
+						onclick={() => run(checkRequest)}
 						disabled={busy}>Check approval</button
 					>
 				{:else if selected.status === 'opening'}
@@ -636,7 +1247,7 @@
 					<button
 						class="m-button m-button--variant_outline"
 						type="button"
-						onclick={() => run(invalidateAll)}
+						onclick={() => run(checkRequest)}
 						disabled={busy}>Check status</button
 					>
 					<p class="m-field__help">Cancelling this request won’t undo a scene opening.</p>
@@ -649,7 +1260,7 @@
 					onclick={() => run(() => cancelChoice(selected))}
 					disabled={busy}>Cancel request</button
 				>
-			{:else if directory !== null}
+			{:else if directory !== null && panel === 'Play'}
 				<p>Member access confirmed.</p>
 				{#if labels.length}
 					<section class="scene-directory" aria-labelledby="shared-scenes">
@@ -659,13 +1270,25 @@
 							<button
 								class="m-button m-button--variant_outline"
 								type="button"
-								disabled={busy}
+								disabled={worldBusy}
 								onclick={() => run(() => checkWorld(worldInput, entry.choice))}
 								>{entry.label}</button
 							>
 						{/each}
 					</section>
-				{:else if directoryNote[directory]}<p>{directoryNote[directory]}</p>{/if}
+				{:else if directoryNote[directory] && (directory === 'empty' || !data.tableAvailable)}<p>
+						{directoryNote[directory]}
+					</p>{/if}
+				{#if data.tableAvailable && directory !== 'empty'}
+					<AllScenes
+						bind:this={allScenes}
+						actor={data.session.did}
+						world={worldInput}
+						disabled={busy}
+						onselect={chooseDirectoryEntry}
+						onfailure={directoryError}
+					/>
+				{/if}
 				<button
 					class="m-button m-button--variant_text"
 					type="button"
@@ -673,7 +1296,14 @@
 						forgetWorld();
 						focusHeading();
 					}}
-					disabled={busy}>Open a different World</button
+					disabled={worldBusy}>Open a different World</button
+				>
+			{:else if panel === 'Play' && !choice && worldInput && membersOnly && data.tableAvailable}
+				<button
+					class="m-button m-button--variant_filled"
+					type="button"
+					disabled={worldBusy}
+					onclick={() => run(() => checkWorld(worldInput))}>Find scenes</button
 				>
 			{:else if rosterApproval}
 				{@const selected = rosterApproval}
@@ -695,26 +1325,10 @@
 				>
 			{:else if characters}
 				<!-- Keep a paused editor mounted outside the World navigation. -->
-			{:else if manage && invitationActor === data.session.did && membership === 'owner' && membersOnly && privatePlay}
-				<button
-					class="m-button m-button--variant_text"
-					type="button"
-					onclick={() => {
-						if (manager && !manager.canLeave()) return;
-						setMembership('');
-						manage = false;
-						focusHeading();
-					}}
-				>
-					<span class="m-icon" aria-hidden="true">arrow_back</span> Back to World
-				</button>
-				<div class="private-manager">
-					<WorldManager bind:this={manager} world={worldInput} actor={data.session.did} />
-				</div>
 			{:else if invitationActor === data.session.did}
 				{@const target = worldInput}
 				{@const handle = selectedWorld && worldHandle(selectedWorld)}
-				{#if selectedWorld?.displayName && handle}<p class="m-field__help">
+				{#if !inWorld && selectedWorld?.displayName && handle}<p class="m-field__help">
 						@{handle}
 					</p>{/if}
 				{#if membersOnly === false}
@@ -724,37 +1338,60 @@
 						>View public World</a
 					>
 				{:else if membersOnly === true && privatePlay && (membership === 'owner' || membership === 'member')}
-					<button
-						class="m-button m-button--variant_filled"
-						type="button"
-						disabled={worldBusy}
-						onclick={() => {
-							if (canLeaveWorld()) void run(() => checkWorld(worldInput));
-						}}>Find scenes</button
-					>
-					<button
-						class="m-button m-button--variant_outline"
-						type="button"
-						disabled={worldBusy || roster?.isBusy()}
-						onclick={() => {
-							if (!canLeaveWorld()) return;
-							canOpen = false;
-							characters = { actor: invitationActor, world: worldInput };
-							focusHeading();
-						}}><span class="m-icon" aria-hidden="true">person</span>Characters</button
-					>
-					{#if membership === 'owner'}
+					{#if table && inWorld}
+						<div class="overview">
+							<MemberOverview
+								world={table.world}
+								details={table.details}
+								{archived}
+								owner={table.owner}
+								onplay={() => changePanel('Play')}
+							/>
+						</div>
+					{:else if !data.tableAvailable || scenesOnly}
+						<button
+							class="m-button m-button--variant_filled"
+							type="button"
+							disabled={worldBusy || roster?.isBusy()}
+							onclick={() => {
+								if (canLeaveWorld()) void run(() => checkWorld(worldInput));
+							}}>Find scenes</button
+						>
+					{:else if loading}<p role="status">Checking World access…</p>
+					{:else if !renew}
 						<button
 							class="m-button m-button--variant_outline"
 							type="button"
-							disabled={worldBusy}
+							onclick={() => showTable({ world: worldInput })}>Check World access</button
+						>
+					{/if}
+					{#if !data.tableAvailable}
+						<button
+							class="m-button m-button--variant_outline"
+							type="button"
+							disabled={worldBusy || roster?.isBusy()}
 							onclick={() => {
 								if (!canLeaveWorld()) return;
 								canOpen = false;
-								manage = true;
+								characters = { actor: invitationActor, world: worldInput };
 								focusHeading();
-							}}><span class="m-icon" aria-hidden="true">tune</span>Manage World</button
+							}}><span class="m-icon" aria-hidden="true">person</span>Characters</button
 						>
+						{#if membership === 'owner'}
+							<button
+								class="m-button m-button--variant_outline"
+								type="button"
+								disabled={worldBusy}
+								onclick={() => {
+									if (!canLeaveWorld()) return;
+									canOpen = false;
+									manage = true;
+									focusHeading();
+								}}><span class="m-icon" aria-hidden="true">tune</span>Manage World</button
+							>
+						{/if}
+					{/if}
+					{#if membership === 'owner' && !choice}
 						{#if archived}<p>This World is archived.</p>{/if}
 						{#if canOpen}
 							<!-- An archive must not unmount a draft or an unconfirmed opening. -->
@@ -776,7 +1413,7 @@
 									focusHeading();
 								}}>Close scene setup</button
 							>
-						{:else if !archived}
+						{:else if !archived && (!data.tableAvailable || inWorld)}
 							<button
 								type="button"
 								class="m-button m-button--variant_outline"
@@ -795,6 +1432,7 @@
 				{#key `${target}/${invitationActor}`}
 					<Membership
 						bind:this={roster}
+						privatePortal
 						disabled={canOpen || (membership === 'owner' && busy)}
 						world={target}
 						actor={data.session.did}
@@ -804,16 +1442,12 @@
 						}}
 					/>
 				{/key}
-				<button
-					class="m-button m-button--variant_text"
-					type="button"
-					disabled={worldBusy}
-					onclick={() => {
-						if (!canLeaveWorld()) return;
-						forgetWorld();
-						focusHeading();
-					}}>Back to member access</button
-				>
+				{#if !inWorld}<button
+						class="m-button m-button--variant_text"
+						type="button"
+						disabled={worldBusy}
+						onclick={goBack}>Back to member access</button
+					>{/if}
 			{:else}
 				{#if !privatePlay}
 					<p>
@@ -821,6 +1455,14 @@
 							? 'Members-only scenes aren’t available for this account.'
 							: 'We couldn’t check access to members-only scenes. Try again later.'}
 					</p>
+				{/if}
+				{#if resumeAttempt && privatePlay}
+					<button
+						class="m-button m-button--variant_filled"
+						type="button"
+						disabled={busy}
+						onclick={() => run(returnToScenes)}>Continue to scenes</button
+					>
 				{/if}
 				{#key `${data.session.did}/${data.memberPlay}`}
 					<MemberWorlds actor={data.session.did} disabled={busy} onselect={selectWorld} />
@@ -876,11 +1518,7 @@
 				bind:this={sheets}
 				player={data.session}
 				world={characters.world}
-				onback={() => {
-					setMembership('');
-					characters = undefined;
-					focusHeading();
-				}}
+				onback={returnToWorld}
 			/>
 		{/if}
 		{#if (!hidden || keepDraft) && privatePlay && data.postingAvailable && data.session}
@@ -890,22 +1528,63 @@
 				{#key data.session.did}
 					<MemberPostControls
 						bind:this={composer}
+						readerBusy={busy}
 						actor={data.session.did}
 						selection={selected?.id ?? null}
-						archived={scene?.archived}
+						archived={!!readOnly}
+						protectedDraft={data.draftAvailable === true}
+						concealed={(panel !== 'Play' && !!choice && !hidden) || (hidden && !showDraft)}
 						memberRoles={scene?.memberRoles}
 						{pausedSelection}
 						onsenderror={expireScene}
-						onrefresh={selected ? () => run(() => viewScene(selected)) : undefined}
+						onrefresh={selected
+							? (place) =>
+									run(() =>
+										viewScene(selected, place ? { kind: 'published', place } : { kind: 'refresh' })
+									)
+							: undefined}
 					/>
 				{/key}
 			</div>
 		{/if}
+		{#if !hidden && !table && !scenesOnly && panel !== 'Overview' && data.session && data.tableAvailable && worldInput}
+			<div class="recheck">
+				{#if loading}<p role="status">Checking World access…</p>
+				{:else if !renew}
+					<button
+						type="button"
+						class="m-button m-button--variant_outline"
+						disabled={worldBusy}
+						onclick={() => showTable({ world: worldInput })}>Check World access</button
+					>
+				{/if}
+				<button
+					type="button"
+					class="m-button m-button--variant_text"
+					disabled={worldBusy}
+					onclick={goBack}
+				>
+					Back to member access
+				</button>
+			</div>
+		{/if}
+		{#if !hidden && !choice && checkPending && privatePlay && !composer?.recovering() && !pausedPanel}
+			<button
+				class="m-button m-button--variant_outline"
+				type="button"
+				disabled={worldBusy}
+				onclick={() => {
+					if (canLeaveWorld()) void run(checkRequest);
+				}}>Check pending request</button
+			>
+		{/if}
+		{#if renew && data.session}<p>Update permissions for this World.</p>
+			<RenewSession actor={data.session.did} />{/if}
 		{#if notice}<p role="status">{notice}</p>{/if}
 		{#if issue}<p role="alert" class="issue">{issue}</p>{/if}
 		<a class="m-button m-button--variant_text" href={resolve('/')}>Back to Home</a>
 	</main>
-</div>
+</MemberTheme>
 
 <style>
 	.member-page {
@@ -916,6 +1595,14 @@
 		overflow-wrap: anywhere;
 		max-width: 760px;
 		padding-top: 28px;
+	}
+	.member-page.table-page {
+		max-width: 1032px;
+		padding-top: 12px;
+	}
+	.overview {
+		width: 100%;
+		min-width: 0;
 	}
 	.member-page:has(.private-manager) {
 		max-width: 1160px;
@@ -957,6 +1644,17 @@
 		white-space: normal;
 		height: auto;
 		padding-block: 12px;
+	}
+	@media (max-width: 640px) {
+		.member-page {
+			padding-inline: 8px;
+			padding-top: 8px;
+		}
+	}
+	.recheck {
+		display: flex;
+		gap: 12px;
+		flex-wrap: wrap;
 	}
 	.issue {
 		color: var(--danger-ink);

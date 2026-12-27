@@ -59,8 +59,10 @@ rebuilt here from the design system's Panda preset.
   Both pages use same-origin messages to a specific window.
 - `src/world.js` connects an embedded editor to a single World settings
   dialog. The parent sends a new ID with the initial engine record. The
-  editor reports whether the theme changed. It returns the record only on
-  Apply. `src/world.test.js` checks isolation and error handling.
+  editor reports whether the theme changed. Apply returns the edited record.
+  When a private tab is hidden, the parent can also keep an in-memory copy
+  until the owner’s access is checked again. It does not apply the edits.
+  `src/world.test.js` checks isolation and error handling.
 - In this mode `src/main.js` skips drafts, shared storage, image selection and
   external capabilities. Export omits the World title. Import keeps the title
   and checks colours and ornament limits before replacing the draft.

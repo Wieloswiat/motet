@@ -2,10 +2,14 @@ use atproto_space::space_repo::OpAction;
 use axum::http::StatusCode;
 use chrono::{SecondsFormat, TimeDelta, Utc};
 use motet_lexicons::at_motet_pilot_play_away::NSID;
+use motet_lexicons::at_motet_pilot_play_memberaway::NSID as PRIVATE;
 use motet_tenor::store::keys;
 use serde_json::{Value, json};
 
-use super::{Fixture, GM, MEMBER, OWNER, PLAYER, STRANGER, WORLD, WRITE_MEMBERSHIP, cutoff, membership, write};
+use super::{
+    Fixture, GM, MEMBER, OWNER, PLAYER, STRANGER, WORLD, WRITE_MEMBERSHIP, cutoff, management, membership,
+    private_admission::members_play, write,
+};
 
 const NOTE: &str = "At the hospital until Saturday";
 
@@ -14,7 +18,11 @@ fn read(action: &str) -> Value {
 }
 
 async fn call(f: &Fixture, body: Value, actor: &str) -> Value {
-    let (status, reply) = f.post(NSID, body, actor).await;
+    away(f, NSID, body, actor).await
+}
+
+async fn away(f: &Fixture, method: &str, body: Value, actor: &str) -> Value {
+    let (status, reply) = f.post(method, body, actor).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     reply
 }
@@ -24,6 +32,22 @@ pub(super) async fn change(f: &Fixture, actor: &str, action: &str, op: &str) -> 
     let revision = status.get("revision").expect("current Away revision");
     let body = json!({"world":WORLD,"action":action,"op":op,"revision":revision});
     call(f, body, actor).await
+}
+
+pub(super) async fn assert_sealed(f: &Fixture, fields: &[&str]) {
+    for row in f
+        .handle()
+        .reader()
+        .scan(b"", None, usize::MAX)
+        .await
+        .expect("shard records")
+    {
+        for bytes in <[_; 2]>::from(row) {
+            for private in fields {
+                assert!(!bytes.windows(private.len()).any(|part| part == private.as_bytes()));
+            }
+        }
+    }
 }
 
 /// A generic roster read, leaked receipt, or plaintext log mutation would
@@ -45,21 +69,10 @@ async fn only_current_members_explicitly_requesting_the_list_see_others() {
     assert_eq!(f.post_token(NSID, set.clone(), &token).await.0, StatusCode::FORBIDDEN);
     let saved = call(&f, set.clone(), PLAYER).await;
     let entry = json!({"did":PLAYER,"note":NOTE,"until":until});
+    assert!(saved.get("actor").is_none());
     assert_eq!(saved["own"], entry);
     assert!(saved.get("entries").is_none());
-    for row in f
-        .handle()
-        .reader()
-        .scan(b"", None, usize::MAX)
-        .await
-        .expect("shard records")
-    {
-        for bytes in <[_; 2]>::from(row) {
-            for private in [NOTE, &until] {
-                assert!(!bytes.windows(private.len()).any(|part| part == private.as_bytes()));
-            }
-        }
-    }
+    assert_sealed(&f, &[NOTE, &until]).await;
     assert_eq!(f.audit().await.len(), 0);
     assert_eq!(
         f.handle()
@@ -86,6 +99,91 @@ async fn only_current_members_explicitly_requesting_the_list_see_others() {
     assert_eq!(f.post(NSID, set, PLAYER).await.0, StatusCode::FORBIDDEN);
     let private = Fixture::with_scene_policy(true).await;
     assert_eq!(private.post(NSID, read("list"), OWNER).await.0, StatusCode::FORBIDDEN);
+}
+
+/// A shared implementation must not accept a public token in private play,
+/// return notes on status, or leak private text in receipts or public reads.
+#[tokio::test]
+async fn members_only_away_uses_its_own_audience_and_single_use_token() {
+    let mut public = Fixture::public().await;
+    public.members_play = true;
+    assert_eq!(public.post(PRIVATE, read("list"), OWNER).await.0, StatusCode::FORBIDDEN);
+    let f = members_play().await;
+    let token = f.token(PLAYER, WORLD, PRIVATE);
+    let (status, empty) = f.post_token(PRIVATE, read("status"), &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["actor"], PLAYER);
+    let op = "private-family-visit";
+    let set = json!({"world":WORLD,"action":"set","op":op,"revision":empty["revision"],"note":NOTE});
+    assert_eq!(
+        f.post_token(PRIVATE, set.clone(), &token).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let public_token = f.token(PLAYER, WORLD, NSID);
+    assert_eq!(
+        f.post_token(PRIVATE, set.clone(), &public_token).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let saved = away(&f, PRIVATE, set.clone(), PLAYER).await;
+    assert_sealed(&f, &[NOTE, op]).await;
+    assert_eq!(saved["own"], json!({"did":PLAYER,"note":NOTE}));
+    assert_eq!(f.post(NSID, set, PLAYER).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(f.post(NSID, read("list"), OWNER).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(f.post(PRIVATE, read("list"), STRANGER).await.0, StatusCode::FORBIDDEN);
+    let other = away(&f, PRIVATE, read("status"), MEMBER).await;
+    assert!(other.get("entries").is_none() && other.get("own").is_none());
+    let list = away(&f, PRIVATE, read("list"), MEMBER).await;
+    assert_eq!(list["actor"], MEMBER);
+    assert_eq!(list["entries"], json!([saved["own"]]));
+}
+
+/// A role can still exist after the roster read grant is revoked. Neither
+/// the member nor a reader with an old receipt should recover the note.
+#[tokio::test]
+async fn private_away_checks_both_reader_and_author_access_on_every_request() {
+    let f = members_play().await;
+    let status = away(&f, PRIVATE, read("status"), GM).await;
+    let set = json!({"world":WORLD,"action":"set","revision":status["revision"],"op":"trip","note":NOTE});
+    let saved = away(&f, PRIVATE, set.clone(), GM).await;
+    assert_eq!(
+        away(&f, PRIVATE, read("list"), PLAYER).await["entries"],
+        json!([saved["own"]])
+    );
+    let token = f.token(GM, WORLD, PRIVATE);
+    let grants = json!({"public":false,"grants":[
+        {"role":"player","scopes":["space:group.opensocial.members?skey=self&collection=*&action=read"]}
+    ]});
+    let mut change = write("group.opensocial.access", "self", &grants);
+    change.action = OpAction::Update;
+    f.admin(vec![change]).await;
+    assert_eq!(
+        f.post_token(PRIVATE, read("list"), &token).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.post(PRIVATE, set, GM).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(away(&f, PRIVATE, read("list"), PLAYER).await["entries"], json!([]));
+}
+
+/// An old tab cannot change an archived note or restore a withdrawn one by
+/// retrying a successful share. The author can still take it down.
+#[tokio::test]
+async fn a_private_archive_allows_withdrawal_but_never_a_stale_edit() {
+    let mut f = members_play().await;
+    let status = away(&f, PRIVATE, read("status"), MEMBER).await;
+    let set = json!({"world":WORLD,"action":"set","revision":status["revision"],"op":"trip","note":NOTE});
+    let saved = away(&f, PRIVATE, set.clone(), MEMBER).await;
+    let mut changed = set.clone();
+    changed["note"] = "Different plans".into();
+    assert_eq!(f.post(PRIVATE, changed, MEMBER).await.0, StatusCode::CONFLICT);
+    management::archive(&f).await;
+    let edit = json!({"world":WORLD,"action":"set","revision":saved["revision"],"op":"edit"});
+    assert_eq!(f.post(PRIVATE, edit, MEMBER).await.0, StatusCode::CONFLICT);
+    let clear = json!({"world":WORLD,"action":"clear","revision":saved["revision"],"op":"back"});
+    let cleared = away(&f, PRIVATE, clear, MEMBER).await;
+    assert!(cleared.get("own").is_none());
+    f.reopen().await;
+    assert_eq!(away(&f, PRIVATE, set, MEMBER).await, cleared);
+    assert_eq!(away(&f, PRIVATE, read("list"), PLAYER).await["entries"], json!([]));
 }
 
 /// Retrying a set must not undo a later clear. Checking only the current

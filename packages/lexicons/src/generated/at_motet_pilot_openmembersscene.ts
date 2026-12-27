@@ -16,6 +16,8 @@ export interface OpenMembersSceneInput {
   memberCharacters?: at_motet_pilot_worlddefs.MemberSelection[];
   /** Required for stage, prohibited for open. */
   title?: string;
+  /** Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post. */
+  turnDays?: number;
   /** Required for stage, prohibited for open. */
   world?: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */

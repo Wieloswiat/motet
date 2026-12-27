@@ -38,8 +38,8 @@
 	});
 </script>
 
-{#snippet cards(memberships?: HostedWorld[])}
-	<WorldCards {worlds} {directory} {created} {following} {reader} {memberships} />
+{#snippet cards(memberships?: HostedWorld[], onprivate?: (world: string) => void)}
+	<WorldCards {worlds} {directory} {created} {following} {reader} {memberships} {onprivate} />
 {/snippet}
 
 {#if memberPlayEnabled}

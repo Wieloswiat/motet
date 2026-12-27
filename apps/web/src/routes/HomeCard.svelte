@@ -65,12 +65,6 @@
 		provideCardReaders(cardReaders(initial));
 	}
 
-	export const membershipRoles = new Map([
-		['owner', { label: 'Owner', icon: 'shield_person' }],
-		['member', { label: 'Member', icon: 'person' }],
-		['invited', { label: 'Invitation', icon: 'mail' }]
-	]);
-
 	export function cardMode(
 		mode: CompileOptions['mode'],
 		worldMode: Mode | undefined,
@@ -95,6 +89,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import type { HostedWorld } from '#lib/member-play/api.js';
+	import { membershipRoles } from '#lib/member-play/MemberWorlds.svelte';
 	import { worldPitch } from '#lib/world-management/recruiting.js';
 	import type { Snippet } from 'svelte';
 	import { compileWorld } from '@motet/design/engine';
@@ -109,6 +104,7 @@
 		reader = DEFAULT_PREFERENCES,
 		note,
 		membership,
+		onprivate,
 		scene,
 		children
 	}: {
@@ -116,6 +112,7 @@
 		reader?: StoredPreferences;
 		note?: string;
 		membership?: HostedWorld;
+		onprivate?: (world: string) => void;
 		scene?: { key: string; place?: defs.Place };
 		children?: Snippet;
 	} = $props();
@@ -130,7 +127,7 @@
 		)
 	);
 
-	const config = $derived(entry.config);
+	const config = $derived(membership?.membersOnly ? undefined : entry.config);
 
 	const theme = $derived.by(() => {
 		if (!config?.theme || prefs.plain) return;
@@ -161,6 +158,24 @@
 			: resolve('/w/[world]', { world });
 	});
 
+	function openPrivate(event: MouseEvent) {
+		if (
+			!membership?.membersOnly ||
+			!onprivate ||
+			!event.isTrusted ||
+			event.defaultPrevented ||
+			event.button !== 0 ||
+			event.ctrlKey ||
+			event.metaKey ||
+			event.shiftKey ||
+			event.altKey
+		)
+			return;
+
+		event.preventDefault();
+		onprivate(membership.did);
+	}
+
 	const language = $derived(config?.language);
 
 	const about = $derived(
@@ -189,6 +204,9 @@
 
 <a
 	{href}
+	onclick={membersOnly ? openPrivate : undefined}
+	rel={membersOnly ? 'noreferrer' : undefined}
+	data-sveltekit-preload-code={membersOnly ? 'off' : undefined}
 	data-sveltekit-reload={membersOnly ? '' : undefined}
 	data-sveltekit-preload-data={membership || scene ? 'false' : undefined}
 	class:personal
@@ -217,7 +235,7 @@
 						>{handle ? `@${handle}` : entry.did}</bdi
 					>{/if}
 				{#if role}
-					<span class="role">
+					<span class="role" class:invited={membership?.status === 'invited'}>
 						<span class="m-icon m-icon--sm" aria-hidden="true">{role.icon}</span>
 						{membersOnly ? 'Members only' : 'Public'} · {role.label}
 					</span>
@@ -427,6 +445,10 @@
 	.meta {
 		font: 400 13px/18px var(--font-ui);
 		color: var(--ink-muted);
+	}
+	.invited {
+		font-weight: 600;
+		color: var(--ink);
 	}
 	.pitch,
 	.meta {

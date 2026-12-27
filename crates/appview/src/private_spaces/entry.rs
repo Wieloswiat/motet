@@ -8,7 +8,9 @@ use axum::extract::{Path, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use motet_lexicons::{at_motet_pilot_getmemberscenes, at_motet_pilot_startmembersceneconsent};
+use motet_lexicons::{
+    at_motet_pilot_getmemberscenes, at_motet_pilot_resumememberroster as roster, at_motet_pilot_startmembersceneconsent,
+};
 use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 
@@ -16,6 +18,7 @@ use super::credential::RosterError;
 use super::{continuation_wire, read_wire};
 use crate::api::State;
 use crate::auth::{
+    matches_account,
     private_consent::{ConsentError, Intent},
     store::SessionRef,
 };
@@ -33,13 +36,22 @@ const CONSENT: Method = Method {
     access: Access::AppviewSession,
     max_body: 256,
 };
+const RESUME: Method = Method {
+    nsid: roster::NSID,
+    kind: Kind::Procedure,
+    access: Access::AppviewSession,
+    max_body: 512,
+};
 
 pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
-    service.method(READ, read).method(CONSENT, consent)
+    service
+        .method(READ, read)
+        .method(CONSENT, consent)
+        .method(RESUME, resume)
 }
 
 pub(crate) fn is_method(nsid: &str) -> bool {
-    nsid == READ.nsid || nsid == CONSENT.nsid
+    [READ.nsid, CONSENT.nsid, RESUME.nsid].contains(&nsid)
 }
 
 pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
@@ -54,6 +66,10 @@ pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request:
                 motet_lexicons::at_motet_pilot_membership::NSID
                     | motet_lexicons::at_motet_pilot_managecharacter::NSID
                     | motet_lexicons::at_motet_pilot_membercharacters::NSID
+                    | motet_lexicons::at_motet_pilot_memberaway::NSID
+                    | motet_lexicons::at_motet_pilot_memberlore::NSID
+                    | motet_lexicons::at_motet_pilot_memberoverview::NSID
+                    | motet_lexicons::at_motet_pilot_memberturn::NSID
                     | motet_lexicons::at_motet_pilot_away::NSID
                     | motet_lexicons::at_motet_pilot_sceneturn::NSID
                     | motet_lexicons::at_motet_pilot_listactivity::NSID
@@ -143,6 +159,38 @@ async fn consent(state: Arc<State>, caller: Caller, input: Input) -> Result<Resp
         .start_private_consent(&input.headers, intent)
         .await
         .map_err(|error| consent_error(&error))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeInput {
+    actor: String,
+    attempt: uuid::Uuid,
+}
+
+async fn resume(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let Caller::AppviewSession { did, .. } = caller else {
+        return Err(XrpcError::AuthRequired);
+    };
+    let invalid = || XrpcError::InvalidRequest("expected an account and roster approval attempt".into());
+    if !input.params.is_empty() {
+        return Err(invalid());
+    }
+    let ResumeInput { actor, attempt } = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
+    if actor != did || !matches_account(&input.headers, &did, true) {
+        return Err(XrpcError::AuthRequired);
+    }
+    let world = state
+        .auth
+        .resume_member_roster(&input.headers, &did, attempt)
+        .await
+        .map_err(|error| consent_error(&error))?
+        .ok_or_else(|| roster_error(&RosterError::ConsentRequired))?;
+    Ok(Json(roster::ResumeMemberRosterOutput {
+        world,
+        extra: serde_json::Map::new(),
+    })
+    .into_response())
 }
 
 fn consent_error(error: &ConsentError) -> XrpcError {

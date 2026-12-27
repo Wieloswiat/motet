@@ -1,9 +1,8 @@
 <script lang="ts">
-	import { flushSync, onMount } from 'svelte';
-	import { at_motet_pilot_away as api } from '@motet/lexicons';
+	import { flushSync, onMount, untrack } from 'svelte';
+	import { at_motet_pilot_away as api, at_motet_pilot_memberaway as member } from '@motet/lexicons';
 	import { procedure, XrpcError } from '#lib/api.js';
 	import RenewSession from '#lib/components/RenewSession.svelte';
-	import { clearOnLeave } from '#lib/moderation/api.js';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import { isString } from '#lib/text.js';
 	import { nextTid } from '#lib/tid.js';
@@ -13,19 +12,31 @@
 		actor,
 		world,
 		list = false,
-		archived = false
-	}: { actor: string; world: string; list?: boolean; archived?: boolean } = $props();
+		archived = false,
+		membersOnly = false,
+		onDenied
+	}: {
+		actor: string;
+		world: string;
+		list?: boolean;
+		archived?: boolean;
+		membersOnly?: boolean;
+		onDenied?: () => void;
+	} = $props();
 
 	const prefs = localPreferences();
 	let result = $state.raw<api.AwayOutput>();
 	let retry = $state.raw<api.AwayInput>();
-	let editor = $state<{ canLeave: () => boolean }>();
+	let editor = $state<{ canLeave: () => boolean; editing: () => boolean }>();
 	let inFlight = $state.raw<AbortController>();
 	const busy = $derived(!!inFlight);
 	let renew = $state(false);
 	let conflict = $state(false);
 	let hidden = $state(false);
+	let paused = $state(false);
+	let stale = $state(false);
 	let issue = $state('');
+	const unconfirmed = 'Couldn’t confirm the change. Retry or refresh to check.';
 	let checkedAt = $state(0);
 	const entries = $derived(result?.entries?.filter((entry) => returnsAt(entry) > checkedAt));
 	const expired = $derived(!list && returnsAt(result?.own) <= checkedAt);
@@ -60,36 +71,95 @@
 		return () => window.clearTimeout(timer);
 	});
 
-	const signal = clearOnLeave(() => {
-		hidden = true;
-		result = undefined;
-		retry = undefined;
-	});
+	const session = new AbortController();
+	const { signal } = session;
 
 	onMount(() => {
-		if (!list) refresh();
+		function leave() {
+			session.abort();
+			flushSync(() => {
+				hidden = true;
+				result = undefined;
+				retry = undefined;
+			});
+		}
+
+		function loseAccount() {
+			if (!membersOnly) return leave();
+			// Only the portal can resume an unfinished edit after checking this account again.
+			flushSync(() => {
+				stale = true;
+				issue = '';
+				renew = false;
+				conceal();
+			});
+		}
+
+		window.addEventListener('motet:stale-account', loseAccount, { signal });
+		window.addEventListener('motet:leaving-account', leave, { signal });
+		window.addEventListener('pagehide', leave, { signal });
+
+		return () => session.abort();
 	});
 
-	function hideList() {
+	export function isBusy() {
+		return busy;
+	}
+
+	export function canLeave(): boolean {
+		return editor?.canLeave() ?? true;
+	}
+
+	// No in-flight response or retry can follow a change of account, World or audience.
+	const visit = $derived({ actor, world, list, membersOnly });
+
+	$effect.pre(() => {
+		const target = visit;
+		untrack(() => {
+			inFlight?.abort();
+			inFlight = undefined;
+			result = undefined;
+			retry = undefined;
+			issue = '';
+			renew = false;
+			conflict = false;
+			paused = target.membersOnly && !target.list && document.hidden;
+
+			if (!target.list && !paused) void send({ actor, world, action: 'status' });
+		});
+	});
+
+	export function conceal() {
 		inFlight?.abort();
 		inFlight = undefined;
-		result = undefined;
+		paused = membersOnly && !list;
+
+		if (!paused || (!retry && !editor?.editing())) result = undefined;
+	}
+
+	export function resume() {
+		stale = false;
+
+		if (paused) void send({ actor, world, action: 'status' });
 	}
 
 	function visibilityChanged() {
-		// Membership can end in another tab. Keep personal drafts, never the shared list.
-		if (list && document.hidden) flushSync(hideList);
+		// Keep an editor in memory until the World confirms access again. Never reopen the list.
+		if ((list || membersOnly) && document.hidden) flushSync(conceal);
+		else if (paused && !stale) resume();
 		else checkTime();
 	}
 
 	function refresh() {
-		if (busy || (editor && !editor.canLeave())) return;
+		if (busy || !canLeave()) return;
 		result = undefined;
+		retry = undefined;
 		void send({ actor, world, action: list ? 'list' : 'status' });
 	}
 
 	function change(edit: Change) {
-		if (busy || conflict || retry || !result || (archived && edit.action === 'set')) return;
+		if (paused || busy || conflict || retry || !result || (archived && edit.action === 'set'))
+			return;
 		void send({ actor, world, ...edit, revision: result.revision, op: nextTid() });
 	}
 
@@ -103,23 +173,32 @@
 		return Array.isArray(reply.entries) && reply.entries.length <= 256;
 	}
 
+	function changedElsewhere() {
+		conflict = true;
+		issue = 'Your Away status changed. Refresh before editing again.';
+	}
+
 	async function send(input: api.AwayInput) {
-		if (signal.aborted || busy || (list && document.hidden)) return;
+		if (signal.aborted || stale || busy || ((list || membersOnly) && document.hidden)) return;
+
+		if (input.actor !== actor || input.world !== world || (paused && input.op)) return;
 		// Background tabs can resume before their timers fire.
 		checkTime();
 
 		if (input.op && expired) return;
 		const request = new AbortController();
-		const current = () => !signal.aborted && inFlight === request;
+		const target = visit;
+		const current = () => !signal.aborted && inFlight === request && target === visit;
 		inFlight = request;
 		issue = '';
-		retry = undefined;
 		renew = false;
-		conflict = false;
+
+		// Hiding a tab may interrupt a write after it commits.
+		if (input.op) retry = input;
 
 		try {
 			const reply = await procedure<api.AwayInput, api.AwayOutput>(
-				api.AwayNsid,
+				membersOnly ? member.MemberAwayNsid : api.AwayNsid,
 				input,
 				AbortSignal.any([signal, request.signal, AbortSignal.timeout(35_000)]),
 				input.actor
@@ -129,32 +208,56 @@
 
 			if (!matches(reply)) {
 				result = undefined;
+				retry = undefined;
 				issue = 'Could not verify Away status.';
 
 				return;
 			}
 
+			const resumingDraft = paused && result;
+			paused = false;
+			checkTime();
+
+			// A fresh read can unlock an editor but never rebase its draft.
+			if (resumingDraft) {
+				if (retry) issue = unconfirmed;
+				else if (conflict || reply.revision !== resumingDraft.revision) changedElsewhere();
+
+				return;
+			}
+
 			// An exact retry can return a later edit or an expired absence.
-			checkedAt = Date.now();
+			retry = undefined;
+			conflict = false;
 			result = reply;
 		} catch (error) {
 			if (!current()) return;
 			const code = error instanceof XrpcError ? error.error : '';
 
-			if (error instanceof XrpcError && [401, 403, 404].includes(error.status)) {
+			if (error instanceof XrpcError && (error.status === 401 || code === 'AuthRequired')) {
+				window.dispatchEvent(new Event('motet:stale-account'));
+
+				return;
+			}
+
+			if (error instanceof XrpcError && [403, 404].includes(error.status)) {
 				result = undefined;
+				retry = undefined;
 				renew = code === 'OAuthSessionRequired';
 
-				if (!renew) issue = 'Only current World members can check Away status.';
-			} else if (code === 'Conflict') {
-				conflict = true;
-				issue = 'Your Away status changed. Refresh before editing again.';
+				if (!renew) {
+					issue = 'Only current World members can check Away status.';
+
+					if (membersOnly) onDenied?.();
+				}
+			} else if (!input.op) issue = 'Couldn’t check Away status.';
+			else if (code === 'Conflict') {
+				retry = undefined;
+				changedElsewhere();
 			} else if (code === 'InvalidRequest') {
+				retry = undefined;
 				issue = 'Check your return date and note.';
-			} else if (input.op) {
-				retry = input;
-				issue = 'Couldn’t confirm the change. Retry or refresh to check.';
-			} else issue = 'Couldn’t check Away status.';
+			} else issue = unconfirmed;
 		} finally {
 			if (current()) inFlight = undefined;
 		}
@@ -168,7 +271,7 @@
 	}}
 />
 
-{#if !hidden && (list || result || busy || issue || renew)}
+{#if !hidden && ((!stale && list) || result || busy || issue || renew)}
 	<section aria-label={list ? 'Away players' : 'Your Away status'} aria-busy={busy}>
 		{#if list}
 			<div class="actions">
@@ -182,7 +285,7 @@
 					{result ? 'Refresh away players' : 'Show away players'}
 				</button>
 				{#if result}
-					<button class="m-button m-button--variant_text" type="button" onclick={hideList}
+					<button class="m-button m-button--variant_text" type="button" onclick={conceal}
 						>Hide list</button
 					>
 				{/if}
@@ -213,17 +316,25 @@
 					{archived}
 					{change}
 					{expired}
+					{paused}
+					pending={membersOnly && !!retry}
 					disabled={busy || !!retry || conflict || expired}
 				/>
 			{/key}
 		{/if}
 		{#if busy}<p role="status">Checking Away status…</p>{/if}
-		{#if issue && !expired}<p role="alert">{issue}</p>{/if}
+		{#if issue && (paused || !expired)}<p role="alert">{issue}</p>{/if}
 		{#if renew}
 			<p>Update permissions to check Away status.</p>
 			<RenewSession {actor} />
 		{/if}
-		{#if !list && (retry || conflict || expired || !result) && !busy}
+		{#if paused && !busy && result && !stale}
+			<button
+				class="m-button m-button--variant_text"
+				type="button"
+				onclick={() => send({ actor, world, action: 'status' })}>Check Away access</button
+			>
+		{:else if !stale && !list && (retry || conflict || expired || !result) && !busy}
 			<div class="actions">
 				{#if retry && !expired}
 					{@const pending = retry}

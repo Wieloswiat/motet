@@ -38,6 +38,10 @@
 						"memberCharacterCast": {
 							"type": "boolean",
 							"description": "The host enforces private character assignments when opening a members-only scene. This does not grant permission to open one."
+						},
+						"memberOrderedTurns": {
+							"type": "boolean",
+							"description": "The host supports suggested turns in members-only scenes. This does not grant access."
 						}
 					}
 				}

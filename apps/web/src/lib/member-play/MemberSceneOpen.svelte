@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { flushSync, tick } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
+	import { flushSync, tick, untrack } from 'svelte';
+	import { byteLength } from '#lib/text.js';
 	import { XrpcError } from '#lib/api.js';
 	import {
 		isOpaqueMemberId,
@@ -12,6 +12,7 @@
 	import { opening } from './attempt.js';
 	import { guardProse } from './leave.js';
 	import { clearOnLeave } from '#lib/moderation/api.js';
+	import LocalChoice from '#lib/components/LocalChoice.svelte';
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import { changedChoices, memberCharacters, type CastChoice } from './characters.js';
 	import CharacterList from './CharacterList.svelte';
@@ -24,17 +25,23 @@
 	}: { world: string; actor: string; onrecheck: () => Promise<void> } = $props();
 
 	let phase = $state<'closed' | 'draft' | 'review' | 'opened' | 'left'>('closed');
+	const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 	let title = $state('');
 	let directoryLabel = $state('');
+	let order = $state('free');
+	let days = $state('7');
+	const turnDays = $derived(order === 'ordered' ? Number(days) : undefined);
 	let cast = $state<string[]>([]);
 	let choosing = $state(false);
 	let roles = $state.raw<CastChoice[]>([]);
 	let stale = $state.raw<string[]>([]);
 
-	// Removing a character keeps its player. Their DID still came from the private directory.
-	const directoryPlayers = new SvelteSet<string>();
+	const scope = untrack(() => ({ actor, world }));
+	const sameWorld = $derived(actor === scope.actor && world === scope.world);
 	let accessGeneration = 0;
-	let concealed = $state(false);
+	let hidden = $state<'draft' | 'cast'>();
+	const suspended = $derived(hidden === 'draft');
+	const concealed = $derived(!!hidden);
 	let checking = $state(false);
 	let attempted = $state(false);
 	let renew = $state(false);
@@ -42,7 +49,7 @@
 	let attempt = $state('');
 	let busy = $state(false);
 	let edited = $state(false);
-	let checkCast = $state(false);
+	let canRevise = $state(false);
 	let recheck = $state(false);
 	let canView = $state(false);
 	let message = $state('');
@@ -51,7 +58,6 @@
 	const signal = clearOnLeave(() => {
 		phase = 'left';
 		roles = [];
-		directoryPlayers.clear();
 		cast = [];
 		title = '';
 		directoryLabel = '';
@@ -66,15 +72,24 @@
 		return busy || checking;
 	}
 
-	function conceal() {
+	export function suspend() {
+		if (phase === 'closed') return;
 		accessGeneration++;
 		choosing = false;
-		concealed = roles.length > 0 || directoryPlayers.size > 0;
+		hidden = 'draft';
+	}
+
+	function failed(status: number) {
+		if ([401, 403, 404].includes(status)) suspend();
+		else if (!suspended && (roles.length || cast.length > 1)) {
+			// An uncertain outcome is not a denial. Recheck assignments before editing them.
+			choosing = false;
+			hidden = 'cast';
+		}
 	}
 
 	function directoryFailed(issue: string, needsRenewal: boolean) {
-		if (!roles.length && !directoryPlayers.size) return;
-		conceal();
+		suspend();
 		message = issue;
 		renew = needsRenewal;
 	}
@@ -82,8 +97,6 @@
 	function updateCast(players: string[]) {
 		if (concealed) return;
 
-		for (const player of directoryPlayers)
-			if (!players.includes(player)) directoryPlayers.delete(player);
 		cast = players;
 		roles = roles.filter(({ author }) => players.includes(author));
 	}
@@ -109,10 +122,7 @@
 			return;
 		}
 
-		if (join) {
-			directoryPlayers.add(entry.author);
-			cast = [...cast, entry.author];
-		}
+		if (join) cast = [...cast, entry.author];
 
 		roles = [...roles, entry];
 		edited = true;
@@ -132,7 +142,7 @@
 	}
 
 	function abandonOpening() {
-		if (busy || !checkCast || phase !== 'review') return;
+		if (busy || !canRevise || phase !== 'review') return;
 
 		if (
 			!window.confirm(
@@ -142,13 +152,13 @@
 			return;
 
 		if (opening.read(actor) === attempt) opening.write(actor, null);
-		checkCast = false;
+		canRevise = false;
 		attempted = false;
 		edit();
 	}
 
 	async function checkRoles(): Promise<boolean> {
-		if (checking || signal.aborted || attempted || document.hidden) return false;
+		if (checking || signal.aborted || !sameWorld || document.hidden) return false;
 		const generation = accessGeneration;
 		checking = true;
 		choosing = false;
@@ -165,18 +175,20 @@
 
 			const changed = await changedChoices(world, actor, roles, signal);
 
-			if (signal.aborted || document.hidden || generation !== accessGeneration) return false;
+			if (signal.aborted || document.hidden || !sameWorld || generation !== accessGeneration)
+				return false;
 			stale = changed;
-			concealed = false;
+			hidden = undefined;
 
 			if (!stale.length) return true;
-			message =
-				'A character changed or is no longer available. Choose the updated character or remove the selection.';
+			message = attempted
+				? 'A character changed. Retrying will check the original opening.'
+				: 'A character changed or is no longer available. Choose the updated character or remove the selection.';
 		} catch (error) {
 			if (signal.aborted) return false;
-			concealed = true;
+			suspend();
 			renew = error instanceof XrpcError && error.error === 'OAuthSessionRequired';
-			message = 'Couldn’t verify the selected characters. Check your World access and try again.';
+			message = 'Couldn’t verify access. Check your World access and try again.';
 		} finally {
 			checking = false;
 		}
@@ -187,12 +199,33 @@
 	async function review(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 
-		if (busy || checking || concealed || signal.aborted || phase !== 'draft') return;
+		if (
+			busy ||
+			checking ||
+			concealed ||
+			signal.aborted ||
+			document.hidden ||
+			!sameWorld ||
+			phase !== 'draft'
+		)
+			return;
 
 		const sceneTitle = title.trim();
 
 		if (!sceneTitle) {
 			message = 'Enter a scene title.';
+
+			return;
+		}
+
+		if (sceneTitle.length > 1200 || byteLength(sceneTitle) > 1200) {
+			message = 'Shorten the scene title to 1,200 bytes or fewer.';
+
+			return;
+		}
+
+		if ([...segments.segment(sceneTitle)].length > 120) {
+			message = 'Shorten the scene title to 120 characters or fewer.';
 
 			return;
 		}
@@ -211,6 +244,8 @@
 
 		try {
 			if (roles.length && !(await checkRoles())) return;
+
+			if (!sameWorld || signal.aborted || concealed) return;
 			const members = cast.filter((member) => member !== actor);
 			const selected = roles.map(({ id, revision }) => ({ id, revision }));
 
@@ -220,10 +255,11 @@
 				sceneTitle,
 				members,
 				label || undefined,
-				selected.length ? selected : undefined
+				selected.length ? selected : undefined,
+				turnDays
 			);
 
-			if (signal.aborted) return;
+			if (signal.aborted || !sameWorld) return;
 
 			if (!result.attempt || !isOpaqueMemberId(result.attempt))
 				throw new Error('Unconfirmed scene draft');
@@ -233,7 +269,7 @@
 			show('review');
 		} catch (error) {
 			if (signal.aborted) return;
-			conceal();
+			failed(error instanceof XrpcError ? error.status : 0);
 			message =
 				error instanceof XrpcError && error.status === 400 && error.error === 'InvalidRequest'
 					? 'Check the title, directory label and cast.'
@@ -246,6 +282,8 @@
 	async function openScene(): Promise<void> {
 		if (
 			!attempt ||
+			!sameWorld ||
+			document.hidden ||
 			busy ||
 			checking ||
 			signal.aborted ||
@@ -257,7 +295,7 @@
 
 		busy = true;
 		recheck = false;
-		checkCast = false;
+		canRevise = false;
 		renew = false;
 		const firstAttempt = !attempted;
 		attempted = true;
@@ -268,7 +306,7 @@
 			opening.write(owner, attempt);
 			const result = await openMemberScene(actor, attempt);
 
-			if (signal.aborted || actor !== owner) return;
+			if (signal.aborted || !sameWorld) return;
 
 			if (result.opened !== true) throw new Error('Unconfirmed open');
 			canView = result.continuation === 'selected' && result.pending?.status === 'selected';
@@ -278,24 +316,31 @@
 		} catch (error) {
 			if (signal.aborted) return;
 
-			conceal();
+			failed(error instanceof XrpcError ? error.status : 0);
 			const code = error instanceof XrpcError ? error.error : '';
 
 			// A refusal on retry cannot settle an earlier lost reply.
-			checkCast =
+			canRevise =
 				firstAttempt &&
-				roles.length > 0 &&
 				error instanceof XrpcError &&
-				((code === 'Conflict' && error.status === 409) ||
-					(code === 'NotSupported' && error.status === 501));
+				((roles.length > 0 && code === 'Conflict' && error.status === 409) ||
+					((roles.length > 0 || turnDays !== undefined) &&
+						code === 'NotSupported' &&
+						error.status === 501));
 
 			if (code === 'WorldSceneOpenConsentRequired') {
 				recheck = true;
 				message = 'Check your World access before trying again.';
 			} else if (code === 'OAuthSessionRequired') {
 				renew = true;
-				message =
-					'Update permissions to open scenes with characters. Check member access before trying again.';
+				message = 'Update permissions to open this scene. Check member access before trying again.';
+			} else if (code === 'NotSupported' && turnDays) {
+				if (!canRevise)
+					message = 'We couldn’t confirm the scene. Check your scenes before trying again.';
+				else
+					message = roles.length
+						? 'This World doesn’t support turns or character assignments for this scene.'
+						: 'This World doesn’t support turns. Choose Free to open without them.';
 			} else if (code === 'NotSupported') {
 				message =
 					'This World host doesn’t support scenes with characters. Check member access before starting another scene.';
@@ -353,11 +398,11 @@
 
 <svelte:document
 	onvisibilitychange={() => {
-		if (document.hidden) flushSync(conceal);
+		if (document.hidden) flushSync(suspend);
 	}}
 />
 
-{#if phase === 'left'}
+{#if phase === 'left' || !sameWorld}
 	<p>Reload to check your account.</p>
 {:else if phase === 'closed'}
 	<button
@@ -381,74 +426,111 @@
 		</h3>
 		{#if phase === 'draft'}
 			<form method="post" onsubmit={review} oninput={() => (edited = true)}>
-				<div class="m-field__root">
-					<label class="m-field__label" for="member-scene-title">Scene title</label>
-					<div class="m-input__root">
-						<input
-							id="member-scene-title"
-							class="m-input__control"
-							bind:value={title}
-							maxlength="1200"
-							autocomplete="off"
-							required
-							disabled={busy}
-						/>
+				{#if !suspended}
+					<div class="m-field__root">
+						<label class="m-field__label" for="member-scene-title">Scene title</label>
+						<p class="m-field__help" id="member-title-help">Use up to 120 characters.</p>
+						<div class="m-input__root">
+							<input
+								id="member-scene-title"
+								class="m-input__control"
+								bind:value={title}
+								aria-describedby="member-title-help"
+								autocomplete="off"
+								spellcheck="false"
+								required
+								disabled={busy}
+							/>
+						</div>
 					</div>
-				</div>
-				<div class="m-field__root">
-					<label class="m-field__label" for="member-scene-label">Directory label (optional)</label>
-					<p class="m-field__help" id="member-label-help">
-						Visible to all World members. If you have multiple scenes, only unique labels (up to 80
-						characters) appear in the list.
-					</p>
-					<div class="m-input__root">
-						<input
-							id="member-scene-label"
-							class="m-input__control"
-							bind:value={directoryLabel}
-							aria-describedby="member-label-help"
-							autocomplete="off"
-							spellcheck="false"
-							disabled={busy}
-						/>
-					</div>
-				</div>
-				<fieldset disabled={busy || checking}>
-					<legend>Cast</legend>
-					<p class="m-field__help">
-						World members can read. Only the cast can post. The cast and character assignments are
-						fixed when you open the scene.
-					</p>
-					<button
-						type="button"
-						class="m-button m-button--variant_outline"
-						aria-expanded={choosing}
-						disabled={concealed}
-						onclick={() => (choosing = !choosing)}
-					>
-						{choosing ? 'Hide characters' : 'Choose characters'}
-					</button>
-					{#if choosing}
-						<p class="m-field__help">Choosing a character adds their player to the cast.</p>
-						<CharacterList
-							{actor}
-							{world}
-							disabled={busy}
-							selected={roles}
-							onselect={addRole}
-							onfailure={directoryFailed}
-						/>
-					{/if}
-					{#if roles.length && !concealed}
-						{@render names()}
-						<p class="m-field__help">
-							Removing a character keeps their player in the cast. Removing a player removes all
-							their characters.
+					<div class="m-field__root">
+						<label class="m-field__label" for="member-scene-label">Directory label (optional)</label
+						>
+						<p class="m-field__help" id="member-label-help">
+							Visible to all World members. Use up to 80 characters or leave it blank.
 						</p>
+						<div class="m-input__root">
+							<input
+								id="member-scene-label"
+								class="m-input__control"
+								bind:value={directoryLabel}
+								aria-describedby="member-label-help"
+								autocomplete="off"
+								spellcheck="false"
+								disabled={busy}
+							/>
+						</div>
+					</div>
+					<fieldset class="posting" disabled={busy || checking}>
+						<LocalChoice
+							label="Posting"
+							value={order}
+							options={[
+								['free', 'Free', 'shuffle'],
+								['ordered', 'In order', 'format_list_numbered']
+							]}
+							choose={(value) => (order = value)}
+						/>
+						{#if turnDays}
+							<LocalChoice
+								label="Ask for a post within"
+								value={days}
+								options={[
+									['3', '3 days'],
+									['7', 'A week'],
+									['14', 'Two weeks']
+								]}
+								choose={(value) => (days = value)}
+							/>
+						{/if}
+					</fieldset>
+				{/if}
+				<fieldset disabled={busy || checking}>
+					{#if !suspended}
+						<legend>Cast</legend>
+						<p class="m-field__help">
+							World members can read. Only the cast can post. The cast and character assignments are
+							fixed when you open the scene.
+						</p>
+						{#if turnDays}
+							<p class="m-field__help">
+								Turns start with you and follow the cast list. Players can still post out of turn.
+							</p>
+						{/if}
+						<button
+							type="button"
+							class="m-button m-button--variant_outline"
+							aria-expanded={choosing}
+							disabled={concealed}
+							onclick={() => (choosing = !choosing)}
+						>
+							{choosing ? 'Hide characters' : 'Choose characters'}
+						</button>
+						{#if choosing}
+							<p class="m-field__help">Choosing a character adds their player to the cast.</p>
+							<CharacterList
+								{actor}
+								{world}
+								disabled={busy}
+								selected={roles}
+								onselect={addRole}
+								onfailure={directoryFailed}
+							/>
+						{/if}
+						{#if roles.length && !concealed}
+							{@render names()}
+							<p class="m-field__help">
+								Removing a character keeps their player in the cast. Removing a player removes all
+								their characters.
+							</p>
+						{/if}
 					{/if}
 					<CastPicker
 						bind:this={picker}
-						bind:cast={() => (concealed ? [] : cast), updateCast}
+						fixedOpener
+						{concealed}
+						reorderable={!!turnDays}
+						bind:cast={() => cast, updateCast}
 						{actor}
 						disabled={busy || concealed}
 						label="Cast members (optional)"
@@ -463,9 +545,12 @@
 				</div>
 			</form>
 		{:else}
-			<p class="scene-title">{title}</p>
-			{#if phase === 'review'}
-				<p>World members can read. Cast members can post. Cast: {cast.length} including you.</p>
+			{#if !suspended}<p class="scene-title">{title}</p>{/if}
+			{#if phase === 'review' && !suspended}
+				{#if !concealed}<p>
+						World members can read. Cast members can post. Cast: {cast.length} including you.
+					</p>{/if}
+				<p>{turnDays ? `In order · ${turnDays} days per turn` : 'Free posting'}</p>
 				{#if roles.length && !concealed}
 					{@render names()}
 					<p class="m-field__help">
@@ -478,7 +563,7 @@
 					</p>{/if}
 			{/if}
 			<div class="actions">
-				{#if phase === 'review' && !attempted}
+				{#if phase === 'review' && !attempted && !suspended}
 					<button
 						class="m-button m-button--variant_outline"
 						type="button"
@@ -491,7 +576,7 @@
 						class="m-button m-button--variant_filled"
 						type="button"
 						onclick={openScene}
-						disabled={busy}
+						disabled={busy || checking}
 					>
 						{phase === 'opened'
 							? 'Check scene again'
@@ -512,7 +597,11 @@
 			</div>
 		{/if}
 		{#if checking}
-			<p role="status">Checking selected characters…</p>
+			<p role="status">Checking access…</p>
+		{:else if suspended && attempted && phase === 'review' && !busy}
+			<button class="m-button m-button--variant_outline" type="button" onclick={checkRoles}
+				>Check draft access</button
+			>
 		{:else if concealed && !attempted && !busy}
 			<button class="m-button m-button--variant_outline" type="button" onclick={checkRoles}
 				>{roles.length ? 'Check selected characters' : 'Check cast access'}</button
@@ -529,12 +618,13 @@
 				data-sveltekit-reload>Check member access in another tab</a
 			>
 		{/if}
-		{#if checkCast}
+		{#if canRevise}
 			<button
 				class="m-button m-button--variant_text"
 				type="button"
-				disabled={busy}
-				onclick={abandonOpening}>Stop checking and edit cast</button
+				disabled={busy || checking}
+				onclick={abandonOpening}
+				>{turnDays ? 'Stop checking and edit scene' : 'Stop checking and edit cast'}</button
 			>
 		{/if}
 		{#if recheck}
@@ -542,7 +632,7 @@
 				class="m-button m-button--variant_text"
 				type="button"
 				onclick={checkAgain}
-				disabled={busy}>Check World access again</button
+				disabled={busy || checking}>Check World access again</button
 			>
 		{/if}
 	</section>
@@ -557,6 +647,15 @@
 		grid-template-columns: minmax(0, 1fr);
 		display: grid;
 		gap: 16px;
+	}
+	.posting {
+		position: relative;
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px 24px;
+		margin: 0;
+		padding: 0;
+		border: 0;
 	}
 	h3,
 	legend {

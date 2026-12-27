@@ -26,6 +26,9 @@ pub struct GetSceneControlsOutput {
     /// The host enforces private character assignments when opening a members-only scene. This does not grant permission to open one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_character_cast: Option<bool>,
+    /// The host supports suggested turns in members-only scenes. This does not grant access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_ordered_turns: Option<bool>,
     /// The host supports ordered public scenes. This does not grant permission to open one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordered_turns: Option<bool>,

@@ -765,3 +765,23 @@ pub fn space_info(space: &SpaceUri) -> Vec<u8> {
         space.space_key.as_str().as_bytes(),
     ])
 }
+
+pub(crate) fn member_lore_index(world: &Did) -> Vec<u8> {
+    format!("u/{world}/lore-index").into_bytes()
+}
+
+pub(crate) fn member_lore_page(world: &Did, page: &str) -> Vec<u8> {
+    format!("u/{world}/lore-page/{page}").into_bytes()
+}
+
+// A client can put private text in the operation key.
+pub(crate) fn member_lore_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    use sha2::{Digest as _, Sha256};
+
+    let digest = Sha256::new()
+        .chain_update(actor.as_str())
+        .chain_update(b"/")
+        .chain_update(op)
+        .finalize();
+    join(&[format!("u/{world}/lore-op/").as_bytes(), &digest])
+}

@@ -1,0 +1,48 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.resumeMemberRoster",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "On request, return the World selected for this browser account’s current roster approval. This does not read the roster or grant access.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "attempt"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"attempt": {
+							"type": "string",
+							"description": "The consentAttempt UUID from the roster approval callback."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "ConsentRequired"
+				},
+				{
+					"name": "Unavailable"
+				}
+			]
+		}
+	}
+}

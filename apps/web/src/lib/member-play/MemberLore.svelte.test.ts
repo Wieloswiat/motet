@@ -1,0 +1,285 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { render } from 'vitest-browser-svelte';
+import { replies } from '../../../test/member-requests.js';
+import '../../app.css';
+import MemberLore from './MemberLore.svelte';
+
+const actor = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+const world = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
+const props = { actor, world, archived: false };
+
+const first = {
+	page: '3mbw7n5hz2222',
+	revision: '3mbw7n5hz2223',
+	title: 'The teal gate',
+	updatedAt: '2026-02-04T08:13:00Z',
+	links: [],
+	matches: true,
+	stub: false
+};
+
+const second = {
+	...first,
+	title: 'Sunken palace',
+	page: '3mbw7n5hz2224',
+	revision: '3mbw7n5hz2225'
+};
+
+const library = { actor, world, canEdit: true, pages: [first] };
+const current = { ...first, body: 'Riddles in the lock.', info: [] };
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+});
+
+// A public search form, reader or picker would leak a search, a private target or a linked World to another route.
+it('keeps archive searches and related pages inside the same private World, with public links inert', async () => {
+	const match = { ...first, links: [second.page] };
+
+	const book = {
+		actor,
+		world,
+		canEdit: false,
+		archived: true,
+		pages: [match, { ...second, matches: false }]
+	};
+
+	const q = 'goldfinch';
+	const body = `A *goldfinch*. [Outside](/w/${encodeURIComponent(world)}/lore?page=${second.page})`;
+
+	const responses = [
+		book,
+		book,
+		{ ...book, current: { ...match, body, info: [] } },
+		{ ...book, current: { ...second, body: 'The gardens below.', info: [] } }
+	];
+
+	const requests: object[] = [];
+	vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+		const request = new Request(new URL(input, location.origin), init);
+		requests.push({
+			target: input,
+			method: request.method,
+			account: request.headers.get('X-Motet-Account'),
+			body: await request.json()
+		});
+
+		return Response.json(responses.shift());
+	});
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('searchbox').fill(q);
+	await screen.getByRole('button', { name: 'Search lore' }).click();
+	await expect.element(screen.getByText('1 match')).toBeVisible();
+	const tree = screen.getByRole('tree');
+	await expect.element(tree.getByText(second.title)).not.toBeInTheDocument();
+	await tree.getByText(first.title).click();
+	const article = screen.getByRole('article');
+	await expect.element(article.getByText(q, { exact: true })).toBeVisible();
+	await expect.element(screen.getByRole('link')).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('button', { name: 'Edit page' })).not.toBeInTheDocument();
+	await article.getByRole('button', { name: second.title }).click();
+	await expect.element(article.getByText('The gardens below.')).toBeVisible();
+	const route = { target: '/xrpc/at.motet.pilot.memberLore', method: 'POST', account: actor };
+	expect(requests).toEqual([
+		{ ...route, body: { actor, world, action: 'list' } },
+		{ ...route, body: { actor, world, action: 'list', q } },
+		{ ...route, body: { actor, world, action: 'get', q, page: first.page } },
+		{ ...route, body: { actor, world, action: 'get', q, page: second.page } }
+	]);
+	expect(
+		JSON.stringify([location.href, history.state, localStorage, sessionStorage])
+	).not.toContain(q);
+});
+
+// A new operation key after a timeout could create a second page; a public editor could persist the prose.
+it('previews locally and retries only the frozen page after losing a save receipt', async () => {
+	const requests = replies(
+		Response.json({ ...library, pages: [] }),
+		new Response(null, { status: 504 }),
+		Response.json({ ...library, current })
+	);
+
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('button', { name: 'New page' }).click();
+	await screen.getByRole('textbox', { name: 'Title' }).fill(current.title);
+	const text = screen.getByRole('textbox', { name: 'Page text' });
+	await text.fill(current.body);
+	await screen.getByRole('button', { name: 'Preview' }).click();
+	await expect.element(screen.getByRole('article').getByText(current.body)).toBeVisible();
+	expect(requests).toHaveLength(1);
+	await screen.getByRole('button', { name: 'Save page' }).click();
+	await screen.getByRole('button', { name: 'Back to editing' }).click();
+	await expect.element(text).toBeDisabled();
+	await screen.getByRole('button', { name: 'Retry same change' }).click();
+	await expect.element(screen.getByRole('heading', { name: current.title })).toBeVisible();
+	expect(requests[1]).toEqual({
+		actor,
+		world,
+		action: 'create',
+		op: expect.any(String),
+		content: { title: current.title, body: current.body, links: [], info: [] }
+	});
+	expect(requests[2]).toEqual(requests[1]);
+	expect(
+		JSON.stringify([localStorage, sessionStorage, history.state, location.href])
+	).not.toContain(current.body);
+});
+
+// A deleted parent should not force the author to discard a refused new page.
+it('refreshes the tree without rebasing or losing a new page after its parent disappears', async () => {
+	const requests = replies(
+		Response.json(library),
+		Response.json({ error: 'Conflict' }, { status: 409 }),
+		Response.json({ ...library, pages: [] }),
+		Response.json({ ...library, pages: [second], current: { ...current, ...second } })
+	);
+
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('button', { name: 'New page' }).click();
+	await screen.getByRole('textbox', { name: 'Title' }).fill(second.title);
+	const text = screen.getByRole('textbox', { name: 'Page text' });
+	await text.fill(current.body);
+	const parent = screen.getByRole('combobox', { name: 'Parent page' });
+	await parent.selectOptions(first.page);
+	const save = screen.getByRole('button', { name: 'Save page' });
+	await save.click();
+	await screen.getByRole('button', { name: 'Refresh pages' }).click();
+	await expect.element(text).toHaveValue(current.body);
+	await expect.element(parent).toBeEnabled();
+	await parent.selectOptions('');
+	await save.click();
+	await expect.element(screen.getByRole('heading', { name: second.title })).toBeVisible();
+	expect(requests[1]).toMatchObject({ action: 'create', content: { parent: first.page } });
+	expect(requests[2]).toEqual({ actor, world, action: 'list' });
+	expect(requests[3]).toMatchObject({
+		action: 'create',
+		content: { title: second.title, body: current.body }
+	});
+});
+
+// An earlier create may have succeeded before a subsequent edit made its receipt stale.
+it('never offers a second create after a lost response and a conflicting retry', async () => {
+	const requests = replies(
+		Response.json(library),
+		Response.error(),
+		Response.json({ error: 'Conflict' }, { status: 409 })
+	);
+
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('button', { name: 'New page' }).click();
+	await screen.getByRole('textbox', { name: 'Title' }).fill(second.title);
+	const save = screen.getByRole('button', { name: 'Save page' });
+	await save.click();
+	const retry = screen.getByRole('button', { name: 'Retry same change' });
+	await retry.click();
+	await expect.element(retry).toBeEnabled();
+	await expect.element(save).toBeDisabled();
+	expect(requests[2]).toEqual(requests[1]);
+});
+
+// Replacing the draft or silently rebasing the save would lose one writer's work.
+it('shows a newer revision alongside the draft without letting a stale edit overwrite it', async () => {
+	const latest = { ...first, revision: second.revision };
+	const body = 'New, shared text.';
+
+	const requests = replies(
+		Response.json(library),
+		Response.json({ ...library, current }),
+		Response.json({ error: 'Conflict' }, { status: 409 }),
+		Response.json({ ...library, pages: [latest], current: { ...current, ...latest, body } })
+	);
+
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('tree').getByText(first.title).click();
+	await screen.getByRole('button', { name: 'Edit page' }).click();
+	const text = screen.getByRole('textbox', { name: 'Page text' });
+	await text.fill('Unfinished passage.');
+	const save = screen.getByRole('button', { name: 'Save page' });
+	await save.click();
+	await screen.getByRole('button', { name: 'Compare latest page' }).click();
+	await expect.element(screen.getByText(body)).toBeVisible();
+	await expect.element(save).toBeDisabled();
+	vi.spyOn(window, 'confirm').mockReturnValue(false);
+	await screen.getByRole('button', { name: 'Cancel' }).click();
+	await expect.element(text).toHaveValue('Unfinished passage.');
+	expect(requests[2]).toMatchObject({ action: 'save', page: first.page, revision: first.revision });
+	expect(requests).toHaveLength(4);
+});
+
+// Restoring the editor before the access read finishes would expose the draft even when membership was revoked.
+it('conceals the entire page on tab loss and never restores the form on a refused recheck', async () => {
+	replies(
+		Response.json(library),
+		Response.json({ ...library, current }),
+		Response.json({ error: 'Forbidden' }, { status: 403 })
+	);
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('tree').getByText(first.title).click();
+	await screen.getByRole('button', { name: 'Edit page' }).click();
+	const text = screen.getByRole('textbox', { name: 'Page text' });
+	await text.fill('Never share this draft.');
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(document.querySelector('textarea')).toBeNull();
+	hidden.mockReturnValue(false);
+	document.dispatchEvent(new Event('visibilitychange'));
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(text).not.toBeInTheDocument();
+	expect(document.body.textContent).not.toContain(first.title);
+});
+
+// A tab can become visible before sign-in finishes. Neither that event nor
+// checking the account alone permits showing or resending the old draft.
+it('locks the tab on a signed-out save and keeps the edit until Lore confirms access again', async () => {
+	const requests = replies(
+		Response.json({ ...library, pages: [] }),
+		Response.json({ error: 'AuthRequired' }, { status: 401 })
+	);
+
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('button', { name: 'New page' }).click();
+	await screen.getByRole('textbox', { name: 'Title' }).fill(current.title);
+	const text = screen.getByRole('textbox', { name: 'Page text' });
+	await text.fill(current.body);
+	const stale = vi.fn();
+	window.addEventListener('motet:stale-account', stale, { once: true });
+	await screen.getByRole('button', { name: 'Save page' }).click();
+	await expect.poll(() => stale.mock.calls.length).toBe(1);
+	await expect.element(text).not.toBeInTheDocument();
+
+	const access = Promise.withResolvers<Response>();
+	const check = vi.fn(() => access.promise);
+	vi.stubGlobal('fetch', check);
+	window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(check).not.toHaveBeenCalled();
+	screen.component.resume();
+	await expect.element(text).not.toBeInTheDocument();
+	access.resolve(Response.json({ ...library, pages: [] }));
+	await expect.element(text).toHaveValue(current.body);
+	await expect.element(text).toBeDisabled();
+	const retried = replies(Response.json({ ...library, current }));
+	await screen.getByRole('button', { name: 'Retry same change' }).click();
+	await expect.element(screen.getByRole('heading', { name: current.title })).toBeVisible();
+	expect(retried).toEqual([requests[1]]);
+});
+
+// A successful response for another account or World must not reopen an earlier editor.
+it.each(['world', 'actor'])(
+	'leaves private work concealed on a mismatched %s recheck',
+	async (field) => {
+		const other = 'did:plc:cccccccccccccccccccccccc';
+		const wrong = { ...library, [field]: other, pages: [second] };
+		replies(Response.json(library), Response.json(wrong));
+		const screen = await render(MemberLore, props);
+		await screen.getByRole('button', { name: 'New page' }).click();
+		const text = screen.getByRole('textbox', { name: 'Page text' });
+		await text.fill('A private idea.');
+		window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+		window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+		await expect.element(screen.getByRole('alert')).toBeVisible();
+		await expect.element(text).not.toBeInTheDocument();
+		expect(document.body.textContent).not.toContain(second.title);
+	}
+);

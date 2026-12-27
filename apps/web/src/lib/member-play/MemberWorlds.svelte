@@ -1,9 +1,128 @@
-<script lang="ts">
-	import { onDestroy } from 'svelte';
+<script module lang="ts">
+	import { flushSync, onMount } from 'svelte';
 	import { at_motet_pilot_listmemberworlds as listing } from '@motet/lexicons';
 	import { procedure, XrpcError } from '#lib/api.js';
+	import { isString } from '#lib/text.js';
+	import { clearOnLeave } from '#lib/moderation/api.js';
+	import { storedWorldDid, worldLabel, worldHandle } from '#lib/motet/world-name.js';
+
+	export const membershipRoles = new Map([
+		['owner', { label: 'Owner', icon: 'shield_person' }],
+		['member', { label: 'Member', icon: 'person' }],
+		['invited', { label: 'Invitation', icon: 'mail' }]
+	]);
+
+	// Home and the private picker each get a fresh, initially hidden directory.
+	export function membershipDirectory(actor: () => string) {
+		let page = $state.raw<listing.ListMemberWorldsOutput>();
+		let pending = $state.raw<AbortController>();
+		let issue = $state<'renew' | 'failed'>();
+		let cursor = $state<string>();
+		const left = clearOnLeave(hide);
+
+		function hide() {
+			pending?.abort();
+			pending = undefined;
+			page = undefined;
+			cursor = undefined;
+			issue = undefined;
+		}
+
+		$effect(() => {
+			actor();
+
+			return hide;
+		});
+
+		onMount(() => {
+			function conceal() {
+				if (document.hidden) flushSync(hide);
+			}
+
+			document.addEventListener('visibilitychange', conceal, { signal: left });
+		});
+
+		async function load(next?: string) {
+			if (pending || left.aborted || document.hidden) return;
+			const account = actor();
+			const request = new AbortController();
+			pending = request;
+			cursor = next;
+			page = undefined;
+			issue = undefined;
+
+			try {
+				const result = await procedure<
+					listing.ListMemberWorldsInput,
+					listing.ListMemberWorldsOutput
+				>(
+					listing.ListMemberWorldsNsid,
+					{ cursor: next },
+					AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+					account
+				);
+
+				if (request.signal.aborted || actor() !== account) return;
+
+				// A contradictory audience for the same DID could turn a private card into a public link.
+				const { worlds } = result;
+
+				if (
+					!Array.isArray(worlds) ||
+					worlds.length > 16 ||
+					new Set(worlds.map(({ did }) => did)).size !== worlds.length
+				)
+					throw new Error('Unconfirmed World list');
+
+				for (const { did, status, membersOnly, displayName, handle } of worlds) {
+					if (
+						!storedWorldDid(did) ||
+						!membershipRoles.has(status) ||
+						(membersOnly !== true && membersOnly !== false) ||
+						(displayName !== undefined && !isString(displayName)) ||
+						(handle !== undefined && !isString(handle))
+					)
+						throw new Error('Unconfirmed World membership');
+				}
+
+				page = result;
+			} catch (error) {
+				if (request.signal.aborted || actor() !== account) return;
+
+				if (error instanceof XrpcError && error.status === 401) {
+					window.dispatchEvent(new Event('motet:stale-account'));
+
+					return;
+				}
+
+				issue =
+					error instanceof XrpcError && error.error === 'OAuthSessionRequired' ? 'renew' : 'failed';
+			} finally {
+				if (!request.signal.aborted) pending = undefined;
+			}
+		}
+
+		return {
+			load,
+			hide,
+			get page() {
+				return page;
+			},
+			get cursor() {
+				return cursor;
+			},
+			get busy() {
+				return !!pending;
+			},
+			get issue() {
+				return issue;
+			}
+		};
+	}
+</script>
+
+<script lang="ts">
 	import RenewSession from '#lib/components/RenewSession.svelte';
-	import { worldLabel, worldHandle } from '#lib/motet/world-name.js';
 	import type { HostedWorld } from './api.js';
 
 	let {
@@ -12,106 +131,98 @@
 		disabled
 	}: { actor: string; onselect: (world: HostedWorld) => void; disabled: boolean } = $props();
 
-	let worlds = $state.raw<HostedWorld[]>();
-	let cursor = $state<string>();
-	let issue = $state('');
-	let renew = $state(false);
-	let busy = $state(false);
-	const controller = new AbortController();
-
-	onDestroy(() => controller.abort());
-
-	async function load(next?: string): Promise<void> {
-		if (busy || disabled) return;
-		busy = true;
-		renew = false;
-		issue = '';
-		worlds = undefined;
-		cursor = undefined;
-
-		try {
-			const page = await procedure<listing.ListMemberWorldsInput, listing.ListMemberWorldsOutput>(
-				listing.ListMemberWorldsNsid,
-				{ cursor: next },
-				controller.signal
-			);
-
-			if (controller.signal.aborted) return;
-			worlds = page.worlds;
-			cursor = page.cursor;
-		} catch (error) {
-			if (controller.signal.aborted) return;
-
-			if (error instanceof XrpcError && error.error === 'OAuthSessionRequired') {
-				renew = true;
-			} else {
-				issue = 'Couldn’t load your Worlds. Try again or enter a World ID below.';
-			}
-		} finally {
-			if (!controller.signal.aborted) busy = false;
-		}
-	}
+	const directory = membershipDirectory(() => actor);
+	const page = $derived(directory.page);
 </script>
 
-<section aria-label="Your Worlds and invitations" aria-busy={busy}>
-	{#if worlds}
-		{#if !worlds.length}
-			<p>{cursor ? 'No Worlds on this page.' : 'No more Worlds or invitations.'}</p>
+<section aria-label="Your Worlds and invitations" aria-busy={directory.busy}>
+	{#if page}
+		{#if !page.worlds.length}
+			<p role="status">
+				{page.cursor
+					? 'No Worlds on this page.'
+					: directory.cursor
+						? 'No more Worlds or invitations.'
+						: 'No memberships or invitations yet.'}
+			</p>
 		{/if}
-		{#each worlds as item (item.did)}
+		{#each page.worlds as item (item.did)}
 			{@const handle = worldHandle(item)}
 			<button class="m-page__navItem row" type="button" {disabled} onclick={() => onselect(item)}>
 				<span class="m-icon" aria-hidden="true">{item.membersOnly ? 'lock' : 'public'}</span>
-				<span
-					><strong><bdi>{worldLabel(item)}</bdi></strong>
-					<small
-						>{#if item.displayName && handle}<bdi>@{handle}</bdi> ·
-						{:else if !handle}<bdi>{item.did}</bdi> ·
-						{/if}{item.membersOnly ? 'Members only' : 'Public'} · {item.status === 'owner'
-							? 'Owner'
-							: item.status === 'member'
-								? 'Member'
-								: 'Invitation'}</small
+				<span>
+					<strong><bdi>{worldLabel(item)}</bdi></strong>
+					{#if item.displayName && handle}<small><bdi>@{handle}</bdi></small>
+					{:else if !handle}<small><bdi>{item.did}</bdi></small>{/if}
+					<small class:invited={item.status === 'invited'}
+						>{item.membersOnly ? 'Members only' : 'Public'} · {membershipRoles.get(item.status)
+							?.label}</small
 					>
 				</span>
-				<span class="m-icon" aria-hidden="true">chevron_right</span>
+				<span class="m-icon" aria-hidden="true"
+					>{item.status === 'invited' ? 'mail' : 'chevron_right'}</span
+				>
 			</button>
 		{/each}
-		{#if cursor}
+	{:else if directory.issue === 'renew'}
+		<p role="status">Update permissions to see memberships and invitations.</p>
+		<RenewSession {actor} {disabled} />
+	{:else if directory.issue === 'failed'}
+		<p role="alert">Couldn’t load your Worlds.</p>
+	{/if}
+	<div class="actions">
+		{#if directory.busy}
+			<span role="status">Checking…</span>
+		{:else if directory.issue === 'failed'}
 			<button
+				type="button"
 				class="m-button m-button--variant_outline"
+				{disabled}
+				onclick={() => directory.load(directory.cursor)}>Try again</button
+			>
+		{:else if !directory.issue}
+			{#if page?.cursor}
+				<button
+					class="m-button m-button--variant_outline"
+					type="button"
+					{disabled}
+					onclick={() => directory.load(page?.cursor)}>More Worlds</button
+				>
+			{/if}
+			<button
+				class={page ? 'm-button m-button--variant_text' : 'm-button m-button--variant_filled'}
 				type="button"
 				{disabled}
-				onclick={() => load(cursor)}>More Worlds</button
+				onclick={() => directory.load()}
+			>
+				{page
+					? directory.cursor
+						? 'First page'
+						: 'Refresh Worlds'
+					: 'Show my Worlds and invitations'}
+			</button>
+		{/if}
+		{#if directory.busy || page || directory.issue}
+			<button type="button" class="m-button m-button--variant_text" onclick={directory.hide}
+				>{directory.busy ? 'Cancel' : 'Hide Worlds'}</button
 			>
 		{/if}
-	{/if}
-	{#if renew}
-		<p role="status">
-			Motet needs permission from your account provider to list your Worlds and invitations.
-		</p>
-		<RenewSession {actor} {disabled} />
-	{/if}
-	{#if issue}<p role="alert">{issue}</p>{/if}
-	<button
-		class={worlds || renew
-			? 'm-button m-button--variant_text'
-			: 'm-button m-button--variant_filled'}
-		type="button"
-		disabled={disabled || busy}
-		onclick={() => load()}
-	>
-		{busy ? 'Checking…' : worlds ? 'Refresh Worlds' : 'Show my Worlds and invitations'}
-	</button>
+	</div>
 </section>
 
 <style>
 	section {
 		display: grid;
-		gap: 10px;
+		gap: 8px;
 		grid-template-columns: minmax(0, 1fr);
 		width: 100%;
 		justify-items: start;
+	}
+	.actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
 	}
 	.row {
 		display: grid;
@@ -132,8 +243,13 @@
 		line-height: 1.35;
 	}
 	small {
+		display: block;
 		color: var(--ink-muted);
 		font: 400 14px/20px var(--font-ui);
+	}
+	.invited {
+		color: var(--ink);
+		font-weight: 600;
 	}
 	[role='alert'] {
 		color: var(--danger-ink);

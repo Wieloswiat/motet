@@ -16,11 +16,12 @@ use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::authorization::{Actor, require_active_world};
+use crate::authorization::Actor;
+use crate::member_overview::{reader_roles, require_directory, table};
 use crate::shard::{Handle, Op, Txn};
 use crate::spaces::{self, SpaceError};
 use crate::store::keys;
-use crate::{management, reader_access, world};
+use crate::world;
 
 const PAGE_SIZE: usize = 100;
 
@@ -91,14 +92,9 @@ impl Op for Manage {
         let world = &actor.world;
         // A token used to list names must not be reusable to change a card.
         actor.consume(txn).await?;
-        let roles = require_directory(txn, &actor).await?;
-        let info = require_active_world(txn, world).await?;
-        let owner = info.owner == actor.member && roles.iter().any(|r| r == spaces::OWNER_ROLE);
-        let settings = management::current(txn, world).await?;
-        if !settings.members_only {
-            return Err(SpaceError::NotAuthorized);
-        }
-        let config = settings.details.config;
+        let current = table(txn, &actor).await?;
+        let owner = current.owner;
+        let config = current.details.config;
         let archived = config.as_ref().and_then(|config| config.archived);
         let sheet_fields = config.and_then(|config| config.sheet_fields);
         let mut reply = MemberCharactersOutput {
@@ -123,27 +119,6 @@ impl Op for Manage {
         }
         Ok(reply)
     }
-}
-
-async fn require_directory(txn: &Txn<'_>, actor: &Actor) -> Result<Vec<String>, SpaceError> {
-    if !reader_access::eligible_reader(txn, &actor.world, &actor.member).await? {
-        return Err(SpaceError::NotAuthorized);
-    }
-    reader_roles(txn, &actor.world, actor.member.as_str())
-        .await?
-        .ok_or(SpaceError::NotAuthorized)
-}
-
-async fn reader_roles(txn: &Txn<'_>, world: &Did, member: &str) -> Result<Option<Vec<String>>, SpaceError> {
-    let roles = spaces::access::roles_txn(txn, world, member).await?;
-    let roster = spaces::world_space(world, spaces::MEMBERS)?;
-    if member == world.as_str()
-        || !roles.iter().any(|r| r == spaces::WORLD_MEMBER_ROLE)
-        || !spaces::access::granted_access_txn(txn, &roster, member).await?.read
-    {
-        return Ok(None);
-    }
-    Ok(Some(roles))
 }
 
 // A former member's card stays sealed for a possible return. Knowing its ID

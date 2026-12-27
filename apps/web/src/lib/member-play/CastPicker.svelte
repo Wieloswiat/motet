@@ -8,6 +8,8 @@
 		publicWorld,
 		opener,
 		reorderable = false,
+		fixedOpener = false,
+		concealed = false,
 		label = 'Add cast member',
 		cast = $bindable(),
 		name,
@@ -17,6 +19,8 @@
 		publicWorld?: string;
 		opener?: string;
 		reorderable?: boolean;
+		fixedOpener?: boolean;
+		concealed?: boolean;
 		label?: string;
 		cast: string[];
 		name?: (did: string) => string;
@@ -30,9 +34,11 @@
 	let issue = $state('');
 
 	let announcement = $state('');
+	const firstMovable = $derived(fixedOpener ? 1 : 0);
 
 	async function move(button: HTMLButtonElement, index: number, to: number, player: string) {
-		if (disabled || !reorderable || to < 0 || to >= cast.length) return;
+		if (disabled || !reorderable || index < firstMovable || to < firstMovable || to >= cast.length)
+			return;
 		const next = cast.slice();
 		next.splice(to, 0, ...next.splice(index, 1));
 		cast = next;
@@ -82,70 +88,72 @@
 	}
 </script>
 
-<ul class:ordered={reorderable}>
-	{#each cast as member, index (member)}
-		{@const player = handles[member] ?? name?.(member) ?? (member === actor ? 'You' : member)}
-		<li>
-			{#if reorderable}<span class="rank">{index + 1}</span>{/if}
-			{#if player === member || player === 'You'}
-				<bdi>{player}</bdi>
-			{:else}
-				<details><summary><bdi>{player}</bdi></summary><bdi>{member}</bdi></details>
-			{/if}
-			{#if member === (opener ?? actor)}
-				<span class="m-field__help">Opener</span>
-			{:else}
-				<button
-					class="m-button m-button--variant_text m-button--size_sm"
-					type="button"
-					{disabled}
-					aria-label={`Remove ${player} from cast`}
-					onclick={() => {
-						cast = cast.filter((selected) => selected !== member);
-						delete handles[member];
-						issue = '';
-					}}>Remove</button
-				>
-			{/if}
-			{#if reorderable && cast.length > 1}
-				<span class="moves">
+{#if !concealed}
+	<ul class:ordered={reorderable}>
+		{#each cast as member, index (member)}
+			{@const player = handles[member] ?? name?.(member) ?? (member === actor ? 'You' : member)}
+			<li>
+				{#if reorderable}<span class="rank">{index + 1}</span>{/if}
+				{#if player === member || player === 'You'}
+					<bdi>{player}</bdi>
+				{:else}
+					<details><summary><bdi>{player}</bdi></summary><bdi>{member}</bdi></details>
+				{/if}
+				{#if member === (opener ?? actor)}
+					<span class="m-field__help">Opener</span>
+				{:else}
 					<button
-						class="m-icon-button m-icon-button--variant_standard m-icon-button--size_sm"
+						class="m-button m-button--variant_text m-button--size_sm"
 						type="button"
-						aria-label={`Move ${player} up`}
-						disabled={disabled || index === 0}
-						onclick={(event) => move(event.currentTarget, index, index - 1, player)}
+						{disabled}
+						aria-label={`Remove ${player} from cast`}
+						onclick={() => {
+							cast = cast.filter((selected) => selected !== member);
+							delete handles[member];
+							issue = '';
+						}}>Remove</button
 					>
-						<span class="m-icon" aria-hidden="true">arrow_upward</span>
-					</button>
-					<button
-						class="m-icon-button m-icon-button--variant_standard m-icon-button--size_sm"
-						type="button"
-						aria-label={`Move ${player} down`}
-						disabled={disabled || index === cast.length - 1}
-						onclick={(event) => move(event.currentTarget, index, index + 1, player)}
-					>
-						<span class="m-icon" aria-hidden="true">arrow_downward</span>
-					</button>
-				</span>
-			{/if}
-		</li>
-	{/each}
-</ul>
-{#if reorderable}<span aria-live="polite" class="m-visually-hidden">{announcement}</span>{/if}
-<AccountPicker {actor} {label} bind:input bind:did bind:handle {disabled} />
-{#if issue}<p role="alert">{issue}</p>{/if}
-<button
-	type="button"
-	class="m-button m-button--variant_outline m-button--size_sm"
-	disabled={disabled || !input.trim()}
-	onclick={includePlayer}>Add to cast</button
->
+				{/if}
+				{#if reorderable && index >= firstMovable && cast.length > firstMovable + 1}
+					<span class="moves">
+						<button
+							class="m-icon-button m-icon-button--variant_standard m-icon-button--size_sm"
+							type="button"
+							aria-label={`Move ${player} up`}
+							disabled={disabled || index === firstMovable}
+							onclick={(event) => move(event.currentTarget, index, index - 1, player)}
+						>
+							<span class="m-icon" aria-hidden="true">arrow_upward</span>
+						</button>
+						<button
+							class="m-icon-button m-icon-button--variant_standard m-icon-button--size_sm"
+							type="button"
+							aria-label={`Move ${player} down`}
+							disabled={disabled || index === cast.length - 1}
+							onclick={(event) => move(event.currentTarget, index, index + 1, player)}
+						>
+							<span class="m-icon" aria-hidden="true">arrow_downward</span>
+						</button>
+					</span>
+				{/if}
+			</li>
+		{/each}
+	</ul>
+	{#if reorderable}<span aria-live="polite" class="m-visually-hidden">{announcement}</span>{/if}
+	<AccountPicker {actor} {label} bind:input bind:did bind:handle {disabled} />
+	{#if issue}<p role="alert">{issue}</p>{/if}
+	<button
+		type="button"
+		class="m-button m-button--variant_outline m-button--size_sm"
+		disabled={disabled || !input.trim()}
+		onclick={includePlayer}>Add to cast</button
+	>
 
-{#if publicWorld && !disabled && cast.length < 100}
-	{#key `${actor}/${publicWorld}`}
-		<CastMembers {actor} world={publicWorld} {cast} {add} />
-	{/key}
+	{#if publicWorld && !disabled && cast.length < 100}
+		{#key `${actor}/${publicWorld}`}
+			<CastMembers {actor} world={publicWorld} {cast} {add} />
+		{/key}
+	{/if}
 {/if}
 
 <style>

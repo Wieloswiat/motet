@@ -41,6 +41,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::roster::directory::{Directory as SceneDirectory, Page as DirectoryPage, ResultPage};
 use super::*;
 use crate::MIGRATOR;
 use crate::archive::{
@@ -484,7 +485,7 @@ fn snapshot_scene(scene: &str) -> SerializedRecord {
     )
 }
 
-fn snapshot_post(scene: &str, key: &str, body: &str) -> SerializedRecord {
+pub(super) fn snapshot_post(scene: &str, key: &str, body: &str) -> SerializedRecord {
     snapshot_record(
         Post::NSID,
         key,
@@ -536,6 +537,58 @@ async fn ingest_snapshot(
     )
 }
 
+pub(super) fn fixture_audience() -> SpaceGeneration {
+    SpaceGeneration {
+        space: SpaceId {
+            authority: WORLD.into(),
+            kind: MEMBERS_SCENE.into(),
+            key: "3k5c5oqqa2223".into(),
+        },
+        generation: 1,
+    }
+}
+
+pub(super) async fn long_scene(pool: &PgPool, audience: &SpaceGeneration) -> Arc<PrivateStore> {
+    let store = Arc::new(PrivateStore::new(
+        Arc::new(InMemory::new()),
+        [14; 32],
+        Zeroizing::new([15; 32]),
+    ));
+    let archive = Archive::new(Arc::new(InMemory::new()), "long-scene").with_private_store(Arc::clone(&store));
+    let mut indexer = Indexer::start(pool.clone(), &archive).await.unwrap();
+    let space = known_space(WORLD, &audience.space.space_ref()).unwrap();
+    let key = space.space_key.as_str();
+    let mut world = vec![snapshot_scene(key)];
+    let mut posts = Vec::new();
+    for seq in 1..=16 {
+        let rkey = Tid::from_parts(seq, 0).encode();
+        let body = format!("{seq:02}{}", "\"".repeat(65_534));
+        let post = snapshot_post(key, &rkey, &body);
+        world.push(snapshot_admission(&space, &rkey, &post, seq));
+        posts.push(post);
+    }
+    ingest_snapshot(&mut indexer, audience, WORLD, FIRST_REV, world).await;
+    let snapshot = verified_fixture(audience, BOB, FIRST_REV, posts).await;
+    indexer
+        .ingest_private(PrivateIngestScope::new(&mut audience.clone(), BOB), &snapshot)
+        .await
+        .unwrap();
+    let mut budget = AuthorRetentionBudget::default();
+    for post in snapshot.records() {
+        indexer
+            .retain_private_author(
+                PrivateIngestScope::new(&mut audience.clone(), BOB),
+                &snapshot,
+                &post.rkey,
+                &post.cid.to_string(),
+                &mut budget,
+            )
+            .await
+            .unwrap();
+    }
+    store
+}
+
 /// Absence and a changed World head are not evidence of an empty scene. A
 /// World admission also blocks an empty page before the author body arrives.
 #[tokio::test]
@@ -552,15 +605,8 @@ async fn only_current_verified_empty_world_is_serviceable() {
     ));
     let archive = Archive::new(bucket, "empty-world").with_private_store(store);
     let mut indexer = Indexer::start(pool.clone(), &archive).await.expect("open archive");
-    let key = "3k5c5oqqa2223";
-    let audience = SpaceGeneration {
-        space: SpaceId {
-            authority: WORLD.into(),
-            kind: MEMBERS_SCENE.into(),
-            key: key.into(),
-        },
-        generation: 1,
-    };
+    let audience = fixture_audience();
+    let key = audience.space.key.as_str();
     let space = known_space(WORLD, &audience.space.space_ref()).expect("scene Space");
     let scene = snapshot_scene(key);
     let empty = verified_fixture(&audience, WORLD, FIRST_REV, vec![scene.clone()]).await;
@@ -962,11 +1008,17 @@ async fn revoked_reader_cannot_release_staged_bytes_while_bob_still_syncs() {
     assert!(matches!(offline, ReaderError::Unavailable), "{offline:?}");
 }
 
-/// The directory does not require the creator receipt or a known scene key.
-/// Real tenor grants, signed repo heads and pins decide what a later join sees.
-#[tokio::test]
-#[ignore = "integration: uses isolated PostgreSQL"]
-async fn roster_discovers_a_scene_after_join_and_refuses_a_removed_member() {
+struct RosterFixture {
+    fixture: TenorFixture,
+    pds_state: PlayerPds,
+    pds: PdsClient,
+    space: SpaceUri,
+    store: SessionStore,
+    alice: SessionRef,
+    bob: SessionRef,
+}
+
+async fn roster_fixture(join_alice: bool) -> RosterFixture {
     let (pds_origin, _listener) = listen().await;
     let pds_state = PlayerPds {
         signers: [ALICE, BOB]
@@ -976,7 +1028,7 @@ async fn roster_discovers_a_scene_after_join_and_refuses_a_removed_member() {
         wrong_issuer: AtomicBool::new(false),
     };
     let fetcher = Fetcher::new(Policy::default().allow_private()).expect("loopback test policy");
-    let fixture = tenor(&fetcher, &pds_state, &pds_origin, false).await;
+    let fixture = tenor(&fetcher, &pds_state, &pds_origin, join_alice).await;
     let space = known_space(WORLD, &format!("at:space/{WORLD}/{MEMBERS}/self")).expect("canonical roster");
     let pool = motet_testkit::services::database().await;
     MIGRATOR.run(&pool).await.expect("AppView migrations");
@@ -988,13 +1040,38 @@ async fn roster_discovers_a_scene_after_join_and_refuses_a_removed_member() {
     let bob = SessionRef::from_cookie(&bob).expect("second reader session");
     let pds = PdsClient::new(
         fetcher,
-        store,
+        store.clone(),
         OAuthClient {
             client_id: "https://app.example.test/oauth/client-metadata.json".into(),
             redirect_uri: "https://app.example.test/oauth/callback".into(),
             private_signing_key_data: generate_key(KeyType::P256Private).expect("fixture OAuth signing key"),
         },
     );
+    RosterFixture {
+        fixture,
+        pds_state,
+        pds,
+        space,
+        store,
+        alice,
+        bob,
+    }
+}
+
+/// The directory does not require the creator receipt or a known scene key.
+/// Real tenor grants, signed repo heads and pins decide what a later join sees.
+#[tokio::test]
+#[ignore = "integration: uses isolated PostgreSQL"]
+async fn roster_discovers_a_scene_after_join_and_refuses_a_removed_member() {
+    let RosterFixture {
+        fixture,
+        pds_state,
+        pds,
+        space,
+        alice,
+        bob,
+        ..
+    } = roster_fixture(false).await;
     let client = Client::new(&pds, fixture.resolver.as_ref(), &fixture.origin).expect("known private Space host");
     let signer = pds_state.signers.get(ALICE).expect("Alice signer");
     assert!(matches!(
@@ -1052,6 +1129,155 @@ async fn roster_discovers_a_scene_after_join_and_refuses_a_removed_member() {
 
     check_labeled_roster(&fixture, &client, &bob, &survivor).await;
     check_empty_and_ambiguous_roster(&fixture, &client, &bob, &survivor).await;
+}
+
+/// Listing by unique label or stopping at the first page strands players. Each visible
+/// choice must select exactly the displayed scene, even after the reserved index rows.
+#[tokio::test]
+#[ignore = "integration: uses isolated PostgreSQL"]
+async fn member_directory_reopens_unlabeled_and_duplicate_scenes_only_from_a_current_page() {
+    let setup = roster_fixture(true).await;
+    let fixture = &setup.fixture;
+    let alice = setup.alice;
+    let client = Client::new(&setup.pds, fixture.resolver.as_ref(), &fixture.origin).expect("known private Space host");
+    let reader = mint_member_sync(
+        fixture,
+        &client,
+        &setup.space,
+        alice,
+        ALICE,
+        &setup.pds_state.signers[ALICE],
+    )
+    .await
+    .unwrap();
+    let directory = SceneDirectory {
+        session: &alice,
+        world: WORLD,
+        actor: ALICE,
+        store: &setup.store,
+    };
+    let list = async |cursor: Option<&str>| {
+        let ResultPage::Listed(page) = directory.with_credential(&client, &reader, cursor, None).await.unwrap() else {
+            panic!("even a sole scene requires a choice");
+        };
+        page
+    };
+    let sole = list(None).await;
+    assert_eq!(sole.choices.len(), 1);
+    let mut scenes = vec![fixture.space.clone()];
+    for i in 1..=16 {
+        scenes.push(
+            open_fixture_scene(
+                &fixture.shard,
+                &format!("fixture-directory-{i}"),
+                Some("The quay".into()),
+            )
+            .await,
+        );
+    }
+    let legacy = client.read_current_roster(&alice, &reader).await.unwrap();
+    assert!(matches!(legacy.select(&alice, WORLD, None), Ok(SoleScene::Incomplete)));
+    let first = list(None).await;
+    let cursor = first.cursor.as_deref().expect("more scenes");
+    let second = list(Some(cursor)).await;
+    assert!(second.cursor.is_none());
+    assert_eq!(first.choices.len() + second.choices.len(), scenes.len());
+    let unnamed = &first.choices[0];
+    assert_eq!(unnamed.label, None);
+    assert_eq!(unnamed.code, sole.choices[0].code);
+    let earlier = &first.choices[1];
+    let later = second.choices.last().unwrap();
+    assert_eq!(earlier.label.as_deref(), Some("The quay"));
+    assert_eq!(earlier.label, later.label);
+    assert_ne!(earlier.code, later.code);
+    let printed = json!([first, second]).to_string();
+    assert!(!printed.contains("Private scene"));
+    assert!(!scenes.iter().any(|scene| printed.contains(scene.space_key.as_str())));
+    for (after, entry, space) in [
+        (None, unnamed, &fixture.space),
+        (Some(cursor), later, scenes.last().unwrap()),
+    ] {
+        let ResultPage::Selected(selection) = directory
+            .with_credential(&client, &reader, after, Some(&entry.choice))
+            .await
+            .unwrap()
+        else {
+            panic!("the displayed entry must select its target");
+        };
+        assert_eq!(selection.consent_target(), Some((alice, space, None)));
+    }
+    for (after, token) in [
+        (None, &sole.choices[0].choice),
+        (Some(cursor), &earlier.choice),
+        (None, &later.choice),
+    ] {
+        assert!(matches!(
+            directory.with_credential(&client, &reader, after, Some(token)).await,
+            Err(RosterError::Refused)
+        ));
+    }
+    check_directory_bindings(&setup, &client, &reader, &directory, &first, scenes.last().unwrap()).await;
+}
+
+// A valid credential for a different session, a stale page, or a revoked
+// membership must never keep a choice usable.
+async fn check_directory_bindings(
+    setup: &RosterFixture,
+    client: &Client<'_>,
+    reader: &MemberCredential,
+    directory: &SceneDirectory<'_>,
+    first: &DirectoryPage,
+    last: &SpaceUri,
+) {
+    let cursor = first.cursor.as_deref().unwrap();
+    let unnamed = &first.choices[0];
+    let owner = mint_member_sync(
+        &setup.fixture,
+        client,
+        &setup.space,
+        setup.bob,
+        BOB,
+        &setup.pds_state.signers[BOB],
+    )
+    .await
+    .unwrap();
+    let other = SceneDirectory {
+        session: &setup.bob,
+        actor: BOB,
+        ..*directory
+    };
+    assert!(other.with_credential(client, &owner, Some(cursor), None).await.is_err());
+    assert!(
+        other
+            .with_credential(client, &owner, None, Some(&unnamed.choice))
+            .await
+            .is_err()
+    );
+    remove_hint(&setup.fixture, last).await;
+    assert!(
+        directory
+            .with_credential(client, reader, Some(cursor), None)
+            .await
+            .is_err()
+    );
+    let ResultPage::Listed(current) = directory.with_credential(client, reader, None, None).await.unwrap() else {
+        panic!("a fresh first page must still list surviving entries");
+    };
+    assert_eq!(current.choices[0].code, first.choices[0].code);
+    assert!(matches!(
+        directory
+            .with_credential(client, reader, None, Some(&unnamed.choice))
+            .await,
+        Err(RosterError::Refused)
+    ));
+    setup.fixture.shard.run(RemoveAlice).await.unwrap().unwrap();
+    assert!(directory.with_credential(client, reader, None, None).await.is_err());
+    assert!(
+        directory
+            .with_credential(client, reader, None, Some(&current.choices[0].choice))
+            .await
+            .is_err()
+    );
 }
 
 // Both scenes have the same title. Only the explicit label belongs in the picker.

@@ -93,7 +93,7 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
         } => {
             let selection = state
                 .auth
-                .resolve_scene_continuation(headers, selection.0, SceneUse::Post)
+                .begin_scene_use(headers, selection.0, SceneUse::Post)
                 .await
                 .map_err(|error| continuation_wire::error(&error))?;
             send(

@@ -10,6 +10,8 @@ use motet_rules::world::Place;
 use sqlx::PgPool;
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
+use super::draft::{Draft, DraftReply};
+use super::progress::{Progress, ProgressReply};
 use super::reader::CheckedReader;
 use super::scene::{PageFormat, stage_parsed_page};
 use super::{Client, ReaderError, SceneError, SceneSelection};
@@ -20,9 +22,9 @@ use crate::private_spaces::access::SpaceGeneration;
 use crate::private_spaces::snapshot::{RepoHost, VerifiedSceneRepo};
 use crate::projection::private_scene::{self, AuthorCheckpoint, RefreshError, RefreshPlan, RefreshState, RefreshView};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
+pub(in crate::private_spaces) const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const WRITER_WAIT: Duration = Duration::from_secs(2);
-const MAX_AUTHORS: usize = 4;
+const MAX_REFRESH_WAITERS: usize = 4;
 
 /// The internal coordinator never turns incomplete work into an empty page.
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +58,7 @@ pub struct SceneRuntime {
     pool: PgPool,
     store: Arc<PrivateStore>,
     indexer: Arc<Mutex<Indexer>>,
-    slots: Arc<Semaphore>,
+    refresh: RefreshQueue,
 }
 
 impl fmt::Debug for SceneRuntime {
@@ -65,9 +67,43 @@ impl fmt::Debug for SceneRuntime {
     }
 }
 
+// Let brief overlaps wait without tying up the whole HTTP request budget.
+// Only the active permit follows an archive append past request cancellation.
+struct RefreshQueue {
+    waiting: Semaphore,
+    active: Arc<Semaphore>,
+}
+
+impl RefreshQueue {
+    fn new() -> Self {
+        Self {
+            waiting: Semaphore::new(MAX_REFRESH_WAITERS),
+            active: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    async fn acquire(&self) -> Result<WriteTurn, SceneReadError> {
+        let _waiting = self.waiting.try_acquire().map_err(|_| SceneReadError::Unavailable)?;
+        let Ok(Ok(slot)) = tokio::time::timeout(WRITER_WAIT, Arc::clone(&self.active).acquire_owned()).await else {
+            return Err(SceneReadError::Unavailable);
+        };
+        Ok(WriteTurn {
+            _slot: slot,
+            budget: AuthorRetentionBudget::default(),
+        })
+    }
+}
+
 struct WriteTurn {
     _slot: OwnedSemaphorePermit,
     budget: AuthorRetentionBudget,
+}
+
+struct WorldPage {
+    turn: WriteTurn,
+    world: VerifiedSceneRepo,
+    plan: RefreshPlan,
+    initial: RefreshView,
 }
 
 #[derive(Default)]
@@ -88,7 +124,7 @@ impl SceneRuntime {
             pool,
             store: restricted_store,
             indexer,
-            slots: Arc::new(Semaphore::new(1)),
+            refresh: RefreshQueue::new(),
         }
     }
 
@@ -116,6 +152,45 @@ impl SceneRuntime {
             .await
     }
 
+    pub(in crate::private_spaces) async fn draft(
+        &self,
+        client: &Client<'_>,
+        session: &SessionRef,
+        selection: SceneSelection,
+        draft: Draft<'_>,
+    ) -> Result<DraftReply, SceneReadError> {
+        let _turn = self.refresh.acquire().await?;
+        let reader = client.begin_selection(session, &selection, draft.usage()).await?;
+        // A personal draft needs the live scene, not its authors or a projection refresh.
+        let world = reader.world_snapshot().await?;
+        let (response, change) = draft.prepare(&self.pool, session, reader.audience()).await?;
+        let bytes = reader.stage(response)?.release_world_snapshot(world.commit()).await?;
+        Ok(DraftReply { bytes, change })
+    }
+
+    pub(in crate::private_spaces) async fn progress(
+        &self,
+        client: &Client<'_>,
+        session: &SessionRef,
+        selection: SceneSelection,
+        progress: Progress<'_>,
+    ) -> Result<ProgressReply, SceneReadError> {
+        let turn = self.refresh.acquire().await?;
+        let reader = client.begin_selected_reader(session, &selection).await?;
+        let page = self.world_page(&reader, progress.after(), turn).await?;
+        // A bookmark names only a place. Never fetch the author or materialize prose.
+        let (response, change) = progress
+            .prepare(&self.pool, session, reader.audience(), &page.initial)
+            .await?;
+        let staged = reader.stage(response)?;
+        if private_scene::resolve_refresh(&self.pool, &page.plan).await? != page.initial {
+            return Err(SceneReadError::Stale);
+        }
+        let bytes = staged.release_world_snapshot(page.world.commit()).await?;
+        drop(page);
+        Ok(ProgressReply { bytes, change })
+    }
+
     async fn read_format(
         &self,
         client: &Client<'_>,
@@ -124,15 +199,9 @@ impl SceneRuntime {
         after: Option<Place>,
         format: PageFormat,
     ) -> Result<Vec<u8>, SceneReadError> {
-        let turn = WriteTurn {
-            _slot: Arc::clone(&self.slots)
-                .try_acquire_owned()
-                .map_err(|_| SceneReadError::Unavailable)?,
-            budget: AuthorRetentionBudget::default(),
-        };
         tokio::time::timeout(
             REQUEST_TIMEOUT,
-            Box::pin(self.read_page(client, session, selection, after, turn, format)),
+            Box::pin(self.read_page(client, session, selection, after, format)),
         )
         .await
         .map_err(|_| SceneReadError::Budget)?
@@ -144,17 +213,17 @@ impl SceneRuntime {
         session: &SessionRef,
         selection: SceneSelection,
         after: Option<Place>,
-        turn: WriteTurn,
         mut format: PageFormat,
     ) -> Result<Vec<u8>, SceneReadError> {
+        let turn = self.refresh.acquire().await?;
         let reader = client.begin_selected_reader(session, &selection).await?;
-        let world = reader.world_snapshot().await?;
+        let WorldPage {
+            turn,
+            world,
+            plan,
+            initial,
+        } = self.world_page(&reader, after, turn).await?;
         let commit = world.commit().clone();
-        let head = SnapshotHead::verified(&world).map_err(|_| SceneReadError::Unavailable)?;
-        reader.recheck_world_snapshot(&commit).await?;
-        let audience = reader.audience();
-        let (seq, turn, world) = self.append_world(world, audience.clone(), turn).await?;
-        let (plan, initial) = private_scene::plan_refresh(&self.pool, audience, seq, &head, after).await?;
         if let PageFormat::Play(rolls) = &mut format {
             *rolls = plan.rolls(&world)?;
         }
@@ -162,6 +231,26 @@ impl SceneRuntime {
         let plan = Arc::new(plan);
         let (_turn, authors) = self.refresh_authors(&reader, &commit, &plan, &initial, turn).await?;
         self.release_page(reader, &commit, &plan, &authors, format).await
+    }
+
+    async fn world_page(
+        &self,
+        reader: &CheckedReader<'_, '_>,
+        after: Option<Place>,
+        turn: WriteTurn,
+    ) -> Result<WorldPage, SceneReadError> {
+        let world = reader.world_snapshot().await?;
+        let head = SnapshotHead::verified(&world).map_err(|_| SceneReadError::Unavailable)?;
+        reader.recheck_world_snapshot(world.commit()).await?;
+        let audience = reader.audience();
+        let (seq, turn, world) = self.append_world(world, audience.clone(), turn).await?;
+        let (plan, initial) = private_scene::plan_refresh(&self.pool, audience, seq, &head, after).await?;
+        Ok(WorldPage {
+            turn,
+            world,
+            plan,
+            initial,
+        })
     }
 
     async fn refresh_authors(
@@ -175,9 +264,13 @@ impl SceneRuntime {
         let work = author_work(initial)?;
         let mut observations = Vec::with_capacity(work.len());
         for (author, job) in work {
-            let (source, checkpoint) = if job.needs_star {
-                // Keep one full verified author set in memory at a time.
-                let (snapshot, source) = reader.author_snapshot(author).await.map_err(author_error)?;
+            // Keep one full verified author set in memory at a time.
+            let retained = job.retained_head.filter(|_| !job.needs_star);
+            let (snapshot, source) = reader
+                .author_snapshot(author, retained.as_ref().map(|saved| &saved.head))
+                .await
+                .map_err(author_error)?;
+            let checkpoint = if let Some(snapshot) = snapshot {
                 let head = SnapshotHead::verified(&snapshot).map_err(|_| SceneReadError::AuthorSource)?;
                 reader.check_author_head(&source, &head).await.map_err(author_error)?;
                 reader.recheck_world_snapshot(world).await?;
@@ -185,14 +278,9 @@ impl SceneRuntime {
                     .append_author(snapshot, reader.audience().clone(), Arc::clone(plan), turn)
                     .await?;
                 turn = returned;
-                (source, AuthorCheckpoint { seq, head })
+                AuthorCheckpoint { seq, head }
             } else {
-                let checkpoint = job.retained_head.ok_or(SceneReadError::Unavailable)?;
-                let source = reader
-                    .observe_author_head(author, &checkpoint.head)
-                    .await
-                    .map_err(author_error)?;
-                (source, checkpoint)
+                retained.ok_or(SceneReadError::Unavailable)?
             };
             observations.push(ObservedAuthor { source, checkpoint });
         }
@@ -330,7 +418,7 @@ fn author_work(view: &RefreshView) -> Result<BTreeMap<&str, AuthorWork>, SceneRe
             RefreshState::Tombstone => {}
         }
     }
-    if group.len() > MAX_AUTHORS {
+    if group.len() > private_scene::MAX_AUTHORS {
         return Err(SceneReadError::Budget);
     }
     Ok(group)
@@ -362,5 +450,55 @@ fn index_error(error: &IndexError) -> SceneReadError {
         IndexError::PrivateArchive(PrivateArchiveError::Revision) => SceneReadError::Stale,
         IndexError::PrivateArchive(PrivateArchiveError::Limit) => SceneReadError::Budget,
         _ => SceneReadError::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use super::{MAX_REFRESH_WAITERS, RefreshQueue, SceneReadError};
+
+    /// A second device should not fail just because another refresh is finishing.
+    /// A late arrival must neither run alongside it nor jump ahead of a waiting reader.
+    #[tokio::test]
+    async fn overlapping_refreshes_take_turns_in_order() {
+        let queue = RefreshQueue::new();
+        let first = queue.acquire().await.unwrap();
+        let mut second = pin!(queue.acquire());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        let mut third = pin!(queue.acquire());
+        assert!(futures::poll!(&mut third).is_pending());
+        let active = second.await.unwrap();
+        assert!(futures::poll!(&mut third).is_pending());
+        drop(active);
+        third.await.unwrap();
+    }
+
+    /// A stalled refresh must shed excess requests immediately. If a timed-out
+    /// reader keeps its place, later readers can be locked out permanently.
+    #[tokio::test]
+    async fn a_request_deadline_returns_waiting_capacity_without_releasing_the_writer() {
+        let queue = RefreshQueue::new();
+        let active = queue.acquire().await.unwrap();
+        let mut waiting = Vec::with_capacity(MAX_REFRESH_WAITERS - 1);
+        for _ in 1..MAX_REFRESH_WAITERS {
+            let mut reader = Box::pin(queue.acquire());
+            assert!(futures::poll!(&mut reader).is_pending());
+            waiting.push(reader);
+        }
+        assert!(tokio::time::timeout(Duration::ZERO, queue.acquire()).await.is_err());
+        let mut replacement = pin!(queue.acquire());
+        assert!(futures::poll!(&mut replacement).is_pending());
+        assert!(matches!(
+            futures::poll!(pin!(queue.acquire())),
+            Poll::Ready(Err(SceneReadError::Unavailable))
+        ));
+        drop(waiting);
+        drop(active);
+        replacement.await.unwrap();
     }
 }

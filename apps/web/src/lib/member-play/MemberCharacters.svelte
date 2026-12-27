@@ -49,7 +49,7 @@
 	let notice = $state('');
 	const locked = $derived(busy || !!retry);
 
-	const canLeave = guardProse(
+	export const canLeave = guardProse(
 		() =>
 			!!retry ||
 			(editing &&
@@ -57,6 +57,10 @@
 					summary !== (card?.summary ?? '') ||
 					(card ? changed(sheet, card.sheet) : filled(sheet))))
 	);
+
+	export function isBusy() {
+		return busy;
+	}
 
 	onDestroy(() => requests.abort());
 
@@ -188,10 +192,19 @@
 			if (input.action !== 'get') notice = 'Character saved.';
 		} catch (error) {
 			if (signal.aborted) return;
-			const code = error instanceof XrpcError ? error.error : '';
+			const fault = error instanceof XrpcError ? error : null;
+			const code = fault?.error ?? '';
+			const stale = fault?.status === 401 || code === 'AuthRequired';
 
-			if (['AuthRequired', 'Forbidden', 'NotFound', 'OAuthSessionRequired'].includes(code)) {
+			if (
+				stale ||
+				fault?.status === 403 ||
+				fault?.status === 404 ||
+				['Forbidden', 'NotFound', 'OAuthSessionRequired'].includes(code)
+			) {
 				suspend();
+
+				if (stale) window.dispatchEvent(new Event('motet:stale-account'));
 				renew = code === 'OAuthSessionRequired';
 				issue = 'Character access could not be confirmed.';
 			} else if (!writing) {

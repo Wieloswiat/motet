@@ -1,0 +1,75 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberProgress",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check a reading position or mark through a place in the selected members-only scene. Reading a page does not mark it read.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "id", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"id": {
+							"type": "string",
+							"description": "The current opaque scene choice, not a grant."
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "mark"]
+						},
+						"place": {
+							"type": "ref",
+							"ref": "at.motet.pilot.readMemberScene#place"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["id"],
+					"properties": {
+						"id": {
+							"type": "string",
+							"description": "The current opaque scene choice, not a grant."
+						},
+						"bookmark": {
+							"type": "ref",
+							"ref": "at.motet.pilot.readMemberScene#place"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest"
+				},
+				{
+					"name": "AuthRequired"
+				},
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "ConsentRequired"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "NotSupported"
+				},
+				{
+					"name": "Unavailable"
+				}
+			]
+		}
+	}
+}

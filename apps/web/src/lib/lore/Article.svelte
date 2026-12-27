@@ -5,9 +5,11 @@
 
 	let {
 		blocks,
+		links = true,
 		sectionLink
 	}: {
 		blocks: ReturnType<typeof article>;
+		links?: boolean;
 		sectionLink?: (id: string) => string | undefined;
 	} = $props();
 
@@ -68,7 +70,7 @@
 					<thead>
 						<tr>
 							{#each block.headings as title, j (j)}
-								<th dir="auto" scope="col"><Inline rich text={title} /></th>
+								<th dir="auto" scope="col"><Inline {links} rich text={title} /></th>
 							{/each}
 						</tr>
 					</thead>
@@ -76,7 +78,7 @@
 						{#each block.rows as row, j (j)}
 							<tr>
 								{#each row as cell, k (k)}
-									<td dir="auto"><Inline rich text={cell} /></td>
+									<td dir="auto"><Inline {links} rich text={cell} /></td>
 								{/each}
 							</tr>
 						{/each}
@@ -86,17 +88,17 @@
 		{:else if block.kind === 'list'}
 			<svelte:element this={block.ordered ? 'ol' : 'ul'} dir="auto">
 				{#each block.items as item, j (j)}
-					<li value={item.number}><Inline rich text={item.text} /></li>
+					<li value={item.number}><Inline {links} rich text={item.text} /></li>
 				{/each}
 			</svelte:element>
 		{:else if block.kind === 'quote'}
 			{#if block.label}
 				<div role="note" class="callout" class:tip={block.label === 'Tip'}>
 					<strong>{block.label}</strong>
-					<p dir="auto"><Inline rich text={block.text} /></p>
+					<p dir="auto"><Inline {links} rich text={block.text} /></p>
 				</div>
 			{:else}
-				<blockquote dir="auto"><Inline rich text={block.text} /></blockquote>
+				<blockquote dir="auto"><Inline {links} rich text={block.text} /></blockquote>
 			{/if}
 		{:else if block.kind === 'rule'}
 			<hr />
@@ -118,12 +120,12 @@
 						>
 					</summary>
 					<div dir="auto" class="m-collapsible__content m-collapsible__content--variant_spoiler">
-						<Inline rich text={block.text} />
+						<Inline {links} rich text={block.text} />
 					</div>
 				</details>
 			{/key}
 		{:else}
-			<p dir="auto"><Inline rich text={block.text} /></p>
+			<p dir="auto"><Inline {links} rich text={block.text} /></p>
 		{/if}
 	{/each}
 </div>

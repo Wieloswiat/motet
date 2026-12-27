@@ -215,7 +215,7 @@ impl<'pds> Client<'pds> {
         self.begin_selection(session, selection, SceneUse::Read).await
     }
 
-    async fn begin_selection(
+    pub(super) async fn begin_selection(
         &self,
         session: &SessionRef,
         selection: &SceneSelection,
@@ -365,7 +365,7 @@ fn directory_choice(session: &SessionRef, world: &str, scene: &str, label: &str)
     choice
 }
 
-fn select_hint(
+pub(in crate::private_spaces) fn select_hint(
     session: SessionRef,
     space: SpaceUri,
     directory: &MemberScenes,
@@ -416,33 +416,50 @@ pub(super) async fn stage_parsed_page<'client, 'pds>(
     next: Option<Place>,
     format: PageFormat,
 ) -> Result<ReaderRequest<'client, 'pds>, SceneError> {
+    let output = page_bytes(store, scene, body_refs, next, format, reader.archived).await?;
+    let response = PrivateResponse::new(reader.audience().clone(), output);
+    reader.stage(response).map_err(SceneError::Reader)
+}
+
+async fn page_bytes(
+    store: &PrivateStore,
+    scene: BodyRef,
+    body_refs: Vec<(Place, Option<BodyRef>)>,
+    mut next: Option<Place>,
+    format: PageFormat,
+    archived: bool,
+) -> Result<Vec<u8>, SceneError> {
     let mut remaining = PAGE_BYTES;
     let scene = materialize(store, scene, &mut remaining).await?;
-    let mut places = Vec::with_capacity(body_refs.len());
+    let mut places: Vec<PlacedPost> = Vec::with_capacity(body_refs.len());
     for (place, body) in body_refs {
         let post = match body {
-            Some(body) => Some(materialize(store, body, &mut remaining).await?),
+            Some(body) => match materialize(store, body, &mut remaining).await {
+                Err(SceneError::ByteBudget) => {
+                    next = Some(places.last().ok_or(SceneError::ByteBudget)?.place);
+                    break;
+                }
+                result => Some(result?),
+            },
             None => None,
         };
         places.push(PlacedPost { place, post });
     }
-    let mut output = BoundedPage(Vec::new());
-    let page = Page { scene, places, next };
+    let mut page = Page { scene, places, next };
     match format {
-        PageFormat::Pinned => serde_json::to_writer(&mut output, &page),
+        PageFormat::Pinned => encode_page(&mut page, |page| {
+            page.next = Some(shorten(&mut page.places)?.place);
+            Ok(())
+        }),
         PageFormat::Play(rolls) => {
-            serde_json::to_writer(&mut output, &PlayPage::from_page(page, rolls, reader.archived)?)
+            let mut play = PlayPage::from_page(page, rolls, archived)?;
+            encode_page(&mut play, |page| {
+                let (PlayPlace::Post { place, .. } | PlayPlace::Withheld { place }) = shorten(&mut page.places)?;
+                page.next = Some(*place);
+                Ok(())
+            })
         }
     }
-    .map_err(|error| {
-        if error.is_io() {
-            SceneError::ByteBudget
-        } else {
-            SceneError::Unavailable
-        }
-    })?;
-    let response = PrivateResponse::new(reader.audience().clone(), output.0);
-    reader.stage(response).map_err(SceneError::Reader)
 }
 
 #[derive(Serialize)]
@@ -631,6 +648,30 @@ async fn materialize(store: &PrivateStore, body: BodyRef, remaining: &mut usize)
     })
 }
 
+// JSON escaping can exceed the wire budget even when all raw records fit.
+// Halving a 16-place page needs at most four cuts and never reads a body twice.
+fn shorten<T>(places: &mut Vec<T>) -> Result<&T, SceneError> {
+    places.truncate(places.len() / 2);
+    places.last().ok_or(SceneError::ByteBudget)
+}
+
+fn encode_page<T: Serialize>(
+    page: &mut T,
+    cut: impl Fn(&mut T) -> Result<(), SceneError>,
+) -> Result<Vec<u8>, SceneError> {
+    let mut output = BoundedPage(Vec::new());
+    loop {
+        match serde_json::to_writer(&mut output, &*page) {
+            Ok(()) => return Ok(output.0),
+            Err(error) if error.is_io() => {
+                cut(page)?;
+                output.0.clear();
+            }
+            Err(_) => return Err(SceneError::Unavailable),
+        }
+    }
+}
+
 struct BoundedPage(Vec<u8>);
 
 impl io::Write for BoundedPage {
@@ -655,6 +696,46 @@ mod tests {
 
     const AUTHOR: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
     const WRITTEN: &str = "2026-12-24T01:00:00.123456Z";
+
+    /// Sixteen legal bodies can exceed both the raw archive and escaped JSON
+    /// limits. A shortened page must not skip the first post that did not fit.
+    #[tokio::test]
+    #[ignore = "integration: PostgreSQL"]
+    async fn oversized_private_pages_resume_at_the_first_unread_place() {
+        use super::super::reader_tests::{fixture_audience, long_scene};
+
+        let pool = motet_testkit::services::database().await;
+        let audience = fixture_audience();
+        let store = long_scene(&pool, &audience).await;
+        let mut after = None;
+        let mut expected = 1;
+        loop {
+            let plan = private_scene::plan(&pool, &audience, after).await.unwrap().unwrap();
+            let bytes = page_bytes(
+                &store,
+                plan.scene,
+                plan.places,
+                plan.next,
+                PageFormat::Play(BTreeMap::new()),
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(bytes.len() <= PAGE_BYTES);
+            let page: Value = serde_json::from_slice(&bytes).unwrap();
+            let places = page["places"].as_array().unwrap();
+            assert_ne!(places.as_slice(), [] as [Value; 0]);
+            for entry in places {
+                assert_eq!(entry["place"]["seq"], expected);
+                assert_eq!(entry["body"].as_str().unwrap().len(), 65_536);
+                expected += 1;
+            }
+            let Some(next) = page.get("next") else { break };
+            assert_eq!(next, &places.last().unwrap()["place"]);
+            after = Some(serde_json::from_value(next.clone()).unwrap());
+        }
+        assert_eq!(expected, 17);
+    }
 
     fn pinned(value: Value) -> PinnedRecord {
         let uri = format!(

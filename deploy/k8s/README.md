@@ -95,38 +95,70 @@ invitation endpoint rejects an unauthenticated request.
 ## Upgrade invited play
 
 Render `ovh` and `player-invited` first. Use the same AppView digest for
-AppView and the invitation sidecar. Update the player PDS and sidecar together;
-the PDS image includes the lexicons. Check that the private invitation endpoint
-still refuses anonymous requests. Do not apply every workload at once.
+AppView and the invitation sidecar. Keep `MOTET_INVITED_PLAYER_PDS` set to
+`https://pds.motet.at` on AppView and tenor. Do not substitute the loopback
+test switches or apply every workload at once.
+
+Before upgrading, tell owners of existing members-only Worlds what will
+change. Earlier releases described settings as visible in the GM Space.
+After this upgrade, current members can see the name, description, genre,
+language, tags, system, pace, post length, rules, content limits and theme.
+This applies to archived Worlds too, without another save. Allow owners to
+review or remove sensitive text on the old release first. If necessary,
+reopen a World to edit it, then archive it again. Hold the upgrade until
+any concerns are resolved. Recruiting answers, GM notes and sheet mappings
+remain private.
 
 1. Check pending logins, refreshes and queued writes. Stop the web adapter,
    then AppView. Wait for the old Pod and its database connections to exit.
    Keep the protected store mounted by at most one AppView. Take a private
    PostgreSQL dump and check it with `pg_restore`. A readable local dump is
    not a recovery test or an off-node backup.
-2. Roll out tenor before starting the new AppView. Old hosts can silently
-   drop turn order or character assignments when opening a scene. Use one
-   writer per endpoint. In an authenticated check, call the tenor’s
-   `at.motet.pilot.play.getSceneControls` for the World. Look for `characterCast`
-   and, for private play, `memberCharacterCast`. The AppView response omits the
-   private flag. These flags do not grant permission. Keep invited play enabled for
-   protected Worlds; do not substitute the loopback test switches.
-3. Start only the new AppView. Allow room for the previous projection and
-   its replacement. Check SQLx migrations through 0019, the sign-out table
-   `service.oauth_sign_outs`, the contact and limit tables and projection v12.
-   Migration 0019 lets a sealed opening attempt in `service.members_scene_open_attempts`
-   hold the private cast (up to 14,336 bytes).
-   The projection’s archive sequence must reach at least the previous value.
+2. Update the player PDS and sidecar together; the PDS image includes the
+   lexicons. Check that the private invitation endpoint still refuses
+   anonymous requests.
+3. Roll out tenor with one writer per endpoint. Old hosts can silently drop
+   turn order or character assignments. As a member, call the tenor’s
+   `at.motet.pilot.play.getSceneControls` for the World. Check `characterCast`
+   and `orderedTurns` for public scenes. For private scenes require
+   `memberCharacterCast` and `memberOrderedTurns`. The AppView omits both
+   private flags. These flags do not grant permission.
+4. Start only the new AppView. Check SQLx migrations through 0021,
+   `service.oauth_sign_outs` and the contact and limit tables. Migration 0019
+   raises the limit in `service.members_scene_open_attempts` to 14,336 bytes
+   for a sealed attempt with a private cast. Check `service.members_scene_progress`
+   and `service.members_scene_drafts` from 0020 and 0021. The archive cannot
+   recreate either table. Preserve the AppView session key and tenor master
+   key. Restoring an old dump can bring back deleted drafts.
+5. Verify projection v12. Migrations 0019–0021 do not require rebuilding it.
+   For older projections, allow room for both copies and wait for the rebuild
+   to finish. The archive sequence must reach at least the previous value.
    Check `projection.observed_versions.first_seq` and the revision index.
-   Migration 0019 alone does not require rebuilding projection v12. Wait for any
-   rebuild to finish before starting the web adapter. Restart interrupted logins.
-   Check `/oauth/client-metadata.json` for `rpc:at.motet.pilot.play.manageCharacter?aud=*`
-   and `rpc:at.motet.pilot.play.memberCharacters?aud=*`. Players with older
-   grants need to renew account permissions before using the new controls.
-   Update pilot clients with the release. A listed card can have zero posts,
-   so `listWorldCharacters` can omit `firstAt` and `lastAt`. Clients publishing
-   an approved draft must reserve its card key before writing to the player’s
-   repo. A reservation is not a publication receipt.
+6. In `/oauth/client-metadata.json`, check for `rpc:at.motet.pilot.play.<method>?aud=*`
+   for each of `manageCharacter`, `memberCharacters`, `memberOverview`,
+   `memberLore`, `memberTurn` and `memberAway`. Start the web adapter last.
+   Restart interrupted logins. Update pilot clients with the release.
+
+With consenting players on the invited PDS, check an existing private World
+as both owner and ordinary member:
+
+- Check `getMemberSceneContinuation` for `postingAvailable`, `tableAvailable`,
+  `progressAvailable` and `draftAvailable`. These report AppView support,
+  not tenor support or the player’s permissions.
+- On `OAuthSessionRequired`, choose **Update permissions** for that account.
+  Token refresh and Space approval cannot add missing methods. Renewal keeps
+  pending attempts but requires fresh Space approval. Reselect the World if
+  an earlier roster approval cannot resume.
+- Check roster access separately from OAuth. Editing Lore needs the owner’s
+  `play.memberLore` grant. Assigning a private turn needs the owner’s
+  `play.setSceneCast` grant. Renewal cannot change World roles or grants.
+- Read an older scene without turns. In a new ordered scene, check that the
+  current player’s in-character post advances the turn once. Reopen a saved
+  draft and reading place on another device after approving access there.
+
+A listed card can have zero posts, so `listWorldCharacters` can omit `firstAt`
+and `lastAt`. Clients publishing an approved draft must reserve its card key
+before writing to the player’s repo. A reservation is not a publication receipt.
 
 After migration, fix forward with compatible binaries. Do not mix AppView
 workers: older workers cannot handle `read_back` jobs. These check whether
@@ -134,10 +166,11 @@ an uncertain post reached the player's PDS without sending it again. Once
 the new tenor writes character decisions, earlier versions may fail to
 replay the shard. A checkpoint does not remove a `RefuseCharacter` decision
 from a World snapshot. Older hosts may also reject saved sheets or drafts.
-An older AppView does not honor sign-out across browsers. Older versions can reject World settings
-or hide them after an owner saves places, an announcement or an advanced
-theme. After the first archive or ordered scene, older tenors can allow
-writes to archived Worlds or lose turn changes. Do not roll back tenor
+An older AppView does not honor sign-out across browsers. Older versions can
+reject World settings or hide them after an owner saves places, an announcement
+or an advanced theme. Older tenors cannot read newly sealed private scene
+opening receipts, even for scenes without turns. They can allow writes to
+archived Worlds or lose turn changes. Do not roll back tenor
 with pending admissions that have rolls: older publishers omit the results.
 Never delete migration entries, drop service state or restore just one
 archive. If startup fails, keep writes stopped.
@@ -184,9 +217,11 @@ scale the router to zero and wait for its pod to stop. Restore NetBird’s
 certificate volume. Verify the TLS certificate on a known NetBird service.
 This rollback disconnects Motet, not the underlying NetBird node.
 
-For an application rollback reapply the previous known-good **digest set**
-after checking database migration compatibility. A pod rollback does not undo
-a PostgreSQL migration. To take only Motet offline, scale down its edge and
+Only reapply the previous known-good **digest set** if it supports the
+database migrations and the current shard state. A Pod rollback does not
+undo a PostgreSQL migration.
+
+To take only Motet offline, scale down its edge and
 application deployments, including `motet-player-pds`. The player proxy
 runs inside the shared router. Leave the router running for NetBird. Never
 delete the namespace, Secrets, claims or state directories as part of a rollout.

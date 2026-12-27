@@ -10,10 +10,19 @@ pub const NSID: &str = "at.motet.pilot.getMemberSceneContinuation";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetMemberSceneContinuationOutput {
+    /// The AppView accepts explicit protected drafts for a ready posting choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_available: Option<bool>,
     pub pending: Pending,
     /// True when this AppView has mounted controlled submission. This says nothing about a grant, cast, or scene access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posting_available: Option<bool>,
+    /// The AppView accepts explicit member reading positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_available: Option<bool>,
+    /// The private World table, turns and paged directory are mounted. This grants no access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_available: Option<bool>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

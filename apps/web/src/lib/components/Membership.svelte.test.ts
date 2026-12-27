@@ -10,6 +10,7 @@ const actor = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
 const member = 'did:plc:cccccccccccccccccccccccc';
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 });
 
@@ -290,4 +291,171 @@ it('leaves only after confirmation and retries against the original membership',
 		op: expect.any(String)
 	});
 	expect(requests[2]).toEqual(requests[1]);
+});
+
+function hideTab() {
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+
+	return () => {
+		hidden.mockRestore();
+		document.dispatchEvent(new Event('visibilitychange'));
+	};
+}
+
+const portal = { actor, world, privatePortal: true };
+const statusRequest = { world, actor, action: 'status' };
+
+async function renderPortal() {
+	const statuses: string[] = [];
+
+	const screen = await render(Membership, {
+		...portal,
+		disabled: false,
+		onstatus: (status: string) => statuses.push(status)
+	});
+
+	return { screen, statuses };
+}
+
+// A recheck during scene setup could close the editor. A disabled roster must still disappear on hide.
+it('conceals the roster and invite target until setup ends and the owner is checked again', async () => {
+	const invitee = 'did:web:invitee.example';
+	replies(
+		Response.json({
+			status: 'owner',
+			membersOnly: true,
+			members: [{ member, revision: 'original' }],
+			invitations: [{ member: invitee, revision: 'pending' }]
+		}),
+		Response.json([hint])
+	);
+	const { screen, statuses } = await renderPortal();
+
+	await expect.element(screen.getByText('@river.example')).toBeVisible();
+	await screen.getByRole('combobox').fill('did:web:target.example');
+	await screen.getByRole('button', { name: 'Remove member' }).click();
+	await screen.rerender({ disabled: true });
+	const pending = Promise.withResolvers<Response>();
+	const requests: Request[] = [];
+	vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+		requests.push(new Request(new URL(url, location.origin), init));
+
+		return pending.promise;
+	});
+	const show = hideTab();
+	expect(screen.container.querySelector('input')).toBeNull();
+
+	for (const value of [actor, world, member, invitee, hint.handle]) {
+		expect(screen.container.innerHTML).not.toContain(value);
+	}
+
+	show();
+	await new Promise<number>(requestAnimationFrame);
+	expect(requests).toHaveLength(0);
+	expect(statuses).toEqual(['owner']);
+	await screen.rerender({ disabled: false });
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Checking membership');
+	expect(screen.container.innerHTML).not.toContain(world);
+	expect(screen.container.innerHTML).not.toContain(member);
+	expect(requests).toHaveLength(1);
+	expect(requests[0].headers.get('X-Motet-Account')).toBe(actor);
+	expect(await requests[0].json()).toEqual(statusRequest);
+	pending.resolve(Response.json({ ...roster, membersOnly: true }));
+	await expect.element(screen.getByRole('combobox')).toHaveValue('');
+	await expect.element(screen.getByRole('button', { name: 'Invite player' })).toBeDisabled();
+	expect(screen.container.innerHTML).not.toContain(invitee);
+	expect(statuses).toEqual(['owner', 'owner']);
+});
+
+// The World may have committed the leave before the browser stopped waiting for it.
+it('dismisses the leave dialog on hide and clears parent access after a lost leave reply', async () => {
+	const original = { status: 'member', revision: 'original', membersOnly: true };
+	replies(Response.json(original), Response.json(original));
+	const { screen, statuses } = await renderPortal();
+
+	const leave = screen.getByRole('button', { name: 'Leave World' });
+	await leave.click();
+	const show = hideTab();
+	expect(screen.container.querySelector('dialog')).toBeNull();
+	show();
+	await expect.element(leave).toBeEnabled();
+	expect(screen.container.querySelector('dialog[open]')).toBeNull();
+	const pending = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => pending.promise);
+	await leave.click();
+	await screen.getByRole('button', { name: 'Confirm leaving' }).click();
+	const resume = hideTab();
+	const requests = replies(Response.json({ status: 'outside' }));
+	resume();
+	await expect.element(leave).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('button', { name: 'Refresh membership' })).toBeEnabled();
+	pending.resolve(Response.error());
+	await new Promise<number>(requestAnimationFrame);
+	expect(statuses).toEqual(['member', 'member', 'outside']);
+	expect(requests).toEqual([statusRequest]);
+	await expect
+		.element(screen.getByRole('button', { name: 'Retry change' }))
+		.not.toBeInTheDocument();
+});
+
+// Neither a failed return check nor a replacement membership can silently retarget an uncertain leave.
+it('allows only the exact interrupted change after a successful visible check', async () => {
+	const original = { status: 'member', revision: 'original', membersOnly: true };
+
+	const requests = replies(
+		Response.json(original),
+		Response.error(),
+		Response.error(),
+		Response.json({ ...original, revision: 'replacement' }),
+		Response.json({ error: 'Conflict' }, { status: 409 }),
+		Response.json({ ...original, revision: 'replacement' })
+	);
+
+	const screen = await render(Membership, portal);
+	const leave = screen.getByRole('button', { name: 'Leave World' });
+	const retry = screen.getByRole('button', { name: 'Retry change' });
+	const refresh = screen.getByRole('button', { name: 'Refresh membership' });
+	await leave.click();
+	await screen.getByRole('button', { name: 'Confirm leaving' }).click();
+	await expect.element(retry).toBeEnabled();
+	const show = hideTab();
+	show();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/check membership/);
+	await expect.element(retry).not.toBeInTheDocument();
+	expect(screen.container.innerHTML).not.toContain(actor);
+	await refresh.click();
+	await expect.element(retry).toBeEnabled();
+	await expect.element(leave).not.toBeInTheDocument();
+	expect(requests).toEqual([
+		statusRequest,
+		{ world, actor, action: 'leave', revision: 'original', op: expect.any(String) },
+		statusRequest,
+		statusRequest
+	]);
+	await retry.click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/may have changed/);
+	expect(requests.at(-1)).toEqual(requests[1]);
+	await expect.element(retry).not.toBeInTheDocument();
+	await refresh.click();
+	await expect.element(leave).toBeEnabled();
+});
+
+// A slow owner response can arrive after the account guard locked the tab.
+it('never restores a stale account’s roster on return or on a late success', async () => {
+	const pending = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => pending.promise);
+	const { screen, statuses } = await renderPortal();
+
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Checking membership');
+	const show = hideTab();
+	window.dispatchEvent(new Event('motet:stale-account'));
+	const requests = replies(Response.json(roster));
+	show();
+	pending.resolve(Response.json(roster));
+	await new Promise<number>(requestAnimationFrame);
+	expect(requests).toEqual([]);
+	expect(statuses).toEqual([]);
+	expect(screen.container.innerHTML).not.toContain(actor);
+	expect(screen.container.querySelector('input')).toBeNull();
 });

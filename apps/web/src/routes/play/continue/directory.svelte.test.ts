@@ -373,6 +373,32 @@ async function ownerRoster(...responses: Response[]) {
 	return { screen, requests };
 }
 
+// Hosts without the member overview still support owner settings. Requiring
+// both endpoints on return would leave the only copy of the edit unreachable.
+it('checks the owner directly to resume a private edit without a member overview', async () => {
+	const settings = {
+		world,
+		revision: 'first',
+		public: false,
+		membersOnly: true,
+		details: { displayName: 'Harbour', joinPolicy: 'invite' }
+	};
+
+	const { screen, requests } = await ownerRoster(Response.json(settings), Response.json(settings));
+	await screen.getByRole('button', { name: 'Manage World' }).click();
+	await screen.getByRole('button', { name: 'About and rules' }).click();
+	const about = screen.getByRole('textbox', { name: 'About' });
+	const draft = 'A table beneath the bridge';
+	await about.fill(draft);
+	window.dispatchEvent(new Event('motet:stale-account'));
+	await expect.element(about).not.toBeInTheDocument();
+	expect(document.body.textContent).not.toContain(draft);
+	await screen.getByRole('button', { name: 'Check World access' }).click();
+	await expect.element(about).toHaveValue(draft);
+	const check = { actor, world, action: 'get' };
+	expect(requests.slice(1)).toEqual([check, check]);
+});
+
 async function sceneSetup(...responses: Response[]) {
 	const { screen, requests } = await ownerRoster(
 		Response.json({ did: world, access: 'member', sceneRead: 'membersOnly' }),
@@ -912,7 +938,7 @@ it('releases only the displayed request after a refusal and a lost tab hint', as
 	await draft.getByRole('button', { name: 'Review scene' }).click();
 	await draft.getByRole('button', { name: 'Open scene', exact: true }).click();
 	await expect.element(draft.getByRole('alert')).toBeVisible();
-	await expect.element(draft.getByText(title)).toBeVisible();
+	await expect.element(draft.getByText(title)).not.toBeInTheDocument();
 	await draft.unmount();
 	opening.write(actor, null);
 

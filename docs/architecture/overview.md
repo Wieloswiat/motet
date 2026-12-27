@@ -43,7 +43,7 @@ decisions live in [the ADRs](../adr/README.md).
   64 connections. A timed-out shard call may already be queued: the shard writer
   still finishes it. Retry with the same operation ID, unchanged input and a
   fresh service token. Retries for membership, applications, character listings,
-  members-only cards, turns, Away and World archiving or reopening check
+  members-only cards and Lore, turns, Away and World archiving or reopening check
   current access and state, not just the original receipt.
 - **Workers**: `motet-render-worker` (`crates/render`) compiles untrusted Typst
   in a separate, restricted process, applying hard-ceiling OS `rlimit`s and a
@@ -53,7 +53,7 @@ decisions live in [the ADRs](../adr/README.md).
   World exports come later. Signed-in players can preview a public post or
   draft. The worker and browser accept only text and a short list of semantic
   elements, without attributes. An unsupported post stays readable as
-  source. The AppView runs one preview at a time; it does not cache drafts.
+  source. The AppView runs one preview at a time and does not cache its input.
 - **The web app** (`apps/web`) gets play data from the AppView. Home discovery and
   `/search` use public projections. `/settings` separates public profile
   edits, account settings and browser preferences. [Working screens](../screens.md)
@@ -130,8 +130,9 @@ Each implementation contract has one home in the workspace:
   must match the active DID; a stale tab cannot select the writer by header.
   The hosted World directory, private scene reader and composer, signup
   codes, World management, applications, public listing changes, members-only
-  cards, turns, Away, player activity, Inbox and moderation require a browser
-  session at the AppView, not a service token.
+  cards and Lore, turns, Away, reading progress, protected drafts, player
+  activity, Inbox and moderation require a browser session at the AppView,
+  not a service token.
 - **Sign out everywhere** ends one account’s Motet sessions across browsers,
   including saved sessions. It does not sign out at the PDS. Migration
   `0017_remote_sign_out.sql` gives each login attempt a sequence number.
@@ -270,8 +271,8 @@ against the World, audience, meta Space commit and configuration CID. It
 saves the profile in the meta Space and the configuration in the public World
 repo or private GM Space. Editing settings cannot switch audiences.
 
-The web app offers a theme editor only for public Worlds. Only public Worlds
-can save an announcement, locations and story arcs.
+Owners can edit a theme for either audience. Only public Worlds can save
+an announcement, locations and story arcs.
 The announcement is one message on the overview, not an Inbox item. Each
 list holds up to 48 entries, including archived ones. The owner can rename,
 archive or restore an entry, but cannot drop its ID or move it between lists.
@@ -403,19 +404,22 @@ public post. If a reply is lost, retry only that operation with the same ID
 and input. Once the post has a receipt, check admission against its URI and
 CID. A refusal does not undo the scene or recall a published post.
 
-**Suggested turns and Away** apply only to public play. The AppView checks
-`actor` and `X-Motet-Account` against the browser session. For `play.sceneTurn`
-and `play.away`, the tenor consumes the service token and checks current World
-membership even on reads. The signed scene publishes the cast order and
-`turnDays` (3, 7 or 14). Omitting it means free posting, including for older
-scenes. Cast edits preserve the order of remaining players and append new
+**Suggested turns and Away.** Public Worlds use `play.sceneTurn` and
+`play.away`. Members-only Worlds use `play.memberTurn` and `play.memberAway`.
+The tenor spends a service token and checks membership even on reads. The
+scene records cast order and `turnDays` (3, 7 or 14) for its own audience.
+Omitting it means free posting, including for older scenes. Only public casts
+can change. Edits preserve the order of remaining players and append new
 players in DID order.
 
 `tenor::turns` keeps the current player and due time on the shard. It skips
 ineligible and Away players when it checks the turn. No timer advances it.
-The current player can pass. An owner or GM with `setSceneCast` permission
-can assign the turn to an eligible cast member without changing the order.
-Both changes require the scene CID and turn revision and start a fresh turn.
+The current player can pass. An owner with `setSceneCast` permission can
+assign an eligible player without changing the order. In public scenes a GM
+with that permission can also assign. Both actions need the scene CID and
+turn revision. Private queues are encrypted and separate from public activity.
+Passing or assigning a private turn records the actor and World in the GM
+audit, not the scene.
 
 Turn order never restricts posting. The tenor advances the turn on the first
 admission of an in-character post URI by the current player. Out-of-turn
@@ -463,7 +467,8 @@ type and CID. Deletion targets one reviewed version, refuses posts the
 outbox may still publish and checks for absence at the PDS even after a
 lost reply. The projection can lag behind the PDS.
 
-**Members-only play** is off by default. In [invited mode](private-spaces-plan.md#private-play-for-invited-players),
+**Members-only play** ([ADR 0037](../adr/0037-members-only-play.md)) is off
+by default. In [invited mode](private-spaces-plan.md#private-play-for-invited-players),
 private actions require active accounts on the configured invite-only PDS.
 Players on other providers can still join public Worlds. On request, Home
 and `/play/continue` ask the configured tenor for Worlds the player owns,
@@ -471,15 +476,31 @@ has joined or is invited to. A page with private Worlds requires an eligible
 roster session. The list includes no rosters or scenes and grants no access.
 Players can also enter a World DID at `/play/continue`.
 
-**Members-only characters.** The AppView sends `memberCharacters` requests
-only to the configured tenor. Both `actor` and `X-Motet-Account` must match
-the active browser account. The AppView rechecks the private session and
-RPC grant before returning data. On every request, including retries,
-`tenor::member_characters` consumes the service token and checks
-current membership and read access to the members Space. The shard encrypts
-cards, the name index and receipts outside repos and Spaces. Listing returns
-names, IDs, authors and revisions. Each sheet needs a separate request.
-New sheets must match the World template. Edits keep the original fields.
+**Members-only World.** For `memberOverview`, `memberLore`, `memberCharacters`,
+`memberTurn` and `memberAway`, `actor` and `X-Motet-Account` must match the
+active browser account. The AppView uses only the configured tenor. It
+rechecks the session and method grant before returning data. On each call,
+including retries, the tenor spends the service token and checks membership
+and read access to the members Space. Turns also require scene access.
+
+`tenor::member_overview` returns the current name, description, language,
+genre, tags, system, pace, post length, rules, content limits and theme to
+all current members, even when archived. `Details::member_overview` selects
+these fields from the owner’s settings. The AppView rejects a reply for a
+different account or World, or one containing recruiting or sheet settings.
+The browser applies the theme after the check, not in server-rendered HTML.
+
+`tenor::member_lore` encrypts the tree, pages and receipts on the shard,
+outside repos and Spaces. Edits require the owner's current role and
+`play.memberLore` grant, even on retry. Save and delete require the current
+revision. A retry cannot return superseded text. The GM audit records the
+actor, action, World and time, not the page. Search covers only this World's
+live page titles and bodies.
+
+**Members-only characters.** The shard encrypts cards, the name index and
+receipts outside repos and Spaces. Listing returns names, IDs, authors and
+revisions. Each sheet needs a separate request. New sheets must match the
+World template. Edits keep the original fields.
 Edits and deletions require the current revision. Former members’ cards
 stay hidden unless they return.
 
@@ -489,11 +510,24 @@ selected card revisions and authors, then copies IDs, authors and names into
 ID in `memberCharacter`, never a public card URI. The private reader checks
 that assignment and takes the character name from the scene, not a live sheet.
 
-All current World members can read, not just the cast. An optional directory
-label is visible to members and never inferred from the title. Motet requests
-separate consent for the roster, the selected scene and posting. The AppView
-rechecks access before releasing prose. Private posts and admissions go to
-Space repos, not the public firehose.
+**Members-only scenes.** The audience is the World, not just the cast.
+`memberSceneDirectory` lists choices one page at a time. It returns a short
+code and, if supplied, a label shared with members. Never use the title as a
+label. Motet requests separate consent for the roster, the selected scene
+and posting. The AppView rechecks access before releasing prose. Private
+posts and admissions go to Space repos, not the public firehose.
+
+**Resuming across devices.** `memberProgress` uses the same scene choice
+and reader checks. Only an explicit mark advances the furthest place read.
+`memberDraft` requires a ready posting choice, even to load or delete. A
+save keeps only the exact prose. Replacing or deleting requires the current
+draft revision, not a post CID. Neither action publishes a post or resolves
+an uncertain send.
+
+The AppView encrypts each mark and draft separately for the player DID,
+Space URI and generation. Migrations 0020 and 0021 keep them in PostgreSQL
+service state, outside the archive, public Inbox and post attempts. See the
+[request limits and restore boundaries](private-spaces-plan.md#returning-to-a-members-only-world).
 
 ## Finding and filtering public content
 

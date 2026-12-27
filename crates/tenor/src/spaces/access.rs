@@ -332,6 +332,18 @@ fn legacy_rpc_method(nsid: &str) -> bool {
                 | motet_lexicons::at_motet_pilot_play_managecharacter::NSID
                 | motet_lexicons::at_motet_pilot_membercharacters::NSID
                 | motet_lexicons::at_motet_pilot_play_membercharacters::NSID
+                | motet_lexicons::at_motet_pilot_play_memberaway::NSID
+                | motet_lexicons::at_motet_pilot_memberaway::NSID
+                | motet_lexicons::at_motet_pilot_play_memberlore::NSID
+                | motet_lexicons::at_motet_pilot_memberlore::NSID
+                | motet_lexicons::at_motet_pilot_play_memberoverview::NSID
+                | motet_lexicons::at_motet_pilot_memberoverview::NSID
+                | motet_lexicons::at_motet_pilot_play_memberturn::NSID
+                | motet_lexicons::at_motet_pilot_memberturn::NSID
+                | motet_lexicons::at_motet_pilot_memberprogress::NSID
+                | motet_lexicons::at_motet_pilot_memberdraft::NSID
+                | motet_lexicons::at_motet_pilot_memberscenedirectory::NSID
+                | motet_lexicons::at_motet_pilot_resumememberroster::NSID
                 | motet_lexicons::at_motet_pilot_play_manageworld::NSID
                 | motet_lexicons::at_motet_pilot_manageworld::NSID
                 | motet_lexicons::at_motet_pilot_play_deleteworld::NSID

@@ -56,6 +56,12 @@
 							},
 							"maxLength": 100,
 							"description": "Exact private card versions for players in the cast. Names stay in this scene even if the cards change later."
+						},
+						"turnDays": {
+							"type": "integer",
+							"minimum": 3,
+							"maximum": 14,
+							"description": "Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post."
 						}
 					}
 				}

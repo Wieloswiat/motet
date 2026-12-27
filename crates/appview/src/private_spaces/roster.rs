@@ -1,4 +1,4 @@
-//! Discover one bounded set of scene links through a current member's own roster read.
+//! Discover one bounded page of scene links through a current member's own roster read.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,9 +19,13 @@ use motet_lexicons::group_opensocial_membership::Membership;
 use motet_lexicons::group_opensocial_space::Space as SpaceIndex;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use super::{Client, Error, MEMBERS, MEMBERS_SCENE, MemberCredential, ReadConsent, authority_denied, kem_key};
 use crate::auth::{pds::PdsError, store::SessionRef};
+
+#[path = "directory.rs"]
+pub(in crate::private_spaces) mod directory;
 
 const CANDIDATES: u32 = 16;
 const PARALLEL_READS: usize = 4;
@@ -38,7 +42,7 @@ pub struct MemberScenes {
     pub scene_keys: Vec<String>,
     /// Whether this bounded read reached the end of the hosted roster's directory.
     pub complete: bool,
-    // Never add labels to getMemberScenes. Only the continuation can present them.
+    // Never add labels to getMemberScenes. Keep them on the browser-only procedures.
     // A duplicate name stays ambiguous even if a third record repeats it.
     #[serde(skip)]
     labels: BTreeMap<String, Option<String>>,
@@ -99,12 +103,29 @@ impl RosterError {
     }
 }
 
-impl Client<'_> {
-    /// Use the requesting session's own delegation, never a sync sponsor or a public grant.
-    /// The caller still needs a separate authority check before opening any link.
-    pub async fn member_scenes(&self, session: &SessionRef, world: &str) -> Result<MemberScenes, RosterError> {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Cursor {
+    head: [u8; 32],
+    after: String,
+}
+
+struct VerifiedPage {
+    hints: Vec<(String, Option<String>)>,
+    next: Option<Cursor>,
+    fingerprint: [u8; 32],
+}
+
+impl VerifiedPage {
+    fn into_scenes(self) -> MemberScenes {
+        MemberScenes::from_hints(self.hints.into_iter(), self.next.is_none())
+    }
+}
+
+fn bounded<T>(read: impl Future<Output = Result<T, RosterError>>) -> impl Future<Output = Result<T, RosterError>> {
+    let read = Box::pin(read);
+    async move {
         let started = Instant::now();
-        let result = tokio::time::timeout(DEADLINE, self.read_member_scenes(session, world))
+        let result = tokio::time::timeout(DEADLINE, read)
             .await
             .unwrap_or_else(|_| Err(RosterError::failed("whole_read", "deadline")));
         // Report only the error selected by the request, not cancelled point reads.
@@ -118,6 +139,18 @@ impl Client<'_> {
         }
         result
     }
+}
+
+impl Client<'_> {
+    /// Use the requesting session's own delegation, never a sync sponsor or a public grant.
+    /// The caller still needs a separate authority check before opening any link.
+    pub async fn member_scenes(&self, session: &SessionRef, world: &str) -> Result<MemberScenes, RosterError> {
+        bounded(async {
+            let credential = self.roster_credential(session, world, ReadConsent::Exact).await?;
+            self.read_current_roster(session, &credential).await
+        })
+        .await
+    }
 
     pub(in crate::private_spaces) async fn check_roster_host(&self, world: &str) -> Result<(), RosterError> {
         let uri = format!("at:space/{world}/{MEMBERS}/self");
@@ -126,13 +159,16 @@ impl Client<'_> {
         Ok(())
     }
 
-    async fn read_member_scenes(&self, session: &SessionRef, world: &str) -> Result<MemberScenes, RosterError> {
+    async fn roster_credential(
+        &self,
+        session: &SessionRef,
+        world: &str,
+        consent: ReadConsent,
+    ) -> Result<MemberCredential, RosterError> {
         let uri = format!("at:space/{world}/{MEMBERS}/self");
-        let credential = self
-            .acquire_checked(session, world, &uri, ReadConsent::Exact)
+        self.acquire_checked(session, world, &uri, consent)
             .await
-            .map_err(|error| credential_error(&error))?;
-        self.read_current_roster(session, &credential).await
+            .map_err(|error| credential_error(&error))
     }
 
     pub(super) async fn read_current_roster(
@@ -140,6 +176,17 @@ impl Client<'_> {
         session: &SessionRef,
         credential: &MemberCredential,
     ) -> Result<MemberScenes, RosterError> {
+        self.read_roster_page(session, credential, None)
+            .await
+            .map(VerifiedPage::into_scenes)
+    }
+
+    async fn read_roster_page(
+        &self,
+        session: &SessionRef,
+        credential: &MemberCredential,
+        cursor: Option<&Cursor>,
+    ) -> Result<VerifiedPage, RosterError> {
         let space = &credential.space;
         if space.space_type.as_str() != MEMBERS || space.space_key.as_str() != "self" {
             return Err(RosterError::Refused);
@@ -160,7 +207,7 @@ impl Client<'_> {
             .with_kem_keys(&keys);
         access.limits.timeout = CALL_TIMEOUT;
         access.limits.max_response_bytes = POINT_BYTES;
-        let page = verified_page(access, space, &credential.member).await?;
+        let page = verified_page(access, space, &credential.member, cursor).await?;
         self.pds
             .check_live_exact_space_grant(session, &credential.member, space)
             .await
@@ -169,13 +216,25 @@ impl Client<'_> {
     }
 }
 
-async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) -> Result<MemberScenes, RosterError> {
+async fn verified_page(
+    access: SpaceAccess<'_>,
+    space: &SpaceUri,
+    member: &str,
+    cursor: Option<&Cursor>,
+) -> Result<VerifiedPage, RosterError> {
     let world = space.space_did.as_str();
     let before = get_latest_commit(access, space, world)
         .await
         .map_err(|error| read_error("initial_head", &error))?;
     if !valid_tid(&before.rev) || before.data.len() != 32 {
         return Err(RosterError::invalid("initial_head"));
+    }
+    let head: [u8; 32] = Sha256::new_with_prefix(&before.rev)
+        .chain_update(&before.data)
+        .finalize()
+        .into();
+    if cursor.is_some_and(|cursor| cursor.head != head) {
+        return Err(RosterError::Refused);
     }
     let (access_record, membership) = tokio::try_join!(
         point(access, space, Access::NSID, "self", "access_record"),
@@ -189,22 +248,38 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
     // explicit membership, and directory pins so they can't span a policy change.
     let mut list_access = access;
     list_access.limits.max_response_bytes = PAGE_BYTES;
-    let page = list_records(
+    let mut page = list_records(
         list_access,
         &ListRecords {
             space,
             repo: world,
             collection: Some(SpaceIndex::NSID),
-            cursor: None,
+            cursor: cursor.map(|cursor| cursor.after.as_str()),
             limit: Some(CANDIDATES),
             exclude_values: Some(true),
         },
     )
     .await
     .map_err(|error| read_error("list_records", &error))?;
-    let complete = check_page(&page)?;
+    let next = check_page(&mut page, cursor, head)?;
+    // Bind a displayed choice to this exact slice too. The list is unsigned;
+    // only the matching point reads below let us use its keys and CIDs.
+    let mut digest = Sha256::new_with_prefix(head);
+    if let Some(cursor) = cursor {
+        digest.update(&cursor.after);
+    }
+    digest.update([0]);
+    for row in &page.records {
+        digest.update(&row.rkey);
+        digest.update(&row.cid);
+        digest.update([0]);
+    }
+    if let Some(cursor) = &next {
+        digest.update(&cursor.after);
+    }
     let hints: Vec<_> = stream::iter(page.records.into_iter().map(|pin| verify_pin(access, space, pin)))
         .buffered(PARALLEL_READS)
+        .try_filter_map(|hint| std::future::ready(Ok(hint)))
         .try_collect()
         .await?;
     if get_latest_commit(access, space, world)
@@ -216,7 +291,11 @@ async fn verified_page(access: SpaceAccess<'_>, space: &SpaceUri, member: &str) 
     }
     // The list itself has no MAC. "Complete" is the hosted authority's
     // observation, not a proof of absence or the World's global visibility.
-    Ok(MemberScenes::from_hints(hints.into_iter().flatten(), complete))
+    Ok(VerifiedPage {
+        hints,
+        next,
+        fingerprint: digest.finalize().into(),
+    })
 }
 
 // Tenor has already checked the effective read grant. The signed record
@@ -228,9 +307,10 @@ fn check_membership(access: &Access, membership: &Membership, member: &str) -> R
     Ok(())
 }
 
-fn check_page(page: &RecordPage) -> Result<bool, RosterError> {
+fn check_page(page: &mut RecordPage, cursor: Option<&Cursor>, head: [u8; 32]) -> Result<Option<Cursor>, RosterError> {
     let rows = &page.records;
     if rows.len() > CANDIDATES as usize
+        || cursor.is_some_and(|cursor| rows.first().is_none_or(|first| first.rkey <= cursor.after))
         || rows
             .iter()
             .any(|row| row.collection != SpaceIndex::NSID || row.value.is_some() || !valid_tid(&row.rkey))
@@ -244,7 +324,7 @@ fn check_page(page: &RecordPage) -> Result<bool, RosterError> {
     {
         return Err(RosterError::invalid("list_records"));
     }
-    Ok(page.cursor.is_none())
+    Ok(page.cursor.take().map(|after| Cursor { head, after }))
 }
 
 async fn verify_pin(
@@ -455,17 +535,23 @@ mod tests {
             cid: "host hint; confirmed by the point reads".into(),
             value: None,
         }];
-        let partial = RecordPage {
+        let mut partial = RecordPage {
             records,
             cursor: Some(key),
         };
-        assert!(!check_page(&partial).expect("valid partial page"));
-        let invalid = RecordPage {
+        let replay = check_page(&mut partial, None, [0; 32])
+            .expect("valid partial page")
+            .expect("unread suffix");
+        assert!(
+            check_page(&mut partial, Some(&replay), [0; 32]).is_err(),
+            "a page must advance"
+        );
+        let mut invalid = RecordPage {
             cursor: Some("not-the-last-record".into()),
             ..partial
         };
         assert!(matches!(
-            check_page(&invalid),
+            check_page(&mut invalid, None, [0; 32]),
             Err(RosterError::Unavailable {
                 stage: "list_records",
                 class: "invalid_evidence"

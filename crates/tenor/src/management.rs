@@ -148,7 +148,9 @@ impl Op for Manage {
         let meta = spaces::world_space(world, spaces::META)?;
         policy.space(&meta, None, SpaceAction::Read)?;
         policy.space(&spaces::world_space(world, spaces::GMS)?, None, SpaceAction::Read)?;
-        let snapshot = Snapshot::read(txn, world, &meta).await?;
+        let snapshot = Snapshot::read(txn, world, &meta)
+            .await?
+            .ok_or(SpaceError::NotAuthorized)?;
         if snapshot.settings.members_only && !self.members_play {
             return Err(SpaceError::NotAuthorized);
         }
@@ -210,8 +212,16 @@ pub(crate) async fn check_meta_access(
 
 /// Internal authority read. Callers must check the audience before exposing settings.
 pub(crate) async fn current(txn: &Txn<'_>, world: &Did) -> Result<Settings, SpaceError> {
+    available(txn, world).await?.ok_or(SpaceError::NotAuthorized)
+}
+
+/// Worlds with public profiles can host private scenes without supporting
+/// table settings. Only authorized readers may learn that distinction.
+pub(crate) async fn available(txn: &Txn<'_>, world: &Did) -> Result<Option<Settings>, SpaceError> {
     let meta = spaces::world_space(world, spaces::META)?;
-    Ok(Snapshot::read(txn, world, &meta).await?.settings)
+    Ok(Snapshot::read(txn, world, &meta)
+        .await?
+        .map(|snapshot| snapshot.settings))
 }
 
 struct Snapshot {
@@ -223,7 +233,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    async fn read(txn: &Txn<'_>, world: &Did, meta: &SpaceUri) -> Result<Self, SpaceError> {
+    async fn read(txn: &Txn<'_>, world: &Did, meta: &SpaceUri) -> Result<Option<Self>, SpaceError> {
         let gms = spaces::world_space(world, spaces::GMS)?;
         let members = spaces::world_space(world, spaces::MEMBERS)?;
         // A service token proves a member DID but not an approved OAuth client.
@@ -236,8 +246,8 @@ impl Snapshot {
         let public = spaces::access_txn(txn, meta, None).await?.read;
         let members_only = match world::scene_read_policy(txn, world).await? {
             SceneReadPolicy::Public => false,
-            SceneReadPolicy::MembersOnly if !public => true,
-            SceneReadPolicy::MembersOnly | SceneReadPolicy::Closing(_) => return Err(SpaceError::NotAuthorized),
+            SceneReadPolicy::MembersOnly => true,
+            SceneReadPolicy::Closing(_) => return Err(SpaceError::NotAuthorized),
         };
         if spaces::access_txn(txn, &gms, None).await?.read || spaces::access_txn(txn, &members, None).await?.read {
             return Err(SpaceError::NotAuthorized);
@@ -250,6 +260,9 @@ impl Snapshot {
             .await?
             .ok_or(SpaceError::Conflict)?;
         let mut profile: Profile = spaces::record_value(&row)?;
+        if public && members_only {
+            return Ok(None);
+        }
         let stored = public_record::<WorldConfig>(txn, world).await?;
         let private = spaces::record_txn(txn, &gms, WorldConfig::NSID, "self").await?;
         // A visibility change is not a request to migrate or erase the other copy.
@@ -305,12 +318,12 @@ impl Snapshot {
             details,
             extra: serde_json::Map::new(),
         };
-        Ok(Self {
+        Ok(Some(Self {
             settings,
             profile,
             profile_cid: row.cid,
             config_cid,
-        })
+        }))
     }
 }
 

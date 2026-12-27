@@ -9,4 +9,4 @@ patches:
 images:
   - name: ghcr.io/wieloswiat/motet-appview
     newName: localhost:5000/motet-appview
-    digest: sha256:964caa15c6c25b578c98c579a54ab005e6ca0327715bdfb0b11a7f91cba4c4fd
+    digest: sha256:fb503bfdd8595819cd056c8c790cd538db594f6dfd9b93051641fc99b78cc2f2

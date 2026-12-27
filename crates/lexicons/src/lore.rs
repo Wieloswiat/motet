@@ -8,9 +8,10 @@ use atproto_lexicon::validation::syntax::{
 
 use crate::Record;
 use crate::application::text;
-use crate::at_motet_pilot_loredefs::Content;
+use crate::at_motet_pilot_loredefs::{Content, Fact};
 use crate::at_motet_pilot_page::Page;
 use crate::at_motet_pilot_play_editlore::EditLoreInput;
+use crate::at_motet_pilot_play_memberlore::{Entry, MemberLoreInput, MemberLoreOutput, Summary};
 
 impl EditLoreInput {
     /// A mutation needs an operation key. Only an edit of an existing page
@@ -54,23 +55,151 @@ impl Page {
 impl Content {
     fn valid(&self) -> bool {
         self.extra.is_empty()
-            && text(&self.title, 360, false)
-            && self.body.len() <= 16384
+            && valid_heading(&self.title, self.parent.as_deref(), &self.links)
+            && valid_prose(&self.body, &self.info)
+    }
+}
+
+fn valid_heading(title: &str, parent: Option<&str>, links: &[String]) -> bool {
+    text(title, 360, false)
+        && parent.is_none_or(|parent| validate_tid(parent).is_ok())
+        && links.len() <= 16
+        && links
+            .iter()
+            .enumerate()
+            .all(|(i, link)| validate_tid(link).is_ok() && !links.iter().take(i).any(|prior| prior == link))
+}
+
+fn valid_prose(body: &str, info: &[Fact]) -> bool {
+    body.len() <= 16384
+        && body.chars().all(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t'))
+        && info.len() <= 8
+        && info
+            .iter()
+            .all(|fact| fact.extra.is_empty() && text(&fact.label, 120, false) && text(&fact.value, 360, false))
+}
+
+impl MemberLoreInput {
+    /// A search never carries a write. Save and delete name the reviewed revision.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let action = self.action.as_str();
+        let read = matches!(action, "list" | "get");
+        let existing = matches!(action, "save" | "delete");
+        (read || existing || action == "create")
+            && self.extra.is_empty()
+            && validate_did(&self.world).is_ok()
             && self
-                .body
-                .chars()
-                .all(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t'))
-            && self.parent.as_ref().is_none_or(|parent| validate_tid(parent).is_ok())
-            && self.info.len() <= 8
+                .q
+                .as_ref()
+                .is_none_or(|q| read && q.len() <= 240 && !q.chars().any(char::is_control))
+            && self.op.is_none() == read
             && self
-                .info
-                .iter()
-                .all(|fact| fact.extra.is_empty() && text(&fact.label, 120, false) && text(&fact.value, 360, false))
-            && self.links.len() <= 16
-            && self
-                .links
-                .iter()
-                .enumerate()
-                .all(|(i, link)| validate_tid(link).is_ok() && !self.links.iter().take(i).any(|prior| prior == link))
+                .op
+                .as_ref()
+                .is_none_or(|op| op.len() <= 128 && validate_record_key(op).is_ok())
+            && self.page.is_some() == (existing || action == "get")
+            && self.page.as_ref().is_none_or(|page| validate_tid(page).is_ok())
+            && self.revision.is_some() == existing
+            && self.revision.as_ref().is_none_or(|rev| validate_tid(rev).is_ok())
+            && self.content.is_some() == matches!(action, "create" | "save")
+            && self.content.as_ref().is_none_or(Content::valid)
+    }
+}
+
+impl Summary {
+    /// Bound the complete members-only tree, including body search.
+    pub const MAX_PAGES: usize = 128;
+
+    /// Check the full index in page key order. All links stay in this tree;
+    /// only parent relationships have to be acyclic.
+    #[must_use]
+    pub fn valid_tree(pages: &[Self]) -> bool {
+        if pages.len() > Self::MAX_PAGES || !pages.is_sorted_by(|a, b| a.page < b.page) {
+            return false;
+        }
+        pages.iter().all(|page| {
+            page.extra.is_empty()
+                && validate_tid(&page.page).is_ok()
+                && validate_tid(&page.revision).is_ok()
+                && page.revision >= page.page
+                && validate_datetime(&page.updated_at, ValidateFlags::empty()).is_ok()
+                && valid_heading(&page.title, page.parent.as_deref(), &page.links)
+                && page
+                    .links
+                    .iter()
+                    .all(|id| id != &page.page && pages.binary_search_by(|p| p.page.cmp(id)).is_ok())
+                && page.has_root(pages)
+        })
+    }
+
+    fn has_root(&self, pages: &[Self]) -> bool {
+        let mut next = self.parent.as_ref();
+        for _ in 0..pages.len() {
+            let Some(id) = next else { return true };
+            let Ok(i) = pages.binary_search_by(|p| p.page.cmp(id)) else {
+                return false;
+            };
+            next = pages.get(i).and_then(|p| p.parent.as_ref());
+        }
+        false
+    }
+}
+
+impl Entry {
+    /// Never attach a different page or a previous revision to this index.
+    #[must_use]
+    pub fn matches_summary(&self, summary: &Summary) -> bool {
+        self.extra.is_empty()
+            && self.page == summary.page
+            && self.revision == summary.revision
+            && self.updated_at == summary.updated_at
+            && self.title == summary.title
+            && self.parent == summary.parent
+            && self.links == summary.links
+            && self.matches == summary.matches
+            && self.stub == summary.stub
+            && self.stub == self.body.trim().is_empty()
+            && valid_prose(&self.body, &self.info)
+    }
+
+    fn has_content(&self, content: &Content) -> bool {
+        self.title == content.title
+            && self.parent == content.parent
+            && self.links == content.links
+            && self.body == content.body
+            && self.info == content.info
+    }
+}
+
+impl MemberLoreOutput {
+    /// Check the reply against the validated request before releasing private data.
+    #[must_use]
+    pub fn matches(&self, request: &MemberLoreInput, actor: &str) -> bool {
+        if self.actor != actor
+            || self.world != request.world
+            || !self.extra.is_empty()
+            || self.archived == Some(false)
+            || (self.can_edit && self.archived.is_some())
+            || (request.op.is_some() && !self.can_edit)
+            || !Summary::valid_tree(&self.pages)
+            || (request.q.as_ref().is_none_or(|q| q.trim().is_empty()) && self.pages.iter().any(|page| !page.matches))
+        {
+            return false;
+        }
+        match (request.action.as_str(), &self.current) {
+            ("list", None) => true,
+            ("delete", None) => self.pages.iter().all(|p| Some(&p.page) != request.page.as_ref()),
+            ("get" | "create" | "save", Some(entry)) => {
+                request.page.as_ref().is_none_or(|id| id == &entry.page)
+                    && request.revision.as_ref().is_none_or(|old| old < &entry.revision)
+                    && request
+                        .content
+                        .as_ref()
+                        .is_none_or(|content| entry.has_content(content))
+                    && self.pages.iter().any(|p| entry.matches_summary(p))
+            }
+            _ => false,
+        }
     }
 }

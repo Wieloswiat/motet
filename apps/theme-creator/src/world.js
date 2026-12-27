@@ -34,6 +34,13 @@ export function connectWorld(frame, open, failed) {
 		let previous;
 
 		const session = {
+			// The parent removes a private frame on tab loss, before postMessage can reply.
+			onPause(snapshot) {
+				if (data.canPause !== true) return;
+				frame.addEventListener('motet:pause-theme', ({ detail }) => {
+					if (detail?.id === id) detail.draft = snapshot();
+				});
+			},
 			dirty(dirty) {
 				if (previous === dirty) return;
 				previous = dirty;
@@ -49,7 +56,8 @@ export function connectWorld(frame, open, failed) {
 
 		try {
 			open(data, session);
-			session.dirty(false);
+
+			if (previous === undefined) session.dirty(false);
 		} catch {
 			send('error');
 			failed();

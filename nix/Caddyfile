@@ -41,6 +41,12 @@ https://motet.test, https://*.motet.test, https://*.pds.motet.test {
 
 	@pds host pds.motet.test *.pds.motet.test
 	handle @pds {
+		# The PDS can challenge a portrait upload before reading the body.
+		# Finish receiving it before forwarding, so the proxy can relay the challenge.
+		reverse_proxy /xrpc/com.atproto.repo.uploadBlob 127.0.0.1:4800 {
+			import forwarded_headers
+			request_buffers 256KiB
+		}
 		reverse_proxy 127.0.0.1:4800 {
 			import forwarded_headers
 		}

@@ -156,7 +156,7 @@ pub(crate) async fn enqueue(
     operation: &OperationId,
     outcome: &Outcome,
     roll: Option<&RollRequest>,
-    public_register: Option<&str>,
+    register: Option<&str>,
 ) -> Result<(), QueueError> {
     #[derive(Serialize)]
     struct Pending<'a> {
@@ -199,11 +199,8 @@ pub(crate) async fn enqueue(
             crate::dice::roll_post(request).ok_or(QueueError::RollFailed)
         })
         .transpose()?;
-    if public_register == Some("in-character")
-        && matches!(destination, Destination::Public)
-        && first_in_audience(admission, &destination, previous, closing)
-    {
-        crate::turns::admitted(txn, world, admission).await?;
+    if register == Some("in-character") && first_in_audience(admission, &destination, previous, closing) {
+        crate::turns::admitted(txn, world, admission, &destination).await?;
     }
     let next = next_sequence(txn).await?;
     let following = next

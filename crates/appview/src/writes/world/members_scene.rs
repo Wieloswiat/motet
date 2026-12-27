@@ -15,6 +15,7 @@ use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 use crate::api::State;
@@ -24,7 +25,7 @@ use crate::writes::client::{ClientError, Target};
 use crate::writes::post::decode_input;
 
 use self::store::{Binding, Draft, Journal};
-use super::{forbidden, invalid, upstream};
+use super::{CastOrder, forbidden, invalid, upstream};
 
 mod store;
 #[cfg(test)]
@@ -33,6 +34,7 @@ mod tests;
 const MEMBERS_SCENE: &str = motet_lexicons::at_motet_pilot_space_membersscene::NSID;
 const SCENE_COLLECTION: &str = "at.motet.pilot.scene";
 const MAX_TITLE_BYTES: usize = 1200;
+const MAX_TITLE_GRAPHEMES: usize = 120;
 const MAX_CAST: usize = 99;
 
 pub(super) const OPEN: Method = Method {
@@ -144,14 +146,21 @@ async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Respon
     }
 }
 
+fn validate_title(title: &str) -> Result<(), XrpcError> {
+    if title.is_empty() || title.len() > MAX_TITLE_BYTES || title.graphemes(true).count() > MAX_TITLE_GRAPHEMES {
+        return Err(invalid(
+            "the scene title must contain 1 to 120 characters and at most 1200 bytes",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_draft(mut draft: Draft) -> Result<Draft, XrpcError> {
     if !matches!(parse_input(&draft.world), Ok(InputType::Plc(did)) if did == draft.world) {
         return Err(invalid("a canonical World DID is required"));
     }
     let title = draft.title.trim();
-    if title.is_empty() || title.len() > MAX_TITLE_BYTES {
-        return Err(invalid("the scene title must contain 1 to 1200 bytes"));
-    }
+    validate_title(title)?;
     if title.len() != draft.title.len() {
         draft.title = title.into();
     }
@@ -176,9 +185,14 @@ fn validate_draft(mut draft: Draft) -> Result<Draft, XrpcError> {
             "select at most 100 distinct characters with their exact revisions",
         ));
     }
-    // The writer treats cast as a set. No handle or identity lookup runs on replay.
-    draft.cast.sort_unstable();
-    draft.cast.dedup();
+    // The tenor adds the opener. Keep the chosen order for turns, but
+    // preserve the sorted set used by older receipts for free scenes.
+    let order = if draft.turn_days.is_some() {
+        CastOrder::AsGiven
+    } else {
+        CastOrder::Canonical
+    };
+    order.normalize(&mut draft.cast)?;
     Ok(draft)
 }
 
@@ -202,15 +216,26 @@ struct OpenRequest<'a> {
 }
 
 impl OpenRequest<'_> {
-    // Older tenors silently ignore memberCharacters. Only poll the controls
-    // query for an assignment: older grants can still open plain scenes.
+    // Older tenors can silently ignore turns or assignments. Plain scenes
+    // still work with older grants that do not cover the controls query.
     async fn into_body(
         self,
         controls: impl Future<Output = Result<super::Controls, XrpcError>>,
     ) -> Result<Value, XrpcError> {
-        if !self.draft.member_characters.is_empty() {
+        // Older attempts checked only bytes. Never shorten a reviewed title on retry.
+        validate_title(&self.draft.title)?;
+        let assigned = !self.draft.member_characters.is_empty();
+        let ordered = self.draft.turn_days.is_some();
+        if assigned || ordered {
             let controls = controls.await.map_err(controls_error)?;
-            if controls.member_character_cast != Some(true) {
+            if ordered && controls.member_ordered_turns != Some(true) {
+                return Err(XrpcError::Protocol {
+                    status: StatusCode::NOT_IMPLEMENTED,
+                    name: "NotSupported",
+                    message: "This World does not support members-only turns.".into(),
+                });
+            }
+            if assigned && controls.member_character_cast != Some(true) {
                 return Err(XrpcError::Protocol {
                     status: StatusCode::NOT_IMPLEMENTED,
                     name: "NotSupported",

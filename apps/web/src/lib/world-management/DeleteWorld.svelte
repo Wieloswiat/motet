@@ -27,6 +27,10 @@
 	let issue = $state('');
 	const matches = $derived(typed.trim() === name.trim());
 
+	export function isBusy(): boolean {
+		return busy;
+	}
+
 	function open() {
 		typed = '';
 		issue = '';

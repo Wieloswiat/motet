@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use super::*;
 
+#[path = "private_consent/roster_tests.rs"]
+mod roster_tests;
+
 const WORLD: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const SCENE_KEY: &str = "3k5c5oqqa2222";
 const OTHER_KEY: &str = "3k5c5oqqa2223";

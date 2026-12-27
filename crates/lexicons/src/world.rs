@@ -42,6 +42,46 @@ fn valid_change(op: &str, revision: &str) -> bool {
 }
 
 impl Details {
+    /// Current members see the profile and table preferences, not the GM form.
+    #[must_use]
+    pub fn member_overview(mut self) -> Self {
+        self.extra.clear();
+        if let Some(config) = &mut self.config {
+            // Construct a closed set of player-facing fields. Adding an owner
+            // setting must force a decision here, not broaden the audience.
+            let Config {
+                announcement,
+                archived,
+                arcs,
+                locations,
+                recruiting,
+                sheet_fields,
+                sheet_mappings,
+                content: _,
+                genre: _,
+                language: _,
+                never: _,
+                off_screen: _,
+                pace: _,
+                post_length: _,
+                rules: _,
+                system: _,
+                tags: _,
+                theme: _,
+                extra,
+            } = config;
+            *announcement = None;
+            *archived = None;
+            *arcs = None;
+            *locations = None;
+            *recruiting = None;
+            *sheet_fields = None;
+            *sheet_mappings = None;
+            extra.clear();
+        }
+        self
+    }
+
     /// A beta group may have public About text but no legacy recruitment policy.
     #[must_use]
     pub fn valid_profile(name: &str, description: Option<&str>) -> bool {

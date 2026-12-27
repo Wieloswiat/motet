@@ -1,209 +1,284 @@
 <script lang="ts">
-	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
-	import { playerLabels } from '#lib/components/players.js';
-	import WorldRoll from '#lib/components/WorldRoll.svelte';
+	import { untrack } from 'svelte';
+	import type { Lane } from '@motet/design/engine';
+	import { playerDid, playerLabels } from '#lib/components/players.js';
 	import SafePost from '#lib/moderation/SafePost.svelte';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
+	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import LaneFilter from './LaneFilter.svelte';
-	import type { MemberScenePage, Place } from './api.js';
-
-	let lane = $state<'ic' | 'ooc' | 'both'>('both');
+	import { laterThan, type MemberScenePage, type Place } from './page.js';
+	import { privatePostText } from './prose/format.js';
+	import ThreadPost from './thread/ThreadPost.svelte';
 
 	let {
 		actor,
 		scene,
+		selection,
 		laterPage,
 		busy,
+		bookmark,
 		onback,
-		onpage
+		onpage,
+		onprevious,
+		onrefresh,
+		onmark
 	}: {
 		actor: string;
 		scene: MemberScenePage;
+		selection?: string;
 		laterPage: boolean;
 		busy: boolean;
+		bookmark?: Place;
 		onback: () => void;
 		onpage: (after?: Place) => Promise<void>;
+		onprevious?: () => void;
+		onrefresh?: () => void;
+		onmark?: (place: Place) => void;
 	} = $props();
 
 	const prefs = localPreferences();
-	let handles = $state.raw<Map<string, string>>();
+
+	// Never use a new account to look up authors or display an already-open page.
+	const viewer = untrack(() => actor);
+	const active = $derived(viewer === actor && playerDid(actor));
+	let lane = $state<Lane>('both');
+	let focus = $state(false);
+	let marker = $state<HTMLParagraphElement>();
+
+	const visible = $derived(
+		lane === 'both'
+			? scene.places
+			: scene.places.filter(
+					(entry) =>
+						entry.kind === 'post' &&
+						entry.register === (lane === 'ic' ? 'in-character' : 'out-of-character')
+				)
+	);
+
+	const unread = $derived(visible.findIndex(({ place }) => bookmark && laterThan(place, bookmark)));
+	const last = $derived(scene.places.at(-1)?.place);
+
+	// A page or account change invalidates both the safety check and bylines immediately.
+	const scope = $derived({ actor, scene, selection });
+	let resolved = $state.raw<{ scope: typeof scope; labels: Map<string, string> }>();
+	const handles = $derived(resolved?.scope === scope ? resolved.labels : undefined);
 
 	$effect(() => {
+		resolved = undefined;
+
+		if (!active) return;
 		const request = new AbortController();
-		const authors = scene.places.flatMap((entry) => (entry.kind === 'post' ? [entry.author] : []));
-		handles = undefined;
-		void playerLabels(actor, authors, request.signal).then((labels) => {
-			if (!request.signal.aborted) handles = labels;
+		const page = scope;
+
+		const authors = page.scene.places.flatMap((entry) =>
+			entry.kind === 'post' ? [entry.author] : []
+		);
+
+		void playerLabels(page.actor, authors, request.signal).then((labels) => {
+			if (!request.signal.aborted) resolved = { scope: page, labels };
 		});
 
 		return () => request.abort();
 	});
 </script>
 
-<nav aria-label="Scene navigation">
-	<button class="m-button m-button--variant_text" type="button" onclick={onback} disabled={busy}
-		>Back to scenes</button
-	>
-</nav>
-<header class="m-world__sceneHeader">
-	<h1 class="m-world__sceneTitle" tabindex="-1" data-member-heading>{scene.title}</h1>
-	<div class="m-world__sceneFields">
-		<span class="m-meta"
-			><span class="m-icon" aria-hidden="true">lock</span>Members only{scene.archived
-				? ' · World archived · read only'
-				: ''}</span
-		>
-		{#if scene.places.length}<LaneFilter bind:lane />{/if}
-	</div>
-</header>
-<div class="m-world__stream">
-	<section aria-labelledby="member-posts" class="posts-section">
-		<h2 class="m-visually-hidden" id="member-posts">Admitted posts</h2>
-		{#if scene.places.length === 0}
-			<p>{laterPage ? 'No posts on this page.' : 'No posts have been admitted yet.'}</p>
-		{:else}
-			<SafetyReader {actor} page={scene}>
-				{#each scene.places as entry (`${entry.place.epoch}:${entry.place.seq}`)}
-					{#if entry.kind === 'post'}
-						{@const ooc = entry.register === 'out-of-character'}
-						{@const handle = handles?.get(entry.author)}
-						{@const role = scene.memberRoles?.find((item) => item.id === entry.memberCharacter)}
-						<div class="place" hidden={lane !== 'both' && ooc !== (lane === 'ooc')}>
-							<SafePost
-								author={entry.author}
-								text={`${role?.name ?? ''} ${handle ?? ''} ${entry.body}`}
-							>
-								<article
-									class={`m-post__root ${ooc ? 'm-post__root--lane_ooc' : 'm-post__root--lane_ic'} admitted-post`}
-								>
-									<header class="post-register">
-										{#if role}<strong><bdi>{role.name}</bdi></strong>{/if}
-										<details>
-											<summary
-												><bdi>{handle ? `@${handle}` : `Player …${entry.author.slice(-6)}`}</bdi
-												></summary
-											>
-											<bdi>{entry.author}</bdi>
-										</details>
-										<span
-											>Place {entry.place.seq + 1} · {ooc
-												? 'Out of character'
-												: 'In character'}</span
-										>
-										{#if entry.createdAt}
-											<time datetime={entry.createdAt}>{prefs.dateLabel(entry.createdAt)}</time>
-										{/if}
-									</header>
-									<pre
-										class={ooc
-											? 'm-prose m-prose--ui post-body'
-											: 'm-prose post-body'}>{entry.body}</pre>
-									{#if entry.roll}<WorldRoll roll={entry.roll} />{/if}
-								</article>
-							</SafePost>
-						</div>
-					{:else}
-						<p class="unavailable-post">Post unavailable.</p>
-					{/if}
-				{/each}
-			</SafetyReader>
-		{/if}
-		{#if scene.next !== undefined || laterPage}
-			<div class="pages">
-				{#if laterPage}
-					<button
-						class="m-button m-button--variant_text"
-						type="button"
-						onclick={() => onpage()}
-						disabled={busy}>First page</button
-					>
-				{/if}
-				{#if scene.next !== undefined}
-					<button
-						class="m-button m-button--variant_outline"
-						type="button"
-						onclick={() => onpage(scene.next)}
-						disabled={busy}>Next page</button
-					>
-				{/if}
+{#snippet posts(checkWords: boolean)}
+	{#each visible as entry, index (`${entry.place.epoch}:${entry.place.seq}`)}
+		{#if index === unread}
+			<p class="unread" tabindex="-1" bind:this={marker}>Unread</p>
+		{:else if index}
+			<div class="m-divider__root" role="separator">
+				<span class="m-divider__line"></span><span class="m-divider__motif"></span><span
+					class="m-divider__line"
+				></span>
 			</div>
 		{/if}
-	</section>
-</div>
+		{#if entry.kind === 'post'}
+			{@const handle = handles?.get(entry.author)}
+			{@const player = handle ? `@${handle}` : `Player …${entry.author.slice(-6)}`}
+			{@const character = scene.memberRoles?.find(
+				(role) => role.id === entry.memberCharacter && role.author === entry.author
+			)?.name}
+			<SafePost
+				author={entry.author}
+				text={checkWords
+					? `${character ?? ''} ${player} ${entry.author} ${privatePostText(entry.body)}`
+					: ''}
+			>
+				<ThreadPost
+					{entry}
+					{character}
+					{player}
+					{focus}
+					date={entry.createdAt && prefs.dateLabel(entry.createdAt)}
+				/>
+			</SafePost>
+		{:else}
+			<p class="m-field__help">Post unavailable.</p>
+		{/if}
+	{:else}
+		<p class="m-field__help">No posts in this lane on this page.</p>
+	{/each}
+	{#if onmark && last && lane === 'both' && (!bookmark || unread >= 0)}
+		{@const through = last}
+		<button
+			type="button"
+			class="m-button m-button--variant_text mark"
+			onclick={() => onmark?.(through)}
+			disabled={busy}
+		>
+			<span class="m-icon" aria-hidden="true">done_all</span>Mark as read through place {through.seq +
+				1}{through.epoch ? ` · epoch ${through.epoch}` : ''}
+		</button>
+	{/if}
+{/snippet}
+
+<nav aria-label="Scene navigation">
+	<button class="m-button m-button--variant_text" type="button" onclick={onback} disabled={busy}
+		><span class="m-icon" aria-hidden="true">arrow_back</span>Back to scenes</button
+	>
+</nav>
+{#if !active}
+	<p role="alert">Reload to check your account.</p>
+{:else}
+	<header class="m-world__sceneHeader">
+		<h1 class="m-world__sceneTitle m-flanked" tabindex="-1" data-member-heading dir="auto">
+			{scene.title}
+		</h1>
+		<div class="m-world__sceneFields">
+			<span class="m-meta"
+				><span class="m-icon m-icon--sm" aria-hidden="true">lock</span>Members only{scene.archived
+					? ' · World archived · read only'
+					: ''}</span
+			>
+			{#if scene.places.length}
+				<button
+					class="m-button m-button--variant_text m-button--size_sm"
+					type="button"
+					aria-pressed={focus}
+					onclick={() => (focus = !focus)}>{focus ? 'Exit focus' : 'Focus'}</button
+				>
+				<LaneFilter bind:lane />
+			{/if}
+		</div>
+		<div class="reading-tools">
+			{#if laterPage}
+				<button
+					class="m-button m-button--variant_text m-button--size_sm"
+					type="button"
+					onclick={() => onpage()}
+					disabled={busy}>First page</button
+				>
+			{/if}
+			{#if marker && unread > 0}
+				<button
+					class="m-button m-button--variant_text m-button--size_sm"
+					type="button"
+					onclick={() => marker?.focus()}>Jump to unread</button
+				>
+			{/if}
+		</div>
+	</header>
+	<div class="m-world__stream">
+		<section aria-labelledby="member-posts">
+			<h2 class="m-visually-hidden" id="member-posts">Admitted posts</h2>
+			{#if !scene.places.length}
+				<p class="m-field__help">
+					{laterPage ? 'No posts on this page.' : 'No posts have been admitted yet.'}
+				</p>
+			{:else}
+				<SafetyReader {actor} page={scope} items={scene.places}>
+					{#snippet children(checked, filters)}
+						{#if filters?.words.length && !handles}
+							<p aria-live="polite">Checking bylines…</p>
+						{:else if checked && filters}
+							{@render posts(filters.words.length > 0)}
+						{/if}
+					{/snippet}
+				</SafetyReader>
+			{/if}
+			{#if (onprevious && laterPage) || scene.next || onrefresh}
+				<nav class="pages" aria-label="Scene pages">
+					{#if onprevious && laterPage}
+						<button
+							class="m-button m-button--variant_outline"
+							type="button"
+							onclick={onprevious}
+							disabled={busy}>Previous page</button
+						>
+					{/if}
+					{#if scene.next}
+						<button
+							class="m-button m-button--variant_outline"
+							type="button"
+							onclick={() => onpage(scene.next)}
+							disabled={busy}>Next page</button
+						>
+					{:else if onrefresh}
+						<button
+							class="m-button m-button--variant_outline"
+							type="button"
+							onclick={onrefresh}
+							disabled={busy}><span class="m-icon" aria-hidden="true">refresh</span>Refresh</button
+						>
+					{/if}
+				</nav>
+			{/if}
+		</section>
+	</div>
+{/if}
 
 <style>
-	.m-world__sceneHeader {
+	.m-world__sceneHeader,
+	.m-world__stream {
 		width: 100%;
 		min-width: 0;
+	}
+	.m-world__sceneHeader {
 		border-bottom: 1px solid var(--line);
-		padding-bottom: 16px;
-	}
-	.m-world__sceneFields {
-		flex-wrap: wrap;
-		gap: 8px;
-	}
-	.posts-section,
-	.admitted-post {
-		grid-template-columns: minmax(0, 1fr);
-	}
-	.posts-section {
-		display: grid;
-		gap: var(--post-gap, 28px);
-	}
-	.place:empty {
-		display: none;
-	}
-	.admitted-post {
-		gap: 10px;
-		padding-block: 16px;
-		border-top: 1px solid var(--line);
-	}
-	.place:first-of-type > .admitted-post {
-		border-top: 0;
 		padding-top: 0;
 	}
-	.m-post__root--lane_ooc.admitted-post {
-		padding: 16px 18px;
-		border-top: 0;
-		border-radius: var(--radius-md);
-		background: var(--surface-quiet);
+	h1 {
+		overflow-wrap: anywhere;
 	}
-	.post-register,
-	.unavailable-post {
-		font-size: 13px;
-		color: var(--ink-muted);
+	.m-world__sceneFields {
+		gap: 8px;
 	}
-	.post-register {
+	:global(:is([data-post='card'], [data-post='dossier'], [data-post='log'])) .m-divider__root {
+		display: none;
+	}
+	.unread {
 		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		gap: 4px 16px;
+		align-items: center;
+		gap: 12px;
+		font: var(--text-ui-label);
+		color: var(--accent-ink);
+		margin-block: 8px;
+		scroll-margin-top: calc(var(--chrome-offset, 72px) + 12px);
 	}
-	strong {
-		font: 600 17px/24px var(--font-ui);
-		color: var(--ink);
-		overflow-wrap: anywhere;
+	.unread::before,
+	.unread::after {
+		content: '';
+		flex: 1;
+		height: 1px;
+		background: var(--accent);
 	}
-	details {
-		min-width: 0;
-		overflow-wrap: anywhere;
-	}
-	summary {
-		cursor: pointer;
-		color: var(--ink);
-		font-weight: 600;
-	}
-	details > bdi {
-		user-select: all;
-	}
-	.post-body {
-		margin: 0;
-		white-space: pre-wrap;
-		overflow-wrap: anywhere;
-	}
+	.reading-tools,
 	.pages {
 		display: flex;
 		flex-wrap: wrap;
 		gap: 8px;
+	}
+	.pages {
+		justify-content: center;
+	}
+	.pages,
+	.mark {
+		margin-top: 12px;
+	}
+	.mark {
+		white-space: normal;
+		height: auto;
+		min-height: var(--control-h);
 	}
 </style>

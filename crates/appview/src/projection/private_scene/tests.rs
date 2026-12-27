@@ -48,13 +48,14 @@ fn post(index: u64, body: &str) -> SerializedRecord {
 }
 
 async fn world(audience: &SpaceGeneration, rev: &str, posts: &[SerializedRecord]) -> VerifiedSceneRepo {
-    world_with_rolls(audience, rev, posts, &[]).await
+    world_with_cast(audience, rev, posts, &[AUTHOR], &[]).await
 }
 
-async fn world_with_rolls(
+async fn world_with_cast(
     audience: &SpaceGeneration,
     rev: &str,
     posts: &[SerializedRecord],
+    cast: &[&str],
     rolls: &[u8],
 ) -> VerifiedSceneRepo {
     let mut faces = rolls.iter();
@@ -63,16 +64,16 @@ async fn world_with_rolls(
             Scene::NSID,
             SCENE,
             &json!({"$type":Scene::NSID,
-        "title":"private title", "state":"open", "cast":[AUTHOR], "openedBy":AUTHOR, "createdAt":CREATED}),
+        "title":"private title", "state":"open", "cast":cast, "openedBy":AUTHOR, "createdAt":CREATED}),
         )
         .expect("encode scene"),
     ];
     let space = audience.space.space_ref();
-    for (place, post) in (1_u64..).zip(posts) {
-        let uri = format!("{space}/{AUTHOR}/{}/{}", Post::NSID, post.rkey);
+    for ((place, post), author) in (1_u64..).zip(posts).zip(cast.iter().cycle()) {
+        let uri = format!("{space}/{author}/{}/{}", Post::NSID, post.rkey);
         let mut admission = json!({
             "$type": Admission::NSID, "post": {"uri": uri, "cid": post.cid.to_string()},
-            "author": AUTHOR, "scene": SCENE, "place": {"epoch":1, "seq":place},
+            "author": author, "scene": SCENE, "place": {"epoch":1, "seq":place},
             "authorityRev": 1, "createdAt": CREATED
         });
         if let Some(face) = faces.next() {
@@ -103,6 +104,39 @@ async fn ingest(
         seq,
         head: SnapshotHead::verified(snapshot).expect("authenticated head"),
     }
+}
+
+/// The fifth author starts a new page. Rejecting that page outright or picking
+/// only familiar authors would strand the fifth post behind the sixth.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_full_table_can_page_through_a_complete_round_in_order() {
+    let pool = motet_testkit::services::database().await;
+    let mut writer = writer(&pool).await;
+    let mut audience = audience();
+    let cast = [
+        AUTHOR,
+        "did:plc:cccccccccccccccccccccccc",
+        "did:plc:dddddddddddddddddddddddd",
+        "did:plc:eeeeeeeeeeeeeeeeeeeeeeee",
+        "did:plc:ffffffffffffffffffffffff",
+    ];
+    let posts: Vec<_> = (1..=6).map(|index| post(index, "A reply")).collect();
+    let snapshot = world_with_cast(&audience, FIRST, &posts, &cast, &[]).await;
+    let observed = ingest(&mut writer, &mut audience, &snapshot).await;
+    let page = |after| plan_refresh(&pool, &audience, observed.seq, &observed.head, after);
+    let (plan, first) = page(None).await.unwrap();
+    assert!(resolve_refresh(&pool, &plan).await.unwrap() == first);
+    assert_eq!(first.next, Some(Place { epoch: 1, seq: 4 }));
+    let (_, second) = page(first.next).await.unwrap();
+    assert_eq!(second.next, None);
+    let order: Vec<_> = first
+        .places
+        .iter()
+        .chain(&second.places)
+        .map(|entry| entry.place.seq)
+        .collect();
+    assert_eq!(order, [1, 2, 3, 4, 5, 6]);
 }
 
 /// A missing early pin may not disappear behind later decisions or a cursor.
@@ -232,7 +266,7 @@ async fn refresh_suppresses_duplicate_retained_pin_across_cursor() {
         }),
     )
     .expect("encode roll request");
-    let first_world = world_with_rolls(&audience, FIRST, std::slice::from_ref(&record), &[2]).await;
+    let first_world = world_with_cast(&audience, FIRST, std::slice::from_ref(&record), &[AUTHOR], &[2]).await;
     let initial = ingest(&mut writer, &mut audience, &first_world).await;
     let author = verified_fixture(&audience, AUTHOR, FIRST, vec![record.clone()]).await;
     ingest(&mut writer, &mut audience, &author).await;
@@ -254,7 +288,7 @@ async fn refresh_suppresses_duplicate_retained_pin_across_cursor() {
 
     let rolls = plan.rolls(&first_world).expect("World admission");
     assert_eq!(rolls.get(&first.place).expect("requested roll").faces, [2]);
-    let duplicate = world_with_rolls(&audience, LATER, &[record.clone(), record.clone()], &[2, 6]).await;
+    let duplicate = world_with_cast(&audience, LATER, &[record.clone(), record.clone()], &[AUTHOR], &[2, 6]).await;
     assert!(matches!(plan.rolls(&duplicate), Err(RefreshError::Stale)));
     let next = ingest(&mut writer, &mut audience, &duplicate).await;
     let (later, suppressed) = plan_refresh(&pool, &audience, next.seq, &next.head, Some(first.place))

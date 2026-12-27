@@ -23,9 +23,41 @@ fn draft() -> Draft {
         title: TITLE.into(),
         directory_label: None,
         cast: vec![CAST.into()],
+        turn_days: None,
         member_characters: Vec::new(),
     })
     .expect("fixture draft")
+}
+
+/// A byte-only check let long ASCII titles reach review even though the
+/// signed scene would fail. Counting code points rejects valid joined emoji.
+#[tokio::test]
+async fn staged_and_retried_titles_fit_the_signed_scene_without_truncation() {
+    async fn dispatch(draft: &Draft) -> Result<Value, XrpcError> {
+        OpenRequest {
+            op: Uuid::now_v7(),
+            draft,
+        }
+        .into_body(async { panic!("a plain opening needs no controls") })
+        .await
+    }
+
+    // Each joined emoji is one grapheme and ten bytes. An accent adds only bytes.
+    let limit = "🐈‍⬛".repeat(120);
+    for title in ["a".repeat(121), format!("{limit}\u{301}")] {
+        let old_attempt = Draft { title, ..draft() };
+        assert!(matches!(
+            dispatch(&old_attempt).await,
+            Err(XrpcError::InvalidRequest(_))
+        ));
+        assert!(matches!(validate_draft(old_attempt), Err(XrpcError::InvalidRequest(_))));
+    }
+    let staged = validate_draft(Draft {
+        title: format!(" {limit} "),
+        ..draft()
+    })
+    .unwrap();
+    assert_eq!(dispatch(&staged).await.unwrap()["title"], limit);
 }
 
 /// Resuming a private opening cannot silently publish the title as a label,
@@ -59,6 +91,53 @@ fn only_an_explicit_valid_label_reaches_the_host() {
     assert_eq!(request(valid).unwrap()["directoryLabel"], label);
     let replay = json!({"action":"open", "attempt":attempt, "directoryLabel": "new"});
     assert!(serde_json::from_value::<Action>(replay).is_err());
+}
+
+/// Sorting the staged cast changes whose turn comes next. A missing
+/// private capability must not silently open a free scene on an older host.
+#[tokio::test]
+async fn ordered_opening_preserves_the_selected_players_and_requires_private_support() {
+    let op = Uuid::now_v7();
+    let cast = json!(["did:plc:zzzzzzzzzzzzzzzzzzzzzzzz", CAST]);
+    let stage = |days, players: &Value| {
+        let form = json!({
+            "action": "stage", "world": WORLD, "title": TITLE, "cast": players, "turnDays": days,
+        });
+        let Action::Stage(draft) = serde_json::from_value(form).ok()? else {
+            return None;
+        };
+        validate_draft(draft).ok()
+    };
+    for invalid in [Value::Null, json!(5), json!("7")] {
+        assert!(stage(invalid, &cast).is_none());
+    }
+    assert!(stage(json!(3), &json!([CAST, CAST])).is_none());
+    assert!(serde_json::from_value::<Action>(json!({"action":"open", "attempt":op, "turnDays":7})).is_err());
+
+    for days in [3, 7, 14] {
+        let draft = stage(json!(days), &cast).unwrap();
+        let open = || OpenRequest { op, draft: &draft };
+        let mut controls = json!({"setCast":true, "close":true, "orderedTurns":true, "memberCharacterCast":true});
+        let unsupported = open()
+            .into_body(async { Ok(serde_json::from_value(controls.clone()).unwrap()) })
+            .await;
+        assert!(matches!(
+            unsupported,
+            Err(XrpcError::Protocol {
+                name: "NotSupported",
+                ..
+            })
+        ));
+        controls["memberOrderedTurns"] = json!(true);
+        let body = open()
+            .into_body(async { Ok(serde_json::from_value(controls).unwrap()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            body,
+            json!({"op":op, "world":WORLD, "title":TITLE, "cast":cast, "turnDays":days})
+        );
+    }
 }
 
 /// A stale or ambiguous selection must not turn into a different character on dispatch.
@@ -223,12 +302,15 @@ async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original
     let replacement = binding(session(&vault, expiry).await);
     let label = "The midnight train";
     // A full cast with roles exceeded the old sealed-intent limit.
-    let cast: Vec<_> = (0..99).map(|id| format!("did:web:member{id:02}.example.com")).collect();
+    let cast: Vec<_> = (0..99)
+        .rev()
+        .map(|id| format!("did:web:member{id:02}.example.com"))
+        .collect();
     let cards: Vec<_> = (0..100)
         .map(|id| json!({"id": Tid::from_parts(id, 1).encode(), "revision": GENERATION}))
         .collect();
     let labeled = serde_json::from_value(json!({
-        "world": WORLD, "title": TITLE, "cast": cast, "directoryLabel": label, "memberCharacters": cards,
+        "world": WORLD, "title": TITLE, "cast": cast, "directoryLabel": label, "memberCharacters": cards, "turnDays": 7,
     }))
     .unwrap();
     let attempt = source
@@ -258,7 +340,7 @@ async fn a_dispatched_intent_is_immutable_and_replayable_only_until_its_original
     assert_eq!(
         serde_json::to_value(request).expect("wire request"),
         json!({"world": WORLD, "title": TITLE, "cast": cast, "directoryLabel": label,
-            "memberCharacters": cards, "op": attempt})
+            "memberCharacters": cards, "turnDays": 7, "op": attempt})
     );
     assert!(matches!(
         observer.begin_dispatch(replacement.session, attempt).await,

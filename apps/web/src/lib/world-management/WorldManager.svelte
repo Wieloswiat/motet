@@ -4,7 +4,7 @@
 		type at_motet_pilot_worlddefs as defs
 	} from '@motet/lexicons';
 	import { resolve } from '$app/paths';
-	import { flushSync, onDestroy, onMount, tick } from 'svelte';
+	import { flushSync, onDestroy, onMount, tick, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { procedure, XrpcError } from '#lib/api.js';
 	import NeedsYou from './NeedsYou.svelte';
@@ -29,10 +29,29 @@
 	let {
 		world,
 		actor,
-		initialSheet = false
-	}: { world: string; actor: string; initialSheet?: boolean } = $props();
+		initialSheet = false,
+		membersOnly = initialSheet,
+		onSaved,
+		onDenied
+	}: {
+		world: string;
+		actor: string;
+		initialSheet?: boolean;
+		membersOnly?: boolean;
+		onSaved?: () => void;
+		onDenied?: () => void;
+	} = $props();
 
-	const controller = new AbortController();
+	const scope = untrack(() => ({ actor, world, membersOnly }));
+
+	const privatePanel = $derived(membersOnly && !initialSheet);
+
+	const sameScope = $derived(
+		scope.actor === actor && scope.world === world && scope.membersOnly === membersOnly
+	);
+
+	let controller = new AbortController();
+	let paused = $state<'tab' | 'panel'>();
 
 	const desktop = new MediaQuery('(min-width: 900px)');
 	const overview = { label: 'Needs you', icon: 'dashboard', key: 'overview' } as const;
@@ -41,6 +60,7 @@
 
 	const sheet = { label: 'Character sheet', icon: 'badge', key: 'sheet' } as const;
 	const about = { label: 'About and rules', icon: 'gavel', key: 'about' } as const;
+	const theme = { label: 'Theme', icon: 'palette', key: 'theme' } as const;
 	const archive = { label: 'Archive World', icon: 'archive', key: 'archive' } as const;
 	const reopen = { label: 'Reopen World', icon: 'play_arrow', key: 'archive' } as const;
 	const removal = { label: 'Delete World', icon: 'delete', key: 'delete' } as const;
@@ -55,7 +75,7 @@
 		{ label: 'Story arcs', icon: 'auto_stories', key: 'arcs' },
 		{ label: 'Announcement', icon: 'campaign', key: 'announcement' },
 		about,
-		{ label: 'Theme', icon: 'palette', key: 'theme' }
+		theme
 	] as const;
 
 	type Section = (typeof sections)[number] | typeof archive | typeof reopen | typeof removal;
@@ -84,7 +104,7 @@
 	const visible = $derived.by(() => {
 		const items: Section[] = isPublic ? [...sections] : [about];
 
-		if (settings?.membersOnly) items.push(sheet);
+		if (settings?.membersOnly) items.push(sheet, theme);
 
 		if (canArchive) items.push(archived ? reopen : archive);
 		items.push(removal);
@@ -100,15 +120,24 @@
 
 	const dirty = $derived(!!details && JSON.stringify(details) !== original);
 	const locked = $derived(busy || conflict || !!retry || renew);
+	let deletion = $state<DeleteWorld>();
+	let editor = $state<ThemeEditor>();
 	let creatorDirty = $state(false);
-	const confirmLeave = guardProse(() => dirty || creatorDirty || !!retry);
+	let creatorDraft = $state.raw<defs.Theme>();
+	let incomplete = $state(false);
+	const unsaved = $derived(dirty || creatorDirty || !!retry);
+	const confirmLeave = guardProse(() => unsaved);
 
 	export function publicArchive(): boolean | undefined {
 		return isPublic ? archived : undefined;
 	}
 
 	export function canLeave(): boolean {
-		return confirmLeave();
+		return !isBusy() && confirmLeave();
+	}
+
+	export function isBusy(): boolean {
+		return busy || !!deletion?.isBusy();
 	}
 
 	async function show(item?: Section) {
@@ -126,6 +155,9 @@
 		notice = '';
 		selected = undefined;
 		creatorDirty = false;
+		creatorDraft = undefined;
+		incomplete = false;
+		paused = undefined;
 	}
 
 	function reset(result: defs.Settings) {
@@ -133,6 +165,10 @@
 		details = structuredClone({ ...result.details, config: result.details.config ?? {} });
 		original = JSON.stringify(details);
 		conflict = false;
+
+		// A tab return may be the first time the owner sees the warning.
+		if (!paused) incomplete = false;
+		paused = undefined;
 		retry = undefined;
 	}
 
@@ -159,8 +195,8 @@
 		issue = aboutIssue(details) || recruitingIssue(details);
 
 		if (issue) return;
-		// A theme restore must not normalize an untouched join form or alter its terms.
 
+		// A theme change must not rewrite untouched table or application settings.
 		const unchanged = {
 			...details,
 			config: { ...details.config, theme: settings.details.config?.theme }
@@ -203,9 +239,13 @@
 
 		if (
 			result.world !== world ||
-			(initialSheet && (result.public !== false || result.membersOnly !== true)) ||
-			(settings &&
-				(result.public !== settings.public || result.membersOnly !== settings.membersOnly)) ||
+			result.membersOnly !== membersOnly ||
+			(membersOnly && (result.public !== false || result.details?.joinPolicy !== 'invite')) ||
+			(settings && result.public !== settings.public)
+		)
+			return;
+
+		if (
 			!result.revision ||
 			!result.details ||
 			(result.details.config?.archived !== undefined && result.details.config.archived !== true)
@@ -218,11 +258,14 @@
 	async function send(input: api.ManageWorldInput) {
 		const { signal } = controller;
 
-		if (signal.aborted || busy) return;
+		if (signal.aborted || busy || !sameScope || (!isPublic && document.hidden)) return;
+
+		if (paused === 'panel' || (paused && input.action !== 'get')) return;
 		const lifecycle = input.action === 'archive' || input.action === 'reopen';
 		const recheck = lifecycle || (input.action === 'save' && !!retry);
 
-		if (lifecycle) retry = input;
+		// A tab switch may abort a response after the tenor commits the edit.
+		if (lifecycle || (input.action === 'save' && !isPublic)) retry = input;
 		busy = true;
 		renew = false;
 		issue = '';
@@ -234,9 +277,28 @@
 			if (signal.aborted) return;
 
 			// Another tab can undo an archive before we see its receipt.
-			const current = recheck ? await request({ world, actor, action: 'get' }) : result;
+			const current = result && recheck ? await request({ world, actor, action: 'get' }) : result;
 
 			if (signal.aborted) return;
+
+			if (!result || !current) {
+				clear();
+				issue = 'Could not verify this World. Check your access again.';
+				onDenied?.();
+
+				return;
+			}
+
+			if (paused && unsaved) {
+				paused = undefined;
+
+				// A fresh grant permits reading the draft, not rebasing it or replaying a write.
+				if (retry) issue = 'We couldn’t confirm the change. Retry the same request.';
+				else if (conflict || current.revision !== settings?.revision) showConflict();
+
+				return;
+			}
+
 			reset(current);
 
 			if (
@@ -253,8 +315,18 @@
 			if (signal.aborted) return;
 			const code = error instanceof XrpcError ? error.error : '';
 
+			if (
+				privatePanel &&
+				error instanceof XrpcError &&
+				(error.status === 401 || code === 'AuthRequired')
+			) {
+				window.dispatchEvent(new Event('motet:stale-account'));
+
+				return;
+			}
+
 			if (code === 'OAuthSessionRequired') {
-				if (!dirty) clear();
+				if (!isPublic || !dirty) clear();
 				renew = true;
 			} else if (error instanceof XrpcError && [401, 403, 404].includes(error.status)) {
 				clear();
@@ -262,12 +334,11 @@
 					code === 'AuthRequired'
 						? 'Reload to check the signed-in account.'
 						: 'Only the owner can manage this World. Check your account and membership.';
+				onDenied?.();
+			} else if (paused) {
+				issue = 'Couldn’t check owner access. Try again.';
 			} else if (code === 'Conflict' || (lifecycle && code === 'InvalidRequest')) {
-				conflict = true;
-				retry = undefined;
-				issue = dirty
-					? 'World settings changed. Copy your edits before reloading the latest settings.'
-					: 'Reload the latest settings before trying again.';
+				showConflict();
 			} else if (code === 'InvalidRequest') {
 				retry = undefined;
 				issue = 'Check the settings and field limits before trying again.';
@@ -278,30 +349,99 @@
 				retry = input;
 				issue = 'We couldn’t confirm the save. Retry the same changes or reload the World.';
 			} else issue = 'We couldn’t load World settings. Try again later.';
+
+			return;
 		} finally {
 			if (!signal.aborted) busy = false;
 		}
+
+		// The member view must reload its own details, not the owner's copy.
+		if (input.action !== 'get') onSaved?.();
 	}
 
-	function lock() {
+	function showConflict() {
+		conflict = true;
+		retry = undefined;
+		issue =
+			dirty || creatorDirty
+				? 'World settings changed. Copy your edits before reloading the latest settings.'
+				: 'Reload the latest settings before trying again.';
+	}
+
+	// Only the parent can confirm that the same account has returned to this World.
+	export function pause() {
+		conceal('panel');
+	}
+
+	function conceal(reason: 'tab' | 'panel') {
+		if (stale || (paused === reason && !busy)) return;
+		controller.abort();
+		controller = new AbortController();
+		busy = false;
+		paused = reason;
+		issue = '';
+		notice = '';
+
+		try {
+			const saved = editor?.pause();
+
+			if (saved) {
+				creatorDraft = saved.draft;
+				incomplete = saved.incomplete;
+			}
+		} catch {
+			// A broken frame must not prevent us from removing the form.
+			incomplete = true;
+		}
+
+		creatorDirty = !!creatorDraft;
+	}
+
+	export function resume() {
+		if (!paused || document.hidden) return;
+		paused = 'tab';
+		void send({ world, actor, action: 'get' });
+	}
+
+	function disable() {
 		controller.abort();
 		stale = true;
 		busy = false;
 		renew = false;
 		issue = 'Reload to check the signed-in account.';
-		flushSync(clear);
+		clear();
 	}
 
+	function lock(event: Event) {
+		flushSync(privatePanel && event.type === 'motet:stale-account' ? pause : disable);
+	}
+
+	$effect(() => {
+		if (!sameScope) disable();
+	});
+
 	onMount(() => {
-		const { signal } = controller;
+		const events = new AbortController();
+		const { signal } = events;
 		window.addEventListener('motet:stale-account', lock, { signal });
 		window.addEventListener('motet:leaving-account', lock, { signal });
-		refresh();
+
+		if (document.hidden) conceal('tab');
+		else refresh();
+
+		return () => events.abort();
 	});
 
 	onDestroy(() => controller.abort());
 </script>
 
+<svelte:document
+	onvisibilitychange={() => {
+		if (stale || isPublic || renew || paused === 'panel') return;
+		if (document.hidden) flushSync(() => conceal('tab'));
+		else resume();
+	}}
+/>
 <svelte:window
 	onpagehide={lock}
 	onpageshow={(event) => {
@@ -310,7 +450,10 @@
 />
 
 <div class="manager" aria-busy={busy}>
-	{#if settings && details}
+	{#if sameScope && !paused && settings && details}
+		{#if incomplete}<p role="alert">
+				Some unfinished Theme Creator edits could not be restored. Check the theme before saving.
+			</p>{/if}
 		<div class="m-drill" data-pane={selected || initialSheet ? 'content' : 'nav'}>
 			{#if !initialSheet}<nav
 					class="m-page__panel m-drill__nav"
@@ -360,6 +503,7 @@
 					{/key}
 				{:else if section.key === 'delete'}
 					<DeleteWorld
+						bind:this={deletion}
 						{world}
 						{actor}
 						name={settings.details.displayName}
@@ -403,11 +547,11 @@
 								? 'Archived · Settings are read-only'
 								: 'Only World members can see these fields.'}
 						{:else if isPublic}Saved settings are permanently public.
+						{:else if membersOnly}
+							Invitation only. All current members can see the World details, rules, table settings,
+							theme and character sheet fields.
 						{:else}
-							Invitation only. {settings.public
-								? 'The name and description are permanently public.'
-								: 'The name and description are shared with readers of World details.'}
-							{#if settings.membersOnly}Members can see character sheet fields.{/if}
+							Invitation only. The name and description are shared with readers of World details.
 							Other settings are visible in the GM Space.
 						{/if}
 					</p>
@@ -417,13 +561,16 @@
 						onsubmit={save}
 						novalidate
 						autocomplete="off"
+						spellcheck={membersOnly ? false : undefined}
 					>
 						<fieldset disabled={locked || archived}>
 							{#key settings}
-								{#if section.key === 'theme' && isPublic && details.config}
+								{#if section.key === 'theme' && (isPublic || membersOnly) && details.config}
 									<ThemeEditor
-										{actor}
-										history={{ world, actor, revision: settings.revision }}
+										bind:this={editor}
+										bind:creatorDraft
+										actor={isPublic ? actor : undefined}
+										history={isPublic ? { world, actor, revision: settings.revision } : undefined}
 										bind:creatorDirty
 										bind:theme={details.config.theme}
 										name={details.displayName}
@@ -464,11 +611,11 @@
 		</div>
 	{/if}
 	{#if busy}<p role="status">
-			{settings ? 'Updating World settings…' : 'Checking owner access…'}
+			{settings && !paused ? 'Updating World settings…' : 'Checking owner access…'}
 		</p>{/if}
 	{#if notice && !dirty}<p role="status">{notice}</p>{/if}
 	{#if issue}<p role="alert">{issue}</p>{/if}
-	{#if stale}
+	{#if stale || !sameScope}
 		<div>
 			<button
 				class="m-button m-button--variant_outline"
@@ -476,6 +623,14 @@
 				onclick={() => location.reload()}>Reload</button
 			>
 		</div>
+	{:else if paused}
+		{#if paused === 'tab' && !busy && issue}
+			<div>
+				<button class="m-button m-button--variant_outline" type="button" onclick={resume}
+					>Check owner access</button
+				>
+			</div>
+		{/if}
 	{:else if renew}
 		<p>Update permissions with your account provider to manage this World.</p>
 		<RenewSession {actor} />

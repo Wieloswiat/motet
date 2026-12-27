@@ -75,10 +75,10 @@ it('shows only the chosen lane and restores both without another scene read', as
 	const aside = screen.getByText('Before next week');
 	await screen.getByRole('button', { name: 'In character' }).click();
 	await expect.element(story).toBeVisible();
-	await expect.element(aside).not.toBeVisible();
+	await expect.element(aside).not.toBeInTheDocument();
 	await screen.getByRole('button', { name: 'Out of character' }).click();
 	await expect.element(aside).toBeVisible();
-	await expect.element(story).not.toBeVisible();
+	await expect.element(story).not.toBeInTheDocument();
 	await screen.getByRole('button', { name: 'All' }).click();
 	await expect.element(story).toBeVisible();
 	await expect.element(aside).toBeVisible();
@@ -195,4 +195,106 @@ it('keeps private posts closed while safety settings are unavailable', async () 
 	available = true;
 	await screen.getByRole('button', { name: 'Try again' }).click();
 	await expect.element(screen.getByText('Rain on the river')).toBeVisible();
+});
+
+// A word can span emphasis marks. Hiding only the body would still leak the
+// speaker and the roll, or let a Focus change open the post without consent.
+it('checks the displayed phrase and keeps the whole post closed until revealed', async () => {
+	respond(
+		() => Response.json({ ...safety, words: ['black spiders'] }),
+		[{ did: author, handle: 'river.test' }]
+	);
+
+	const screen = await render(MemberSceneThread, {
+		...props,
+		scene: {
+			title: 'The cellar',
+			memberRoles: [{ id: '3lkpm73o53k42', name: 'Birch', author }],
+			places: [
+				{
+					kind: 'post',
+					author,
+					memberCharacter: '3lkpm73o53k42',
+					register: 'in-character',
+					body: 'Black *spiders* in the corner.',
+					roll: { count: 1, sides: 6, modifier: 0, faces: [3], total: 3 },
+					place: { epoch: 1, seq: 0 }
+				}
+			]
+		}
+	});
+
+	await expect.element(screen.getByText('Muted word')).toBeVisible();
+	await screen.getByRole('button', { name: 'Focus' }).click();
+
+	for (const secret of ['spiders', 'Birch', 'river.test', 'World roll'])
+		expect(document.body.textContent).not.toContain(secret);
+
+	await screen.getByRole('button', { name: 'Show', exact: true }).click();
+	await expect.element(screen.getByText('Birch')).toBeVisible();
+	await expect.element(screen.getByText('@river.test')).toBeVisible();
+	await expect.element(screen.getByRole('figure', { name: 'World roll' })).toBeVisible();
+	expect(screen.getByRole('article').element().textContent).toContain(
+		'Black spiders in the corner.'
+	);
+	await screen.getByRole('button', { name: 'Hide', exact: true }).click();
+	await expect.element(screen.getByRole('article')).not.toBeInTheDocument();
+});
+
+// A fresh safety check as a different player cannot authorize the old player's page.
+it('drops the open scene instead of looking up its authors for a replacement account', async () => {
+	const requests = respond(() => Response.json(safety));
+	const screen = await render(MemberSceneThread, { ...props, scene: mixed });
+	await expect.element(screen.getByText('Rain on the river')).toBeVisible();
+	await screen.rerender({ actor: muted });
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	expect(document.body.textContent).not.toContain(mixed.title);
+	expect(document.body.textContent).not.toContain('Rain on the river');
+	expect(requests).not.toContainEqual(expect.objectContaining({ actor: muted }));
+});
+
+// A reset sequence number must not bury unread posts. Filtering out a lane
+// or jumping down the page must not move the saved place past skipped posts.
+it('marks through the exact page end only on request with both lanes visible', async () => {
+	respond(() => Response.json(safety));
+	const onmark = vi.fn();
+	const bookmark = { epoch: 1, seq: 12 };
+	const end = { epoch: 2, seq: 1 };
+
+	const screen = await render(MemberSceneThread, {
+		...props,
+		bookmark,
+		onmark,
+		scene: {
+			title: 'Across the river',
+			places: [
+				{ kind: 'post', author, body: 'Old news', register: 'in-character', place: bookmark },
+				{
+					kind: 'post',
+					author,
+					body: 'New chapter',
+					register: 'in-character',
+					place: { epoch: 2, seq: 0 }
+				},
+				{ kind: 'post', author, body: 'A new aside', register: 'out-of-character', place: end }
+			]
+		}
+	});
+
+	await screen.getByRole('button', { name: 'Jump to unread' }).click();
+	await expect.element(screen.getByText('Unread', { exact: true })).toHaveFocus();
+	const text = screen.getByRole('region', { name: 'Admitted posts' }).element().textContent ?? '';
+	expect(text).toMatch(/Old news.*Unread.*New chapter/s);
+
+	const mark = screen.getByRole('button', { name: /Mark as read/ });
+	await screen.getByRole('button', { name: 'In character' }).click();
+	await expect.element(mark).not.toBeInTheDocument();
+	expect(document.body.textContent).not.toContain('A new aside');
+	await screen.getByRole('button', { name: 'All' }).click();
+	expect(onmark).not.toHaveBeenCalled();
+	await mark.click();
+	expect(onmark.mock.calls).toEqual([[end]]);
+	await screen.rerender({ bookmark: end });
+	await expect.element(mark).not.toBeInTheDocument();
+	await expect.element(screen.getByText('Unread', { exact: true })).not.toBeInTheDocument();
 });

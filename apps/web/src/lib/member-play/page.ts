@@ -58,7 +58,7 @@ function isSafeInteger(value: JsonValue | undefined): value is number {
 	return Number.isSafeInteger(value);
 }
 
-function decodePlace(value: JsonValue | undefined): Place | null {
+export function decodePlace(value: JsonValue | undefined): Place | null {
 	if (!isObject(value) || !hasFields(value, ['epoch', 'seq'])) return null;
 
 	const { epoch, seq } = value;
@@ -154,7 +154,7 @@ function decodeMemberPlace(value: JsonValue, roles: MemberRole[]): MemberPlace |
 	return post;
 }
 
-function laterThan(place: Place, previous: Place): boolean {
+export function laterThan(place: Place, previous: Place): boolean {
 	return (
 		place.epoch > previous.epoch || (place.epoch === previous.epoch && place.seq > previous.seq)
 	);

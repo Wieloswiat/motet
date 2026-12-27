@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { at_motet_pilot_membership as membership } from '@motet/lexicons';
-	import { flushSync, onDestroy, onMount } from 'svelte';
+	import { flushSync, untrack } from 'svelte';
+	import { clearOnLeave } from '#lib/moderation/api.js';
 	import { procedure, XrpcError } from '#lib/api.js';
 	import AccountPicker from './AccountPicker.svelte';
 	import RenewSession from './RenewSession.svelte';
@@ -11,12 +12,14 @@
 		world,
 		actor,
 		onstatus,
+		privatePortal = false,
 		archived = false,
 		disabled = false
 	}: {
 		world: string;
 		actor: string;
 		onstatus?: (status: string, membersOnly?: boolean, archived?: boolean) => void;
+		privatePortal?: boolean;
 		archived?: boolean;
 		disabled?: boolean;
 	} = $props();
@@ -45,11 +48,24 @@
 
 	let issue = $state('');
 	let renew = $state(false);
-	let hidden = $state(false);
+	let closed = $state(false);
 	let left = $state(false);
 	let leaveDialog = $state<HTMLDialogElement>();
 	const id = $props.id();
-	const requests = new AbortController();
+	let visit: { actor: string; world: string; privatePortal: boolean } | undefined;
+	let access = $state<'hidden' | 'waiting' | 'unverified' | 'ready'>('hidden');
+	let request: AbortController | undefined;
+
+	const unconfirmed =
+		'We couldn’t confirm the change. Retry the same request or refresh membership.';
+
+	const session = clearOnLeave(() => {
+		closed = true;
+		retry = null;
+		suspend();
+
+		if (!privatePortal) onstatus?.('');
+	});
 
 	$effect(() => {
 		labels = new Map();
@@ -64,25 +80,45 @@
 		return () => controller.abort();
 	});
 
-	onMount(() => {
-		const { signal } = requests;
-		window.addEventListener('motet:stale-account', hide, { signal });
-		window.addEventListener('motet:leaving-account', hide, { signal });
-		void refresh();
+	$effect.pre(() => {
+		if (visit?.actor === actor && visit.world === world && visit.privatePortal === privatePortal)
+			return;
+		visit = { actor, world, privatePortal };
+		retry = null;
+		untrack(suspend);
+
+		if (!privatePortal || !document.hidden) access = 'waiting';
 	});
 
-	onDestroy(() => requests.abort());
+	// A failed check can close the parent's scene editor. Wait until setup ends.
+	$effect(() => {
+		if (closed) return;
 
-	function hide(): void {
-		requests.abort();
-		flushSync(() => {
-			hidden = true;
-			result = null;
-			retry = null;
-			clearTarget();
-			onstatus?.('');
-			removing = '';
-		});
+		if (privatePortal && disabled && busy) {
+			suspend();
+			access = 'waiting';
+		}
+
+		if (access === 'waiting' && !disabled) untrack(() => void refresh());
+	});
+
+	function suspend() {
+		request?.abort();
+		access = 'hidden';
+		busy = false;
+		result = null;
+		clearTarget();
+		removing = '';
+		leaveDialog?.close();
+		issue = '';
+		renew = false;
+	}
+
+	function visibilityChanged() {
+		if (!privatePortal || closed) return;
+
+		if (document.hidden) flushSync(suspend);
+		else if (access === 'hidden') access = 'waiting';
 	}
 
 	export function isBusy(): boolean {
@@ -100,32 +136,52 @@
 	}
 
 	async function send(input: membership.MembershipInput): Promise<void> {
-		if (locked || requests.signal.aborted) return;
+		if (locked || session.aborted || (privatePortal && document.hidden)) return;
+
+		if (input.actor !== actor || input.world !== world || (input.op && access !== 'ready')) return;
 		const pageAtStart = pageStatus;
+		const started = visit;
+		request = new AbortController();
+		const signal = AbortSignal.any([session, request.signal]);
+
+		const current = () =>
+			!signal.aborted && started === visit && (!privatePortal || (!disabled && !document.hidden));
+
+		// Hiding a tab may interrupt a write after it commits. Only an explicit
+		// refresh, not the status check on return, abandons the original request.
+		if (input.op) retry = input;
+		else if (access === 'ready') retry = null;
+		else access = 'unverified';
 
 		busy = true;
 		renew = false;
 		issue = '';
 		removing = '';
-		retry = null;
 
 		try {
 			const reply = await procedure<membership.MembershipInput, membership.MembershipOutput>(
 				membership.MembershipNsid,
 				input,
-				requests.signal,
+				signal,
 				input.actor
 			);
 
-			if (requests.signal.aborted) return;
+			if (!current()) return;
+			access = 'ready';
 			checkedPage = pageAtStart;
-			result = reply;
-			left = input.action === 'leave' && reply.status === 'outside';
+			left = retry?.action === 'leave' && reply.status === 'outside';
+
+			if (input.op || left) retry = null;
+
+			if (retry) issue = unconfirmed;
+			result = retry ? null : reply;
 			onstatus?.(reply.status, reply.membersOnly, reply.archived);
 
 			if (input.action === 'invite' || reply.status !== 'owner') clearTarget();
 		} catch (error) {
-			if (requests.signal.aborted) return;
+			if (!current()) return;
+
+			if (input.op) retry = null;
 
 			// A failed refresh or conflict must not leave the previous roster actionable.
 			result = null;
@@ -154,11 +210,11 @@
 			} else if (input.action === 'status') {
 				issue = 'We couldn’t check membership. Try again later.';
 			} else {
-				issue = 'We couldn’t confirm the change. Retry the same request or refresh membership.';
+				issue = unconfirmed;
 				retry = input;
 			}
 		} finally {
-			if (!requests.signal.aborted) busy = false;
+			if (!signal.aborted) busy = false;
 		}
 	}
 
@@ -181,8 +237,8 @@
 	}
 </script>
 
+<svelte:document onvisibilitychange={visibilityChanged} />
 <svelte:window
-	onpagehide={hide}
 	onpageshow={(event) => {
 		if (event.persisted) location.reload();
 	}}
@@ -195,7 +251,7 @@
 	</span>
 {/snippet}
 
-{#if !hidden}
+{#if !closed && (!privatePortal || access === 'unverified' || access === 'ready')}
 	<section class="membership" aria-label="World membership" aria-busy={busy}>
 		{#if result?.status === 'owner' && result.invitations && result.members}
 			{#if !intakeClosed}
@@ -327,6 +383,7 @@
 						<button
 							class="m-button m-button--variant_filled m-button--tone_danger"
 							type="button"
+							disabled={locked}
 							onclick={() => {
 								leaveDialog?.close();
 								void change({ action: 'leave', revision });
@@ -349,7 +406,7 @@
 		{#if issue}<p role="alert">{issue}</p>{/if}
 		<div class="choices">
 			{#if renew}<RenewSession {actor} {disabled} />{/if}
-			{#if retry}
+			{#if retry && !busy && access === 'ready'}
 				{@const pending = retry}
 				<button
 					class="m-button m-button--variant_outline"
@@ -367,11 +424,13 @@
 				<span class="m-icon" aria-hidden="true">refresh</span>Refresh membership
 			</button>
 		</div>
-		<details class="identity">
-			<summary>World and player IDs</summary>
-			<p>World DID: <strong>{world}</strong></p>
-			<p>Your player DID: <strong>{actor}</strong></p>
-		</details>
+		{#if !privatePortal || result}
+			<details class="identity">
+				<summary>World and player IDs</summary>
+				<p>World DID: <strong>{world}</strong></p>
+				<p>Your player DID: <strong>{actor}</strong></p>
+			</details>
+		{/if}
 	</section>
 {/if}
 

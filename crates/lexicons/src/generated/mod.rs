@@ -49,8 +49,15 @@ pub mod at_motet_pilot_listworldcharacters;
 pub mod at_motet_pilot_loredefs;
 pub mod at_motet_pilot_managecharacter;
 pub mod at_motet_pilot_manageworld;
+pub mod at_motet_pilot_memberaway;
 pub mod at_motet_pilot_membercharacters;
+pub mod at_motet_pilot_memberdraft;
+pub mod at_motet_pilot_memberlore;
+pub mod at_motet_pilot_memberoverview;
+pub mod at_motet_pilot_memberprogress;
 pub mod at_motet_pilot_memberscenecontinuation;
+pub mod at_motet_pilot_memberscenedirectory;
+pub mod at_motet_pilot_memberturn;
 pub mod at_motet_pilot_membership;
 pub mod at_motet_pilot_moderation;
 pub mod at_motet_pilot_moderationsafety;
@@ -68,7 +75,11 @@ pub mod at_motet_pilot_play_listactivity;
 pub mod at_motet_pilot_play_listmemberworlds;
 pub mod at_motet_pilot_play_managecharacter;
 pub mod at_motet_pilot_play_manageworld;
+pub mod at_motet_pilot_play_memberaway;
 pub mod at_motet_pilot_play_membercharacters;
+pub mod at_motet_pilot_play_memberlore;
+pub mod at_motet_pilot_play_memberoverview;
+pub mod at_motet_pilot_play_memberturn;
 pub mod at_motet_pilot_play_membership;
 pub mod at_motet_pilot_play_openmembersscene;
 pub mod at_motet_pilot_play_openscene;
@@ -82,6 +93,7 @@ pub mod at_motet_pilot_querydefs;
 pub mod at_motet_pilot_readmemberscene;
 pub mod at_motet_pilot_reentermembersworld;
 pub mod at_motet_pilot_removeaccountrecord;
+pub mod at_motet_pilot_resumememberroster;
 pub mod at_motet_pilot_roll_request;
 pub mod at_motet_pilot_roll_result;
 pub mod at_motet_pilot_savetheme;
@@ -233,8 +245,15 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.loreDefs", include_str!("../../../../lexicons/at/motet/pilot/loreDefs.json")),
     ("at.motet.pilot.manageCharacter", include_str!("../../../../lexicons/at/motet/pilot/manageCharacter.json")),
     ("at.motet.pilot.manageWorld", include_str!("../../../../lexicons/at/motet/pilot/manageWorld.json")),
+    ("at.motet.pilot.memberAway", include_str!("../../../../lexicons/at/motet/pilot/memberAway.json")),
     ("at.motet.pilot.memberCharacters", include_str!("../../../../lexicons/at/motet/pilot/memberCharacters.json")),
+    ("at.motet.pilot.memberDraft", include_str!("../../../../lexicons/at/motet/pilot/memberDraft.json")),
+    ("at.motet.pilot.memberLore", include_str!("../../../../lexicons/at/motet/pilot/memberLore.json")),
+    ("at.motet.pilot.memberOverview", include_str!("../../../../lexicons/at/motet/pilot/memberOverview.json")),
+    ("at.motet.pilot.memberProgress", include_str!("../../../../lexicons/at/motet/pilot/memberProgress.json")),
     ("at.motet.pilot.memberSceneContinuation", include_str!("../../../../lexicons/at/motet/pilot/memberSceneContinuation.json")),
+    ("at.motet.pilot.memberSceneDirectory", include_str!("../../../../lexicons/at/motet/pilot/memberSceneDirectory.json")),
+    ("at.motet.pilot.memberTurn", include_str!("../../../../lexicons/at/motet/pilot/memberTurn.json")),
     ("at.motet.pilot.membership", include_str!("../../../../lexicons/at/motet/pilot/membership.json")),
     ("at.motet.pilot.moderation", include_str!("../../../../lexicons/at/motet/pilot/moderation.json")),
     ("at.motet.pilot.moderationSafety", include_str!("../../../../lexicons/at/motet/pilot/moderationSafety.json")),
@@ -252,7 +271,11 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.play.listMemberWorlds", include_str!("../../../../lexicons/at/motet/pilot/play/listMemberWorlds.json")),
     ("at.motet.pilot.play.manageCharacter", include_str!("../../../../lexicons/at/motet/pilot/play/manageCharacter.json")),
     ("at.motet.pilot.play.manageWorld", include_str!("../../../../lexicons/at/motet/pilot/play/manageWorld.json")),
+    ("at.motet.pilot.play.memberAway", include_str!("../../../../lexicons/at/motet/pilot/play/memberAway.json")),
     ("at.motet.pilot.play.memberCharacters", include_str!("../../../../lexicons/at/motet/pilot/play/memberCharacters.json")),
+    ("at.motet.pilot.play.memberLore", include_str!("../../../../lexicons/at/motet/pilot/play/memberLore.json")),
+    ("at.motet.pilot.play.memberOverview", include_str!("../../../../lexicons/at/motet/pilot/play/memberOverview.json")),
+    ("at.motet.pilot.play.memberTurn", include_str!("../../../../lexicons/at/motet/pilot/play/memberTurn.json")),
     ("at.motet.pilot.play.membership", include_str!("../../../../lexicons/at/motet/pilot/play/membership.json")),
     ("at.motet.pilot.play.openMembersScene", include_str!("../../../../lexicons/at/motet/pilot/play/openMembersScene.json")),
     ("at.motet.pilot.play.openScene", include_str!("../../../../lexicons/at/motet/pilot/play/openScene.json")),
@@ -266,6 +289,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("at.motet.pilot.readMemberScene", include_str!("../../../../lexicons/at/motet/pilot/readMemberScene.json")),
     ("at.motet.pilot.reenterMembersWorld", include_str!("../../../../lexicons/at/motet/pilot/reenterMembersWorld.json")),
     ("at.motet.pilot.removeAccountRecord", include_str!("../../../../lexicons/at/motet/pilot/removeAccountRecord.json")),
+    ("at.motet.pilot.resumeMemberRoster", include_str!("../../../../lexicons/at/motet/pilot/resumeMemberRoster.json")),
     ("at.motet.pilot.roll.request", include_str!("../../../../lexicons/at/motet/pilot/roll/request.json")),
     ("at.motet.pilot.roll.result", include_str!("../../../../lexicons/at/motet/pilot/roll/result.json")),
     ("at.motet.pilot.saveTheme", include_str!("../../../../lexicons/at/motet/pilot/saveTheme.json")),

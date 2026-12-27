@@ -2,7 +2,11 @@
 	import { resolve } from '$app/paths';
 	import { inline } from './inline.js';
 
-	let { text, rich = false }: { text: string; rich?: boolean } = $props();
+	let {
+		text,
+		rich = false,
+		links = true
+	}: { text: string; rich?: boolean; links?: boolean } = $props();
 
 	function reader(href: string) {
 		// SAFETY: targetPath builds only reader routes. SvelteKit takes a path without its leading slash.
@@ -10,7 +14,7 @@
 	}
 </script>
 
-{#each inline(text, rich) as part, i (i)}
+{#each inline(text, rich, links) as part, i (i)}
 	{#if part.kind === 'link'}
 		<a
 			href={resolve(...reader(part.href))}

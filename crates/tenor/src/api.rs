@@ -161,6 +161,10 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
         let private = nsid == receipt::METHOD.nsid
             || nsid == crate::membership::METHOD.nsid
             || nsid == crate::member_characters::METHOD.nsid
+            || nsid == crate::member_lore::METHOD.nsid
+            || nsid == crate::member_overview::METHOD.nsid
+            || nsid == crate::away::MEMBER_METHOD.nsid
+            || nsid == crate::turns::MEMBER_METHOD.nsid
             || nsid == crate::character_listings::METHOD.nsid
             || nsid == motet_lexicons::at_motet_pilot_play_away::NSID
             || nsid == motet_lexicons::at_motet_pilot_play_sceneturn::NSID
@@ -239,6 +243,10 @@ fn routes<R: Records + 'static>(
     let service = crate::reader_access::register(service, &state.shard);
     let service = if members_play {
         let service = crate::member_characters::register(service, &state.shard);
+        let service = crate::member_lore::register(service, &state.shard);
+        let service = crate::member_overview::register(service, &state.shard);
+        let service = crate::away::register_member(service, &state.shard);
+        let service = crate::turns::register_member(service, &state.shard);
         crate::reader_access::register_credential(service, &state.shard, players.cloned())
     } else {
         service
@@ -252,7 +260,7 @@ fn routes<R: Records + 'static>(
                 create_world::<R>(state, caller, input, SceneRead::MembersOnly)
             })
             .method(receipt::METHOD, get_members_world_creation_receipt::<R>);
-        crate::scenes::register_members(service, &state.shard)
+        crate::scenes::register_members(service, &state.shard, members_play)
     } else {
         service
     };

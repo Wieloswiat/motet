@@ -15,6 +15,8 @@ export interface GetSceneControlsOutput {
   close: boolean;
   /** The host enforces private character assignments when opening a members-only scene. This does not grant permission to open one. */
   memberCharacterCast?: boolean;
+  /** The host supports suggested turns in members-only scenes. This does not grant access. */
+  memberOrderedTurns?: boolean;
   /** The host supports ordered public scenes. This does not grant permission to open one. */
   orderedTurns?: boolean;
   setCast: boolean;

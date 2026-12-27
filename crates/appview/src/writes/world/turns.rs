@@ -12,7 +12,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use motet_lexicons::at_motet_pilot_play_away::{AwayInput, AwayOutput, Entry};
 use motet_lexicons::at_motet_pilot_play_sceneturn::{SceneTurnInput, SceneTurnOutput};
 use motet_lexicons::{
-    at_motet_pilot_away as away, at_motet_pilot_play_away as availability, at_motet_pilot_play_sceneturn as rotation,
+    at_motet_pilot_away as away, at_motet_pilot_memberaway as member_away, at_motet_pilot_memberturn as member_turn,
+    at_motet_pilot_play_away as availability, at_motet_pilot_play_memberaway as member_availability,
+    at_motet_pilot_play_memberturn as member_rotation, at_motet_pilot_play_sceneturn as rotation,
     at_motet_pilot_sceneturn as turn,
 };
 use motet_xrpc::server::{Input, Service};
@@ -21,7 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use super::{invalid, management, membership::valid_revision, upstream};
+use super::{Visibility, invalid, management, member_table, membership::valid_revision, upstream};
 use crate::api::State;
 use crate::writes::post::decode_input;
 
@@ -35,9 +37,27 @@ const AWAY: Method = Method {
     nsid: away::NSID,
     ..TURN
 };
+const MEMBER_TURN: Method = Method {
+    nsid: member_turn::NSID,
+    ..TURN
+};
+const MEMBER_AWAY: Method = Method {
+    nsid: member_away::NSID,
+    ..AWAY
+};
 
 pub(super) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
-    service.method(TURN, scene_turn).method(AWAY, away_status)
+    service.method(TURN, scene_turn).method(AWAY, |state, caller, input| {
+        away_status(state, caller, input, Visibility::Public)
+    })
+}
+
+pub(crate) fn register_members(service: Service<Arc<State>>) -> Service<Arc<State>> {
+    service
+        .method(MEMBER_TURN, selected_turn)
+        .method(MEMBER_AWAY, |state, caller, input| {
+            away_status(state, caller, input, Visibility::Private)
+        })
 }
 
 pub(super) fn command<T: DeserializeOwned>(input: &Input, message: &'static str) -> Result<T, XrpcError> {
@@ -93,11 +113,79 @@ async fn scene_turn(state: Arc<State>, caller: Caller, input: Input) -> Result<R
         return Err(invalid("invalid turn request"));
     }
     let response = management::send(&state, &session, &request.world, rotation::NSID, &request).await?;
-    let reply: SceneTurnOutput = response_body(response)?;
-    if !matches_turn(&request, &form.actor, &reply) {
+    Ok(Json(turn_reply(&request, &form.actor, response)?).into_response())
+}
+
+async fn selected_turn(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    let form: member_turn::MemberTurnInput = command(&input, "invalid turn request")?;
+    let session = management::session(&state, &caller, &input, &form.actor).await?;
+    let choice = member_table::Choice::resolve(&state, &session, &form.id).await?;
+    let space = choice.space()?;
+    let request = SceneTurnInput {
+        world: space.space_did.clone(),
+        scene: space.space_key.as_str().into(),
+        action: form.action,
+        op: form.op,
+        revision: form.revision,
+        swap_record: form.swap_record,
+        target: form.target,
+        extra: form.extra,
+    };
+    if !valid_turn(&request) {
+        return Err(invalid("invalid turn request"));
+    }
+    let response = member_table::send(
+        &state,
+        &session,
+        &request.world,
+        member_rotation::NSID,
+        &request,
+        Some(&choice),
+    )
+    .await?;
+    Ok(Json(member_reply(form.id, &request, &form.actor, response)?).into_response())
+}
+
+// Only the private tenor echoes the authenticated actor. Verify it before
+// applying the same field allowlists as public turns and Away.
+fn member_status(response: Value, actor: &str) -> Result<Value, XrpcError> {
+    let Value::Object(mut fields) = response else {
+        return Err(upstream());
+    };
+    if !matches!(fields.remove("actor"), Some(Value::String(did)) if did == actor) {
         return Err(upstream());
     }
-    Ok(Json(reply).into_response())
+    Ok(Value::Object(fields))
+}
+
+fn member_reply(
+    id: String,
+    request: &SceneTurnInput,
+    actor: &str,
+    response: Value,
+) -> Result<member_turn::MemberTurnOutput, XrpcError> {
+    let reply = turn_reply(request, actor, member_status(response, actor)?)?;
+    Ok(member_turn::MemberTurnOutput {
+        id,
+        scene_cid: reply.scene_cid,
+        revision: reply.revision,
+        days: reply.days,
+        current: reply.current,
+        due_at: reply.due_at,
+        can_pass: reply.can_pass,
+        can_assign: reply.can_assign,
+        eligible: reply.eligible,
+        archived: reply.archived,
+        extra: serde_json::Map::new(),
+    })
+}
+
+fn turn_reply(request: &SceneTurnInput, actor: &str, response: Value) -> Result<SceneTurnOutput, XrpcError> {
+    let reply = response_body(response)?;
+    if !matches_turn(request, actor, &reply) {
+        return Err(upstream());
+    }
+    Ok(reply)
 }
 
 fn valid_turn(request: &SceneTurnInput) -> bool {
@@ -166,7 +254,12 @@ fn matches_turn(request: &SceneTurnInput, actor: &str, reply: &SceneTurnOutput) 
             .map_or_else(|| eligible.is_empty(), |did| seen.contains(did))
 }
 
-async fn away_status(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+async fn away_status(
+    state: Arc<State>,
+    caller: Caller,
+    input: Input,
+    visibility: Visibility,
+) -> Result<Response, XrpcError> {
     let form: away::AwayInput = command(&input, "invalid Away request")?;
     let session = management::session(&state, &caller, &input, &form.actor).await?;
     let request = AwayInput {
@@ -181,12 +274,39 @@ async fn away_status(state: Arc<State>, caller: Caller, input: Input) -> Result<
     if !valid_away(&request, Utc::now()) {
         return Err(invalid("invalid Away request"));
     }
-    let response = management::send(&state, &session, &request.world, availability::NSID, &request).await?;
-    let reply: AwayOutput = response_body(response)?;
-    if !matches_away(&request, &form.actor, &reply, Utc::now()) {
+    // The procedures share their request format. Only the registered method
+    // chooses between a federated World and the controlled members-only host.
+    let response = match visibility {
+        Visibility::Public => management::send(&state, &session, &request.world, availability::NSID, &request).await?,
+        Visibility::Private => {
+            member_table::send(
+                &state,
+                &session,
+                &request.world,
+                member_availability::NSID,
+                &request,
+                None,
+            )
+            .await?
+        }
+    };
+    Ok(Json(away_reply(&request, &form.actor, &visibility, response)?).into_response())
+}
+
+fn away_reply(
+    request: &AwayInput,
+    actor: &str,
+    visibility: &Visibility,
+    response: Value,
+) -> Result<AwayOutput, XrpcError> {
+    let reply = response_body(match visibility {
+        Visibility::Public => response,
+        Visibility::Private => member_status(response, actor)?,
+    })?;
+    if !matches_away(request, actor, &reply, Utc::now()) {
         return Err(upstream());
     }
-    Ok(Json(reply).into_response())
+    Ok(reply)
 }
 
 fn valid_away(request: &AwayInput, now: DateTime<Utc>) -> bool {
@@ -251,6 +371,7 @@ fn matches_away(request: &AwayInput, actor: &str, reply: &AwayOutput, now: DateT
 mod tests {
     use atproto_dasl::cid::compute_cid;
     use serde_json::json;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -291,6 +412,70 @@ mod tests {
         assert!(matches_turn(&request, PLAYER, &reply));
         reply.days = None;
         assert!(!matches_turn(&request, PLAYER, &reply));
+    }
+
+    /// A late response from another scene must not reveal that scene's
+    /// players under a new choice. Only the browser session supplies the ID.
+    #[test]
+    fn private_turns_return_the_choice_not_the_repo_address() {
+        let id = Uuid::new_v4().to_string();
+        let request: SceneTurnInput = serde_json::from_value(json!({
+            "world": WORLD, "scene": "gate", "action": "status",
+        }))
+        .unwrap();
+        let reply = json!({
+            "actor": PLAYER, "world": WORLD, "scene": "gate", "sceneCid": compute_cid(b"gate").to_string(),
+            "revision": "latest", "days": 14, "current": PLAYER, "dueAt": "2026-01-02T03:04:05Z",
+            "canAssign": false, "canPass": true,
+        });
+        let present = |value| member_reply(id.clone(), &request, PLAYER, value);
+        let shown = serde_json::to_value(present(reply.clone()).unwrap()).unwrap();
+        assert_eq!(shown["id"], id);
+        assert_eq!(shown["sceneCid"], reply["sceneCid"]);
+        assert!(shown.get("actor").is_none());
+        assert!(shown.get("world").is_none());
+        assert!(shown.get("scene").is_none());
+        for (field, replacement) in [("world", OTHER), ("scene", "garden"), ("id", "forged")] {
+            let mut other = reply.clone();
+            other[field] = json!(replacement);
+            assert_eq!(present(other), Err(upstream()));
+        }
+    }
+
+    /// Neither the owner nor the requesting player is up. Checking only
+    /// canPass would give the player the owner's assignment list.
+    #[test]
+    fn private_assignment_lists_require_the_requesting_actors_reply() {
+        let request: SceneTurnInput = serde_json::from_value(json!({
+            "world": WORLD, "scene": "gate", "action": "status",
+        }))
+        .unwrap();
+        let owner = "did:web:owner.test";
+        let mut reply = json!({
+            "world": WORLD, "scene": "gate", "sceneCid": compute_cid(b"gate").to_string(),
+            "revision": "latest", "days": 14, "current": OTHER, "dueAt": "2026-01-02T03:04:05Z",
+            "canAssign": true, "canPass": false, "eligible": [OTHER, PLAYER],
+        });
+        let present = |actor, value| member_reply(Uuid::new_v4().to_string(), &request, actor, value);
+        assert_eq!(present(PLAYER, reply.clone()), Err(upstream()));
+        reply["actor"] = json!(owner);
+        assert_eq!(present(PLAYER, reply.clone()), Err(upstream()));
+        assert!(present(owner, reply).is_ok());
+    }
+
+    /// An empty own entry is not an identity check. Another member's
+    /// current Away revision must not be used by a player who is also here.
+    #[test]
+    fn private_away_requires_an_actor_even_without_a_personal_note() {
+        let request: AwayInput = serde_json::from_value(json!({"world": WORLD, "action": "status"})).unwrap();
+        let present = |value| away_reply(&request, PLAYER, &Visibility::Private, value);
+        let mut reply = json!({"world": WORLD, "revision": "fresh"});
+        assert_eq!(present(reply.clone()), Err(upstream()));
+        reply["actor"] = json!(OTHER);
+        assert_eq!(present(reply.clone()), Err(upstream()));
+        reply["actor"] = json!(PLAYER);
+        let shown = serde_json::to_value(present(reply).unwrap()).unwrap();
+        assert_eq!(shown, json!({"world": WORLD, "revision": "fresh"}));
     }
 
     /// An owner can retry a successful assignment after archiving. The current

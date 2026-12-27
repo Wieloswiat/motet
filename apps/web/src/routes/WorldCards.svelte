@@ -12,6 +12,7 @@
 		reader,
 		created,
 		memberships = [],
+		onprivate,
 		following = [],
 		directory = []
 	}: {
@@ -19,6 +20,7 @@
 		reader?: StoredPreferences;
 		created?: defs.World | null;
 		memberships?: HostedWorld[];
+		onprivate?: (world: string) => void;
 		following?: defs.World[];
 		directory?: defs.World[];
 	} = $props();
@@ -29,19 +31,20 @@
 		const posted = new SvelteMap(worlds.map((entry) => [entry.did, entry] as const));
 		const watched = new Set(following.map((entry) => entry.did));
 		const other = new SvelteMap<string, defs.World>();
+		const privateWorlds: HostedWorld[] = [];
 
 		for (const entry of memberships) {
 			// Never attach a private role to a public shortcut, even a stale one.
 			if (entry.membersOnly) {
 				posted.delete(entry.did);
-				other.set(entry.did, entry);
+				privateWorlds.push(entry);
 			} else if (!posted.has(entry.did)) {
 				other.set(entry.did, known.get(entry.did) ?? entry);
 			}
 		}
 
 		function include(entry: defs.World) {
-			if (!posted.has(entry.did) && !other.has(entry.did))
+			if (!members.has(entry.did) && !posted.has(entry.did) && !other.has(entry.did))
 				other.set(entry.did, known.get(entry.did) ?? entry);
 		}
 
@@ -49,7 +52,7 @@
 
 		for (const entry of following) include(entry);
 
-		return { posted, other, watched, members };
+		return { privateWorlds, posted, other, watched, members };
 	});
 </script>
 
@@ -64,6 +67,7 @@
 			{entry}
 			{reader}
 			{membership}
+			{onprivate}
 			note={membership?.membersOnly
 				? undefined
 				: [
@@ -87,8 +91,9 @@
 	</div>
 {/snippet}
 
-{#if groups.posted.size || groups.other.size}
-	<div class="cards">
+{#if groups.privateWorlds.length || groups.posted.size || groups.other.size}
+	<div class="cards" class:revealed={memberships.length > 0}>
+		{#each groups.privateWorlds as entry (entry.did)}{@render card(entry, false)}{/each}
 		{#if groups.posted.size}
 			<section aria-label="Worlds with your public posts">
 				{#each groups.posted.values() as entry (entry.did)}{@render card(entry, true)}{/each}
@@ -125,7 +130,11 @@
 		}
 	}
 	@media (max-width: 760px) {
-		.cards {
+		.cards.revealed {
+			grid-template-columns: repeat(auto-fit, minmax(min(204px, 100%), 1fr));
+			gap: 12px;
+		}
+		.cards:not(.revealed) {
 			display: flex;
 			overflow-x: auto;
 			margin-inline: -16px;

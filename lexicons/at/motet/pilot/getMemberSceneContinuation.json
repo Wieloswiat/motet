@@ -10,6 +10,18 @@
 				"schema": {
 					"type": "object",
 					"properties": {
+						"tableAvailable": {
+							"type": "boolean",
+							"description": "The private World table, turns and paged directory are mounted. This grants no access."
+						},
+						"draftAvailable": {
+							"type": "boolean",
+							"description": "The AppView accepts explicit protected drafts for a ready posting choice."
+						},
+						"progressAvailable": {
+							"type": "boolean",
+							"description": "The AppView accepts explicit member reading positions."
+						},
 						"postingAvailable": {
 							"type": "boolean",
 							"description": "True when this AppView has mounted controlled submission. This says nothing about a grant, cast, or scene access."

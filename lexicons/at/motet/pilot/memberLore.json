@@ -1,0 +1,76 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberLore",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read a members-only Lore tree. Get, create and save return one full page. Only list and get accept a search term. Mutations need an operation key. Save and delete require the current revision. Retry with unchanged input.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["list", "get", "create", "save", "delete"]
+						},
+						"q": {
+							"type": "string",
+							"maxLength": 240
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key",
+							"maxLength": 128
+						},
+						"page": {
+							"type": "string",
+							"format": "tid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						},
+						"content": {
+							"type": "ref",
+							"ref": "at.motet.pilot.loreDefs#content"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.play.memberLore#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

@@ -4,9 +4,15 @@
 export const GetMemberSceneContinuationNsid = 'at.motet.pilot.getMemberSceneContinuation' as const;
 
 export interface GetMemberSceneContinuationOutput {
+  /** The AppView accepts explicit protected drafts for a ready posting choice. */
+  draftAvailable?: boolean;
   pending: Pending;
   /** True when this AppView has mounted controlled submission. This says nothing about a grant, cast, or scene access. */
   postingAvailable?: boolean;
+  /** The AppView accepts explicit member reading positions. */
+  progressAvailable?: boolean;
+  /** The private World table, turns and paged directory are mounted. This grants no access. */
+  tableAvailable?: boolean;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }

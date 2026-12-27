@@ -23,7 +23,7 @@ const REVOCATION: &str = "com.atproto.space.notifyCredentialsRevoked";
 pub(super) struct PersonalPds {
     space: SpaceUri,
     roll: Option<Value>,
-    voice: Mutex<Option<Value>>,
+    pub(super) voice: Mutex<Option<Value>>,
     signing: KeyData,
     kem: KeyData,
     resolver: DidResolver,

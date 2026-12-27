@@ -142,6 +142,8 @@ fn register(
         Some(runtime) => {
             let posting = Posting::Mounted;
             let service = writes::world::member_characters::register(service);
+            let service = writes::world::member_table::register(service);
+            let service = writes::world::turns::register_members(service);
             let service = writes::members_post::register(service);
             let service = read_wire::register(continuation_wire::register(service, posting), runtime);
             (service, posting)

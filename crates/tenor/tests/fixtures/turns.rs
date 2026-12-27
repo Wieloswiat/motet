@@ -1,17 +1,23 @@
 use atproto_space::space_repo::OpAction;
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
+use motet_lexicons::at_motet_pilot_play_manageworld::NSID as MANAGE;
+use motet_lexicons::at_motet_pilot_play_memberaway::NSID as MEMBER_AWAY;
+use motet_lexicons::at_motet_pilot_play_memberoverview::NSID as OVERVIEW;
+use motet_lexicons::at_motet_pilot_play_memberturn::NSID as MEMBER_TURN;
 use motet_lexicons::at_motet_pilot_play_sceneturn::NSID as TURN;
 use motet_rules::Did;
 use motet_rules::world::Command;
 use motet_tenor::shard::{Entry, Mutation, Write};
-use motet_tenor::spaces::SpaceWrite;
+use motet_tenor::spaces::{self, ProfileInput, SpaceWrite};
 use motet_tenor::store::keys;
 use serde_json::{Value, json};
 
 use super::{
-    CLOSE, Fixture, GM, MEMBER, OPEN, OPEN_MEMBERS, OWNER, PLAYER, SET_CAST, STRANGER, WORLD, WRITE_MEMBERSHIP, away,
-    cutoff, invited, membership, private_input, write,
+    ADMIT, CLOSE, CONTROLS, Fixture, GM, MEMBER, OPEN, OPEN_MEMBERS, OWNER, PLAYER, SCENE, SET_CAST, STRANGER, WORLD,
+    WRITE_MEMBERSHIP, away, cutoff, invited, management, membership,
+    private_admission::{members_play, personal_pds, submit},
+    private_input, write,
 };
 
 pub(super) async fn succeed(f: &Fixture, method: &str, body: Value, actor: &str) -> Value {
@@ -66,6 +72,7 @@ async fn passes_follow_signed_order_and_stale_tabs_cannot_pass_after_wraparound(
     assert_no_turn_fields(&record["value"]);
     let events = f.handle().reader().scan(keys::EVENTS, None, usize::MAX).await.unwrap();
     let first = succeed(&f, TURN, status(&opened), OWNER).await;
+    assert!(first.get("actor").is_none());
     assert_eq!(first["sceneCid"], opened["cid"]);
     assert_eq!(first["current"], OWNER);
     assert_eq!(first["canPass"], true);
@@ -235,6 +242,17 @@ async fn unrelated_space_history_cannot_block_a_turn_override() {
     assert_eq!(next["current"], PLAYER);
 }
 
+async fn remove_player(f: &Fixture) {
+    f.admin(vec![SpaceWrite {
+        action: OpAction::Delete,
+        collection: WRITE_MEMBERSHIP.into(),
+        rkey: PLAYER.into(),
+        value: None,
+        swap: None,
+    }])
+    .await;
+}
+
 /// Trusting the signed array alone would suggest a suspended or departed
 /// player, or let an old pass receipt disclose the current turn to them.
 #[tokio::test]
@@ -250,14 +268,7 @@ async fn current_eligibility_limits_the_signed_cast_even_after_restart() {
         member: Did::new(MEMBER),
     };
     cutoff::raw(f.handle(), "suspend", suspend).await.unwrap();
-    f.admin(vec![SpaceWrite {
-        action: OpAction::Delete,
-        collection: WRITE_MEMBERSHIP.into(),
-        rkey: PLAYER.into(),
-        value: None,
-        swap: None,
-    }])
-    .await;
+    remove_player(&f).await;
     f.reopen().await;
     forbidden(&f, request, PLAYER).await;
     forbidden(&f, status(&opened), PLAYER).await;
@@ -371,16 +382,17 @@ async fn invalid_turn_settings_do_not_consume_the_opening_or_enable_free_turns()
 /// Looking up a receipt or public record before checking the audience could
 /// disclose a previous turn even after the owner has frozen public play.
 #[tokio::test]
-async fn private_and_closing_worlds_refuse_even_owner_turn_reads_and_retries() {
+async fn private_and_closing_worlds_refuse_even_owner_public_turn_reads_and_retries() {
     let mut private = Fixture::with_scene_policy(true).await;
     invited::invited(&mut private).await;
     let mut ordered = private_input("private");
     ordered["turnDays"] = 14.into();
-    assert_eq!(
-        private.post(OPEN_MEMBERS, ordered, OWNER).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    let opened = succeed(&private, OPEN_MEMBERS, private_input("private"), OWNER).await;
+    let opened = succeed(&private, OPEN_MEMBERS, ordered, OWNER).await;
+    let turn = succeed(&private, MEMBER_TURN, status(&opened), OWNER).await;
+    assert_eq!(turn["days"], 14);
+    let request = pass(&turn, "pass");
+    succeed(&private, MEMBER_TURN, request.clone(), OWNER).await;
+    forbidden(&private, request, OWNER).await;
     forbidden(&private, status(&opened), OWNER).await;
 
     let mut f = Fixture::public().await;
@@ -393,4 +405,312 @@ async fn private_and_closing_worlds_refuse_even_owner_turn_reads_and_retries() {
     for input in [status(&public), request, assign(&next, "late", OWNER)] {
         forbidden(&f, input, OWNER).await;
     }
+}
+
+/// Creation alone must not accept a schedule the host cannot run. A malformed
+/// order must not consume the opening key or silently create a free scene.
+#[tokio::test]
+async fn only_enabled_hosts_open_ordered_private_scenes_and_free_scenes_stay_free() {
+    let mut f = Fixture::with_hosting(true, ProfileInput::default(), true).await;
+    let free = private_input("open");
+    let mut ordered = free.clone();
+    ordered["turnDays"] = 7.into();
+    let (_, controls) = f.controls(WORLD, &f.token(OWNER, WORLD, CONTROLS)).await;
+    assert!(controls.get("memberOrderedTurns").is_none());
+    assert_eq!(
+        f.post(OPEN_MEMBERS, ordered.clone(), OWNER).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    f.members_play = true;
+    let (_, controls) = f.controls(WORLD, &f.token(OWNER, WORLD, CONTROLS)).await;
+    assert_eq!(controls["memberOrderedTurns"], true);
+    for days in [json!(6), json!(null), json!("7")] {
+        let mut bad = free.clone();
+        bad["turnDays"] = days;
+        assert_eq!(f.post(OPEN_MEMBERS, bad, OWNER).await.0, StatusCode::BAD_REQUEST);
+    }
+    let mut duplicate = ordered.clone();
+    duplicate["cast"] = json!([PLAYER, PLAYER]);
+    assert_eq!(f.post(OPEN_MEMBERS, duplicate, OWNER).await.0, StatusCode::BAD_REQUEST);
+    let opened = succeed(&f, OPEN_MEMBERS, free, OWNER).await;
+    assert_eq!(f.post(OPEN_MEMBERS, ordered, OWNER).await.0, StatusCode::BAD_REQUEST);
+    let turn = succeed(&f, MEMBER_TURN, status(&opened), OWNER).await;
+    assert_eq!(turn["sceneCid"], opened["cid"]);
+    assert_eq!(turn["canPass"], false);
+    assert_eq!(turn["canAssign"], false);
+    assert!(turn.get("days").is_none() && turn.get("current").is_none());
+    let edit = assign(&turn, "force", PLAYER);
+    assert_eq!(f.post(MEMBER_TURN, edit, OWNER).await.0, StatusCode::FORBIDDEN);
+}
+
+/// A public profile allows private Free scenes, not an unreadable turn queue.
+/// Only current readers may distinguish a missing feature from lost access.
+#[tokio::test]
+async fn a_public_profile_allows_only_free_members_scenes() {
+    let profile = ProfileInput {
+        public: true,
+        ..ProfileInput::default()
+    };
+    let mut f = Fixture::with_hosting(true, profile, true).await;
+    f.members_play = true;
+    let mut ordered = private_input("mixed");
+    ordered["turnDays"] = 7.into();
+    assert_eq!(f.post(OPEN_MEMBERS, ordered, OWNER).await.0, StatusCode::FORBIDDEN);
+    let opened = succeed(&f, OPEN_MEMBERS, private_input("mixed"), OWNER).await;
+    let read = status(&opened);
+    let overview = json!({"world":WORLD});
+    for (method, body) in [(OVERVIEW, &overview), (MEMBER_TURN, &read)] {
+        let token = f.token(PLAYER, WORLD, method);
+        let (code, reply) = f.post_token(method, body.clone(), &token).await;
+        assert_eq!(code, StatusCode::NOT_IMPLEMENTED, "{reply}");
+        assert_eq!(reply["error"], "NotSupported");
+        assert!(reply.get("details").is_none());
+        assert_no_turn_fields(&reply);
+        assert_eq!(
+            f.post_token(method, body.clone(), &token).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let edit = json!({"world":WORLD, "scene":opened["scene"], "action":"pass", "op":"pass",
+        "revision":"stale", "swapRecord":opened["cid"]});
+    assert_eq!(f.post(MEMBER_TURN, edit, PLAYER).await.0, StatusCode::FORBIDDEN);
+    let get = json!({"world":WORLD,"action":"get"});
+    assert_eq!(f.post(MANAGE, get, OWNER).await.0, StatusCode::FORBIDDEN);
+
+    remove_player(&f).await;
+    assert_eq!(f.post(OVERVIEW, overview, PLAYER).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(f.post(MEMBER_TURN, read.clone(), PLAYER).await.0, StatusCode::FORBIDDEN);
+    restrict_clients(&f, opened["space"].as_str().unwrap()).await;
+    assert_eq!(f.post(MEMBER_TURN, read, OWNER).await.0, StatusCode::FORBIDDEN);
+}
+
+fn ordered_members() -> Value {
+    let mut input = private_input("private");
+    let fields = input.as_object_mut().expect("scene fields");
+    fields.insert("turnDays".into(), 3.into());
+    fields.insert("cast".into(), json!([PLAYER, MEMBER, OWNER]));
+    input
+}
+
+/// The private record supplies the order, not a sorted membership set. Neither
+/// restarting nor reusing an opening or pass receipt can reset a later turn.
+#[tokio::test]
+async fn private_turns_follow_the_space_order_and_recheck_access_on_every_retry() {
+    let mut f = members_play().await;
+    let events = f.handle().reader().scan(keys::EVENTS, None, usize::MAX).await.unwrap();
+    let opened = succeed(&f, OPEN_MEMBERS, ordered_members(), OWNER).await;
+    let scene = opened["scene"].as_str().unwrap();
+    let space = opened["space"].as_str().unwrap().parse().unwrap();
+    let row = spaces::record(f.handle().reader(), &space, SCENE, scene)
+        .await
+        .unwrap()
+        .unwrap();
+    let record = atproto_dasl::from_slice_to_json(&row.value).unwrap();
+    assert_eq!(record["cast"], json!([PLAYER, MEMBER, OWNER]));
+    assert_eq!(record["turnDays"], 3);
+    assert_no_turn_fields(&record);
+    let read = status(&opened);
+    let token = f.token(PLAYER, WORLD, MEMBER_TURN);
+    let (code, first) = f.post_token(MEMBER_TURN, read.clone(), &token).await;
+    assert_eq!(code, StatusCode::OK, "{first}");
+    assert_eq!(first["sceneCid"], row.cid);
+    assert_eq!(first["current"], PLAYER);
+    assert_eq!(first["canPass"], true);
+    assert!(first.get("eligible").is_none());
+    let request = pass(&first, "private-pass-key");
+    assert_eq!(
+        f.post_token(MEMBER_TURN, request.clone(), &token).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.post(MEMBER_TURN, request.clone(), OWNER).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let next = succeed(&f, MEMBER_TURN, request.clone(), PLAYER).await;
+    assert_eq!(next["current"], MEMBER);
+    let edit = assign(&next, "override", PLAYER);
+    assert_eq!(f.post(MEMBER_TURN, edit.clone(), GM).await.0, StatusCode::FORBIDDEN);
+    let assigned = succeed(&f, MEMBER_TURN, edit.clone(), OWNER).await;
+    assert_eq!(assigned["current"], PLAYER);
+    assert_eq!(assigned["actor"], OWNER);
+    assert_eq!(assigned["eligible"], record["cast"]);
+    f.reopen().await;
+    assert_eq!(succeed(&f, OPEN_MEMBERS, ordered_members(), OWNER).await, opened);
+    let retry = succeed(&f, MEMBER_TURN, request.clone(), PLAYER).await;
+    assert_eq!(retry["actor"], PLAYER);
+    assert_eq!(retry["revision"], assigned["revision"]);
+    assert_eq!(retry["current"], PLAYER);
+    assert_eq!(
+        f.post(MEMBER_TURN, pass(&first, "stale"), PLAYER).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        f.post(MEMBER_TURN, pass(&retry, "private-pass-key"), PLAYER).await.0,
+        StatusCode::CONFLICT
+    );
+    away::assert_sealed(&f, &["private-pass-key", retry["dueAt"].as_str().unwrap()]).await;
+    remove_player(&f).await;
+    for input in [read, request] {
+        let (code, reply) = f.post(MEMBER_TURN, input, PLAYER).await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert_no_turn_fields(&reply);
+    }
+    let live = succeed(&f, MEMBER_TURN, edit, OWNER).await;
+    assert_eq!(live["current"], MEMBER);
+    assert_eq!(live["eligible"], json!([MEMBER, OWNER]));
+    assert_eq!(f.public_scene(scene).await.1["error"], "RecordNotFound");
+    assert_eq!(
+        f.handle().reader().scan(keys::EVENTS, None, usize::MAX).await.unwrap(),
+        events
+    );
+}
+
+/// Reading an old assignment must not undo an absence. An archive freezes
+/// the clock and rejects a fresh pass, even with a still-current revision.
+#[tokio::test]
+async fn private_turns_skip_away_players_and_freeze_on_archive() {
+    let f = members_play().await;
+    let opened = succeed(&f, OPEN_MEMBERS, ordered_members(), OWNER).await;
+    let first = succeed(&f, MEMBER_TURN, status(&opened), OWNER).await;
+    let away = succeed(&f, MEMBER_AWAY, json!({"world":WORLD,"action":"status"}), PLAYER).await;
+    let set = json!({"world":WORLD,"action":"set","op":"trip","revision":away["revision"]});
+    succeed(&f, MEMBER_AWAY, set, PLAYER).await;
+    let live = succeed(&f, MEMBER_TURN, status(&opened), OWNER).await;
+    assert_eq!(live["current"], MEMBER);
+    assert_ne!(live["revision"], first["revision"]);
+    assert_eq!(live["eligible"], json!([MEMBER, OWNER]));
+    let edit = assign(&live, "away", PLAYER);
+    assert_eq!(f.post(MEMBER_TURN, edit, OWNER).await.0, StatusCode::CONFLICT);
+    let edit = assign(&live, "owner", OWNER);
+    let before = succeed(&f, MEMBER_TURN, edit.clone(), OWNER).await;
+    let archived = management::archive(&f).await;
+    let frozen = succeed(&f, MEMBER_TURN, edit, OWNER).await;
+    assert_eq!(frozen["archived"], true);
+    assert_eq!(frozen["canAssign"], false);
+    assert_eq!(frozen["canPass"], false);
+    assert_eq!(frozen["dueAt"], before["dueAt"]);
+    let request = pass(&before, "pass");
+    assert_eq!(
+        f.post(MEMBER_TURN, request.clone(), OWNER).await.0,
+        StatusCode::CONFLICT
+    );
+    management::reopen(&f, &archived).await;
+    assert_eq!(succeed(&f, MEMBER_TURN, status(&opened), OWNER).await, before);
+    assert_eq!(succeed(&f, MEMBER_TURN, request, OWNER).await["current"], MEMBER);
+}
+
+/// A scene can remain readable when the member directory grant is lost.
+/// Neither a past pass nor the scene grant alone should now reveal the turn.
+#[tokio::test]
+async fn private_turns_require_both_roster_and_scene_access() {
+    let f = members_play().await;
+    let opened = succeed(&f, OPEN_MEMBERS, ordered_members(), OWNER).await;
+    let read = status(&opened);
+    let current = succeed(&f, MEMBER_TURN, read.clone(), PLAYER).await;
+    let edit = pass(&current, "pass");
+    succeed(&f, MEMBER_TURN, edit.clone(), PLAYER).await;
+    let grants = json!({"public":false,"grants":[
+        {"role":"owner","scopes":["space:group.opensocial.members?skey=self&collection=*&action=read"]}
+    ]});
+    let mut change = write("group.opensocial.access", "self", &grants);
+    change.action = OpAction::Update;
+    f.admin(vec![change]).await;
+    let space = opened["space"].as_str().unwrap();
+    assert_eq!(f.reader_access(space, PLAYER).await.0, StatusCode::OK);
+    for input in [read.clone(), edit] {
+        assert_eq!(f.post(MEMBER_TURN, input, PLAYER).await.0, StatusCode::FORBIDDEN);
+    }
+    let next = succeed(&f, MEMBER_TURN, read.clone(), OWNER).await;
+    assert_eq!(next["eligible"], json!([OWNER]));
+    assert_eq!(next["current"], OWNER);
+    restrict_clients(&f, space).await;
+    assert_eq!(f.post(MEMBER_TURN, read, OWNER).await.0, StatusCode::FORBIDDEN);
+}
+
+async fn restrict_clients(f: &Fixture, space: &str) {
+    let space = space.parse().expect("private Space URI");
+    let mut info = spaces::info(f.handle().reader(), &space)
+        .await
+        .expect("read scene access policy");
+    info.allowed_clients = Some(vec!["https://client.test".into()]);
+    replace_row(f, keys::space_info(&space), &info).await;
+}
+
+async fn replace_row(f: &Fixture, key: Vec<u8>, value: &(impl serde::Serialize + Sync)) {
+    f.handle()
+        .submit(Entry::Write(Write {
+            mutations: vec![Mutation {
+                key: key.into(),
+                value: Some(serde_json::to_vec(value).expect("serialize the replacement row").into()),
+            }],
+            events: Vec::new(),
+        }))
+        .await
+        .expect("shard accepts the replacement")
+        .expect("replacement committed");
+}
+
+/// A partial restore could pair a healthy queue with different scene bytes.
+/// A retry must compare the live Space CID, not just its old receipt and queue.
+#[tokio::test]
+async fn a_private_turn_cannot_follow_a_different_scene_version() {
+    let f = members_play().await;
+    let opened = succeed(&f, OPEN_MEMBERS, ordered_members(), OWNER).await;
+    let read = status(&opened);
+    let current = succeed(&f, MEMBER_TURN, read.clone(), PLAYER).await;
+    let edit = pass(&current, "pass");
+    succeed(&f, MEMBER_TURN, edit.clone(), PLAYER).await;
+    let scene = opened["scene"].as_str().unwrap();
+    let space = opened["space"].as_str().unwrap().parse().unwrap();
+    let mut row = spaces::record(f.handle().reader(), &space, SCENE, scene)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut record = atproto_dasl::from_slice_to_json(&row.value).unwrap();
+    for days in [Some(14), None] {
+        if let Some(days) = days {
+            record["turnDays"] = days.into();
+        } else {
+            record.as_object_mut().unwrap().remove("turnDays").unwrap();
+        }
+        row.value = motet_tenor::repo::record_from_json(&record).unwrap().to_vec();
+        row.cid = atproto_dasl::cid::compute_cid(&row.value).to_string();
+        replace_row(&f, keys::space_record(&Did::new(WORLD), &space, SCENE, scene), &row).await;
+        for input in [&read, &edit] {
+            let (code, reply) = f.post(MEMBER_TURN, input.clone(), PLAYER).await;
+            assert_eq!(code, StatusCode::CONFLICT);
+            assert_no_turn_fields(&reply);
+        }
+    }
+}
+
+/// Spending a turn on the request instead of the verified first admission
+/// would advance on an aside, an out-of-turn post or a retry after wraparound.
+#[tokio::test]
+async fn only_the_first_private_ic_admission_by_the_current_player_advances() {
+    let mut f = members_play().await;
+    let mut input = ordered_members();
+    input["cast"] = json!([PLAYER, OWNER]);
+    let opened = succeed(&f, OPEN_MEMBERS, input, OWNER).await;
+    let space = opened["space"].as_str().unwrap().parse().unwrap();
+    let (pds, task) = personal_pds(&f, space).await;
+    let first = succeed(&f, MEMBER_TURN, status(&opened), OWNER).await;
+    let aside = succeed(&f, ADMIT, submit(&pds, "aside"), PLAYER).await;
+    assert_eq!(aside["published"], true);
+    assert_eq!(succeed(&f, MEMBER_TURN, status(&opened), OWNER).await, first);
+    *pds.voice.lock().unwrap() = Some(json!({"register":"in-character"}));
+    let request = submit(&pds, "speak");
+    let post = succeed(&f, ADMIT, request.clone(), PLAYER).await;
+    assert_eq!(post["published"], true);
+    let next = succeed(&f, MEMBER_TURN, status(&opened), OWNER).await;
+    assert_eq!(next["current"], OWNER);
+    let extra = succeed(&f, ADMIT, submit(&pds, "extra"), PLAYER).await;
+    assert_eq!(extra["published"], true);
+    assert_eq!(succeed(&f, MEMBER_TURN, status(&opened), OWNER).await, next);
+    let wrapped = succeed(&f, MEMBER_TURN, pass(&next, "back"), OWNER).await;
+    assert_eq!(wrapped["current"], PLAYER);
+    f.reopen().await;
+    assert_eq!(succeed(&f, ADMIT, request, PLAYER).await, post);
+    assert_eq!(succeed(&f, MEMBER_TURN, status(&opened), OWNER).await, wrapped);
+    task.abort();
 }

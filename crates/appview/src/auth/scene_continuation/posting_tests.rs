@@ -232,6 +232,10 @@ impl Drop for Fixture {
 }
 
 async fn setup() -> Fixture {
+    setup_with_provider(Router::new()).await
+}
+
+async fn setup_with_provider(routes: Router<sqlx::PgPool>) -> Fixture {
     let pool = motet_testkit::services::database().await;
     crate::MIGRATOR.run(&pool).await.expect("migrations");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -240,7 +244,7 @@ async fn setup() -> Fixture {
     let provider = format!("http://{}", listener.local_addr().expect("fixture issuer"));
     let attempts = Arc::new(AtomicUsize::new(0));
     let hits = Arc::clone(&attempts);
-    let trap = Router::new().fallback(move || {
+    let trap = routes.with_state(pool.clone()).fallback(move || {
         let hits = Arc::clone(&hits);
         async move {
             hits.fetch_add(1, Ordering::Relaxed);
@@ -372,6 +376,129 @@ async fn legacy_scene_consent_remains_usable_only_for_the_actions_still_granted(
         Err(ContinuationError::ConsentRequired)
     ));
     assert_eq!(fixture.attempts.load(Ordering::Relaxed), 0);
+}
+
+/// A scene choice can outlast an access token while the player writes. Refusing
+/// expiry before refreshing strands the draft; trusting the old approval after
+/// refreshing ignores a narrower scope or a choice lost during the call.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_long_writing_session_requires_the_same_choice_and_refreshed_post_permission() {
+    use crate::auth::pds::{exact_space_post_scope, exact_space_read_scope};
+
+    #[derive(Clone, Copy)]
+    enum Refresh {
+        Same,
+        ReadOnly,
+        Cancelled,
+    }
+
+    let space: SpaceUri = SPACE.parse().unwrap();
+    let read = format!("{} {}", login::SCOPE, exact_space_read_scope(&space));
+    let post = format!("{read} {}", exact_space_post_scope(&space));
+    for outcome in [Refresh::Same, Refresh::ReadOnly, Refresh::Cancelled] {
+        let scope = match outcome {
+            Refresh::ReadOnly => &read,
+            Refresh::Same | Refresh::Cancelled => &post,
+        };
+        let reply = json!({
+            "access_token":"renewed", "refresh_token":"rotated", "token_type":"DPoP",
+            "expires_in":600, "scope":scope, "sub":OWNER
+        });
+        let stamp = Stamp::new(Purpose::Post, Phase::Ready);
+        let refresh = move |State(pool): State<sqlx::PgPool>| async move {
+            if matches!(outcome, Refresh::Cancelled) {
+                sqlx::query("DELETE FROM service.members_scene_continuations WHERE id = $1")
+                    .bind(stamp.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            ([("dpop-nonce", "fixture")], axum::Json(reply))
+        };
+        let fixture = setup_with_provider(Router::new().route("/token", axum::routing::post(refresh))).await;
+        let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
+        let headers = browser.headers();
+        let store = &fixture.primary.store;
+        let mut current = store.stable_session::<Grant>(&browser.session).await.unwrap().unwrap();
+        current.grant.scope.clone_from(&post);
+        current.grant.expires_at = Utc::now().timestamp() - 1;
+        assert!(
+            store
+                .install_consent(&browser.session, current.generation, &current.grant)
+                .await
+                .unwrap()
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(
+            store
+                .begin_scene_slot(&browser.session, stamp, &browser.choice(), deadline)
+                .await
+                .unwrap()
+        );
+
+        let server = &fixture.replica;
+        let begin = |id| server.begin_scene_use(&headers, id, SceneUse::Post);
+        let recheck = |usage| server.resolve_scene_continuation(&headers, stamp.id, usage);
+        assert_eq!(server.scene_continuation_status(&headers).await.unwrap(), Some(stamp));
+        assert!(matches!(begin(Uuid::new_v4()).await, Err(ContinuationError::Gone)));
+        assert!(matches!(
+            recheck(SceneUse::Post).await,
+            Err(ContinuationError::ConsentRequired)
+        ));
+
+        let result = begin(stamp.id).await;
+        match outcome {
+            Refresh::Same => {
+                assert_eq!(result.unwrap().consent_target(), Some((browser.session, &space, None)));
+                assert!(recheck(SceneUse::Post).await.is_ok());
+            }
+            Refresh::ReadOnly => {
+                assert!(matches!(result, Err(ContinuationError::ConsentRequired)));
+                assert!(recheck(SceneUse::Read).await.is_ok());
+            }
+            Refresh::Cancelled => assert!(matches!(result, Err(ContinuationError::Gone))),
+        }
+    }
+}
+
+/// Canceling in another tab must discard already-staged prose, even if a
+/// fresh choice opens the same scene under the same live read consent.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn returning_to_the_same_scene_cannot_release_an_earlier_tabs_page() {
+    use crate::private_spaces::read_wire::release;
+
+    let fixture = setup().await;
+    let browser = BrowserFixture::new(&fixture.primary, fixture.provider.clone()).await;
+    let headers = browser.headers();
+    let store = &fixture.primary.store;
+    let mut current = store.stable_session::<Grant>(&browser.session).await.unwrap().unwrap();
+    let space: SpaceUri = SPACE.parse().unwrap();
+    current.grant.scope = format!("{} {}", login::SCOPE, crate::auth::pds::exact_space_read_scope(&space));
+    assert!(
+        store
+            .install_consent(&browser.session, 0, &current.grant)
+            .await
+            .unwrap()
+    );
+
+    let choice = browser.choice();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let begin = |stamp| store.begin_scene_slot(&browser.session, stamp, &choice, deadline);
+    let first = Stamp::new(Purpose::Read, Phase::Ready);
+    assert!(begin(first).await.unwrap());
+    let page = |stamp: Stamp| release(&fixture.primary, &headers, stamp.id, b"private page");
+    assert!(page(first).await.is_ok());
+    fixture
+        .replica
+        .cancel_scene_continuation(&headers, first)
+        .await
+        .unwrap();
+    let second = Stamp::new(Purpose::Read, Phase::Ready);
+    assert!(begin(second).await.unwrap());
+    assert!(page(first).await.is_err());
+    assert!(page(second).await.is_ok());
 }
 
 /// A read-only replica must neither request Post consent nor revoke a grant

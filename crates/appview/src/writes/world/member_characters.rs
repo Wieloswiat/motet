@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use atproto_identity::validation::is_valid_did_method_plc;
 use atproto_lexicon::validation::syntax::validate_tid;
 use axum::Json;
 use axum::response::{IntoResponse as _, Response};
@@ -13,7 +12,7 @@ use motet_lexicons::at_motet_pilot_play_membercharacters as tenor;
 use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 
-use super::{creation::no_store, invalid, management, member_worlds, members_scene, turns, upstream};
+use super::{creation::no_store, invalid, management, member_table, turns, upstream};
 use crate::api::State;
 
 const METHOD: Method = Method {
@@ -44,22 +43,14 @@ async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Respon
         sheet: form.sheet,
         extra: form.extra,
     };
-    if !request.valid() || !is_valid_did_method_plc(&request.world) {
+    if !request.valid() {
         return Err(invalid("invalid character request"));
     }
-    member_worlds::require_private_session(state, &input.headers, &form.actor).await?;
-    let target = members_scene::controlled_target(state, &request.world).await?;
-    let response = management::send_to(state, &session, &target, tenor::NSID, &request).await?;
+    let response = member_table::send(state, &session, &request.world, tenor::NSID, &request, None).await?;
     let reply: MemberCharactersOutput = turns::response_body(response)?;
     if !matches(&request, &form.actor, &reply) {
         return Err(upstream());
     }
-    // The browser may have switched accounts or renewed with fewer permissions.
-    member_worlds::require_private_session(state, &input.headers, &form.actor).await?;
-    state
-        .auth
-        .check_browser_rpc(&input.headers, &form.actor, target.audience(), tenor::NSID)
-        .await?;
     Ok(Json(reply).into_response())
 }
 

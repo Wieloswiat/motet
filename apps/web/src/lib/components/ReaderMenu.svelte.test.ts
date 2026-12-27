@@ -30,15 +30,13 @@ it('resizes both the reading preview and admitted prose from the keyboard', asyn
 		onpage: vi.fn(async () => {}),
 		scene: {
 			title: 'Harbour',
-			places: [
-				{
-					kind: 'post',
-					author: actor,
-					register: 'in-character',
-					body: 'We cast off.',
-					place: { epoch: 1, seq: 0 }
-				}
-			]
+			places: ['We cast off.', 'The sails fill.'].map((body, seq) => ({
+				kind: 'post' as const,
+				author: actor,
+				register: 'in-character' as const,
+				body,
+				place: { epoch: 1, seq }
+			}))
 		}
 	});
 
@@ -46,11 +44,16 @@ it('resizes both the reading preview and admitted prose from the keyboard', asyn
 	const sample = settings.getByRole('figure').getByRole('paragraph').nth(1);
 	const post = reader.getByText('We cast off.');
 	const size = settings.getByRole('slider', { name: 'Text size' });
-	const stream = reader.getByRole('region', { name: 'Admitted posts' });
+	const next = reader.getByText('The sails fill.');
+
+	const gap = () =>
+		next.element().getBoundingClientRect().top - post.element().getBoundingClientRect().bottom;
+
 	await settings.getByRole('radio', { name: 'Compact' }).click();
-	await expect.element(stream).toHaveStyle({ rowGap: '24px' });
+	await expect.element(next).toBeVisible();
+	const compact = gap();
 	await settings.getByRole('radio', { name: 'Comfortable' }).click();
-	await expect.element(stream).toHaveStyle({ rowGap: '40px' });
+	await expect.poll(gap).toBeGreaterThan(compact);
 	await settings.getByRole('radio', { name: 'Sans' }).click();
 	await settings.getByRole('radio', { name: 'Indented' }).click();
 	size.element().focus();

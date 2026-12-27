@@ -515,7 +515,7 @@ impl Txn<'_> {
         op: OperationId,
         command: Command,
         roll: Option<&motet_lexicons::at_motet_pilot_dicedefs::Request>,
-        public_register: Option<&str>,
+        register: Option<&str>,
     ) -> Result<Applied, crate::publication::QueueError> {
         if self.scene_write_blocked(&world, &command).await? {
             return Ok(self
@@ -532,7 +532,7 @@ impl Txn<'_> {
             command,
         });
         if let Ok(outcome) = &applied {
-            crate::publication::enqueue(self, &world, &op, outcome, roll, public_register).await?;
+            crate::publication::enqueue(self, &world, &op, outcome, roll, register).await?;
         }
         Ok(applied)
     }

@@ -1269,17 +1269,19 @@ import { connectWorld } from './world.js';
   });
 
   /* ---------------------------------------------------------------- start */
+  function loadWorldTheme(data) {
+    var clean = sanitize(data.record);
+    if (clean.issues.length) throw new Error('Invalid World theme');
+    S.record = clean.record;
+    S.basedOn = starts.some(function (w) { return w.key === data.basedOn; }) ? data.basedOn : 'saltroad';
+    S.sample = S.basedOn;
+  }
   function start(data, connection) {
     var restored = false;
     if (embedded) {
-      var clean = sanitize(data.record);
-      if (clean.issues.length || typeof data.title !== 'string') {
-        throw new Error('Invalid World theme');
-      }
+      if (typeof data.title !== 'string') throw new Error('Invalid World title');
       session = connection;
-      S.record = clean.record;
-      S.basedOn = starts.some(function (w) { return w.key === data.basedOn; }) ? data.basedOn : 'saltroad';
-      S.sample = S.basedOn;
+      loadWorldTheme(data);
       // A file export must not carry a private World name.
       worldTitle = data.title || 'World';
       S.name = 'World theme';
@@ -1291,6 +1293,11 @@ import { connectWorld } from './world.js';
     $('tc').hidden = false;
     lastSnap = snapshot();
     original = lastSnap;
+    if (embedded && data.canPause === true && data.draft) {
+      past.push(original);
+      loadWorldTheme(data.draft);
+      lastSnap = snapshot();
+    }
     setSeg(viewSeg, S.view); setSeg(modeSeg, S.mode); setSeg(devSeg, S.device);
     if (!restored && matchMedia('(max-width: 860px)').matches) { S.device = 'phone'; setSeg(devSeg, 'phone'); }
     M.enhance($('tc'));
@@ -1301,6 +1308,15 @@ import { connectWorld } from './world.js';
     if (restored) M.toast({ message: 'Picked up your draft of “' + (S.name || 'Untitled theme') + '”', action: { label: 'Start over', onClick: function () { applyPreset('saltroad'); S.docId = null; S.savedSnap = null; commit(); syncControls(); renderFrame(true); measureArt(); } }, duration: 8000 });
     // The preview may load faster than the editor. Install the listener before navigating it.
     frame.src = 'frame.html';
+    if (embedded) {
+      reportChanges(lastSnap);
+      session.onPause(function () {
+        return {
+          changed: snapshot() !== original, record: S.record, basedOn: presetKey(S.basedOn),
+          incomplete: !!ornTa.value.trim() || !!panel.querySelector('[aria-invalid=true]')
+        };
+      });
+    }
   }
   if (embedded) {
     connectWorld(window, start, function () {
