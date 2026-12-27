@@ -4,6 +4,7 @@ import {
 	app,
 	createWorld,
 	interactionTimeout,
+	openAccountMenu,
 	openPublicScene,
 	post,
 	projectionTimeout,
@@ -33,11 +34,8 @@ test('an invited player resumes a draft and contributes one attributed post befo
 		const player = await playerContext.newPage();
 		const account = await signUp(player);
 		const name = `Arden ${uniqueLabel('c')}`;
-		await player.getByRole('button', { name: 'Account menu' }).click();
-		await player
-			.getByRole('dialog', { name: 'Account', exact: true })
-			.getByRole('link', { name: 'Characters', exact: true })
-			.click();
+		const menu = await openAccountMenu(player);
+		await menu.getByRole('link', { name: 'Characters', exact: true }).click();
 		await player.getByLabel('Name', { exact: true }).fill(name);
 		await player.getByRole('button', { name: 'Publish character' }).click();
 		await expect(player.getByRole('heading', { name, exact: true, level: 1 })).toBeVisible({

@@ -5,7 +5,7 @@ import {
 	at_motet_pilot_admin_listinvites as list,
 	at_motet_pilot_admin_revokeinvite as revoke
 } from '@motet/lexicons';
-import { app, pds, signIn, uniqueLabel, type Account } from './journey-support.js';
+import { app, openAccountMenu, pds, signIn, uniqueLabel, type Account } from './journey-support.js';
 
 // Only the isolated, invite-required PDS may supply the disposable operator.
 test.use({ trace: 'off', screenshot: 'off' });
@@ -73,8 +73,8 @@ test('only operators can issue signup codes; neither spent nor revoked codes wor
 	);
 	await page.goto('/sign-in');
 	await signIn(page, operator());
-	await page.getByRole('button', { name: 'Account menu' }).click();
-	await page.getByRole('link', { name: 'Settings', exact: true }).click();
+	const menu = await openAccountMenu(page);
+	await menu.getByRole('link', { name: 'Settings', exact: true }).click();
 	await page.getByRole('link', { name: 'Manage invites' }).click();
 	await expect(page).toHaveURL(`${app}/settings#invites`);
 	const used = await issue(page);

@@ -14,6 +14,7 @@ import {
 	app,
 	createWorld,
 	interactionTimeout,
+	openAccountMenu,
 	pds,
 	post,
 	projectionTimeout,
@@ -89,8 +90,7 @@ async function signUpGuest(owner: Page, host: Account, player: Page): Promise<Ac
 }
 
 async function expectAccountMenu(page: Page, account: Account): Promise<void> {
-	await page.getByRole('button', { name: 'Account menu' }).click();
-	const menu = page.getByRole('dialog', { name: 'Account', exact: true });
+	const menu = await openAccountMenu(page);
 	await expect(menu.getByText(account.handle, { exact: true })).toBeInViewport();
 	await expect(menu.getByRole('link', { name: 'Add account' })).toBeInViewport();
 	await page.keyboard.press('Escape');

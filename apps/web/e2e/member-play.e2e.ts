@@ -7,6 +7,7 @@ import type {
 } from '@motet/lexicons';
 import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import {
+	accountMenuButton,
 	app,
 	currentSession,
 	interactionTimeout,
@@ -302,7 +303,7 @@ async function signBackIn(page: Page, account: Account) {
 	const picker = page.getByRole('button', { name: /@/ }).and(page.locator('button[name="did"]'));
 	const password = page.getByLabel('Password', { exact: true });
 	const allow = page.getByRole('button', { name: /^Allow as @/ });
-	const menu = page.getByRole('button', { name: 'Account menu' });
+	const menu = accountMenuButton(page);
 	const flow = password.or(allow).or(menu);
 	await expect(picker.or(flow).first()).toBeVisible();
 

@@ -1,5 +1,12 @@
-import { expect, test, type Page } from '@playwright/test';
-import { app, currentSession, interactionTimeout, signIn, signUp } from './journey-support.js';
+import { expect, test } from '@playwright/test';
+import {
+	app,
+	currentSession,
+	interactionTimeout,
+	openAccountMenu,
+	signIn,
+	signUp
+} from './journey-support.js';
 
 // A narrow screen hides the menu while a panel is open. Losing the fragment
 // on hydration or Back would strand guests on the wrong side of that drill.
@@ -51,12 +58,6 @@ test('readers can choose UTC for their clock and another zone for quiet hours', 
 	await expect(zones).toHaveValue('Europe/Warsaw');
 });
 
-async function openMenu(page: Page) {
-	await page.getByRole('button', { name: 'Account menu', exact: true }).click();
-
-	return page.getByRole('dialog', { name: 'Account', exact: true });
-}
-
 // A server-wide list would let a second browser see or revoke the first
 // browser's accounts. Reloading all tabs on switch would erase unsaved work.
 test('switching keeps the editor with its author and sign-out stays in this browser', async ({
@@ -77,7 +78,7 @@ test('switching keeps the editor with its author and sign-out stays in this brow
 
 		await page.setViewportSize({ width: 360, height: 740 });
 		await page.goto('/settings?from=only-alice#account');
-		const menu = await openMenu(page);
+		const menu = await openAccountMenu(page);
 		await menu.getByRole('link', { name: 'Add account' }).click();
 		await signIn(page, bob);
 		await expect(page).toHaveURL(`${app}/settings`);
@@ -87,7 +88,7 @@ test('switching keeps the editor with its author and sign-out stays in this brow
 		await editor.keyboard.press('Escape');
 		await expect(lock).toBeVisible();
 
-		await openMenu(page);
+		await openAccountMenu(page);
 		await Promise.all([
 			page.waitForEvent('load'),
 			menu.getByRole('button', { name: `Switch to ${alice.handle}` }).click()
@@ -97,11 +98,12 @@ test('switching keeps the editor with its author and sign-out stays in this brow
 		expect((await currentSession(page)).did).toBe(alice.did);
 		await editor.close();
 
-		const isolated = await openMenu(second);
+		const isolated = await openAccountMenu(second);
 		await expect(isolated.getByRole('link', { name: 'Add account' })).toBeVisible();
 		await expect(isolated.getByText(alice.handle, { exact: true })).toHaveCount(0);
 		await second.keyboard.press('Escape');
-		await openMenu(page);
+		await expect(isolated).toBeHidden();
+		await openAccountMenu(page);
 		await menu.getByRole('link', { name: 'Settings' }).click();
 		await page.getByRole('link', { name: 'Account', exact: true }).click();
 		const account = page.getByRole('region', { name: 'Account', exact: true });
@@ -114,11 +116,11 @@ test('switching keeps the editor with its author and sign-out stays in this brow
 
 		// If the menu cannot load the list, signing out of just one account
 		// must not strand the remaining account on a fresh sign-in form.
-		await openMenu(second);
+		await openAccountMenu(second);
 		await isolated.getByRole('link', { name: 'Add account' }).click();
 		await signIn(second, alice);
 		await second.route(`${app}/oauth/accounts`, (route) => route.abort());
-		await openMenu(second);
+		await openAccountMenu(second);
 		await expect(isolated.getByRole('status')).toContainText('Could not check other accounts');
 		await Promise.all([
 			second.waitForEvent('load'),

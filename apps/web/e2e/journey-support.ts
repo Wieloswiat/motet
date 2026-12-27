@@ -165,13 +165,21 @@ export async function currentSession(page: Page): Promise<getSession.GetSessionO
 	return response.json();
 }
 
+export function accountMenuButton(page: Page) {
+	return page.getByRole('button', { name: 'Account menu', exact: true });
+}
+
+export async function openAccountMenu(page: Page) {
+	await accountMenuButton(page).click({ timeout: interactionTimeout });
+
+	return page.getByRole('dialog', { name: 'Account', exact: true });
+}
+
 async function expectAccount(page: Page, handle: string): Promise<void> {
-	const menu = page.getByRole('button', { name: 'Account menu' });
-	await menu.click({ timeout: interactionTimeout });
-	await expect(
-		page.getByRole('dialog', { name: 'Account', exact: true }).getByText(handle, { exact: true })
-	).toBeVisible();
+	const menu = await openAccountMenu(page);
+	await expect(menu.getByText(handle, { exact: true })).toBeVisible();
 	await page.keyboard.press('Escape');
+	await expect(menu).toBeHidden();
 }
 
 export async function signUp(page: Page): Promise<Account> {
@@ -238,8 +246,8 @@ export async function signUp(page: Page): Promise<Account> {
 }
 
 export async function signOut(page: Page): Promise<void> {
-	await page.getByRole('button', { name: 'Account menu' }).click();
-	await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+	const menu = await openAccountMenu(page);
+	await menu.getByRole('button', { name: 'Sign out', exact: true }).click();
 	await expect(page).toHaveURL(`${app}/sign-in`);
 	await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
 	const anonymous = await page.request.get(`${app}/xrpc/${getSession.GetSessionNsid}`);
@@ -274,7 +282,7 @@ export async function signIn(
 	// Another browser can still have a live grant. The PDS then skips consent
 	// after the password check, but the callback must select the same account.
 	const allow = page.getByRole('button', { name: `Allow as @${account.handle}`, exact: true });
-	await expect(allow.or(page.getByRole('button', { name: 'Account menu' }))).toBeVisible({
+	await expect(allow.or(accountMenuButton(page))).toBeVisible({
 		timeout: interactionTimeout
 	});
 
