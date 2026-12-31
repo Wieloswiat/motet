@@ -1,12 +1,16 @@
 <script lang="ts">
 	import {
 		at_motet_pilot_manageworld as api,
+		type at_motet_pilot_gmroles as roles,
+		type at_motet_pilot_characterreview as character,
+		type at_motet_pilot_worldmoderation as moderation,
 		type at_motet_pilot_worlddefs as defs
 	} from '@motet/lexicons';
 	import { resolve } from '$app/paths';
 	import { flushSync, onDestroy, onMount, tick, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { procedure, XrpcError } from '#lib/api.js';
+	import GmDesk from './GmDesk.svelte';
 	import NeedsYou from './NeedsYou.svelte';
 	import Membership from '#lib/components/Membership.svelte';
 	import RenewSession from '#lib/components/RenewSession.svelte';
@@ -14,6 +18,7 @@
 	import About, { aboutIssue, buildDetails } from './About.svelte';
 	import ArchiveWorld from './ArchiveWorld.svelte';
 	import DeleteWorld from './DeleteWorld.svelte';
+	import ConvertWorld from './ConvertWorld.svelte';
 	import WorldAbout from './WorldAbout.svelte';
 	import Recruiting, { buildRecruiting, recruitingIssue } from './Recruiting.svelte';
 	import CharacterSheet from './CharacterSheet.svelte';
@@ -31,15 +36,23 @@
 		actor,
 		initialSheet = false,
 		membersOnly = initialSheet,
+		conversionEnabled = false,
 		onSaved,
+		onNotOwner,
+		openScenes,
+		openLore,
 		onDenied
 	}: {
 		world: string;
 		actor: string;
 		initialSheet?: boolean;
 		membersOnly?: boolean;
+		conversionEnabled?: boolean;
 		onSaved?: () => void;
 		onDenied?: () => void;
+		onNotOwner?: () => void;
+		openScenes?: () => void;
+		openLore?: () => void;
 	} = $props();
 
 	const scope = untrack(() => ({ actor, world, membersOnly }));
@@ -55,6 +68,7 @@
 
 	const desktop = new MediaQuery('(min-width: 900px)');
 	const overview = { label: 'Needs you', icon: 'dashboard', key: 'overview' } as const;
+	const gm = { label: 'GM desk', icon: 'dashboard_customize', key: 'desk' } as const;
 	const review = { label: 'Applications', icon: 'how_to_reg', key: 'applications' } as const;
 	const members = { label: 'Members and invitations', icon: 'groups', key: 'members' } as const;
 
@@ -63,10 +77,12 @@
 	const theme = { label: 'Theme', icon: 'palette', key: 'theme' } as const;
 	const archive = { label: 'Archive World', icon: 'archive', key: 'archive' } as const;
 	const reopen = { label: 'Reopen World', icon: 'play_arrow', key: 'archive' } as const;
+	const convert = { label: 'Make members-only', icon: 'lock', key: 'convert' } as const;
 	const removal = { label: 'Delete World', icon: 'delete', key: 'delete' } as const;
 
 	const sections = [
 		overview,
+		gm,
 		review,
 		{ label: 'Recruiting', icon: 'person_add', key: 'recruiting' },
 		sheet,
@@ -78,8 +94,15 @@
 		theme
 	] as const;
 
-	type Section = (typeof sections)[number] | typeof archive | typeof reopen | typeof removal;
+	type Section =
+		(typeof sections)[number] | typeof archive | typeof reopen | typeof convert | typeof removal;
 
+	let desk = $state<GmDesk>();
+
+	// Private panels unmount on pause. Preserve only the exact pending requests, not the roster.
+	let appointment = $state.raw<roles.GmRolesInput>();
+	let decision = $state.raw<character.CharacterReviewInput>();
+	let sanction = $state.raw<moderation.WorldModerationInput>();
 	let applications = $state<{ canLeave: () => boolean }>();
 	let selected = $state<Section>();
 	let heading = $state<HTMLElement>();
@@ -104,7 +127,9 @@
 	const visible = $derived.by(() => {
 		const items: Section[] = isPublic ? [...sections] : [about];
 
-		if (settings?.membersOnly) items.push(sheet, theme);
+		if (settings?.membersOnly) items.push(gm, sheet, theme);
+
+		if (conversionEnabled && isPublic === true && !archived) items.push(convert);
 
 		if (canArchive) items.push(archived ? reopen : archive);
 		items.push(removal);
@@ -121,34 +146,54 @@
 	const dirty = $derived(!!details && JSON.stringify(details) !== original);
 	const locked = $derived(busy || conflict || !!retry || renew);
 	let deletion = $state<DeleteWorld>();
+	let conversion = $state<ConvertWorld>();
+	const changingVisibility = $derived(!!conversion?.isBusy());
 	let editor = $state<ThemeEditor>();
 	let creatorDirty = $state(false);
 	let creatorDraft = $state.raw<defs.Theme>();
 	let incomplete = $state(false);
 	const unsaved = $derived(dirty || creatorDirty || !!retry);
-	const confirmLeave = guardProse(() => unsaved);
+
+	const confirmLeave = guardProse(
+		() => unsaved || (!desk && (!!appointment || !!decision || !!sanction))
+	);
 
 	export function publicArchive(): boolean | undefined {
 		return isPublic ? archived : undefined;
 	}
 
 	export function canLeave(): boolean {
-		return !isBusy() && confirmLeave();
+		return !isBusy() && confirmLeave() && (desk?.canLeave() ?? true);
 	}
 
 	export function isBusy(): boolean {
-		return busy || !!deletion?.isBusy();
+		return busy || changingVisibility || !!deletion?.isBusy() || !!desk?.isBusy();
 	}
 
 	async function show(item?: Section) {
+		if (changingVisibility) return;
+
 		if (applications && item?.key !== 'applications' && !applications.canLeave()) return;
+
+		if (desk && item?.key !== 'desk') {
+			if (!desk.canLeave()) return;
+			discardDeskChanges();
+		}
+
 		selected = item;
 		await tick();
 		(item ? heading : nav)?.focus();
 	}
 
+	function discardDeskChanges() {
+		appointment = undefined;
+		decision = undefined;
+		sanction = undefined;
+	}
+
 	function clear() {
 		settings = undefined;
+		discardDeskChanges();
 		details = undefined;
 		retry = undefined;
 		original = '';
@@ -232,7 +277,7 @@
 	async function request(input: api.ManageWorldInput) {
 		const result = await procedure<api.ManageWorldInput, api.ManageWorldOutput>(
 			api.ManageWorldNsid,
-			input,
+			membersOnly ? { ...input, membersOnly: true } : input,
 			controller.signal,
 			actor
 		);
@@ -258,14 +303,21 @@
 	async function send(input: api.ManageWorldInput) {
 		const { signal } = controller;
 
-		if (signal.aborted || busy || !sameScope || (!isPublic && document.hidden)) return;
+		if (
+			signal.aborted ||
+			busy ||
+			changingVisibility ||
+			!sameScope ||
+			(!isPublic && document.hidden)
+		)
+			return;
 
 		if (paused === 'panel' || (paused && input.action !== 'get')) return;
 		const lifecycle = input.action === 'archive' || input.action === 'reopen';
 		const recheck = lifecycle || (input.action === 'save' && !!retry);
 
 		// A tab switch may abort a response after the tenor commits the edit.
-		if (lifecycle || (input.action === 'save' && !isPublic)) retry = input;
+		if (lifecycle || input.action === 'save') retry = input;
 		busy = true;
 		renew = false;
 		issue = '';
@@ -329,6 +381,18 @@
 				if (!isPublic || !dirty) clear();
 				renew = true;
 			} else if (error instanceof XrpcError && [401, 403, 404].includes(error.status)) {
+				if (
+					code === 'Forbidden' &&
+					input.action === 'get' &&
+					!settings &&
+					!membersOnly &&
+					onNotOwner
+				) {
+					onNotOwner();
+
+					return;
+				}
+
 				clear();
 				issue =
 					code === 'AuthRequired'
@@ -345,8 +409,6 @@
 			} else if (lifecycle) {
 				issue = 'We couldn’t confirm the World’s status. Retry the same request.';
 			} else if (input.action === 'save') {
-				// A lost response can follow a committed change. Never create a new operation to retry it.
-				retry = input;
 				issue = 'We couldn’t confirm the save. Retry the same changes or reload the World.';
 			} else issue = 'We couldn’t load World settings. Try again later.';
 
@@ -357,6 +419,18 @@
 
 		// The member view must reload its own details, not the owner's copy.
 		if (input.action !== 'get') onSaved?.();
+	}
+
+	function deskDenied(status: number) {
+		if (status === 401) {
+			window.dispatchEvent(new Event('motet:stale-account'));
+
+			return;
+		}
+
+		clear();
+		issue = 'Couldn’t confirm GM access. Check your account and membership.';
+		onDenied?.();
 	}
 
 	function showConflict() {
@@ -437,7 +511,8 @@
 
 <svelte:document
 	onvisibilitychange={() => {
-		if (stale || isPublic || renew || paused === 'panel') return;
+		if (stale || renew || paused === 'panel') return;
+		if (conversion || (isPublic && section.key !== 'overview' && section.key !== 'desk')) return;
 		if (document.hidden) flushSync(() => conceal('tab'));
 		else resume();
 	}}
@@ -465,7 +540,7 @@
 						<button
 							class="m-page__navItem"
 							type="button"
-							disabled={changingArchive}
+							disabled={changingArchive || changingVisibility}
 							aria-current={section.key === item.key ? 'page' : undefined}
 							onclick={() => show(item)}
 						>
@@ -485,7 +560,7 @@
 				{#if !initialSheet}<button
 						class="m-button m-button--variant_text m-button--size_sm m-drill__back"
 						type="button"
-						disabled={changingArchive}
+						disabled={changingArchive || changingVisibility}
 						onclick={() => show()}
 						><span class="m-icon" aria-hidden="true">arrow_back</span>Manage</button
 					>{/if}
@@ -501,6 +576,19 @@
 							change={changeArchive}
 						/>
 					{/key}
+				{:else if section.key === 'convert'}
+					{#if unsaved || locked}
+						<p>Save or discard your changes before making this World members-only.</p>
+					{:else}
+						{#key settings}
+							<ConvertWorld
+								bind:this={conversion}
+								{actor}
+								{world}
+								current={{ name: settings.details.displayName, revision: settings.revision }}
+							/>
+						{/key}
+					{/if}
 				{:else if section.key === 'delete'}
 					<DeleteWorld
 						bind:this={deletion}
@@ -530,14 +618,37 @@
 							{archived}
 							review={() => show(review)}
 							invite={() => show(members)}
+							desk={() => show(gm)}
 						/>
 					{/if}
+				{:else if section.key === 'desk'}
+					<GmDesk
+						bind:this={desk}
+						bind:pending={appointment}
+						bind:reviewPending={decision}
+						bind:moderationPending={sanction}
+						{world}
+						{actor}
+						{membersOnly}
+						owner
+						{openScenes}
+						{openLore}
+						applications={() => show(review)}
+						invitations={() => show(members)}
+						onDenied={deskDenied}
+					/>
 				{:else if section.key === 'members' && isPublic}
 					{@const seats = settings.details.config?.recruiting?.seats}
 					{#if seats !== undefined}<p class="m-field__help">
 							Player limit: {seats}. Pending invitations count towards this limit.
 						</p>{/if}
-					<Membership {actor} {world} {archived} />
+					<Membership
+						{actor}
+						{world}
+						{archived}
+						privatePortal={membersOnly}
+						privatePlay={membersOnly || conversionEnabled}
+					/>
 				{:else if section.key === 'applications' && isPublic}
 					<Applications {actor} {world} {archived} bind:this={applications} />
 				{:else}
@@ -643,11 +754,17 @@
 				>
 			{/if}
 			{#if !changingArchive}
-				<button class="m-button m-button--variant_outline" type="button" onclick={refresh}
-					>Reload settings</button
+				<button
+					class="m-button m-button--variant_outline"
+					type="button"
+					disabled={changingVisibility}
+					onclick={refresh}>Reload settings</button
 				>
 			{/if}
 		</div>
+		{#if conversionEnabled && !membersOnly && !settings}
+			<ConvertWorld bind:this={conversion} {actor} {world} />
+		{/if}
 	{/if}
 </div>
 

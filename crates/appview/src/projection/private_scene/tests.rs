@@ -286,17 +286,24 @@ async fn refresh_suppresses_duplicate_retained_pin_across_cursor() {
     let first = page.places.first().expect("unique retained body");
     assert!(matches!(first.state, RefreshState::Retained { .. }));
 
-    let rolls = plan.rolls(&first_world).expect("World admission");
-    assert_eq!(rolls.get(&first.place).expect("requested roll").faces, [2]);
+    let proofs = plan.proofs(&first_world).expect("World admission");
+    assert_eq!(
+        proofs
+            .get(&first.place)
+            .and_then(|proof| proof.roll.as_ref())
+            .expect("requested roll")
+            .faces,
+        [2]
+    );
     let duplicate = world_with_cast(&audience, LATER, &[record.clone(), record.clone()], &[AUTHOR], &[2, 6]).await;
-    assert!(matches!(plan.rolls(&duplicate), Err(RefreshError::Stale)));
+    assert!(matches!(plan.proofs(&duplicate), Err(RefreshError::Stale)));
     let next = ingest(&mut writer, &mut audience, &duplicate).await;
     let (later, suppressed) = plan_refresh(&pool, &audience, next.seq, &next.head, Some(first.place))
         .await
         .expect("read after the first placement");
     assert_eq!(suppressed.places.len(), 0);
     assert_eq!(suppressed.next, None);
-    assert!(later.rolls(&duplicate).expect("current World").is_empty());
+    assert!(later.proofs(&duplicate).expect("current World").is_empty());
     assert!(
         writer
             .retain_private_author(

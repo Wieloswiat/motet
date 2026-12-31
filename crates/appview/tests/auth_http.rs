@@ -41,16 +41,21 @@ async fn setup() -> (SessionStore, axum::Router) {
     let fetcher = Fetcher::new(Policy::default()).expect("fetcher");
     let resolver = Arc::new(DidResolver::new(fetcher, "https://plc.directory"));
     let service_auth = service_auth::authenticate(resolver, Arc::new(|_| true));
-    let api = api::router(
+    let api = api::served_router(
         Arc::new(api::State {
             pool,
             auth: Arc::clone(&oauth),
             client: support::client(),
         }),
         oauth.authenticate(service_auth),
+        motet_xrpc::limits::Limits::new(1, 1, std::time::Duration::from_secs(60), None),
+        None,
+        "/unused".into(),
+        None,
+        Arc::new(motet_appview::moderation::Moderators::new("").expect("no report reviewers")),
     )
-    .expect("API");
-    (store, api.merge(oauth.router()))
+    .expect("served AppView router");
+    (store, api)
 }
 
 fn grant() -> Grant {

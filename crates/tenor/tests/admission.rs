@@ -42,6 +42,7 @@ fn post(rkey: &str, cid: &str) -> StrongRef {
 
 fn fetched(cid: &str, scene: &str) -> Fetched {
     Fetched {
+        public: motet_tenor::admission::PublicFields::default(),
         register: "in-character".into(),
         character: None,
         member_character: None,

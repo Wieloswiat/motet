@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use atproto_dasl::cid::{DaslCid, RAW_CODEC, compute_cid};
 use atproto_identity::key::KeyData;
 use atproto_identity::model::Document;
 use atproto_identity::traits::IdentityResolver;
@@ -20,7 +21,7 @@ use motet_rules::{Cid, Did, SceneId, StrongRef};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::admission::{FetchError, Fetched, Records};
+use crate::admission::{EditProof, FetchError, Fetched, PublicFields, Records};
 
 /// Read each post from the PDS the author's DID document names.
 #[derive(Clone)]
@@ -169,7 +170,10 @@ impl Pds {
         if proven_cid != *cid {
             return Err(PrivateReadFailure::ChangedVersion);
         }
-        if record.value.get("$type").and_then(serde_json::Value::as_str) != Some(Post::NSID)
+        if ["previousAdmission", "images", "mentions"]
+            .iter()
+            .any(|key| record.value.get(key).is_some())
+            || record.value.get("$type").and_then(serde_json::Value::as_str) != Some(Post::NSID)
             || record.value.get("world").and_then(serde_json::Value::as_str) != Some(uri.space.space_did.as_str())
             || record.value.get("scene").and_then(serde_json::Value::as_str) != Some(uri.space.space_key.as_str())
         {
@@ -189,7 +193,16 @@ impl Pds {
 
 fn decode_post(value: Value) -> Option<Post> {
     // Serde treats an explicit null as omission for optional fields.
-    if value.get("roll").is_some_and(Value::is_null) {
+    if ["roll", "previousAdmission", "images", "mentions", "npc", "rollPrompt"]
+        .iter()
+        .any(|key| value.get(key).is_some_and(Value::is_null))
+        || value.get("npc").is_some_and(|npc| {
+            value.get("character").is_some_and(Value::is_null)
+                || value.get("memberCharacter").is_some_and(Value::is_null)
+                || npc.get("cid").is_some_and(Value::is_null)
+                || npc.get("revision").is_some_and(Value::is_null)
+        })
+    {
         return None;
     }
     let post: Post = serde_json::from_value(value).ok()?;
@@ -198,6 +211,22 @@ fn decode_post(value: Value) -> Option<Post> {
             || post.body.trim().is_empty()
             || !matches!(post.register.as_str(), "in-character" | "out-of-character"))
     {
+        return None;
+    }
+    if post.images.as_ref().is_some_and(|images| {
+        images.iter().any(|entry| {
+            let blob = &entry.image;
+            entry.alt.trim().is_empty()
+                || blob.kind != "blob"
+                || blob.mime_type != "image/jpeg"
+                || !(1..=240_000).contains(&blob.size)
+                || !blob
+                    .reference
+                    .link
+                    .parse::<DaslCid>()
+                    .is_ok_and(|cid| cid.codec() == RAW_CODEC)
+        })
+    }) {
         return None;
     }
     Some(post)
@@ -214,7 +243,84 @@ fn fetched(post: Post, author: &str, cid: String) -> Fetched {
         character: post.character,
         member_character: post.member_character,
         roll: post.roll,
+        public: PublicFields {
+            npc: post.npc.map(Box::new),
+            roll_prompt: post.roll_prompt,
+            ..PublicFields::default()
+        },
     }
+}
+
+// Compare the raw data model, never a round trip through generated types:
+// an unknown field, explicit null or nested link is part of the proof too.
+fn unchanged_fields(record: &mut Value) -> Option<Cid> {
+    let fields = record.as_object_mut()?;
+    let changed = ["body", "roll", "previousAdmission"].map(|key| fields.remove_entry(key));
+    let bytes = crate::repo::record_from_json(record).ok()?;
+    record.as_object_mut()?.extend(changed.into_iter().flatten());
+    Some(Cid::new(compute_cid(&bytes).to_string()))
+}
+
+impl EditProof {
+    pub(crate) fn from_previous(previous: StrongRef, replaces: &Cid, mut record: Value) -> Option<Self> {
+        let bytes = crate::repo::record_from_json(&record).ok()?;
+        if compute_cid(&bytes).to_string() != replaces.as_str() {
+            return None;
+        }
+        Some(Self {
+            previous,
+            unchanged: unchanged_fields(&mut record)?,
+        })
+    }
+}
+
+fn pin(reference: motet_lexicons::com_atproto_repo_strongref::StrongRef) -> StrongRef {
+    StrongRef::new(motet_rules::RecordUri::new(reference.uri), Cid::new(reference.cid))
+}
+
+impl Fetched {
+    /// Check the full public post at its pinned address, not just the PDS’s claimed CID.
+    #[must_use]
+    pub fn public_post(post: &StrongRef, value: Value) -> Option<Self> {
+        let (author, collection, rkey) = split_at_uri(post.uri.as_str())?;
+        if collection != Post::NSID {
+            return None;
+        }
+        verified_public_post(author, rkey, post.cid.as_str(), value)
+    }
+}
+
+fn verified_public_post(author: &str, rkey: &str, cid: &str, mut value: Value) -> Option<Fetched> {
+    if value.get("$type").and_then(Value::as_str) != Some(Post::NSID) {
+        return None;
+    }
+    let bytes = crate::repo::record_from_json(&value).ok()?;
+    if compute_cid(&bytes).to_string() != cid {
+        return None;
+    }
+    crate::repo::validate_record(Post::NSID, rkey, &bytes).ok()?;
+    let (mut post, edit) = if value.get("previousAdmission").is_some() {
+        let unchanged = unchanged_fields(&mut value)?;
+        let mut post = decode_post(value)?;
+        let previous = post.previous_admission.take()?;
+        if !previous.extra.is_empty() || post.body.trim().is_empty() {
+            return None;
+        }
+        let edit = EditProof {
+            previous: pin(previous),
+            unchanged,
+        };
+        (post, Some(edit))
+    } else {
+        (decode_post(value)?, None)
+    };
+    let reply = post.reply.take().map(pin);
+    let mentions = post.mentions.take().unwrap_or_default();
+    let mut verified = fetched(post, author, cid.to_owned());
+    verified.public.edit = edit;
+    verified.public.reply = reply;
+    verified.public.mentions = mentions;
+    Some(verified)
 }
 
 #[derive(Deserialize)]
@@ -226,18 +332,10 @@ struct GetRecord {
 
 impl GetRecord {
     fn public_post(self, uri: &str, author: &str, rkey: &str) -> Option<Fetched> {
-        if self.uri != uri || self.value.get("$type").and_then(Value::as_str) != Some(Post::NSID) {
+        if self.uri != uri {
             return None;
         }
-        // Hash the complete value even when the PDS omitted a roll. Admission
-        // compares this verified current CID with the requested version.
-        let bytes = crate::repo::record_from_json(&self.value).ok()?;
-        if atproto_dasl::cid::compute_cid(&bytes).to_string() != self.cid {
-            return None;
-        }
-        crate::repo::validate_record(Post::NSID, rkey, &bytes).ok()?;
-        let post = decode_post(self.value)?;
-        Some(fetched(post, author, self.cid))
+        verified_public_post(author, rkey, &self.cid, self.value)
     }
 }
 
@@ -286,6 +384,10 @@ impl Pds {
 }
 
 impl Records for Pds {
+    fn pds(&self) -> Option<&Self> {
+        Some(self)
+    }
+
     async fn fetch(&self, post: &StrongRef) -> Result<Option<Fetched>, FetchError> {
         let Some((did, collection, rkey)) = split_at_uri(post.uri.as_str()) else {
             return Ok(None);

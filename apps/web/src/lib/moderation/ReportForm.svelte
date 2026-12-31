@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { onMount, tick } from 'svelte';
+	import { flushSync, onMount, tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
 	import { guardProse } from '#lib/member-play/leave.js';
 	import { validWorldHandle } from '#lib/motet/world-name.js';
 	import {
 		clearOnLeave,
+		filters,
 		measureNote,
 		reasons,
 		reports,
@@ -19,10 +20,12 @@
 		subject,
 		post,
 		handle,
+		privateRevision,
 		checking = false,
 		showExcerpt = true,
 		close
 	}: ReportTarget & {
+		privateRevision?: string;
 		checking?: boolean;
 		showExcerpt?: boolean;
 		close: () => void;
@@ -35,6 +38,7 @@
 	let consent = $state(false);
 	let note = $state('');
 	let sent = $state(false);
+	let withheld = $state(false);
 	let busy = $state(false);
 	let issue = $state('');
 	let retry = $state.raw<Submission>();
@@ -46,14 +50,56 @@
 	onMount(() => {
 		dialog.showModal();
 		title.focus();
+
+		if (!privateRevision) return;
+		const discard = () => flushSync(close);
+		document.addEventListener(
+			'visibilitychange',
+			() => {
+				if (document.hidden) discard();
+			},
+			{ signal }
+		);
+		window.addEventListener('motet:changing-account', discard, { signal });
 	});
 
 	function cancel() {
-		if (!busy && canDiscard()) dialog.close();
+		if ((!busy || privateRevision) && canDiscard()) dialog.close();
+	}
+
+	function current() {
+		return (
+			!signal.aborted && dialog.open && dialog.isConnected && (!privateRevision || !document.hidden)
+		);
+	}
+
+	function lostAccount(error: XrpcError) {
+		return [401, 403].includes(error.status);
+	}
+
+	// Another device can change the reader's filters without notifying this tab.
+	async function sameSafety() {
+		if (!current()) return false;
+
+		try {
+			const fresh = await filters({ actor, action: 'get' }, signal);
+
+			if (fresh.revision === privateRevision) return true;
+		} catch (error) {
+			if (current() && error instanceof XrpcError && lostAccount(error)) {
+				window.dispatchEvent(new Event('motet:stale-account'));
+
+				return false;
+			}
+		}
+
+		if (current()) window.dispatchEvent(new Event('motet:safety-changed'));
+
+		return false;
 	}
 
 	async function send() {
-		if (busy || invalid || sent || signal.aborted) return;
+		if (busy || invalid || sent || !current()) return;
 		busy = true;
 		issue = '';
 
@@ -70,36 +116,47 @@
 		};
 
 		try {
-			const { reports: items } = await reports(request, signal);
+			if (privateRevision && (!(await sameSafety()) || !current())) return;
+			const { reports: items, op } = await reports(request, signal);
 
-			if (signal.aborted) return;
+			if ((privateRevision && !(await sameSafety())) || !current()) return;
 			const [item] = items;
+
+			// After a World stops public reads, only the original operation can distinguish
+			// this receipt from a report about the same account.
+			const hidden =
+				!!request.uri && !!request.cid && item?.uri === undefined && item?.cid === undefined;
 
 			if (
 				items.length !== 1 ||
 				!item?.id ||
-				item.uri !== request.uri ||
-				item.cid !== request.cid ||
 				item.subject !== subject ||
-				item.reason !== reason
+				item.reason !== reason ||
+				((hidden || privateRevision) && !op) ||
+				(op !== undefined && op !== request.op) ||
+				(!hidden && (item.uri !== request.uri || item.cid !== request.cid))
 			)
 				throw new Error('Unconfirmed report');
+			withheld = hidden;
 			sent = true;
 			note = '';
 			retry = undefined;
 			await tick();
 
-			if (!signal.aborted) title.focus();
+			if (current()) title.focus();
 		} catch (error) {
-			if (signal.aborted) return;
+			if (!current()) return;
 			const code = error instanceof XrpcError ? error.error : '';
 
-			if (code === 'Unavailable')
+			if (error instanceof XrpcError && lostAccount(error)) {
+				if (privateRevision) window.dispatchEvent(new Event('motet:stale-account'));
+				else issue = 'Check that you’re still signed in as the same player.';
+			} else if (code === 'Unavailable')
 				issue = 'No eligible Motet operator is available for this report.';
 			else if (code === 'InvalidRequest' || code === 'NotFound')
-				issue = 'Check the account and note. Only admitted public posts can be reported.';
-			else if (error instanceof XrpcError && [401, 403].includes(error.status))
-				issue = 'Check that you’re still signed in as the same player.';
+				issue = post
+					? 'Check the account and note. Only admitted public posts can be reported.'
+					: 'Check the account and note.';
 			else {
 				retry = request;
 				issue =
@@ -133,7 +190,7 @@
 			<div>
 				{#if validWorldHandle(handle)}<strong>@{handle}</strong>{/if}
 				<div>{subject}</div>
-				{#if post}
+				{#if post && !withheld}
 					{#if showExcerpt && post.excerpt}<p class="excerpt" dir="auto">{post.excerpt}</p>{/if}
 					<details><summary>Reported version</summary>{post.uri}<br />{post.cid}</details>
 				{/if}
@@ -145,7 +202,7 @@
 					>Your reports</a
 				> for updates.
 			</p>
-			<SafetyPanel {actor} {subject} deferRefresh />
+			<SafetyPanel {actor} {subject} deferRefresh={!privateRevision} />
 			<div class="m-dialog__actions">
 				<button class="m-button m-button--variant_filled" type="button" onclick={cancel}
 					>Done</button
@@ -185,6 +242,12 @@
 			{/if}
 			<div class="m-textarea__root">
 				<label class="m-field__label" for="{id}-note">Anything to add?</label>
+				{#if privateRevision}
+					<p class="m-field__help" id="{id}-privacy">
+						This reports the player’s account. Motet won’t attach the post, scene or World. Don’t
+						paste private text. Deleting the post or World won’t delete your report or note.
+					</p>
+				{/if}
 				<textarea
 					id="{id}-note"
 					class="m-textarea__control m-textarea__control--face_ui"
@@ -194,7 +257,7 @@
 					autocomplete="off"
 					disabled={busy || !!retry}
 					aria-invalid={!!measure.error}
-					aria-describedby="{id}-count"
+					aria-describedby={privateRevision ? `${id}-privacy ${id}-count` : `${id}-count`}
 					bind:value={note}></textarea>
 				<div class="m-textarea__footer">
 					<span></span><span
@@ -225,13 +288,16 @@
 				</span>
 			</label>
 			{#if checking}<p role="status">Checking safety settings…</p>{/if}
+			{#if privateRevision && busy}
+				<p role="status">Closing won’t recall a report. Check Your reports in Settings.</p>
+			{/if}
 			{#if issue}<p role="alert">{issue}</p>{/if}
 			<div class="m-dialog__actions">
 				<button
 					class="m-button m-button--variant_text m-button--tone_neutral"
 					type="button"
-					disabled={busy}
-					onclick={cancel}>Cancel</button
+					disabled={busy && !privateRevision}
+					onclick={cancel}>{busy && privateRevision ? 'Close' : 'Cancel'}</button
 				>
 				<button
 					class="m-button m-button--variant_filled m-button--tone_danger"

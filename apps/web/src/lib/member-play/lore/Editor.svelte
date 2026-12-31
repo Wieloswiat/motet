@@ -5,10 +5,13 @@
 	import { ancestors, qualifiedTitle } from '#lib/lore/pages.js';
 	import { byteLength } from '#lib/text.js';
 	import type { Content, Library } from './api.js';
+	import KeepVersion from './KeepVersion.svelte';
 	import Reader from './Reader.svelte';
 
 	let {
 		draft = $bindable(),
+		keepVersion = $bindable(),
+		retaining,
 		page,
 		pages,
 		locked,
@@ -17,6 +20,8 @@
 		oncancel
 	}: {
 		draft: Content;
+		keepVersion: boolean;
+		retaining?: boolean;
 		page?: string;
 		pages: Library['pages'];
 		locked: boolean;
@@ -234,6 +239,7 @@
 		{/if}
 	</fieldset>
 {/if}
+<KeepVersion bind:checked={keepVersion} disabled={locked} {retaining} />
 {#if issue}<p role="alert">{issue}</p>{/if}
 <div class="line">
 	<button type="button" class="m-button m-button--variant_text" onclick={oncancel}>Cancel</button>

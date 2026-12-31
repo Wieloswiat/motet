@@ -54,6 +54,15 @@ pub struct ReadBack {
     pub scene: SceneId,
 }
 
+/// Checks that depend on the signed scene and publication receipts. The
+/// writer records them so replay cannot reconsider an edit against later data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditCheck {
+    Current,
+    StaleAdmission,
+    InvalidCharacter,
+}
+
 /// One authoritative mutation in a World's command stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
@@ -85,11 +94,18 @@ pub enum Command {
     Reinstate {
         member: Did,
     },
-    /// Admit a post version, or for an edit, the new version of an admitted
-    /// post. `replaces` must name the currently admitted version.
+    /// New posts and replay of legacy edits. New edits require `Edit`.
     Admit {
         post: ReadBack,
         replaces: Option<Cid>,
+    },
+    /// Only a published admission can be edited. The predecessor post CID
+    /// alone cannot distinguish a revert or a byte-identical recreation.
+    Edit {
+        post: ReadBack,
+        replaces: Cid,
+        previous_admission: StrongRef,
+        check: EditCheck,
     },
     /// The signed scene and the verified post disagree on who is speaking.
     /// Record the mismatch, not a second copy of the scene or private roles.
@@ -136,7 +152,7 @@ pub enum Refusal {
     Suspended,
     #[error("this version is already admitted")]
     AlreadyAdmitted,
-    #[error("the edit replaces {expected:?}, but the admitted version is {current:?}")]
+    #[error("the edit does not name the current admission (expected post {expected:?}, current post {current:?})")]
     StaleEdit {
         expected: Option<Cid>,
         current: Option<Cid>,
@@ -204,6 +220,12 @@ impl World {
         self.authority_rev
     }
 
+    /// Suspension blocks new admissions, even if a player leaves and rejoins.
+    #[must_use]
+    pub fn is_suspended(&self, member: &Did) -> bool {
+        self.suspended.contains(member)
+    }
+
     /// Whether this operation already has a recorded outcome.
     #[must_use]
     pub fn has_operation(&self, op: &OperationId) -> bool {
@@ -219,20 +241,43 @@ impl World {
         author: &Did,
         post: &StrongRef,
         replaces: Option<&Cid>,
+        previous_admission: Option<&StrongRef>,
     ) -> Option<Result<&Outcome, CommandError>> {
-        self.operations.get(op).map(|recorded| match &recorded.command {
-            Command::Admit {
-                post: read_back,
-                replaces: recorded_replaces,
-            }
-            | Command::RefuseCharacter {
-                post: read_back,
-                replaces: recorded_replaces,
-            } if &read_back.author == author && &read_back.post == post && recorded_replaces.as_ref() == replaces => {
+        self.operations.get(op).map(|recorded| {
+            let (read_back, prior, predecessor) = match &recorded.command {
+                Command::Admit { post, replaces } | Command::RefuseCharacter { post, replaces } => {
+                    (post, replaces.as_ref(), None)
+                }
+                Command::Edit {
+                    post,
+                    replaces,
+                    previous_admission,
+                    ..
+                } => (post, Some(replaces), Some(previous_admission)),
+                _ => return Err(CommandError::OperationReused(op.clone())),
+            };
+            if &read_back.author == author
+                && &read_back.post == post
+                && prior == replaces
+                && predecessor == previous_admission
+            {
                 Ok(&recorded.outcome)
+            } else {
+                Err(CommandError::OperationReused(op.clone()))
             }
-            _ => Err(CommandError::OperationReused(op.clone())),
         })
+    }
+
+    /// The exact World record named by a successful public edit, for publication.
+    #[must_use]
+    pub fn edit_predecessor(&self, op: &OperationId) -> Option<&StrongRef> {
+        match self.operations.get(op)? {
+            Recorded {
+                command: Command::Edit { previous_admission, .. },
+                outcome: Outcome::Admitted(_),
+            } => Some(previous_admission),
+            _ => None,
+        }
     }
 
     /// The open admission for a post, if it has one.
@@ -284,7 +329,7 @@ impl World {
         if !scene.cast.contains(member) {
             return Err(Refusal::NotInCast);
         }
-        if self.suspended.contains(member) {
+        if self.is_suspended(member) {
             return Err(Refusal::Suspended);
         }
         Ok(())
@@ -345,6 +390,28 @@ impl World {
                 Err(refusal) => Outcome::Refused(refusal),
                 Ok(()) => Outcome::Admitted(self.admit(post, replaces.clone())),
             },
+            Command::Edit {
+                post, replaces, check, ..
+            } => {
+                if let Err(refusal) = self.check(post, Some(replaces)) {
+                    return Outcome::Refused(refusal);
+                }
+                if *check == EditCheck::StaleAdmission
+                    || self
+                        .admission(&post.post.uri)
+                        .is_none_or(|current| current.author != post.author)
+                {
+                    // The CID can match despite a different admission after a revert.
+                    return Outcome::Refused(Refusal::StaleEdit {
+                        expected: Some(replaces.clone()),
+                        current: Some(replaces.clone()),
+                    });
+                }
+                if *check == EditCheck::InvalidCharacter {
+                    return Outcome::Refused(Refusal::InvalidCharacter);
+                }
+                Outcome::Admitted(self.admit(post, Some(replaces.clone())))
+            }
             Command::RefuseCharacter { post, replaces } => Outcome::Refused(
                 self.check(post, replaces.as_ref())
                     .err()

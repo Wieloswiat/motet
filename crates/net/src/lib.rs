@@ -15,6 +15,7 @@
 //! explicit [`Policy::allow_private`] in configuration, never a fallback.
 
 pub mod identity;
+pub mod protected;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;

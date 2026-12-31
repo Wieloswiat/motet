@@ -1,7 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { replies } from '../../../test/member-requests.js';
 import '../../app.css';
+import { notifyAccounts } from '#lib/components/accounts.js';
 import Membership from '#lib/components/Membership.svelte';
 import Applications from './Applications.svelte';
 import Recruiting from './Recruiting.svelte';
@@ -62,6 +64,7 @@ const status = {
 const player = { actor, world, player: 'tamsin.example' };
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	sessionStorage.removeItem(`motet.publishCharacter.v1:${actor}:${world}:${version}`);
 });
@@ -132,6 +135,29 @@ it.each(['motet:stale-account', 'motet:leaving-account'])(
 			.not.toBeInTheDocument();
 	}
 );
+
+// A late answer from an interrupted read cannot reveal feedback, even after returning to the tab.
+it('conceals the applicant’s submitted answers and cancels status checks on hide', async () => {
+	replies(Response.json({ ...status, applications: [pending] }));
+	const screen = await render(Applications, player);
+	await screen.getByText('What you sent').click();
+	await expect.element(screen.getByText('Secret heir')).toBeVisible();
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(screen.container.textContent).not.toContain('Secret heir');
+	hidden.mockRestore();
+	document.dispatchEvent(new Event('visibilitychange'));
+
+	const late = Promise.withResolvers<Response>();
+	const sent = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() => late.promise);
+	vi.stubGlobal('fetch', sent);
+	await screen.getByRole('button', { name: 'Check application access' }).click();
+	window.dispatchEvent(new Event('motet:changing-account'));
+	expect(sent.mock.calls[0][1].signal?.aborted).toBe(true);
+	late.resolve(Response.json({ ...status, applications: [pending] }));
+	await new Promise<number>(requestAnimationFrame);
+	await expect.element(screen.getByText('What you sent')).not.toBeInTheDocument();
+});
 
 // A timeout must not create another application or overwrite a newer revision.
 it('retries with the exact answers, prior version and operation key', async () => {
@@ -400,35 +426,38 @@ it('restores private character edits only for the same accepted application', as
 });
 
 // A replacement question can reuse an ID while this tab waits for the account check.
-it('recovers unsent answers under the original labels without filling a replacement form', async () => {
-	const next = fields.map((f) => (f.id === 'pace' ? { ...f, label: 'Work hours' } : f));
+it.each(['motet:stale-account', 'motet:changing-account', 'motet:account-check-failed'])(
+	'recovers unsent answers under the original labels after %s without filling a replacement form',
+	async (event) => {
+		const next = fields.map((f) => (f.id === 'pace' ? { ...f, label: 'Work hours' } : f));
 
-	const requests = replies(
-		Response.json(status),
-		Response.json(status),
-		Response.json({
-			...status,
-			revision: 'new',
-			details: { ...details, config: { recruiting: { fields: next } } }
-		})
-	);
+		const requests = replies(
+			Response.json(status),
+			Response.json(status),
+			Response.json({
+				...status,
+				revision: 'new',
+				details: { ...details, config: { recruiting: { fields: next } } }
+			})
+		);
 
-	const screen = await render(Applications, player);
-	const recheck = screen.getByRole('button', { name: 'Check application access' });
-	const pace = screen.getByRole('textbox', { name: 'Posting pace' });
-	await pace.fill('Private schedule');
-	window.dispatchEvent(new Event('motet:stale-account'));
-	await expect.element(pace).not.toBeInTheDocument();
-	await recheck.click();
-	await expect.element(pace).toHaveValue('Private schedule');
-	window.dispatchEvent(new Event('motet:stale-account'));
-	await recheck.click();
-	await expect.element(screen.getByText('Private schedule')).toBeVisible();
-	await expect.element(screen.getByText('Posting pace')).toBeVisible();
-	await expect.element(screen.getByText('Work hours')).not.toBeInTheDocument();
-	await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
-	expect(requests).toEqual([readStatus, readStatus, readStatus]);
-});
+		const screen = await render(Applications, player);
+		const recheck = screen.getByRole('button', { name: 'Check application access' });
+		const pace = screen.getByRole('textbox', { name: 'Posting pace' });
+		await pace.fill('Private schedule');
+		window.dispatchEvent(new Event(event));
+		await expect.element(pace).not.toBeInTheDocument();
+		await recheck.click();
+		await expect.element(pace).toHaveValue('Private schedule');
+		window.dispatchEvent(new Event('motet:stale-account'));
+		await recheck.click();
+		await expect.element(screen.getByText('Private schedule')).toBeVisible();
+		await expect.element(screen.getByText('Posting pace')).toBeVisible();
+		await expect.element(screen.getByText('Work hours')).not.toBeInTheDocument();
+		await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
+		expect(requests).toEqual([readStatus, readStatus, readStatus]);
+	}
+);
 
 // A switch can finish while an old status check is still in flight.
 it('cannot restore a suspended editor after the player leaves the account', async () => {
@@ -794,6 +823,156 @@ it('resets to owner only on resubmission after a roster conflict', async () => {
 const reviewer = { actor: 'did:plc:dddddddddddddddddddddddd', world, player: 'river.example' };
 const appointed = { ...status, member: true, reviewer: true };
 
+const second = {
+	...pending,
+	member: 'did:plc:eeeeeeeeeeeeeeeeeeeeeeee',
+	version: '3lmw35fjjxx2k',
+	answers: [answers[0], { id: 'name', value: ['Céleste'] }, answers[2]]
+};
+
+// A filter must not search prose, send a private query or leave the previous player’s actions open.
+it('narrows only the shared page by status, character name and player on a phone', async () => {
+	await page.viewport(360, 780);
+
+	const others = Array.from('fghijklm', (letter) => ({
+		...pending,
+		member: `did:plc:${letter.repeat(24)}`
+	}));
+
+	const cursor = others.at(-1)?.member;
+
+	const requests = replies(
+		Response.json(appointed),
+		Response.json({
+			...appointed,
+			remaining: 1,
+			applications: [pending, { ...second, status: 'revise', note: 'Change the port' }, ...others],
+			cursor
+		}),
+		Response.json({
+			...appointed,
+			remaining: 0,
+			closed: true,
+			applications: [{ ...pending, member: 'did:plc:nnnnnnnnnnnnnnnnnnnnnnnn' }]
+		})
+	);
+
+	const screen = await render(Applications, reviewer);
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await button('Review applications').click();
+	const search = screen.getByRole('searchbox');
+	await expect.element(screen.getByText('1 seat left')).toBeVisible();
+	await expect.element(button('Approve')).toBeVisible();
+	await button('Changes requested · 1').click();
+	await expect.element(screen.getByText(/Change the port/)).toBeVisible();
+	await expect.element(button('Approve')).not.toBeInTheDocument();
+	await expect.element(screen.getByText('Secret heir')).not.toBeInTheDocument();
+	await button('All · 10').click();
+	await search.fill('ce\u0301les');
+	await expect.element(screen.getByRole('heading', { name: 'Céleste' })).toBeVisible();
+	await search.fill('Secret heir');
+	await expect.element(button('Decline')).not.toBeInTheDocument();
+	await expect.element(screen.getByText('No matches on this page.')).toBeVisible();
+	await button('Clear filters').click();
+	await search.fill(second.member);
+	await expect.element(screen.getByText(/Change the port/)).toBeVisible();
+	expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
+	await button('Next applications').click();
+	await expect.element(search).toHaveValue('');
+	await expect.element(screen.getByText('No seats left')).toBeVisible();
+	await expect.element(button('Approve')).not.toBeInTheDocument();
+	expect(requests).toEqual([
+		{ action: 'status', actor: reviewer.actor, world },
+		{ action: 'list', actor: reviewer.actor, world },
+		{ action: 'list', actor: reviewer.actor, world, cursor }
+	]);
+	const saved = JSON.stringify([localStorage, sessionStorage, history.state, location.href]);
+
+	for (const term of ['ce\u0301les', 'Secret heir', second.member])
+		expect(saved).not.toContain(term);
+});
+
+// Hiding removes the page. Recover feedback only after a fresh check for the same version, not by row number.
+it('keeps unsent feedback with the reviewed application after an earlier withdrawal, never its replacement', async () => {
+	await page.viewport(1152, 820);
+	const list = { ...status, member: true, applications: [pending, second] };
+
+	const requests = replies(
+		Response.json(list),
+		Response.json({ ...list, applications: [second] }),
+		Response.json({ ...list, applications: [{ ...second, version: '3lmw35fjjxx2l' }] })
+	);
+
+	const screen = await render(Applications, { actor: owner, world });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	const note = screen.getByRole('textbox', { name: 'What should change?' });
+	await button('Next').click();
+	await button('Ask for changes').click();
+	await note.fill('Keep the lighthouse');
+	vi.stubGlobal('confirm', () => false);
+	await button('Previous').click();
+	await expect.element(note).toHaveValue('Keep the lighthouse');
+	await expect.element(screen.getByRole('searchbox')).toBeDisabled();
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(screen.container.textContent).not.toContain('Céleste');
+	await expect.element(note).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('searchbox')).not.toBeInTheDocument();
+	hidden.mockRestore();
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(requests).toHaveLength(1);
+	await button('Refresh applications').click();
+	await expect.element(note).toHaveValue('Keep the lighthouse');
+	await expect.element(screen.getByRole('heading', { name: 'Céleste' })).toBeVisible();
+	window.dispatchEvent(new Event('motet:changing-account'));
+	await expect.element(note).not.toBeInTheDocument();
+	await button('Refresh applications').click();
+	await expect.element(button('Ask for changes')).toBeVisible();
+	await expect.element(button('Send request')).not.toBeInTheDocument();
+	await button('Ask for changes').click();
+	await expect.element(note).toHaveValue('');
+	expect(requests).toEqual(Array(3).fill({ action: 'list', actor: owner, world }));
+});
+
+// A decision can commit after the tab is hidden. Retrying must not target the first unfiltered row.
+it('retries the exact filtered approval after an interruption without restoring answers', async () => {
+	replies(Response.json({ ...status, member: true, applications: [pending, second] }));
+	const screen = await render(Applications, { actor: owner, world });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	await screen.getByRole('searchbox').fill('Céleste');
+	await button('Approve').click();
+	const sent = Promise.withResolvers<Request>();
+	const late = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', (input: string, init: RequestInit) => {
+		sent.resolve(new Request(new URL(input, location.origin), init));
+
+		return late.promise;
+	});
+	await button('Confirm approval').click();
+	const request = await sent.promise;
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(request.signal.aborted).toBe(true);
+	hidden.mockRestore();
+	late.resolve(Response.json({ ...status, member: true, applications: [second] }));
+	document.dispatchEvent(new Event('visibilitychange'));
+	const attempts = replies(Response.json({ error: 'Forbidden' }, { status: 403 }));
+	await button('Retry change').click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/can’t access/);
+	await expect.element(screen.getByRole('searchbox')).not.toBeInTheDocument();
+	expect(screen.container.textContent).not.toContain('Céleste');
+	expect(attempts).toEqual([await request.json()]);
+	expect(attempts[0]).toMatchObject({
+		actor: owner,
+		world,
+		action: 'accept',
+		member: second.member,
+		version: second.version,
+		revision: 'form',
+		op: expect.any(String)
+	});
+});
+
 // The account may still be a player but no longer have permission to review.
 it('never resumes another player’s answers from a suspended review queue', async () => {
 	replies(Response.json(appointed), Response.json({ ...appointed, applications: [pending] }));
@@ -926,6 +1105,15 @@ it.each(['motet:stale-account', 'motet:leaving-account'])(
 		await expect.element(revoke).toBeVisible();
 		window.dispatchEvent(new Event('motet:changing-account'));
 		window.dispatchEvent(new Event('motet:account-change-ended'));
+		await expect.element(revoke).not.toBeInTheDocument();
+		replies(
+			Response.json(roster),
+			Response.json(labels),
+			Response.json({ ...ownerView, reviewers: [appointment] })
+		);
+		notifyAccounts([{ did: owner, handle: 'owner.test' }]);
+		await expect.element(screen.getByText('@river.example')).toBeVisible();
+		await screen.getByRole('button', { name: 'Manage reviewers' }).click();
 		await expect.element(revoke).toBeEnabled();
 		const refresh = Promise.withResolvers<Response>();
 		let signal: AbortSignal | null | undefined;

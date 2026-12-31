@@ -23,6 +23,12 @@ pub struct GetSceneControlsOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_cast: Option<bool>,
     pub close: bool,
+    /// The host checks the previous admission and post on edits. This is not permission to edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_public_edits: Option<bool>,
+    /// The host supports changing an open public scene’s location and arc. This does not grant permission to move it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_scene: Option<bool>,
     pub set_cast: bool,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

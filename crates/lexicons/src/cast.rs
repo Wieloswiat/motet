@@ -2,13 +2,15 @@
 
 use std::collections::BTreeSet;
 
-use atproto_lexicon::validation::syntax::{validate_did, validate_tid};
-use serde::{Deserialize, Deserializer, de::Error as _};
+use atproto_lexicon::validation::syntax::{validate_did, validate_record_key, validate_tid};
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
     Record as _,
     at_motet_pilot_character::Character,
+    at_motet_pilot_setscenecast::Placement,
     at_motet_pilot_worlddefs::{MemberRole, MemberSelection},
 };
 
@@ -32,6 +34,66 @@ pub fn character_choices<'de, D: Deserializer<'de>>(input: D) -> Result<Option<V
         return Err(D::Error::custom("choose at most 100 distinct public characters"));
     }
     Ok(Some(choices))
+}
+
+/// Omission preserves a destination. An empty string clears it.
+///
+/// Decode the map directly. A JSON value loses duplicate keys, and the
+/// generated type treats null as omission.
+pub fn scene_placement<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Placement>, D::Error> {
+    input.deserialize_map(PlacementVisitor).map(Some)
+}
+
+struct PlacementVisitor;
+
+impl<'de> Visitor<'de> for PlacementVisitor {
+    type Value = Placement;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a location, story arc or both")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Placement, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum Axis {
+            Location,
+            Arc,
+        }
+
+        let mut location = None;
+        let mut arc = None;
+        while let Some(axis) = fields.next_key()? {
+            let target = match axis {
+                Axis::Location => &mut location,
+                Axis::Arc => &mut arc,
+            };
+            if target.is_some() {
+                return Err(A::Error::custom("duplicate scene placement field"));
+            }
+            let id: String = fields.next_value()?;
+            if !id.is_empty() && validate_record_key(&id).is_err() {
+                return Err(A::Error::custom("invalid location or story arc ID"));
+            }
+            *target = Some(id);
+        }
+        if location.is_none() && arc.is_none() {
+            return Err(A::Error::custom("specify a location or story arc"));
+        }
+        Ok(Placement {
+            location,
+            arc,
+            extra: serde_json::Map::new(),
+        })
+    }
+}
+
+/// Decoding to a JSON value first would let the last key silently erase
+/// the location instead of rejecting an ambiguous move.
+#[test]
+fn a_duplicate_location_cannot_turn_a_move_into_a_clear() {
+    let mut input = serde_json::Deserializer::from_str(r#"{"location":"3jzfcijpj2z2a","location":""}"#);
+    assert!(scene_placement(&mut input).is_err());
 }
 
 /// A player without a public assignment may narrate or choose any card of their own.
@@ -80,14 +142,20 @@ pub fn valid_member_selections(choices: &[MemberSelection]) -> bool {
 /// A role must name exactly one character of a player in this scene.
 #[must_use]
 pub fn valid_member_roles(roles: &[MemberRole], cast: &[String]) -> bool {
+    valid_member_history(roles, &[]) && roles.iter().all(|role| cast.contains(&role.author))
+}
+
+/// An admitted post names only a character ID. It must still identify exactly
+/// one author and name, even after the player leaves the cast.
+#[must_use]
+pub fn valid_member_history(active: &[MemberRole], history: &[MemberRole]) -> bool {
     let mut ids = BTreeSet::new();
-    roles.len() <= 100
-        && roles.iter().all(|role| {
+    active.len() + history.len() <= 100
+        && active.iter().chain(history).all(|role| {
             role.extra.is_empty()
                 && validate_tid(&role.id).is_ok()
                 && ids.insert(&role.id)
                 && validate_did(&role.author).is_ok()
-                && cast.contains(&role.author)
                 && valid_member_name(&role.name)
         })
 }

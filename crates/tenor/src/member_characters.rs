@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 
 use atproto_record::tid::Tid;
 use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use motet_lexicons::at_motet_pilot_play_membercharacters::{
-    Entry, MemberCharactersInput, MemberCharactersOutput, NSID,
+    Entry, MemberCharactersInput, MemberCharactersOutput, NSID, Portrait,
 };
 use motet_lexicons::at_motet_pilot_worlddefs::{Field, MemberRole, MemberSelection};
 use motet_rules::Did;
@@ -15,6 +17,7 @@ use motet_xrpc::server::Service;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::authorization::Actor;
 use crate::member_overview::{reader_roles, require_directory, table};
@@ -29,7 +32,7 @@ pub(crate) const METHOD: Method = Method {
     nsid: NSID,
     kind: Kind::Procedure,
     access: Access::Service,
-    max_body: 256 * 1024,
+    max_body: MemberCharactersInput::MAX_BODY,
 };
 
 #[must_use]
@@ -41,13 +44,12 @@ pub(crate) fn register<S: Clone + Send + Sync + 'static>(service: Service<S>, sh
             if !matches!(&caller, Caller::Service { lxm, .. } if lxm == NSID) {
                 return Err(XrpcError::AuthRequired);
             }
-            let request: MemberCharactersInput = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
-            if !input.params.is_empty() || !request.valid() {
+            if !input.params.is_empty() {
                 return Err(invalid());
             }
-            let actor = Actor::from_caller(caller, Did::new(&request.world)).map_err(error)?;
+            let command = Manage::prepare(caller, &input.body).await?;
             let result = shard
-                .run(Manage { actor, request })
+                .run(command)
                 .await
                 .map_err(|_| XrpcError::Internal)?
                 .map_err(error)?;
@@ -81,6 +83,53 @@ fn error(error: SpaceError) -> XrpcError {
 struct Manage {
     actor: Actor,
     request: MemberCharactersInput,
+    digest: Option<[u8; 32]>,
+}
+
+impl Manage {
+    async fn prepare(caller: Caller, body: &[u8]) -> Result<Self, XrpcError> {
+        let mut request: MemberCharactersInput = serde_json::from_slice(body).map_err(|_| invalid())?;
+        if !request.valid() {
+            return Err(invalid());
+        }
+        // Serde treats null as omission. Do not silently preserve a portrait
+        // when a caller sends an ambiguous edit.
+        if body.windows(4).any(|s| s == b"null") {
+            let fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(body).map_err(|_| invalid())?;
+            if fields.values().any(serde_json::Value::is_null) {
+                return Err(invalid());
+            }
+        }
+        let actor = Actor::from_caller(caller, Did::new(&request.world)).map_err(error)?;
+        // Bind retries to the submitted bytes, not a possibly identical raster.
+        let digest = if request.op.is_some() {
+            Some(Sha256::digest(spaces::encode(&request).map_err(error)?).into())
+        } else {
+            None
+        };
+        if let Some(portrait) = &mut request.portrait {
+            sanitize(portrait).await?;
+        }
+        Ok(Self { actor, request, digest })
+    }
+}
+
+async fn sanitize(portrait: &mut Portrait) -> Result<(), XrpcError> {
+    static SLOTS: Semaphore = Semaphore::const_new(4);
+    let permit = SLOTS.acquire().await.map_err(|_| XrpcError::Internal)?;
+    let bytes = STANDARD.decode(&portrait.jpeg).map_err(|_| invalid())?;
+    let clean = tokio::task::spawn_blocking(move || {
+        // Keep the slot even if the request times out while decoding.
+        let _slot = permit;
+        motet_media::raster(&bytes, Portrait::MAX_BYTES, Portrait::MAX_EDGE)
+    })
+    .await
+    .map_err(|_| XrpcError::Internal)?
+    .ok_or_else(invalid)?;
+    portrait.jpeg.clear();
+    STANDARD.encode_string(clean, &mut portrait.jpeg);
+    Ok(())
 }
 
 impl Op for Manage {
@@ -88,7 +137,7 @@ impl Op for Manage {
     type Error = SpaceError;
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Self::Output, SpaceError> {
-        let Self { actor, request } = self;
+        let Self { actor, request, digest } = self;
         let world = &actor.world;
         // A token used to list names must not be reusable to change a card.
         actor.consume(txn).await?;
@@ -103,18 +152,19 @@ impl Op for Manage {
             owner: owner.then_some(true),
             archived,
             sheet_fields,
+            superseded: None,
             entries: Vec::new(),
             cursor: None,
             extra: serde_json::Map::new(),
         };
-        if request.action == "list" {
+        if let Some(digest) = digest {
+            change(txn, &actor, request, digest, &mut reply).await?;
+        } else if request.action == "list" {
             list(txn, world, request.cursor.as_deref(), &mut reply).await?;
-        } else if request.action == "get" {
+        } else {
             let id = request.id.as_deref().ok_or(SpaceError::Conflict)?;
             let entry = get(txn, world, id).await?;
             require_visible(txn, &actor, &entry).await?;
-            reply.entries.push(entry);
-        } else if let Some(entry) = change(txn, &actor, request, owner, reply.sheet_fields.as_deref()).await? {
             reply.entries.push(entry);
         }
         Ok(reply)
@@ -151,7 +201,7 @@ fn put(txn: &mut Txn<'_>, key: Vec<u8>, value: &impl Serialize) -> Result<(), Sp
     Ok(())
 }
 
-async fn read(txn: &Txn<'_>, key: &[u8]) -> Result<Option<Entry>, SpaceError> {
+pub(crate) async fn read(txn: &Txn<'_>, key: &[u8]) -> Result<Option<Entry>, SpaceError> {
     let Some(value) = txn.get(key).await? else {
         return Ok(None);
     };
@@ -219,38 +269,58 @@ async fn next_revision(txn: &mut Txn<'_>, world: &Did) -> Result<String, SpaceEr
 }
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
+struct Receipt<T> {
     digest: [u8; 32],
-    id: Option<String>,
+    id: Option<T>,
+    // Older receipts can still return the live sheet, but cannot detect a later edit.
+    revision: Option<T>,
 }
 
 async fn change(
     txn: &mut Txn<'_>,
     actor: &Actor,
     request: MemberCharactersInput,
-    owner: bool,
-    template: Option<&[Field]>,
-) -> Result<Option<Entry>, SpaceError> {
+    digest: [u8; 32],
+    reply: &mut MemberCharactersOutput,
+) -> Result<(), SpaceError> {
     let world = &actor.world;
     let op = request.op.as_deref().ok_or(SpaceError::Conflict)?;
     let key = keys::member_character_operation(world, &actor.member, op);
-    let digest = Sha256::digest(spaces::encode(&request)?).into();
     if let Some(value) = txn.get(&key).await? {
-        let receipt: Receipt = spaces::decode(&txn.open_application(&key, &value)?)?;
+        let receipt: Receipt<String> = spaces::decode(&txn.open_application(&key, &value)?)?;
         if receipt.digest != digest {
             return Err(SpaceError::Conflict);
         }
         // Return current state, never a superseded sheet or a second copy.
-        return match receipt.id {
-            None => Ok(None),
-            Some(id) => get(txn, world, &id).await.map(Some),
-        };
+        if let Some(id) = receipt.id {
+            let entry = get(txn, world, &id).await?;
+            if entry.author != actor.member.as_str() {
+                return Err(SpaceError::NotFound);
+            }
+            if receipt.revision.is_some_and(|revision| revision != entry.revision) {
+                reply.superseded = Some(true);
+            }
+            reply.entries.push(entry);
+        }
+        return Ok(());
     }
     world::require_writable(txn, world).await?;
-    let entry = apply(txn, actor, request, owner, template).await?;
-    let id = entry.as_ref().map(|entry| entry.id.clone());
-    put(txn, key, &Receipt { digest, id })?;
-    Ok(entry)
+    let entry = apply(
+        txn,
+        actor,
+        request,
+        reply.owner == Some(true),
+        reply.sheet_fields.as_deref(),
+    )
+    .await?;
+    let receipt = Receipt {
+        digest,
+        id: entry.as_ref().map(|entry| entry.id.as_str()),
+        revision: entry.as_ref().map(|entry| entry.revision.as_str()),
+    };
+    put(txn, key, &receipt)?;
+    reply.entries.extend(entry);
+    Ok(())
 }
 
 async fn apply(
@@ -261,6 +331,7 @@ async fn apply(
     template: Option<&[Field]>,
 ) -> Result<Option<Entry>, SpaceError> {
     let world = &actor.world;
+    let mut portrait = request.portrait;
     let fields = request.sheet.as_ref().and_then(|sheet| sheet.fields.as_deref());
     if let Some(id) = request.id.as_deref() {
         let current = get(txn, world, id).await?;
@@ -271,6 +342,7 @@ async fn apply(
         if request.revision.as_ref() != Some(&current.revision) {
             return Err(SpaceError::Conflict);
         }
+        crate::character_review::card_changed(txn, world, &current.author, id).await?;
         if request.action == "delete" {
             txn.delete(keys::member_character(world, id));
             txn.delete(keys::member_character_name(world, id));
@@ -278,6 +350,9 @@ async fn apply(
         }
         if fields != current.sheet.as_ref().and_then(|sheet| sheet.fields.as_deref()) {
             return Err(SpaceError::Conflict);
+        }
+        if portrait.is_none() && request.remove_portrait != Some(true) {
+            portrait = current.portrait;
         }
     } else if fields != template {
         return Err(SpaceError::Conflict);
@@ -289,6 +364,7 @@ async fn apply(
         author: actor.member.to_string(),
         name: request.name.ok_or(SpaceError::Conflict)?,
         sheet: request.sheet,
+        portrait,
         summary: request.summary,
         extra: request.extra,
     };

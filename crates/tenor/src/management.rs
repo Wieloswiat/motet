@@ -1,6 +1,10 @@
 //! The group profile and Motet settings change together. An editor can never
 //! choose their audience or move private settings into the public repo.
 
+mod converted;
+
+pub(crate) use converted::{conversion_ready, stage_conversion};
+
 use atproto_dasl::Cid;
 use atproto_oauth::scopes::{RepoAction, SpaceAction};
 use atproto_space::{SpaceUri, space_repo::OpAction};
@@ -139,20 +143,16 @@ impl Op for Manage {
         if actor.member != info.owner {
             return Err(SpaceError::NotAuthorized);
         }
-        let members = spaces::world_space(world, spaces::MEMBERS)?;
-        let permissions = spaces::record_txn(txn, &members, Permissions::NSID, "self")
-            .await?
-            .ok_or(SpaceError::NotAuthorized)?;
-        let policy = Policy::owner(txn, &info, &spaces::record_value(&permissions)?).await?;
-        policy.rpc(NSID)?;
         let meta = spaces::world_space(world, spaces::META)?;
-        policy.space(&meta, None, SpaceAction::Read)?;
-        policy.space(&spaces::world_space(world, spaces::GMS)?, None, SpaceAction::Read)?;
+        let policy = owner_policy(txn, &info, &meta).await?;
         let snapshot = Snapshot::read(txn, world, &meta)
             .await?
             .ok_or(SpaceError::NotAuthorized)?;
         if snapshot.settings.members_only && !self.members_play {
             return Err(SpaceError::NotAuthorized);
+        }
+        if snapshot.signed.is_none() {
+            crate::member_overview::require_directory(txn, &actor).await?;
         }
         match self.save {
             None => Ok(snapshot.settings),
@@ -160,6 +160,19 @@ impl Op for Manage {
             Some(save) => Box::pin(save.apply(txn, &actor, &policy, &meta, snapshot)).await,
         }
     }
+}
+
+async fn owner_policy(txn: &Txn<'_>, info: &world::WorldInfo, meta: &SpaceUri) -> Result<Policy, SpaceError> {
+    let world = &info.did;
+    let members = spaces::world_space(world, spaces::MEMBERS)?;
+    let permissions = spaces::record_txn(txn, &members, Permissions::NSID, "self")
+        .await?
+        .ok_or(SpaceError::NotAuthorized)?;
+    let policy = Policy::owner(txn, info, &spaces::record_value(&permissions)?).await?;
+    policy.rpc(NSID)?;
+    policy.space(meta, None, SpaceAction::Read)?;
+    policy.space(&spaces::world_space(world, spaces::GMS)?, None, SpaceAction::Read)?;
+    Ok(policy)
 }
 
 /// Generic edits cannot detach a configured profile from the record that
@@ -179,7 +192,9 @@ pub(crate) async fn configured(txn: &Txn<'_>, world: &Did) -> Result<bool, Space
     let gms = spaces::world_space(world, spaces::GMS)?;
     let public = keys::repo_record(world, WorldConfig::NSID, "self");
     let private = keys::space_record(world, &gms, WorldConfig::NSID, "self");
-    Ok(txn.get(&public).await?.is_some() || txn.get(&private).await?.is_some())
+    Ok(txn.get(&public).await?.is_some()
+        || txn.get(&private).await?.is_some()
+        || txn.get(&keys::converted_settings(world)).await?.is_some())
 }
 
 /// The initial audience is part of creation. Once configured, flipping the
@@ -226,6 +241,11 @@ pub(crate) async fn available(txn: &Txn<'_>, world: &Did) -> Result<Option<Setti
 
 struct Snapshot {
     settings: Settings,
+    // A converted World keeps its original public records, but cannot edit them.
+    signed: Option<Signed>,
+}
+
+struct Signed {
     // Keep unedited group fields, including extensions, on the profile.
     profile: Profile,
     profile_cid: String,
@@ -255,6 +275,9 @@ impl Snapshot {
         let declaration = public_record::<Declaration>(txn, world).await?;
         if public != declaration.is_some() || declaration.is_some_and(|(_, record)| record.meta != meta.to_string()) {
             return Err(SpaceError::Conflict);
+        }
+        if let Some(settings) = converted::read(txn, world, public, members_only).await? {
+            return Ok(Some(Self { settings, signed: None }));
         }
         let row = spaces::record_txn(txn, meta, Profile::NSID, "self")
             .await?
@@ -320,9 +343,11 @@ impl Snapshot {
         };
         Ok(Some(Self {
             settings,
-            profile,
-            profile_cid: row.cid,
-            config_cid,
+            signed: Some(Signed {
+                profile,
+                profile_cid: row.cid,
+                config_cid,
+            }),
         }))
     }
 }
@@ -444,11 +469,23 @@ impl Save {
     ) -> Result<Settings, SpaceError> {
         let world = &actor.world;
         let mut settings = snapshot.settings;
-        let key = keys::management_operation(world, &actor.member, &self.op);
-        let receipt: Option<Receipt> = txn.get(&key).await?.as_deref().map(spaces::decode).transpose()?;
+        let sealed = snapshot.signed.is_none();
+        let mut key = keys::management_operation(world, &actor.member, &self.op);
+        if sealed {
+            // Old public IDs remain taken. Never store a new free-form key in cleartext.
+            if txn.get(&key).await?.is_some() {
+                return Err(SpaceError::Conflict);
+            }
+            key = keys::converted_settings_operation(world, &actor.member, &self.op);
+        }
+        let receipt: Option<Receipt> = match txn.get(&key).await? {
+            None => None,
+            Some(raw) if sealed => Some(spaces::decode(&txn.open_application(&key, &raw)?)?),
+            Some(raw) => Some(spaces::decode(&raw)?),
+        };
         let update = receipt
             .as_ref()
-            .map_or_else(|| snapshot.config_cid.is_some(), |prior| prior.update);
+            .map_or_else(|| settings.details.config.is_some(), |prior| prior.update);
         authorize_write(policy, world, meta, settings.public, update)?;
         if !update && matches!(self.change, Change::SetArchived(true)) {
             // Archiving creates a legacy World’s first config. The owner must
@@ -484,15 +521,44 @@ impl Save {
             Change::SetArchived(false) => format!("{NSID}.reopen"),
         };
         self.change.stage(txn, world, &mut settings)?;
+        if let Some(signed) = snapshot.signed {
+            signed.write(txn, world, meta, &mut settings).await?;
+        } else {
+            converted::write(txn, world, &mut settings)?;
+        }
+        actor.audit(txn, &action, &format!("at://{world}")).await?;
+        let receipt = Receipt {
+            intent,
+            revision: settings.revision,
+            update,
+        };
+        let mut encoded = spaces::encode(&receipt)?;
+        if sealed {
+            encoded = txn.seal_application(&key, &encoded)?.into();
+        }
+        txn.put(key, encoded);
+        settings.revision = receipt.revision;
+        Ok(settings)
+    }
+}
+
+impl Signed {
+    async fn write(
+        self,
+        txn: &mut Txn<'_>,
+        world: &Did,
+        meta: &SpaceUri,
+        settings: &mut Settings,
+    ) -> Result<(), SpaceError> {
         let profile = Profile {
-            display_name: settings.details.display_name,
-            description: settings.details.description,
-            join_policy: settings.details.join_policy,
-            ..snapshot.profile
+            display_name: std::mem::take(&mut settings.details.display_name),
+            description: settings.details.description.take(),
+            join_policy: std::mem::take(&mut settings.details.join_policy),
+            ..self.profile
         };
         let mut write = SpaceWrite::create(Profile::NSID, "self", &profile)?;
         write.action = OpAction::Update;
-        write.swap = Some(snapshot.profile_cid);
+        write.swap = Some(self.profile_cid);
         let updated = spaces::write_as_world(txn, meta, vec![write]).await?;
         let profile_cid = updated
             .results
@@ -504,28 +570,20 @@ impl Save {
             "$type": WorldConfig::NSID, "profileCid": profile_cid, "config": settings.details.config,
         }))?;
         let config_cid = Some(atproto_dasl::cid::compute_cid(&record));
-        if config_cid != snapshot.config_cid {
-            write_config(txn, world, settings.public, snapshot.config_cid, record).await?;
+        if config_cid != self.config_cid {
+            write_config(txn, world, settings.public, self.config_cid, record).await?;
         }
-        actor.audit(txn, &action, &format!("at://{world}")).await?;
-        let revision = revision(
+        settings.revision = revision(
             world,
             settings.public,
             settings.members_only,
             &updated.commit.rev,
             config_cid,
         )?;
-        let receipt = Receipt {
-            intent,
-            revision,
-            update,
-        };
-        txn.put(key, spaces::encode(&receipt)?);
-        settings.revision = receipt.revision;
         settings.details.display_name = profile.display_name;
         settings.details.description = profile.description;
         settings.details.join_policy = profile.join_policy;
-        Ok(settings)
+        Ok(())
     }
 }
 

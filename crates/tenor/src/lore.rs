@@ -2,7 +2,6 @@
 //! possibly older copy, decides whether a move or deletion is safe.
 
 use atproto_dasl::Cid;
-use atproto_oauth::scopes::RepoAction;
 use atproto_record::{datetime::Datetime, tid::Tid};
 use axum::http::StatusCode;
 use motet_lexicons::Record;
@@ -16,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::authorization::{Actor, require_active_world};
+use crate::authorization::Actor;
 use crate::shard::{Handle, Op, Txn};
 use crate::spaces::{self, SpaceError};
 use crate::store::keys;
@@ -94,26 +93,7 @@ impl Op for Edit {
         let world = &actor.world;
         // A status token is also valid for an edit. Spend it before replying.
         actor.consume(txn).await?;
-        let info = require_active_world(txn, world).await?;
-        let role = if info.owner == actor.member {
-            spaces::OWNER_ROLE
-        } else {
-            spaces::GM_ROLE
-        };
-        actor.require_role(txn, role).await?;
-        let policy = actor.policy(txn).await?;
-        policy.rpc(NSID)?;
-        match request.action.as_str() {
-            "create" => policy.typed_repo(Page::NSID, RepoAction::Create)?,
-            "save" => policy.typed_repo(Page::NSID, RepoAction::Update)?,
-            "delete" => policy.typed_repo(Page::NSID, RepoAction::Delete)?,
-            "status" => {
-                for action in [RepoAction::Create, RepoAction::Update, RepoAction::Delete] {
-                    policy.typed_repo(Page::NSID, action)?;
-                }
-            }
-            _ => return Err(SpaceError::NotAuthorized),
-        }
+        crate::gm_roles::authorize_lore(txn, &actor, &request.action).await?;
         // This verifies the declaration, current meta access and scene policy.
         if !management::current(txn, world).await?.public {
             return Err(SpaceError::NotAuthorized);

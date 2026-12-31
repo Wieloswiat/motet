@@ -242,7 +242,7 @@ async fn unrelated_space_history_cannot_block_a_turn_override() {
     assert_eq!(next["current"], PLAYER);
 }
 
-async fn remove_player(f: &Fixture) {
+pub(super) async fn remove_player(f: &Fixture) {
     f.admin(vec![SpaceWrite {
         action: OpAction::Delete,
         collection: WRITE_MEMBERSHIP.into(),
@@ -627,7 +627,7 @@ async fn private_turns_require_both_roster_and_scene_access() {
     assert_eq!(f.post(MEMBER_TURN, read, OWNER).await.0, StatusCode::FORBIDDEN);
 }
 
-async fn restrict_clients(f: &Fixture, space: &str) {
+pub(super) async fn restrict_clients(f: &Fixture, space: &str) {
     let space = space.parse().expect("private Space URI");
     let mut info = spaces::info(f.handle().reader(), &space)
         .await

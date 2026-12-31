@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import LocalSwitch from '#lib/components/LocalSwitch.svelte';
 	import LocalChoice from '#lib/components/LocalChoice.svelte';
 	import SettingsForm from '#lib/inbox/SettingsForm.svelte';
 	import Subscriptions from '#lib/inbox/Subscriptions.svelte';
@@ -64,6 +65,12 @@
 					choose={(watching) => save({ watching })}
 				/>
 			</div>
+			<LocalSwitch
+				label="Highlight public mentions"
+				checked={settings.mentions === true}
+				help="Include mentions in Needs you and the Inbox count where you receive all posts. This won’t change your email reminders."
+				change={(mentions) => save({ mentions })}
+			/>
 		</section>
 		<section>
 			<h3>How to reach you</h3>

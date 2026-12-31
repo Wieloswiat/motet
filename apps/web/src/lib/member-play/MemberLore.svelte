@@ -15,6 +15,7 @@
 		type Library
 	} from './lore/api.js';
 	import Editor from './lore/Editor.svelte';
+	import History from './lore/History.svelte';
 	import Reader from './lore/Reader.svelte';
 
 	let {
@@ -38,7 +39,16 @@
 	let trail = $state<string[]>([]);
 	let search = $state('');
 	let q = $state('');
-	let draft = $state<{ value: Content; original: string; page?: string; revision?: string }>();
+
+	let draft = $state<{
+		value: Content;
+		original: string;
+		page?: string;
+		revision?: string;
+		keepVersion: boolean;
+		retaining?: boolean;
+	}>();
+
 	let retry = $state.raw<Change>();
 	let conflict = $state(false);
 	let busy = $state(false);
@@ -160,6 +170,8 @@
 		draft = {
 			value,
 			original: JSON.stringify(value),
+			keepVersion: false,
+			retaining: entry?.keepVersion,
 			page: entry?.page,
 			revision: entry?.revision
 		};
@@ -184,7 +196,29 @@
 			page: draft.page,
 			revision: draft.revision,
 			op: crypto.randomUUID(),
+			keepVersion: draft.keepVersion || undefined,
 			content: input
+		});
+	}
+
+	function historyOf(entry: Entry, before?: string) {
+		void send({ ...scope, action: 'history', page: entry.page, revision: entry.revision, before });
+	}
+
+	function restore(source: Entry, keepVersion: boolean) {
+		const current = library?.current;
+
+		if (!current || library?.previous !== source || source.page !== current.page) return;
+
+		void send({
+			...scope,
+			action: 'restore',
+			page: current.page,
+			revision: current.revision,
+			source: source.revision,
+			op: crypto.randomUUID(),
+			keepVersion: keepVersion || undefined,
+			content: content(source)
 		});
 	}
 
@@ -202,7 +236,12 @@
 			return;
 		}
 
-		if (!window.confirm('Delete this Lore page? This cannot be undone.')) return;
+		if (
+			!window.confirm(
+				'Current members can read shared previous versions. Delete this page and its entire history from Lore? This cannot be undone. Copies and backups may remain.'
+			)
+		)
+			return;
 		void send({
 			...scope,
 			action: 'delete',
@@ -245,7 +284,12 @@
 
 			if (writing) {
 				reset();
-				notice = input.action === 'delete' ? 'Page deleted.' : 'Page saved.';
+				notice =
+					input.action === 'delete'
+						? 'Page deleted.'
+						: input.action === 'restore'
+							? 'Version restored as a new edit.'
+							: 'Page saved.';
 			} else if (draft && !retry) {
 				const target = draft.page;
 				conflict = target
@@ -277,7 +321,10 @@
 				if (!renew && code !== 'NotFound') onDenied?.();
 			} else if (!writing) {
 				conceal();
-				issue = 'Couldn’t load Lore.';
+				issue =
+					code === 'Conflict' && input.action === 'history'
+						? 'The page changed. Reopen it before checking its history.'
+						: 'Couldn’t load Lore.';
 			} else if (code === 'Conflict' || (!resending && code === 'InvalidRequest')) {
 				// Someone may have edited a page after the first create committed.
 				// A conflict on replay doesn't authorize a duplicate.
@@ -426,6 +473,8 @@
 						</p>{/if}
 					<Editor
 						bind:draft={draft.value}
+						bind:keepVersion={draft.keepVersion}
+						retaining={draft.retaining}
 						page={draft.page}
 						{pages}
 						canSave={dirty && !conflict}
@@ -436,6 +485,19 @@
 					{#if conflict && draft.page && current && current.revision !== draft.revision}
 						<h3>Latest page</h3>
 						<Reader page={current} {pages} />
+					{/if}
+				{:else if current && !conflict && !retry && library.more !== undefined}
+					{#if !busy}
+						<History
+							{current}
+							{pages}
+							{writable}
+							previous={library.previous}
+							more={library.more}
+							onback={() => open(current.page)}
+							onolder={(before) => historyOf(current, before)}
+							onrestore={restore}
+						/>
 					{/if}
 				{:else if current && !conflict && !retry}
 					<div class="line">
@@ -460,6 +522,12 @@
 					</div>
 					<Reader page={current} {current} {pages} onselect={open}>
 						{#snippet actions()}
+							<button
+								type="button"
+								class="m-button m-button--variant_text m-button--size_sm"
+								disabled={busy}
+								onclick={() => historyOf(current)}>Version history</button
+							>
 							{#if writable}
 								{#if pages.length < pageLimit}
 									<button

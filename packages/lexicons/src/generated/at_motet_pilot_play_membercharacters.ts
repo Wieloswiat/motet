@@ -6,6 +6,8 @@ export interface Entry {
   author: string;
   id: string;
   name: string;
+  /** Only on a full sheet, never in the directory. */
+  portrait?: Portrait;
   revision: string;
   sheet?: at_motet_pilot_character.Sheet;
   summary?: string;
@@ -22,6 +24,9 @@ export interface MemberCharactersInput {
   id?: string;
   name?: string;
   op?: string;
+  portrait?: Portrait;
+  /** On update, set true instead of sending a portrait to remove it. Omit both to keep it. */
+  removePortrait?: boolean;
   revision?: string;
   sheet?: at_motet_pilot_character.Sheet;
   summary?: string;
@@ -32,6 +37,15 @@ export interface MemberCharactersInput {
 
 export type MemberCharactersOutput = Result;
 
+export interface Portrait {
+  /** Nonblank description of the portrait. */
+  alt: string;
+  /** Standard padded base64 JPEG, up to 96000 bytes and 512 pixels on each side. */
+  jpeg: string;
+  /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
+  [extra: string]: unknown;
+}
+
 export interface Result {
   actor: string;
   archived?: boolean;
@@ -39,6 +53,8 @@ export interface Result {
   entries: Entry[];
   owner?: boolean;
   sheetFields?: at_motet_pilot_worlddefs.Field[];
+  /** On a create or update retry, true if a later edit replaced the saved revision. The returned sheet is always current. */
+  superseded?: boolean;
   world: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;

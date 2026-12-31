@@ -13,13 +13,23 @@ pub struct Admission {
     /// The authority revision the post was checked against.
     pub authority_rev: i64,
     pub created_at: String,
+    /// The NPC assignment verified for this post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc_grant: Option<String>,
     pub place: Place,
     pub post: super::com_atproto_repo_strongref::StrongRef,
+    /// On a public edit, the exact World admission this edit supersedes.
+    #[expect(clippy::struct_field_names, reason = "the field name matches the lexicon property")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_admission: Option<super::com_atproto_repo_strongref::StrongRef>,
     /// For an edit, the version this supersedes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<super::at_motet_pilot_dicedefs::Result>,
+    /// The request answered by the admitted roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_prompt: Option<String>,
     pub scene: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

@@ -1,0 +1,119 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberHistory",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read the old public scenes of a World that became members-only. Requires current membership and roster access. This procedure never grants access to a private scene or records reading progress.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key",
+							"description": "Omit to list scenes. Supply one former public scene key to read its places."
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Continuation for the same list or scene. Omit for the first page."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "scenes", "places"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scenes": {
+							"type": "array",
+							"maxLength": 16,
+							"items": {
+								"type": "ref",
+								"ref": "#scene"
+							},
+							"description": "A page of titles, or just the selected scene."
+						},
+						"places": {
+							"type": "array",
+							"maxLength": 16,
+							"items": {
+								"type": "unknown",
+								"description": "A place as in readMemberScene: either {kind: \"withheld\", place: {epoch, seq}} or {kind: \"post\", place: {epoch, seq}, author: DID, register: \"in-character\" | \"out-of-character\", body: string}. No other post fields."
+							},
+							"description": "Empty when listing. Ordered by numeric epoch and sequence; numbers can have gaps."
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Next page, if any."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest"
+				},
+				{
+					"name": "AuthRequired"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "NotSupported"
+				},
+				{
+					"name": "UpstreamFailure"
+				},
+				{
+					"name": "Unavailable"
+				}
+			]
+		},
+		"scene": {
+			"type": "object",
+			"required": ["scene", "title"],
+			"properties": {
+				"scene": {
+					"type": "string",
+					"format": "record-key"
+				},
+				"title": {
+					"type": "string",
+					"maxLength": 1200
+				}
+			}
+		}
+	}
+}

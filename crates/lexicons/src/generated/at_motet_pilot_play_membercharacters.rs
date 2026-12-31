@@ -10,6 +10,9 @@ pub struct Entry {
     pub author: String,
     pub id: String,
     pub name: String,
+    /// Only on a full sheet, never in the directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<Portrait>,
     pub revision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<super::at_motet_pilot_character::Sheet>,
@@ -36,6 +39,11 @@ pub struct MemberCharactersInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<Portrait>,
+    /// On update, set true instead of sending a portrait to remove it. Omit both to keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_portrait: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<super::at_motet_pilot_character::Sheet>,
@@ -51,6 +59,18 @@ pub type MemberCharactersOutput = Result;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Portrait {
+    /// Nonblank description of the portrait.
+    pub alt: String,
+    /// Standard padded base64 JPEG, up to 96000 bytes and 512 pixels on each side.
+    pub jpeg: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Result {
     pub actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +82,9 @@ pub struct Result {
     pub owner: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet_fields: Option<Vec<super::at_motet_pilot_worlddefs::Field>>,
+    /// On a create or update retry, true if a later edit replaced the saved revision. The returned sheet is always current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded: Option<bool>,
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

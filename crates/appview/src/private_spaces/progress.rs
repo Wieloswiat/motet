@@ -107,6 +107,10 @@ async fn load(
     .await
     .map_err(|_| SceneReadError::Unavailable)?
     .ok_or(ReaderError::Session)?;
+    Ok((generation, bookmark(store, key, sealed)?))
+}
+
+fn bookmark(store: &SessionStore, key: &[u8; 32], sealed: Option<Vec<u8>>) -> Result<Option<Place>, SceneReadError> {
     let current = sealed
         .map(|bytes| store.open_progress(key, bytes))
         .transpose()
@@ -114,7 +118,31 @@ async fn load(
     if current.is_some_and(|place| place.seq > MAX_PLAY_SEQUENCE) {
         return Err(SceneReadError::Unavailable);
     }
-    Ok((generation, current))
+    Ok(current)
+}
+
+// Read one bounded page in a single snapshot. Keep gaps for scenes without a
+// bookmark so a later mark cannot hide another scene's unread posts.
+pub(crate) async fn activity_marks(
+    pool: &PgPool,
+    store: &SessionStore,
+    keys: &[[u8; 32]],
+) -> Result<Vec<Option<Place>>, XrpcError> {
+    let rows: Vec<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT p.sealed FROM unnest($1::bytea[]) WITH ORDINALITY AS k(id, ord)
+         LEFT JOIN service.members_scene_progress p ON p.key_id = k.id ORDER BY k.ord",
+    )
+    .bind(keys)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| unavailable())?;
+    if rows.len() != keys.len() {
+        return Err(unavailable());
+    }
+    keys.iter()
+        .zip(rows)
+        .map(|(key, sealed)| bookmark(store, key, sealed).map_err(|_| unavailable()))
+        .collect()
 }
 
 impl ProgressReply {

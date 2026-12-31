@@ -65,6 +65,17 @@ pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request:
             Some(
                 motet_lexicons::at_motet_pilot_membership::NSID
                     | motet_lexicons::at_motet_pilot_managecharacter::NSID
+                    | motet_lexicons::at_motet_pilot_playernotes::NSID
+                    | motet_lexicons::at_motet_pilot_worldmoderation::NSID
+                    | motet_lexicons::at_motet_pilot_campaign::NSID
+                    | motet_lexicons::at_motet_pilot_characterreview::NSID
+                    | motet_lexicons::at_motet_pilot_scenetools::NSID
+                    | motet_lexicons::at_motet_pilot_gmroles::NSID
+                    | motet_lexicons::at_motet_pilot_memberactivity::NSID
+                    | motet_lexicons::at_motet_pilot_memberhistory::NSID
+                    | motet_lexicons::at_motet_pilot_rosterconsent::NSID
+                    | motet_lexicons::at_motet_pilot_convertworld::NSID
+                    | motet_lexicons::at_motet_pilot_membersceneedit::NSID
                     | motet_lexicons::at_motet_pilot_membercharacters::NSID
                     | motet_lexicons::at_motet_pilot_memberaway::NSID
                     | motet_lexicons::at_motet_pilot_memberlore::NSID
@@ -77,6 +88,9 @@ pub(crate) async fn no_store(path: Result<Path<String>, PathRejection>, request:
                     | motet_lexicons::at_motet_pilot_deleteworld::NSID
                     | motet_lexicons::at_motet_pilot_editlore::NSID
                     | motet_lexicons::at_motet_pilot_applications::NSID
+                    | motet_lexicons::at_motet_pilot_posthistory::NSID
+                    | motet_lexicons::at_motet_pilot_getpostimage::NSID
+                    | motet_lexicons::at_motet_pilot_editpost::NSID
                     | motet_lexicons::at_motet_pilot_themehistory::NSID
                     | motet_lexicons::at_motet_pilot_accountrecords::NSID
                     | motet_lexicons::at_motet_pilot_removeaccountrecord::NSID

@@ -16,6 +16,9 @@ pub struct Post {
     pub character: Option<String>,
     /// When it was written. Shown, never used for order.
     pub created_at: String,
+    /// Public JPEGs with descriptions. Edits keep them unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<super::at_motet_pilot_imagedefs::Image>>,
     /// Self-labels (content notes, spoilers): com.atproto.label.defs#selfLabels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<serde_json::Value>,
@@ -24,12 +27,24 @@ pub struct Post {
     /// The author’s assigned role in a members-only scene. Only for in-character posts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_character: Option<String>,
+    /// Other players explicitly named in the public scene’s cast. No duplicates. Edits keep this list unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<Vec<String>>,
+    /// The author’s exact NPC assignment instead of a character. In-character only. The post alone does not verify the assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc: Option<super::at_motet_pilot_scenetooldefs::Grant>,
+    /// On a public edit, the exact World admission this edit supersedes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_admission: Option<super::com_atproto_repo_strongref::StrongRef>,
     pub register: String,
     /// The exact version this post answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<super::com_atproto_repo_strongref::StrongRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<super::at_motet_pilot_dicedefs::Request>,
+    /// Explicitly answer this request with its exact roll. Public edits keep the request ID without another roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_prompt: Option<String>,
     /// The scene's record key in the World.
     pub scene: String,
     /// The World, by its DID.

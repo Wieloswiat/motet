@@ -4,23 +4,23 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Recheck current member access to a World from this owner’s creation receipt. No handle or World discovery is performed.
+/// Recheck access to a known members-only World. Setup requires the owner’s creation receipt. In play, a member with the Scenes duty can also request permission to open scenes.
 pub const NSID: &str = "at.motet.pilot.reenterMembersWorld";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReenterMembersWorldInput {
-    /// Resume on the member play page after consent. Omit to resume World setup.
+    /// Request permission to open scenes and return to play after consent. Omit to resume World setup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<String>,
-    /// World DID from the owner’s creation receipt.
+    /// World DID from the owner’s creation receipt or the member’s table.
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// An optional consent redirect or a verified member receipt. Receipt fields appear together; an empty response is not entry. Receipt access does not prove a management role.
+/// A consent redirect or verified member access (did, sceneRead and access). Only a creation receipt supplies a handle. An empty response is not entry. The World checks authority again when opening a scene.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReenterMembersWorldOutput {

@@ -1,19 +1,38 @@
 <script lang="ts">
 	import { Menu } from '@ark-ui/svelte/menu';
 	import { resolve } from '$app/paths';
+	import MemberActivity from '#lib/activity/MemberActivity.svelte';
+	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import type { at_motet_pilot_querydefs as defs } from '@motet/lexicons';
 	import { onAccountLeave } from '#lib/inbox/resource.svelte.js';
 	import { readRecentWorlds, watchHistory, type RecentWorld } from '#lib/motet/recent-worlds.js';
 	import { worldLabel } from '#lib/motet/world-name.js';
 	import { accountWorlds } from './world-switcher.js';
 
-	let { actor, current }: { actor?: string; current?: defs.World } = $props();
+	let {
+		actor,
+		current,
+		memberPlayEnabled = false
+	}: { actor?: string; current?: defs.World; memberPlayEnabled?: boolean } = $props();
+
+	let checking = $state<string>();
+	let dialog = $state<HTMLDialogElement>();
 	let open = $state(false);
 	let visits = $state.raw<RecentWorld[]>([]);
 	let yours = $state.raw<Awaited<ReturnType<typeof accountWorlds>>>();
 	let failed = $state(false);
 	const recent = $derived(visits.filter((entry) => !yours?.entries.has(entry.actor)));
 	const name = $derived(current && worldLabel(current));
+
+	$effect(() => {
+		if (!checking || actor !== checking || !memberPlayEnabled || !dialog) return;
+		dialog.showModal();
+
+		return onAccountLeave(() => {
+			dialog?.close();
+			checking = undefined;
+		});
+	});
 
 	$effect(() => {
 		if (!open) return;
@@ -44,6 +63,12 @@
 	});
 </script>
 
+<svelte:document
+	onvisibilitychange={() => {
+		if (document.hidden) checking = undefined;
+	}}
+/>
+
 {#snippet mark(label: string)}
 	<span class="m-avatar m-avatar--kind_world m-avatar--size_sm" aria-hidden="true"
 		>{label.match(/^./u)?.[0].toUpperCase()}</span
@@ -68,6 +93,9 @@
 
 <span class="m-chrome__sep" aria-hidden="true"></span>
 <Menu.Root
+	onSelect={({ value }) => {
+		if (value === 'members' && actor && memberPlayEnabled && !document.hidden) checking = actor;
+	}}
 	bind:open
 	lazyMount
 	unmountOnExit
@@ -90,6 +118,11 @@
 			data-sveltekit-preload-data="false"
 		>
 			{#if actor}
+				{#if memberPlayEnabled}
+					<Menu.Item value="members" class="m-menu__item">
+						<span class="m-icon" aria-hidden="true">lock</span>Check private activity
+					</Menu.Item>
+				{/if}
 				{#if yours?.entries.size}
 					<div class="m-menu__label">Your Worlds</div>
 					{#each yours.entries.values() as { world, notes } (world.did)}
@@ -140,7 +173,54 @@
 	</Menu.Positioner>
 </Menu.Root>
 
+{#if actor && checking === actor && memberPlayEnabled}
+	<dialog
+		bind:this={dialog}
+		aria-label="Members-only Worlds"
+		onclose={() => (checking = undefined)}
+	>
+		<div class="heading">
+			Members-only Worlds
+			<button
+				class="m-icon-button m-icon-button--variant_standard"
+				type="button"
+				aria-label="Close"
+				onclick={() => dialog?.close()}
+			>
+				<span class="m-icon" aria-hidden="true">close</span>
+			</button>
+		</div>
+		<SafetyReader {actor}>
+			<MemberActivity {actor} fromMenu />
+		</SafetyReader>
+	</dialog>
+{/if}
+
 <style>
+	dialog {
+		width: min(460px, calc(100vw - 24px));
+		box-sizing: border-box;
+		max-height: calc(100dvh - 32px);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		margin: auto;
+		padding: 12px;
+		background: var(--surface-raised);
+		color: var(--ink);
+		border: 1px solid var(--line);
+		border-radius: var(--radius-lg);
+		font: 600 16px/24px var(--font-ui);
+	}
+	dialog::backdrop {
+		background: rgb(0 0 0 / 40%);
+	}
+	.heading {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 8px;
+		margin-bottom: 8px;
+	}
 	:global(.switch-world) {
 		min-width: 44px;
 		height: 44px;

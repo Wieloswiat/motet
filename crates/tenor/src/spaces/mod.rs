@@ -222,6 +222,31 @@ pub async fn write_as_world(
     space: &SpaceUri,
     writes: Vec<SpaceWrite>,
 ) -> Result<SpaceCommitted, SpaceError> {
+    if space.space_type.as_str() != MEMBERS_SCENE
+        && crate::world::conversion(txn, &Did::new(&space.space_did))
+            .await?
+            .is_some_and(|receipt| receipt.activation.is_none() || space.space_type.as_str() == META)
+    {
+        return Err(SpaceError::Conflict);
+    }
+    write_authorized(txn, space, writes).await
+}
+
+/// The one roster replacement that commits with the conversion receipt.
+pub(crate) async fn activate_roster(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    writes: Vec<SpaceWrite>,
+) -> Result<String, SpaceError> {
+    let members = world_space(world, MEMBERS)?;
+    Ok(write_authorized(txn, &members, writes).await?.commit.rev)
+}
+
+async fn write_authorized(
+    txn: &mut Txn<'_>,
+    space: &SpaceUri,
+    writes: Vec<SpaceWrite>,
+) -> Result<SpaceCommitted, SpaceError> {
     require_live(&info_txn(txn, space).await?)?;
     let world = Did::new(&space.space_did);
     validate_authority_records(txn, &world, space, &writes).await?;
@@ -323,13 +348,31 @@ async fn commit_records(
     repo.apply_commit(prepared).await?;
     // A batch can change a member's roles and retire a role at the same time.
     // Check membership against the final records in this transaction.
+    if space.space_type.as_str() == MEMBERS
+        && ops.iter().any(|op| {
+            op.action != OpAction::Create
+                && matches!(
+                    op.collection.as_str(),
+                    Role::NSID | Permissions::NSID | AccessRecord::NSID
+                )
+        })
+    {
+        crate::scene_tools::role_changed(txn, &owner)?;
+    }
     let mut retired = BTreeSet::new();
     for op in ops {
         if op.collection == Membership::NSID {
             txn.delete(keys::invitation(&owner, &op.rkey));
+            txn.delete(keys::roster_consent(&owner, &op.rkey));
             crate::applications::supersede(txn, &owner, &op.rkey, op.action).await?;
+            crate::character_review::membership_changed(txn, &owner, &op.rkey).await?;
+            crate::campaign::membership_changed(txn, &owner, &op.rkey).await?;
+            txn.delete(keys::gm_role(&owner, &op.rkey));
             crate::away::reset(txn, &owner, &op.rkey);
         } else if op.collection == Role::NSID {
+            if op.action != OpAction::Create && matches!(op.rkey.as_str(), OWNER_ROLE | GM_ROLE | WORLD_MEMBER_ROLE) {
+                crate::gm_roles::reset(txn, &owner).await?;
+            }
             match op.action {
                 OpAction::Create => crate::away::role_created(txn, &owner, &op.rkey)?,
                 OpAction::Delete => {
@@ -342,9 +385,41 @@ async fn commit_records(
     }
     if !retired.is_empty() {
         crate::away::reconcile(txn, &owner).await?;
-        crate::applications::reconcile_retired_roles(txn, &owner, space, &retired).await?;
+        crate::campaign::reconcile(txn, &owner).await?;
+        crate::character_review::reconcile(txn, &owner).await?;
+        reconcile_retired_roles(txn, &owner, space, &retired).await?;
     }
     Ok(SpaceCommitted { commit, results })
+}
+
+// A role can disappear and return without a membership write. Clear consent
+// at loss, including on public Worlds that never saved application settings.
+async fn reconcile_retired_roles(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    members: &SpaceUri,
+    retired: &BTreeSet<String>,
+) -> Result<(), SpaceError> {
+    if crate::world::members_only_scenes(txn, world).await? {
+        return Ok(());
+    }
+    let configured = crate::management::configured(txn, world).await?;
+    if !configured && !retired.contains(WORLD_MEMBER_ROLE) {
+        return Ok(());
+    }
+    for (_, raw) in crate::membership::roster_rows(txn, world, members).await? {
+        let membership: Membership = record_value(&decode(&raw)?)?;
+        let member = &membership.member;
+        if membership.roles.iter().any(|role| retired.contains(role))
+            && access::roles_txn(txn, world, member).await?.is_empty()
+        {
+            txn.delete(keys::roster_consent(world, member));
+            if configured {
+                crate::applications::membership_lost(txn, world, member).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reject_blobs(value: &serde_json::Value) -> Result<(), SpaceError> {
@@ -643,7 +718,7 @@ pub async fn delete(txn: &mut Txn<'_>, space: &SpaceUri) -> Result<(), SpaceErro
     Ok(())
 }
 
-fn owner_access(public: bool) -> AccessRecord {
+pub(crate) fn owner_access(public: bool) -> AccessRecord {
     AccessRecord {
         public: Some(public),
         grants: vec![SpaceGrant {
@@ -664,6 +739,10 @@ pub(crate) fn bootstrap_role(display_name: &str, default: bool) -> Role {
     }
 }
 
+pub(crate) fn member_role() -> Result<SpaceWrite, SpaceError> {
+    SpaceWrite::create(Role::NSID, WORLD_MEMBER_ROLE, &bootstrap_role("World member", true))
+}
+
 pub(crate) fn owner_grant() -> GroupGrant {
     GroupGrant {
         role: OWNER_ROLE.into(),
@@ -682,33 +761,7 @@ pub(crate) fn owner_grant() -> GroupGrant {
     }
 }
 
-/// Create the opensocial creation set and Motet's GM Space inside the World
-/// creation operation. Call after keys and the public repo genesis exist.
-pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: ProfileInput) -> Result<(), SpaceError> {
-    let meta = world_space(world, META)?;
-    let members = world_space(world, MEMBERS)?;
-    let gms = world_space(world, GMS)?;
-    let meta_info = insert_info(txn, &meta, true).await?;
-    let members_info = insert_info(txn, &members, true).await?;
-    let gms_info = insert_info(txn, &gms, true).await?;
-    let members_only = crate::world::members_only_scenes(txn, world).await?;
-    let mut owner_grant = owner_grant();
-    let mut owner_roles = vec![OWNER_ROLE.into()];
-    let mut members_access = owner_access(false);
-    let mut writes = vec![
-        SpaceWrite::create(Role::NSID, OWNER_ROLE, &bootstrap_role("Owner", false))?,
-        SpaceWrite::create(Role::NSID, GM_ROLE, &bootstrap_role("GM", false))?,
-    ];
-    if members_only {
-        owner_grant.assignable.push(WORLD_MEMBER_ROLE.into());
-        owner_roles.push(WORLD_MEMBER_ROLE.into());
-        members_access.grants.push(member_read_grant(&members));
-        writes.push(SpaceWrite::create(
-            Role::NSID,
-            WORLD_MEMBER_ROLE,
-            &bootstrap_role("World member", true),
-        )?);
-    }
+pub(crate) fn bootstrap_permissions(owner_grant: GroupGrant, members_only: bool) -> Permissions {
     let mut permissions = Permissions {
         grants: vec![
             owner_grant,
@@ -732,6 +785,33 @@ pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: Pro
             grant.scopes.push(format!("rpc:{}", crate::scenes::OPEN_MEMBERS));
         }
     }
+    permissions
+}
+
+/// Create the opensocial creation set and Motet's GM Space inside the World
+/// creation operation. Call after keys and the public repo genesis exist.
+pub async fn bootstrap(txn: &mut Txn<'_>, world: &Did, owner: &Did, profile: ProfileInput) -> Result<(), SpaceError> {
+    let meta = world_space(world, META)?;
+    let members = world_space(world, MEMBERS)?;
+    let gms = world_space(world, GMS)?;
+    let meta_info = insert_info(txn, &meta, true).await?;
+    let members_info = insert_info(txn, &members, true).await?;
+    let gms_info = insert_info(txn, &gms, true).await?;
+    let members_only = crate::world::members_only_scenes(txn, world).await?;
+    let mut owner_grant = owner_grant();
+    let mut owner_roles = vec![OWNER_ROLE.into()];
+    let mut members_access = owner_access(false);
+    let mut writes = vec![
+        SpaceWrite::create(Role::NSID, OWNER_ROLE, &bootstrap_role("Owner", false))?,
+        SpaceWrite::create(Role::NSID, GM_ROLE, &bootstrap_role("GM", false))?,
+    ];
+    if members_only {
+        owner_grant.assignable.push(WORLD_MEMBER_ROLE.into());
+        owner_roles.push(WORLD_MEMBER_ROLE.into());
+        members_access.grants.push(member_read_grant(&members));
+        writes.push(member_role()?);
+    }
+    let permissions = bootstrap_permissions(owner_grant, members_only);
     let membership = Membership {
         created_at: Datetime::now().into_string(),
         member: owner.to_string(),

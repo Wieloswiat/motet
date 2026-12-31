@@ -3,11 +3,14 @@ import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { replies } from '../../../test/member-requests.js';
 import '../../app.css';
+import { notifyAccounts } from './accounts.js';
 import Membership from './Membership.svelte';
 
 const world = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
 const actor = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
 const member = 'did:plc:cccccccccccccccccccccccc';
+
+const publicStatus = { world, actor, action: 'status', membersOnly: false };
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -35,7 +38,7 @@ it('offers renewal only for the missing grant and drops stale member actions', a
 	await screen.getByRole('button', { name: 'Refresh membership' }).click();
 	await expect.element(screen.getByRole('alert')).toBeVisible();
 	await expect.element(renew).not.toBeInTheDocument();
-	expect(requests.at(-1)).toEqual({ actor, world, action: 'status' });
+	expect(requests.at(-1)).toEqual(publicStatus);
 });
 
 // A slow provider must not pull a player into the previous account's consent after a switch.
@@ -47,7 +50,7 @@ it('respects unsaved changes and abandons a pending renewal when changing accoun
 		once: true
 	});
 	await renew.click();
-	expect(requests).toEqual([{ actor, world, action: 'status' }]);
+	expect(requests).toEqual([publicStatus]);
 	const pending = Promise.withResolvers<Response>();
 	let signal: AbortSignal | null | undefined;
 	vi.stubGlobal('fetch', (_url: RequestInfo | URL, init?: RequestInit) => {
@@ -59,7 +62,11 @@ it('respects unsaved changes and abandons a pending renewal when changing accoun
 	window.dispatchEvent(new Event('motet:changing-account'));
 	expect(signal?.aborted).toBe(true);
 	pending.resolve(Response.error());
+	await expect.element(renew).not.toBeInTheDocument();
+	const checks = replies(Response.json({ error: 'OAuthSessionRequired' }, { status: 403 }));
+	notifyAccounts([{ did: actor, handle: 'player.test' }]);
 	await expect.element(renew).toBeEnabled();
+	expect(checks).toEqual([publicStatus]);
 	await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
 });
 
@@ -82,7 +89,7 @@ it('waits for a fresh invitation check after an archive and never accepts on ref
 
 	await screen.getByRole('button', { name: 'Refresh membership' }).click();
 	await expect.element(accept).toBeVisible();
-	expect(requests).toEqual([{ actor, world, action: 'status' }]);
+	expect(requests).toEqual([publicStatus]);
 	await accept.click();
 	await expect.element(screen.getByRole('status')).toHaveTextContent('You’re a member');
 	expect(requests.at(-1)).toMatchObject({ action: 'accept', revision: 'replacement' });
@@ -109,9 +116,16 @@ it('pins each decision to the displayed invitation and discards stale actions af
 	await screen.getByRole('button', { name: 'Refresh membership' }).click();
 	await expect.element(accept).toBeVisible();
 	expect(requests).toEqual([
-		{ world, actor, action: 'status' },
-		{ world, actor, action: 'decline', revision: 'original', op: expect.any(String) },
-		{ world, actor, action: 'status' }
+		publicStatus,
+		{
+			world,
+			actor,
+			action: 'decline',
+			revision: 'original',
+			membersOnly: false,
+			op: expect.any(String)
+		},
+		publicStatus
 	]);
 	await accept.click();
 	await expect.element(screen.getByText('You’re a member of this World.')).toBeVisible();
@@ -120,6 +134,7 @@ it('pins each decision to the displayed invitation and discards stale actions af
 		actor,
 		action: 'accept',
 		revision: 'replacement',
+		membersOnly: false,
 		op: expect.any(String)
 	});
 	await expect
@@ -160,6 +175,7 @@ it('removes only after confirmation and preserves the exact operation after a lo
 		member,
 		action: 'remove',
 		revision: 'original',
+		membersOnly: false,
 		op: expect.any(String)
 	});
 	expect(removals[1]).toEqual(removals[0]);
@@ -225,11 +241,11 @@ it('checks the selected account before enabling an invitation and drops it on ed
 	await invite.click();
 	await expect.element(field).toHaveValue('');
 	expect(requests).toEqual([
-		{ world, actor, action: 'status' },
+		publicStatus,
 		{ action: 'suggest', query: 'riv' },
 		{ action: 'resolve', query: hint.handle },
 		{ action: 'resolve', query: hint.handle },
-		{ action: 'invite', world, actor, member, op: expect.any(String) }
+		{ action: 'invite', world, actor, member, membersOnly: false, op: expect.any(String) }
 	]);
 });
 
@@ -256,7 +272,7 @@ it('asks Bluesky only on request, then invites the verified DID without World da
 		{ action: 'suggest', query: 'river' },
 		{ action: 'bluesky', query: 'river' },
 		{ action: 'resolve', query: hint.handle },
-		{ action: 'invite', world, actor, member, op: expect.any(String) }
+		{ action: 'invite', world, actor, member, membersOnly: false, op: expect.any(String) }
 	]);
 });
 
@@ -279,7 +295,7 @@ it('leaves only after confirmation and retries against the original membership',
 	await stay.click();
 	await expect.element(leave).toHaveFocus();
 	await leave.click();
-	expect(requests).toEqual([{ action: 'status', world, actor }]);
+	expect(requests).toEqual([publicStatus]);
 	await screen.getByRole('button', { name: 'Confirm leaving' }).click();
 	await screen.getByRole('button', { name: 'Retry change' }).click();
 	await expect.element(screen.getByText('You left this World.')).toBeVisible();
@@ -288,6 +304,7 @@ it('leaves only after confirmation and retries against the original membership',
 		actor,
 		action: 'leave',
 		revision: 'original',
+		membersOnly: false,
 		op: expect.any(String)
 	});
 	expect(requests[2]).toEqual(requests[1]);
@@ -304,7 +321,7 @@ function hideTab() {
 }
 
 const portal = { actor, world, privatePortal: true };
-const statusRequest = { world, actor, action: 'status' };
+const statusRequest = { ...publicStatus, membersOnly: true };
 
 async function renderPortal() {
 	const statuses: string[] = [];
@@ -317,6 +334,177 @@ async function renderPortal() {
 
 	return { screen, statuses };
 }
+
+// A stale public page must not show a private list, look up player labels,
+// or enable invitation actions even if an old proxy forwards a private reply.
+it.each([
+	{ ...roster, membersOnly: true, members: [{ member, revision: 'current' }] },
+	{ status: 'invited', membersOnly: true, revision: 'pending' }
+])('withholds a private $status response from a public tab', async (reply) => {
+	const requests = replies(Response.json(reply));
+	const statuses: string[] = [];
+
+	const screen = await render(Membership, {
+		world,
+		actor,
+		onstatus: (status: string) => statuses.push(status)
+	});
+
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	expect(screen.container.innerHTML).not.toContain(member);
+	expect(screen.container.innerHTML).not.toContain(world);
+	await expect
+		.element(screen.getByRole('button', { name: /invite player|accept invitation/i }))
+		.not.toBeInTheDocument();
+	expect(requests).toEqual([publicStatus]);
+	expect(statuses).toEqual(['']);
+});
+
+// A lookup in Play can find a public invitation. If the tab returns after
+// conversion it must not retry the old decision against a new audience.
+it('accepts only the displayed invitation and checks again after an audience change', async () => {
+	const invitation = { status: 'invited', membersOnly: false, revision: 'old' };
+
+	const requests = replies(
+		Response.json(invitation),
+		Response.error(),
+		Response.json({ ...invitation, membersOnly: true, revision: 'new' }),
+		Response.json({ status: 'member', membersOnly: true })
+	);
+
+	const { screen } = await renderPortal();
+	const accept = screen.getByRole('button', { name: 'Accept invitation' });
+	const retry = screen.getByRole('button', { name: 'Retry change' });
+	await accept.click();
+	await expect.element(retry).toBeVisible();
+	const show = hideTab();
+	show();
+	await expect.element(accept).toBeVisible();
+	await expect.element(retry).not.toBeInTheDocument();
+	await expect.element(screen.getByText(/current and future members/)).toBeVisible();
+	expect(requests).toEqual([
+		statusRequest,
+		{ actor, world, action: 'accept', membersOnly: false, revision: 'old', op: expect.any(String) },
+		statusRequest
+	]);
+	await accept.click();
+	await expect.element(screen.getByText('You’re a member of this World.')).toBeVisible();
+	expect(requests[3]).toMatchObject({
+		actor,
+		world,
+		action: 'accept',
+		membersOnly: true,
+		revision: 'new'
+	});
+	await expect
+		.element(screen.getByRole('button', { name: 'Check roster sharing' }))
+		.not.toBeInTheDocument();
+});
+
+// A public roster is still account-bound. A stale success during the switch
+// must not reveal invitees or leave owner controls enabled for a second player.
+it('conceals the public roster during an account switch until the same owner is checked', async () => {
+	const owner = { ...roster, invitations: [{ member, revision: 'invited' }] };
+	replies(Response.json(owner), Response.json([hint]));
+	const screen = await render(Membership, { actor, world });
+	await expect.element(screen.getByText('@river.example')).toBeVisible();
+	const late = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => late.promise);
+	await screen.getByRole('button', { name: 'Refresh membership' }).click();
+	window.dispatchEvent(new Event('motet:changing-account'));
+	expect(screen.container.innerHTML).not.toContain(member);
+	expect(screen.container.querySelector('input')).toBeNull();
+	notifyAccounts([hint]);
+	late.resolve(Response.json(owner));
+	await new Promise(requestAnimationFrame);
+	expect(screen.container.innerHTML).not.toContain(actor);
+	expect(screen.container.innerHTML).not.toContain(member);
+	const checks = replies(Response.json(roster));
+	notifyAccounts([{ did: actor, handle: 'player.test' }]);
+	await expect.element(screen.getByRole('combobox')).toBeVisible();
+	expect(checks).toEqual([publicStatus]);
+});
+
+// A public member can still leave when members-only play is disabled.
+// A public roster reply alone must not offer consent to a disabled conversion.
+it('offers roster sharing only when members-only play is enabled', async () => {
+	replies(Response.json({ status: 'member', membersOnly: false, revision: 'current' }));
+	const screen = await render(Membership, { actor, world, privatePlay: false });
+	const share = screen.getByRole('button', { name: 'Check roster sharing' });
+	await expect.element(screen.getByRole('button', { name: 'Leave World' })).toBeVisible();
+	await expect.element(share).not.toBeInTheDocument();
+	await screen.rerender({ privatePlay: true });
+	await expect.element(share).toBeEnabled();
+});
+
+// A hide unmounts sharing controls. A matching membership alone must not restore the
+// permission or let the next click issue a second operation against the same revisions.
+it('recovers the exact interrupted roster choice only after rechecking both revisions', async () => {
+	const membership = { status: 'member', membersOnly: false, revision: 'current' };
+
+	const initial = {
+		actor,
+		world,
+		rosterRevision: '3jzfcijpj2z2a',
+		revision: 'none',
+		consented: false
+	};
+
+	const allowed = { ...initial, revision: '3jzfcijpj2z2b', consented: true };
+	replies(Response.json(membership), Response.json(initial));
+	const screen = await render(Membership, { actor, world, privatePlay: true });
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	const check = button('Check roster sharing');
+	const retry = button('Retry allowing roster sharing');
+	await check.click();
+	await expect.element(button('Allow roster sharing')).toBeEnabled();
+
+	const late = Promise.withResolvers<Response>();
+	const sent = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() => late.promise);
+	vi.stubGlobal('fetch', sent);
+	await button('Allow roster sharing').click();
+	const write = sent.mock.calls[0][1];
+	const original = await new Request(location.href, write).json();
+	const show = hideTab();
+	expect(write.signal?.aborted).toBe(true);
+
+	const requests = replies(
+		Response.json(membership),
+		Response.json(initial),
+		Response.json(allowed)
+	);
+
+	show();
+	late.resolve(Response.json(allowed));
+	await expect.element(check).toBeVisible();
+	await expect.element(retry).not.toBeInTheDocument();
+	await check.click();
+	await retry.click();
+	await expect.element(button('Withdraw permission')).toBeVisible();
+	expect(requests).toEqual([publicStatus, { actor, world, action: 'status' }, original]);
+});
+
+// A modal alone leaves the previous account's invitations visible. Clearing
+// only on sign-out would leave the new account looking at the old roster.
+it('removes private players when a switch starts and ignores pending replies', async () => {
+	replies(
+		Response.json({ ...roster, membersOnly: true, invitations: [{ member, revision: 'invited' }] }),
+		Response.json([hint])
+	);
+	const { screen } = await renderPortal();
+	await expect.element(screen.getByText('@river.example')).toBeVisible();
+	const pending = Promise.withResolvers<Response>();
+	vi.stubGlobal('fetch', () => pending.promise);
+	await screen.getByRole('button', { name: 'Refresh membership' }).click();
+	window.dispatchEvent(new Event('motet:changing-account'));
+	expect(screen.container.innerHTML).not.toContain(member);
+	pending.resolve(Response.json({ ...roster, membersOnly: true }));
+	await new Promise(requestAnimationFrame);
+	expect(screen.container.innerHTML).not.toContain(world);
+	await expect
+		.element(screen.getByRole('button', { name: 'Invite player' }))
+		.not.toBeInTheDocument();
+});
 
 // A recheck during scene setup could close the editor. A disabled roster must still disappear on hide.
 it('conceals the roster and invite target until setup ends and the owner is checked again', async () => {
@@ -429,7 +617,14 @@ it('allows only the exact interrupted change after a successful visible check', 
 	await expect.element(leave).not.toBeInTheDocument();
 	expect(requests).toEqual([
 		statusRequest,
-		{ world, actor, action: 'leave', revision: 'original', op: expect.any(String) },
+		{
+			world,
+			actor,
+			action: 'leave',
+			membersOnly: true,
+			revision: 'original',
+			op: expect.any(String)
+		},
 		statusRequest,
 		statusRequest
 	]);

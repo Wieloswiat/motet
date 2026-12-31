@@ -42,7 +42,7 @@ async fn read(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
     {
         return Err(invalid("theme history request"));
     }
-    let (_, current) = Box::pin(management::current_settings(
+    let (target, current) = Box::pin(management::current_settings(
         &state,
         &session,
         &input,
@@ -51,8 +51,15 @@ async fn read(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
     ))
     .await?;
     let history = earlier(&state.pool, current, &form.revision).await?;
-    // A grant can be revoked while the tenor or the projection is answering.
-    management::session(&state, &caller, &input, &form.actor).await?;
+    session
+        .delegation()
+        .check(
+            &state,
+            &target,
+            motet_lexicons::at_motet_pilot_play_manageworld::NSID,
+            crate::writes::world::release::Access::History(&form.world),
+        )
+        .await?;
     Ok(scene_response(ThemeHistoryOutput {
         world: form.world,
         revision: form.revision,
@@ -104,7 +111,9 @@ async fn earlier(pool: &PgPool, settings: Settings, revision: &str) -> Result<Ve
         r#"SELECT h.rev, h.cid, h.record::text AS record
            FROM worlds w
            JOIN projection.records c ON c.uri = 'at://' || w.did || '/at.motet.pilot.worldConfig/self'
-           LEFT JOIN projection.version_deletions d ON d.uri = c.uri
+           LEFT JOIN LATERAL (
+               SELECT rev FROM projection.version_deletions WHERE uri = c.uri ORDER BY rev DESC LIMIT 1
+           ) d ON true
            LEFT JOIN LATERAL (
                SELECT v.rev, v.cid, v.record FROM projection.observed_versions v
                WHERE v.uri = c.uri AND v.rev < c.rev AND v.rev > coalesce(d.rev, '')

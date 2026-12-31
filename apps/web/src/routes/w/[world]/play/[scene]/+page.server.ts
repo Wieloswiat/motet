@@ -4,9 +4,13 @@ import { XrpcError } from '#lib/api.js';
 import { serverQuery } from '#lib/server/appview.js';
 import { publicWorld } from '../../world.server.js';
 import { cursorBefore, parsePlace } from '../reading.js';
-import type { PageServerLoad } from './$types';
+import type { PageServerLoadEvent } from './$types';
 
-export const load: PageServerLoad = async ({ request, params, url }) => {
+export async function load({
+	request,
+	params,
+	url
+}: Pick<PageServerLoadEvent, 'request' | 'params' | 'url'>) {
 	const from = parsePlace(url.searchParams.get('from'));
 	const requestedCharacter = url.searchParams.get('character');
 	let scenePage: at_motet_pilot_getscene.GetSceneOutput | null = null;
@@ -36,4 +40,4 @@ export const load: PageServerLoad = async ({ request, params, url }) => {
 		sceneKey: params.scene,
 		returnTo: url.pathname + url.search
 	};
-};
+}

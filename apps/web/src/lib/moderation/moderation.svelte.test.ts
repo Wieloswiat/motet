@@ -91,6 +91,54 @@ it('requires operator disclosure and retries only the pinned public post on a ph
 	await expect.element(trigger).toHaveFocus();
 });
 
+// Missing pins also describe an account report. Never confirm the wrong case or
+// reuse the original excerpt once the post is no longer public.
+it('accepts a hidden post receipt only for the same operation with both pins withheld', async () => {
+	const hidden = { ...report, uri: undefined, cid: undefined };
+	const requests: string[] = [];
+	const accounts: (string | null)[] = [];
+	vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+		if (input.endsWith('moderationSafety')) return Response.json(safety);
+		const request = new Request(new URL(input, location.origin), init);
+		accounts.push(request.headers.get('X-Motet-Account'));
+		requests.push(await request.text());
+		const { op } = JSON.parse(requests[0]);
+
+		switch (requests.length) {
+			case 1:
+				return Response.json({ reports: [hidden] });
+			case 2:
+				return Response.json({ op: crypto.randomUUID(), reports: [hidden] });
+			case 3:
+				return Response.json({ op, reports: [{ ...hidden, cid: post.cid }] });
+			case 4:
+				return Response.json({ op, reports: [{ ...report, cid: 'another' }] });
+			default:
+				return Response.json({ op, reports: [hidden] });
+		}
+	});
+
+	const screen = await render(ReportDialog, {
+		actor,
+		subject,
+		post: { ...post, excerpt: 'Original excerpt' }
+	});
+
+	await screen.getByRole('button', { name: 'Report post' }).click();
+	await screen.getByRole('radio', { name: /rules/ }).click();
+	await screen.getByRole('checkbox', { name: 'Send only to Motet moderation' }).click();
+	await screen.getByRole('textbox').fill('Review this version');
+	await screen.getByRole('button', { name: 'Send report' }).click();
+
+	for (let i = 0; i < 4; i++) await screen.getByRole('button', { name: 'Retry report' }).click();
+
+	const sent = screen.getByRole('dialog', { name: 'Report sent' });
+	await expect.element(sent).toBeVisible();
+	expect(sent.element().textContent).not.toMatch(/Original excerpt|bafyversion|at:\/\//);
+	expect(accounts).toEqual(Array(5).fill(actor));
+	expect(requests).toEqual(Array(5).fill(requests[0]));
+});
+
 // Emoji and accents make the byte, grapheme and UTF-16 limits disagree.
 it('accepts 2,000 graphemes and 8,000 bytes independently, but never one more', () => {
 	const combined = 'e\u0301\u0308'.repeat(1600);

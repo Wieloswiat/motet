@@ -1,0 +1,87 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.campaign",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read or change one audience of a World’s campaign as the active player. Select gm only for notes shared with the owner and Lore editors. Supply an operation key for each change. Retry with the same input to see the current first page. Use pinned with audience members, no cursor or operation key, for the three most recently updated pinned announcements, newest first.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "membersOnly", "action", "audience"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["list", "pinned", "create", "save", "delete", "rsvp"]
+						},
+						"audience": {
+							"type": "string",
+							"enum": ["members", "gm"]
+						},
+						"cursor": {
+							"type": "string",
+							"format": "tid"
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key",
+							"maxLength": 128
+						},
+						"id": {
+							"type": "string",
+							"format": "tid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						},
+						"content": {
+							"type": "ref",
+							"ref": "at.motet.pilot.campaignDefs#content"
+						},
+						"answer": {
+							"type": "string",
+							"enum": ["yes", "no", "maybe", "clear"]
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.campaignDefs#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

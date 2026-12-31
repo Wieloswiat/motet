@@ -10,7 +10,7 @@ pub const NSID: &str = "at.motet.pilot.createPost";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePostInput {
-    /// Refuse a changed session before publishing a saved draft.
+    /// The expected author’s DID. For images, mentions, npc or rollPrompt, supply both author and X-Motet-Account matching the signed-in browser account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     /// Typst source.
@@ -18,6 +18,15 @@ pub struct CreatePostInput {
     /// An in-character post may name a character from this author's public repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character: Option<String>,
+    /// Public JPEGs with descriptions. Requires author and the matching X-Motet-Account header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<super::at_motet_pilot_imagedefs::Upload>>,
+    /// Up to eight other players in the cast to notify. Requires author and the matching X-Motet-Account header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<Vec<String>>,
+    /// The author’s exact NPC assignment instead of a character. In-character only. The post alone does not verify the assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc: Option<super::at_motet_pilot_scenetooldefs::Grant>,
     /// An author-chosen TID, reused for retries of the same post and used as its record key.
     pub op: String,
     pub register: String,
@@ -26,6 +35,9 @@ pub struct CreatePostInput {
     pub reply: Option<super::com_atproto_repo_strongref::StrongRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<super::at_motet_pilot_dicedefs::Request>,
+    /// Explicitly answer this request with its exact roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_prompt: Option<String>,
     pub scene: String,
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.

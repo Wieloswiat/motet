@@ -14,15 +14,23 @@
 	import { clearOnLeave } from '#lib/moderation/api.js';
 	import LocalChoice from '#lib/components/LocalChoice.svelte';
 	import RenewSession from '#lib/components/RenewSession.svelte';
-	import { changedChoices, memberCharacters, type CastChoice } from './characters.js';
+	import { changedChoices, type CastChoice } from './characters.js';
 	import CharacterList from './CharacterList.svelte';
 	import CastPicker from './CastPicker.svelte';
 
 	let {
 		world,
 		actor,
+		checkDuty,
+		onDenied,
 		onrecheck
-	}: { world: string; actor: string; onrecheck: () => Promise<void> } = $props();
+	}: {
+		world: string;
+		actor: string;
+		checkDuty?: () => Promise<boolean>;
+		onDenied?: () => void;
+		onrecheck: () => Promise<void>;
+	} = $props();
 
 	let phase = $state<'closed' | 'draft' | 'review' | 'opened' | 'left'>('closed');
 	const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -79,8 +87,25 @@
 		hidden = 'draft';
 	}
 
-	function failed(status: number) {
-		if ([401, 403, 404].includes(status)) suspend();
+	function lostAccess(error?: XrpcError) {
+		if (!error) return false;
+
+		if (error.status === 401 || error.error === 'AuthRequired') {
+			window.dispatchEvent(new Event('motet:stale-account'));
+
+			return true;
+		}
+
+		if (error.status !== 403 && error.status !== 404) return false;
+
+		if (!['OAuthSessionRequired', 'WorldSceneOpenConsentRequired'].includes(error.error))
+			onDenied?.();
+
+		return true;
+	}
+
+	function failed(error?: XrpcError) {
+		if (lostAccess(error)) suspend();
 		else if (!suspended && (roles.length || cast.length > 1)) {
 			// An uncertain outcome is not a denial. Recheck assignments before editing them.
 			choosing = false;
@@ -88,7 +113,8 @@
 		}
 	}
 
-	function directoryFailed(issue: string, needsRenewal: boolean) {
+	function directoryFailed(issue: string, needsRenewal: boolean, error?: XrpcError) {
+		lostAccess(error);
 		suspend();
 		message = issue;
 		renew = needsRenewal;
@@ -160,23 +186,27 @@
 	async function checkRoles(): Promise<boolean> {
 		if (checking || signal.aborted || !sameWorld || document.hidden) return false;
 		const generation = accessGeneration;
+
+		const current = () =>
+			!signal.aborted && !document.hidden && sameWorld && generation === accessGeneration;
+
 		checking = true;
 		choosing = false;
 		message = '';
 		renew = false;
 
 		try {
-			if (!roles.length) {
-				// No remaining selections means changedChoices wouldn't check access.
-				const page = await memberCharacters({ action: 'list', world, actor }, signal);
+			const changed = await changedChoices(
+				world,
+				actor,
+				roles,
+				signal,
+				checkDuty ? 'delegate' : 'owner'
+			);
 
-				if (!page.owner || page.archived) throw new Error('Cannot open a scene');
-			}
+			if (checkDuty && current() && !(await checkDuty())) throw new Error('Cannot open a scene');
 
-			const changed = await changedChoices(world, actor, roles, signal);
-
-			if (signal.aborted || document.hidden || !sameWorld || generation !== accessGeneration)
-				return false;
+			if (!current()) return false;
 			stale = changed;
 			hidden = undefined;
 
@@ -185,7 +215,8 @@
 				? 'A character changed. Retrying will check the original opening.'
 				: 'A character changed or is no longer available. Choose the updated character or remove the selection.';
 		} catch (error) {
-			if (signal.aborted) return false;
+			if (!current()) return false;
+			lostAccess(error instanceof XrpcError ? error : undefined);
 			suspend();
 			renew = error instanceof XrpcError && error.error === 'OAuthSessionRequired';
 			message = 'Couldn’t verify access. Check your World access and try again.';
@@ -243,7 +274,7 @@
 		message = '';
 
 		try {
-			if (roles.length && !(await checkRoles())) return;
+			if ((roles.length || checkDuty) && !(await checkRoles())) return;
 
 			if (!sameWorld || signal.aborted || concealed) return;
 			const members = cast.filter((member) => member !== actor);
@@ -268,8 +299,8 @@
 			directoryLabel = label;
 			show('review');
 		} catch (error) {
-			if (signal.aborted) return;
-			failed(error instanceof XrpcError ? error.status : 0);
+			if (signal.aborted || !sameWorld) return;
+			failed(error instanceof XrpcError ? error : undefined);
 			message =
 				error instanceof XrpcError && error.status === 400 && error.error === 'InvalidRequest'
 					? 'Check the title, directory label and cast.'
@@ -314,16 +345,16 @@
 			if (canView && opening.read(owner) === attempt) opening.write(owner, null);
 			show('opened');
 		} catch (error) {
-			if (signal.aborted) return;
+			if (signal.aborted || !sameWorld) return;
 
-			failed(error instanceof XrpcError ? error.status : 0);
+			failed(error instanceof XrpcError ? error : undefined);
 			const code = error instanceof XrpcError ? error.error : '';
 
 			// A refusal on retry cannot settle an earlier lost reply.
 			canRevise =
 				firstAttempt &&
 				error instanceof XrpcError &&
-				((roles.length > 0 && code === 'Conflict' && error.status === 409) ||
+				(((roles.length > 0 || cast.length > 1) && code === 'Conflict' && error.status === 409) ||
 					((roles.length > 0 || turnDays !== undefined) &&
 						code === 'NotSupported' &&
 						error.status === 501));
@@ -347,8 +378,10 @@
 			} else if (roles.length && (code === 'Conflict' || code === 'NotFound')) {
 				message =
 					'A character or its player may have changed. Check member access in another tab before choosing the cast again.';
-			} else if (code === 'AuthRequired') {
-				message = 'Check your account before retrying this opening.';
+			} else if (cast.length > 1 && code === 'Conflict') {
+				message = canRevise
+					? 'Check that everyone in the cast can join this scene.'
+					: 'We couldn’t confirm the scene. Check your scenes before trying again.';
 			} else if (code === 'Forbidden') {
 				message = 'This account does not have permission to open a scene here.';
 			} else if (code === 'ContinuationInUse') {
@@ -489,8 +522,8 @@
 					{#if !suspended}
 						<legend>Cast</legend>
 						<p class="m-field__help">
-							World members can read. Only the cast can post. The cast and character assignments are
-							fixed when you open the scene.
+							World members can read. Only the cast can post. You can change the cast and character
+							assignments later.
 						</p>
 						{#if turnDays}
 							<p class="m-field__help">
@@ -514,6 +547,7 @@
 								disabled={busy}
 								selected={roles}
 								onselect={addRole}
+								onArchive={() => directoryFailed('This World is archived.', false)}
 								onfailure={directoryFailed}
 							/>
 						{/if}

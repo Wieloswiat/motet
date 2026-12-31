@@ -4,7 +4,7 @@ use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use object_store::memory::InMemory;
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
@@ -57,17 +57,16 @@ async fn json_body(response: Response) -> Value {
 
 async fn report(pool: &PgPool, moderators: &Moderators, body: &Value) -> Result<Value, XrpcError> {
     let actor = body["actor"].as_str().unwrap();
-    let result = reports::handle(pool, moderators, &session(actor), &request(actor, body)).await?;
+    let mut tx = pool.begin().await.unwrap();
+    let result = reports::handle(&mut tx, moderators, actor, &request(actor, body)).await?;
+    tx.commit().await.unwrap();
     Ok(json_body(result).await)
 }
 
 /// The registry also accepts service tokens. A bearer, a missing pin or a
 /// stale page must not read another account's filters or review its queue.
-#[tokio::test]
-async fn only_the_pinned_browser_account_can_moderate_or_change_filters() {
-    let pool = PgPoolOptions::new()
-        .connect_lazy("postgres://127.0.0.1:1/unused")
-        .unwrap();
+#[test]
+fn only_the_pinned_browser_account_can_moderate_or_change_filters() {
     let moderators = Moderators::new(OPERATOR).unwrap();
     let service = Caller::Service {
         did: OPERATOR.into(),
@@ -89,8 +88,8 @@ async fn only_the_pinned_browser_account_can_moderate_or_change_filters() {
         assert_eq!(account(&session(OPERATOR), &input), Err(XrpcError::AuthRequired));
         input.headers.insert("x-motet-account", HeaderValue::from_static(OTHER));
         let stale = match action {
-            "list" => reports::handle(&pool, &moderators, &session(OTHER), &input).await,
-            _ => safety::handle(&pool, &session(OTHER), &input).await,
+            "list" => reports::parse(&moderators, OTHER, &input).map(|_| ()),
+            _ => safety::parse(OTHER, &input).map(|_| ()),
         };
         drop(input);
         assert_eq!(stale.unwrap_err(), forbidden());
@@ -102,17 +101,17 @@ async fn only_the_pinned_browser_account_can_moderate_or_change_filters() {
         if action != "list" {
             body["id"] = json!(Uuid::new_v4());
         }
-        assert_eq!(report(&pool, &moderators, &body).await.unwrap_err(), forbidden());
+        assert_eq!(
+            reports::parse(&moderators, OTHER, &request(OTHER, &body)).unwrap_err(),
+            forbidden()
+        );
     }
 }
 
 /// An old or malicious form must not silently reroute a report, downgrade a
 /// malformed post to an account, or echo the note in a validation error.
-#[tokio::test]
-async fn recipient_reason_and_exact_subject_are_not_optional_hints() {
-    let pool = PgPoolOptions::new()
-        .connect_lazy("postgres://127.0.0.1:1/unused")
-        .unwrap();
+#[test]
+fn recipient_reason_and_exact_subject_are_not_optional_hints() {
     let moderators = Moderators::new(OPERATOR).unwrap();
     for (field, value) in [
         ("recipient", json!("world")),
@@ -133,7 +132,9 @@ async fn recipient_reason_and_exact_subject_are_not_optional_hints() {
     ] {
         let mut body = complaint();
         body[field] = value;
-        assert_eq!(report(&pool, &moderators, &body).await.unwrap_err(), invalid());
+        let result = reports::parse(&moderators, REPORTER, &request(REPORTER, &body))
+            .and_then(|(form, _)| reports::filing(&form).map(|_| ()));
+        assert_eq!(result, Err(invalid()));
     }
 }
 
@@ -255,8 +256,8 @@ fn record(did: &str, collection: &str, key: &str, value: &Value) -> Event {
 }
 
 /// Valid personal records are not necessarily public scene posts. Checking
-/// just the URI or revalidating retries would report the wrong version or
-/// lose a receipt after the World cuts off public reads.
+/// just the current URI could expose a restricted pin after an edit. Losing
+/// that pin must not lose the case or give another reporter its operation ID.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
 async fn a_post_report_needs_the_exact_public_admission_only_once() {
@@ -297,12 +298,44 @@ async fn a_post_report_needs_the_exact_public_admission_only_once() {
     let receipt = report(&pool, &moderators, &request).await.unwrap();
     assert_eq!(receipt["reports"][0]["cid"], cid);
     assert!(!receipt.to_string().contains("public prose"));
+    let mut moved = record(
+        SUBJECT,
+        "at.motet.pilot.post",
+        "3l22222222222",
+        &json!({"world":OPERATOR}),
+    );
+    if let Event::Record(r) = &mut moved {
+        r.rev = "3l22222222223".into();
+        r.action = Action::Update;
+    }
+    indexer.ingest(&[moved]).await.unwrap();
+    assert_eq!(report(&pool, &moderators, &request).await.unwrap(), receipt);
     sqlx::query("INSERT INTO service.public_post_cutoff (world, started, reads_restricted) VALUES ($1,'{}',true)")
         .bind(OTHER)
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(report(&pool, &moderators, &request).await.unwrap(), receipt);
+    let id = &receipt["reports"][0]["id"];
+    let retry = report(&pool, &moderators, &request).await.unwrap();
+    assert_eq!(retry["op"], request["op"]);
+    assert_eq!(&retry["reports"][0]["id"], id);
+    assert!(retry["reports"][0].get("uri").is_none());
+    assert!(retry["reports"][0].get("cid").is_none());
+    for query in [
+        json!({"actor":REPORTER,"action":"history"}),
+        json!({"actor":OPERATOR,"action":"list"}),
+        json!({"actor":OPERATOR,"action":"read","id":id}),
+        json!({"actor":OPERATOR,"action":"resolve","id":id}),
+    ] {
+        let response = report(&pool, &moderators, &query).await.unwrap();
+        let case = &response["reports"][0];
+        assert_eq!(&case["id"], id);
+        assert!(response.get("op").is_none());
+        assert!(case.get("uri").is_none() && case.get("cid").is_none());
+        if query["action"] == "read" {
+            assert_eq!(case["note"], SECRET);
+        }
+    }
     request["op"] = json!(Uuid::new_v4());
     assert_eq!(
         report(&pool, &moderators, &request).await.unwrap_err(),
@@ -312,7 +345,9 @@ async fn a_post_report_needs_the_exact_public_admission_only_once() {
 
 async fn safety_request(pool: &PgPool, body: &Value) -> Result<Value, XrpcError> {
     let actor = body["actor"].as_str().unwrap();
-    let result = safety::handle(pool, &session(actor), &request(actor, body)).await?;
+    let mut tx = pool.begin().await.unwrap();
+    let result = safety::handle(&mut tx, actor, &request(actor, body)).await?;
+    tx.commit().await.unwrap();
     Ok(json_body(result).await)
 }
 

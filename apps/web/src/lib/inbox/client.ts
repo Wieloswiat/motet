@@ -4,11 +4,19 @@ import {
 	at_motet_pilot_inboxsettings as settings,
 	at_motet_pilot_inboxupdate as update
 } from '@motet/lexicons';
-import { query } from '#lib/api.js';
+import { procedure, query } from '#lib/api.js';
 
 export type Inbox = inbox.InboxOutput;
 
 export type Item = inbox.Item;
+
+export function postKind(item: Item) {
+	if (item.kind === 'reply') return { label: 'Reply to you', icon: 'reply' };
+
+	if (item.kind === 'mention') return { label: 'Mentioned you', icon: 'alternate_email' };
+
+	return { label: 'Post', icon: 'forum' };
+}
 
 export type Settings = settings.InboxSettingsOutput;
 
@@ -23,6 +31,7 @@ export type Patch = Pick<
 	| 'level'
 	| 'player'
 	| 'watching'
+	| 'mentions'
 	| 'email'
 	| 'push'
 	| 'quietStart'
@@ -66,14 +75,23 @@ async function get<T extends { actor: string }>(
 	return result;
 }
 
-export function messages(
+export async function messages(
 	actor: string,
 	signal: AbortSignal,
-	filter: Filter,
+	filter: Filter | 'needsUnread',
 	cursor?: string,
 	limit = 25
 ): Promise<Inbox> {
-	return get(actor, signal, inbox.InboxNsid, { filter, cursor, limit });
+	const page = await get<Inbox>(actor, signal, inbox.InboxNsid, { filter, cursor, limit });
+
+	// Don’t label ordinary posts as alerts if an older server ignored the filter.
+	if (
+		filter === 'needsUnread' &&
+		page.items.some((item) => item.read || (item.kind !== 'reply' && item.kind !== 'mention'))
+	)
+		throw new Error('Inbox returned unexpected posts');
+
+	return page;
 }
 
 export function preferences(actor: string, signal: AbortSignal): Promise<Settings> {
@@ -82,19 +100,14 @@ export function preferences(actor: string, signal: AbortSignal): Promise<Setting
 
 export async function change(actor: string, signal: AbortSignal, patch: Change) {
 	const method = 'read' in patch ? read.InboxReadNsid : update.InboxUpdateNsid;
-	const init = request(actor, signal);
 	const input: read.InboxReadInput | update.InboxUpdateInput = { ...patch, actor };
 
-	const response = await fetch(`/xrpc/${method}`, {
-		...init,
-		method: 'POST',
-		referrerPolicy: 'origin',
-		headers: { ...init.headers, 'content-type': 'application/json' },
-		body: JSON.stringify(input)
-	});
-
-	if (!response.ok) throw new Error('Inbox change failed');
-	const result: read.InboxReadOutput | update.InboxUpdateOutput = await response.json();
+	const result = await procedure<typeof input, read.InboxReadOutput | update.InboxUpdateOutput>(
+		method,
+		input,
+		AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+		actor
+	);
 
 	if (result.actor !== actor || result.ok !== true) throw new Error('Inbox change not confirmed');
 }

@@ -8,6 +8,7 @@ import { notifyAccounts } from '#lib/components/accounts.js';
 import InboxLink from '#lib/inbox/InboxLink.svelte';
 import SceneNotifications from '#lib/inbox/SceneNotifications.svelte';
 import WorldNotifications from '#lib/inbox/WorldNotifications.svelte';
+import Home from '../+page.svelte';
 import Notifications from '../settings/Notifications.svelte';
 import Inbox from './Inbox.svelte';
 
@@ -262,11 +263,11 @@ it('rechecks the badge on a remote safety change but not after account departure
 	try {
 		const screen = await render(InboxLink, { did });
 		const badge = screen.getByRole('link');
-		await expect.element(badge).toHaveAccessibleName('Inbox, 2 unread replies');
+		await expect.element(badge).toHaveAccessibleName('Inbox, 2 unread replies and mentions');
 		remote.postMessage('changed');
 		await expect.element(badge).toHaveAccessibleName('Inbox');
 		checked.resolve(replies(1));
-		await expect.element(badge).toHaveAccessibleName('Inbox, 1 unread reply');
+		await expect.element(badge).toHaveAccessibleName('Inbox, 1 unread reply or mention');
 		window.dispatchEvent(new Event('motet:stale-account'));
 		window.dispatchEvent(new Event('motet:safety-changed'));
 		await expect.element(badge).toHaveAccessibleName('Inbox');
@@ -287,7 +288,7 @@ it('accepts fresh Inbox counts after the same reader returns, not while merely s
 	const header = await render(InboxLink, { did });
 	const badge = header.getByRole('link', { name: /^Inbox/ });
 	const feed = await render(Inbox, { did });
-	await expect.element(badge).toHaveAccessibleName('Inbox, 2 unread replies');
+	await expect.element(badge).toHaveAccessibleName('Inbox, 2 unread replies and mentions');
 	window.dispatchEvent(new Event('motet:stale-account'));
 	await expect.element(badge).toHaveAccessibleName('Inbox');
 	notifyAccounts([other, reader]);
@@ -300,9 +301,34 @@ it('accepts fresh Inbox counts after the same reader returns, not while merely s
 	unread = 1;
 	notifyAccounts([reader]);
 	await feed.getByRole('button', { name: 'Refresh' }).click();
-	await expect.element(badge).toHaveAccessibleName('Inbox, 1 unread reply');
+	await expect.element(badge).toHaveAccessibleName('Inbox, 1 unread reply or mention');
 	window.dispatchEvent(new Event('pagehide'));
 	await expect.element(badge).toHaveAccessibleName('Inbox');
+});
+
+// An aborted save can finish after the account guard has verified a fresh visit.
+it('hides posts on a failed account check and ignores a late refusal after explicit refresh', async () => {
+	const mark = Promise.withResolvers<Response>();
+	let saves = 0;
+	inboxResponses((_url, init) => {
+		if (init.method !== 'POST') return replies(1);
+		saves++;
+
+		return mark.promise;
+	});
+	const screen = await render(Inbox, { did });
+	const link = screen.getByRole('link', { name: /Arrival/ });
+	await expect.element(link).toBeVisible();
+	await screen.getByRole('button', { name: 'Mark all posts as read' }).click();
+	window.dispatchEvent(new Event('motet:account-check-failed'));
+	expect(document.body.textContent).not.toContain(item.excerpt);
+	notifyAccounts([{ did, handle: 'reader.test' }]);
+	await screen.getByRole('button', { name: 'Refresh' }).click();
+	await expect.element(link).toBeVisible();
+	mark.resolve(new Response(null, { status: 401 }));
+	await new Promise(requestAnimationFrame);
+	await expect.element(link).toBeVisible();
+	expect(saves).toBe(1);
 });
 
 // A deep link without a place would strand readers on page one. Reading must not close a task.
@@ -482,4 +508,164 @@ it('saves quiet hours only, preserving the selected zone and delivery consent', 
 	expect(writes.map((body) => JSON.parse(body))).toEqual([
 		{ actor: did, quietStart: '23:30', quietEnd: '06:30', timeZone: 'Europe/Warsaw' }
 	]);
+});
+
+// A legacy server may silently ignore a new preference. It must not appear enabled,
+// and retrying after a fresh read must never opt into mail or change watches.
+it('requires readback of public mention consent and changes only that choice', async () => {
+	const writes: string[] = [];
+	let mentions: boolean | undefined;
+
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url === '/oauth/inbox-email') return Response.json({ actor: did, state: 'unavailable' });
+
+		if (new Headers(init.headers).get('X-Motet-Account') !== did) return Response.error();
+
+		if (init.method !== 'POST') return Response.json({ ...settings, mentions });
+		writes.push(String(init.body));
+
+		return Response.json({ actor: did, ok: true });
+	});
+
+	const screen = await render(Notifications, { did });
+	const toggle = screen.getByRole('switch', { name: 'Highlight public mentions' });
+	await toggle.click();
+	await expect.element(screen.getByRole('alert')).toHaveTextContent(/Could not confirm/);
+	mentions = true;
+	await screen.getByRole('button', { name: 'Refresh' }).click();
+	await expect.element(toggle).toBeChecked();
+	mentions = false;
+	await toggle.click();
+	await expect.element(toggle).not.toBeChecked();
+	expect(writes.map((body) => JSON.parse(body))).toEqual([
+		{ actor: did, mentions: true },
+		{ actor: did, mentions: false }
+	]);
+});
+
+const mention = { ...item, id: 'b'.repeat(64), kind: 'mention', title: 'After dark', seq: 173 };
+
+// Treating a mention as an ordinary post hides it from Needs you. Reusing the
+// reply ID to mark it read would also dismiss the wrong place.
+it('links and marks a mention independently of a reply in the same scene', async () => {
+	const writes: string[] = [];
+
+	inboxResponses((_url, init) => {
+		if (init.method === 'POST') {
+			writes.push(String(init.body));
+
+			return Response.json({ actor: did, ok: true });
+		}
+
+		const unread = writes.length ? 1 : 2;
+
+		return Response.json({
+			actor: did,
+			counts: { all: unread, needs: unread, player: unread, watching: 0, unread },
+			items: [item, { ...mention, read: !!writes.length }]
+		});
+	});
+
+	const screen = await render(Inbox, { did });
+	const needs = screen.getByRole('button', { name: /Needs you/ });
+	await expect.element(needs).toHaveTextContent('2');
+	await needs.click();
+	const link = screen.getByRole('link', { name: /Mentioned you.*After dark/ });
+	await expect
+		.element(link)
+		.toHaveAttribute('href', '/w/did%3Aplc%3Aworld/play/crossroads?from=3:173');
+	await screen.getByRole('button', { name: /Notifications for After dark/ }).click();
+	await screen.getByRole('menuitem', { name: 'Mark as read', exact: true }).click();
+	await expect.element(needs).toHaveTextContent('1');
+	await expect.element(link).not.toHaveTextContent('Unread:');
+	await expect
+		.element(screen.getByRole('link', { name: /Reply to you/ }))
+		.toHaveTextContent('Unread:');
+	expect(writes.map((body) => JSON.parse(body))).toEqual([
+		{ actor: did, id: mention.id, read: true }
+	]);
+});
+
+// Home must not count just the preview, or reload a hidden tab for a saved
+// account. A fresh check after a mute must clear the item and its badge together.
+it('shows unread mentions on Home only for the verified active player', async () => {
+	vi.spyOn(appPage, 'route', 'get').mockReturnValue({ id: '/' });
+	const session = { did, handle: 'reader.test' };
+	const other = { did: 'did:plc:other', handle: 'other.test' };
+	const late = Promise.withResolvers<Response>();
+	let reads = 0;
+
+	inboxResponses((url, init) => {
+		if (url.endsWith('.inboxSettings')) return Response.json(settings);
+
+		if (
+			!url.includes('.inbox?') ||
+			!url.includes('filter=needsUnread') ||
+			init.cache !== 'no-store' ||
+			new Headers(init.headers).get('X-Motet-Account') !== did
+		)
+			return Response.error();
+		reads++;
+
+		if (reads === 2) return late.promise;
+
+		if (reads === 3)
+			return Response.json({
+				actor: did,
+				counts: { all: 2, needs: 1, player: 2, watching: 0, unread: 2 },
+				items: [{ ...item, kind: 'post' }]
+			});
+
+		if (reads > 3) return replies(0);
+
+		return Response.json({
+			actor: did,
+			counts: { all: 9, needs: 4, player: 9, watching: 0, unread: 9 },
+			items: [mention],
+			cursor: id
+		});
+	});
+
+	const chrome = await render(InboxLink, { did });
+	const badge = chrome.getByRole('link', { name: /^Inbox/ });
+
+	const screen = await render(Home, {
+		data: {
+			session,
+			memberPlayEnabled: false,
+			offerSignup: false,
+			yours: { worlds: [] },
+			discover: { worlds: [] }
+		}
+	});
+
+	const panel = screen.getByRole('region', { name: 'Needs you' });
+	const link = panel.getByRole('link', { name: /Mentioned you/ });
+	await expect
+		.element(link)
+		.toHaveAttribute('href', '/w/did%3Aplc%3Aworld/play/crossroads?from=3:173');
+	await expect.element(panel).toHaveTextContent('4 unread');
+	await expect.element(badge).toHaveAccessibleName('Inbox, 4 unread replies and mentions');
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(document.body.textContent).not.toContain(mention.title);
+	await expect.element(badge).toHaveAccessibleName('Inbox');
+	hidden.mockReturnValue(false);
+	document.dispatchEvent(new Event('visibilitychange'));
+	notifyAccounts([other, session]);
+	await tick();
+	expect(reads).toBe(1);
+	notifyAccounts([session]);
+	await vi.waitFor(() => expect(reads).toBe(2));
+	window.dispatchEvent(new Event('motet:safety-changed'));
+	await vi.waitFor(() => expect(reads).toBe(3));
+	const recheck = panel.getByRole('button', { name: 'Recheck' });
+	await expect.element(recheck).toBeVisible();
+	late.resolve(replies(1));
+	await new Promise(requestAnimationFrame);
+	await expect.element(panel).not.toHaveTextContent(item.title);
+	await expect.element(badge).toHaveAccessibleName('Inbox');
+	await recheck.click();
+	await expect.element(panel).not.toBeInTheDocument();
+	await expect.element(badge).toHaveAccessibleName('Inbox');
 });

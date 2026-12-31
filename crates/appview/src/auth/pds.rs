@@ -401,6 +401,40 @@ impl PdsClient {
         successful_body(response)
     }
 
+    /// Keep the issuing grant's generation until the admission dispatch fence.
+    pub(crate) async fn public_admission_token(
+        &self,
+        session: &SessionRef,
+        author: &str,
+        audience: &str,
+    ) -> Result<(String, i64), PdsError> {
+        if !audience.starts_with("did:") {
+            return Err(PdsError::InvalidRequest);
+        }
+        let Session { grant, generation } = self.fresh_session(session).await?;
+        if grant.did != author {
+            return Err(PdsError::Session);
+        }
+        let token = self
+            .service_token_from_grant(&grant, audience, SUBMIT_ADMISSION)
+            .await?;
+        Ok((token, generation))
+    }
+
+    /// Pin the destination before a durable job can survive a grant renewal.
+    pub(crate) async fn public_post_origin(
+        &self,
+        session: &SessionRef,
+        author: &str,
+        audience: &str,
+    ) -> Result<String, PdsError> {
+        let grant = self.stored_member_grant(session, author).await?;
+        if !permits_post(&grant, audience) {
+            return Err(PdsError::Session);
+        }
+        Ok(grant.pds)
+    }
+
     /// Prepare without holding the World fence across grant refresh.
     pub(crate) async fn prepare_public_post(
         &self,
@@ -408,19 +442,56 @@ impl PdsClient {
         author: &str,
         rkey: &str,
         record: &Value,
+        swap: Option<&str>,
     ) -> Result<PreparedPublicPost, PdsError> {
-        let grant = self.fresh_grant(session).await?;
+        let Session { grant, generation } = self.fresh_session(session).await?;
         if grant.did != author {
             return Err(PdsError::Session);
         }
-        let url = method_url(&self.fetcher, &grant.pds, CREATE_RECORD)?;
-        let body = json!({"repo": author, "collection": POST, "rkey": rkey, "record": record});
-        Ok(PreparedPublicPost { grant, url, body })
+        let (method, mut body) = if let Some(cid) = swap {
+            (records::PUT_RECORD, records::guarded_write(author, POST, rkey, cid)?)
+        } else {
+            (CREATE_RECORD, json!({"repo": author, "collection": POST, "rkey": rkey}))
+        };
+        let url = method_url(&self.fetcher, &grant.pds, method)?;
+        body.as_object_mut()
+            .ok_or(PdsError::InvalidRequest)?
+            .insert("record".into(), record.clone());
+        Ok(PreparedPublicPost {
+            grant,
+            generation,
+            url,
+            body,
+        })
     }
 
-    /// Run all PDS create attempts under the caller's World fence. The bound
+    /// A renewal can keep the session ID while replacing its permissions or host.
+    pub(crate) async fn check_prepared_post(
+        &self,
+        session: &SessionRef,
+        prepared: &PreparedPublicPost,
+    ) -> Result<(), PdsError> {
+        let current = self
+            .store
+            .stable_session::<Grant>(session)
+            .await?
+            .ok_or(PdsError::Session)?;
+        if current.generation != prepared.generation
+            || current.grant.did != prepared.grant.did
+            || current.grant.pds != prepared.grant.pds
+            || current.grant.scope != prepared.grant.scope
+            || current.grant.access_token != prepared.grant.access_token
+            || current.grant.expires_at <= Utc::now().timestamp()
+        {
+            return Err(PdsError::Session);
+        }
+        Ok(())
+    }
+
+    /// Run all PDS write attempts under the caller's World fence. The bound
     /// includes any SDK nonce retry; it cannot tell whether the PDS committed.
-    pub(crate) async fn dispatch_public_post(&self, prepared: PreparedPublicPost) -> Result<Value, PdsError> {
+    /// Only an explicit rejection of the conditional update returns `None`.
+    pub(crate) async fn dispatch_public_post(&self, prepared: PreparedPublicPost) -> Result<Option<Value>, PdsError> {
         let response = tokio::time::timeout(
             Duration::from_secs(25),
             resource_call(
@@ -433,7 +504,13 @@ impl PdsClient {
         )
         .await
         .map_err(|_| PdsError::Transport)??;
-        successful_body(response)
+        if prepared.body.get("swapRecord").is_some()
+            && matches!(response.status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
+            && matches!(xrpc_error(&response), Some("InvalidSwap" | "RecordNotFound"))
+        {
+            return Ok(None);
+        }
+        successful_body(response).map(Some)
     }
 
     pub(crate) async fn get_pinned_public_post(
@@ -709,11 +786,25 @@ impl PdsClient {
 /// A one-use PDS request. Grant material never leaves this module.
 pub(crate) struct PreparedPublicPost {
     grant: Grant,
+    generation: i64,
     url: Url,
     body: Value,
 }
 
+fn permits_post(grant: &Grant, audience: &str) -> bool {
+    super::login::allows_repo(&grant.scope, POST)
+        && ScopesSet::from_scope_string_for(&grant.scope, &grant.did).allows_rpc(SUBMIT_ADMISSION, audience)
+}
+
 impl PreparedPublicPost {
+    pub(crate) const fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub(crate) fn permits_post(&self, audience: &str) -> bool {
+        permits_post(&self.grant, audience)
+    }
+
     pub(crate) fn pds(&self) -> &str {
         &self.grant.pds
     }

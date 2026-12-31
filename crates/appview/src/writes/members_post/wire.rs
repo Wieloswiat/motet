@@ -16,8 +16,8 @@ use crate::private_spaces::continuation_wire;
 use crate::writes::post::{decode_input, decode_roll};
 
 use super::{
-    Draft, MAX_POST_BYTES, Progress, Register, RollRequest, decode_character, retry, send, status, unavailable,
-    validate_send,
+    Draft, Grant, MAX_POST_BYTES, Progress, Register, RollRequest, decode_npc, decode_tid, retry, send, status,
+    unavailable, validate_send,
 };
 
 const POST: Method = Method {
@@ -26,7 +26,7 @@ const POST: Method = Method {
     access: Access::AppviewSession,
     // JSON can escape a single input byte as six bytes. Leave room for the
     // other fields and bound allocation before decoding the action.
-    max_body: 6 * MAX_POST_BYTES + 1024,
+    max_body: 6 * (MAX_POST_BYTES + 4096),
 };
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -47,10 +47,14 @@ enum Action {
         selection: OpaqueId,
         body: String,
         register: Register,
-        #[serde(default, rename = "memberCharacter", deserialize_with = "decode_character")]
+        #[serde(default, rename = "memberCharacter", deserialize_with = "decode_tid")]
         member_character: Option<String>,
         #[serde(default, deserialize_with = "decode_roll")]
         roll: Option<RollRequest>,
+        #[serde(default, deserialize_with = "decode_npc")]
+        npc: Option<Box<Grant>>,
+        #[serde(default, rename = "rollPrompt", deserialize_with = "decode_tid")]
+        roll_prompt: Option<String>,
     },
     Retry {
         attempt: OpaqueId,
@@ -90,6 +94,8 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
             register,
             member_character,
             roll,
+            npc,
+            roll_prompt,
         } => {
             let selection = state
                 .auth
@@ -107,6 +113,8 @@ async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
                     register,
                     member_character,
                     roll,
+                    npc,
+                    roll_prompt,
                 },
             )
             .await?
@@ -123,10 +131,20 @@ fn decode(input: &Input) -> Result<Action, XrpcError> {
         body,
         register,
         member_character,
+        roll,
+        npc,
+        roll_prompt,
         ..
     } = &action
     {
-        validate_send(body, *register, member_character.as_deref())?;
+        validate_send(
+            body,
+            *register,
+            member_character.as_deref(),
+            npc.as_deref(),
+            roll.as_ref(),
+            roll_prompt.as_deref(),
+        )?;
     }
     Ok(action)
 }
@@ -165,7 +183,16 @@ mod tests {
             }
             let switched = json!({"action":action, "attempt":ID, "memberCharacter":"3k5c5oqqa2224"});
             assert!(decode(&input(&switched)).is_err());
-            for field in ["body", "selection", "world", "uri", "cid", "register"] {
+            for field in [
+                "body",
+                "selection",
+                "world",
+                "uri",
+                "cid",
+                "register",
+                "npc",
+                "rollPrompt",
+            ] {
                 let mut mixed = request.clone();
                 mixed
                     .as_object_mut()
@@ -232,6 +259,47 @@ mod tests {
             request["memberCharacter"] = invalid;
             assert!(decode(&input(&request)).is_err());
         }
+    }
+
+    /// A malformed choice must fail before asking for consent. Falling back
+    /// to plain prose, a regular role or an unprompted roll changes the post.
+    #[test]
+    fn private_choices_require_one_speaker_and_an_explicit_roll() {
+        let request = json!({"action":"send", "attempt":ID, "selection":ID, "body":"text",
+            "register":"in-character", "roll":{"count":1,"sides":6,"modifier":0}, "rollPrompt":"3k5c5oqqa2224",
+            "npc":{"grant":"3k5c5oqqa2225", "author":"did:web:owner.example", "controller":"did:web:player.example",
+                   "name":"Falcon", "card":"3k5c5oqqa2226", "revision":"3k5c5oqqa2227"}});
+        assert!(decode(&input(&request)).is_ok());
+        for (field, value) in [
+            ("register", json!("out-of-character")),
+            ("memberCharacter", json!("3k5c5oqqa2223")),
+            ("rollPrompt", Value::Null),
+            ("rollPrompt", json!("not a request")),
+            ("npc", Value::Null),
+        ] {
+            let mut changed = request.clone();
+            changed[field] = value;
+            assert!(decode(&input(&changed)).is_err());
+        }
+        let mut missing = request.clone();
+        missing.as_object_mut().unwrap().remove("roll");
+        assert!(decode(&input(&missing)).is_err());
+        let mut public = request.clone();
+        public["npc"]["cid"] = Value::Null;
+        assert!(decode(&input(&public)).is_err());
+        public["npc"].as_object_mut().unwrap().remove("revision");
+        public["npc"]["cid"] = json!(atproto_dasl::compute_cid_from_json(&request).unwrap().to_string());
+        assert!(decode(&input(&public)).is_err());
+        let duplicate = request
+            .to_string()
+            .replace(r#""name":"Falcon""#, r#""name":"Lark","name":"Falcon""#);
+        assert!(
+            decode(&Input {
+                body: duplicate.into(),
+                ..Input::default()
+            })
+            .is_err()
+        );
     }
 
     /// Silently dropping a malformed or duplicate roll would publish a different post.

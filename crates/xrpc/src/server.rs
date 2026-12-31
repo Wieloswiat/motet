@@ -12,7 +12,9 @@
 //! An unauthenticated request never gets as far as having its body read.
 
 use std::collections::BTreeMap;
+use std::pin::pin;
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -67,6 +69,12 @@ pub struct AuthenticationContext<'a> {
 /// credentials that fail verification must return an error.
 pub type Authenticate =
     Arc<dyn for<'a> Fn(AuthenticationContext<'a>) -> BoxFuture<'a, Result<Caller, XrpcError>> + Send + Sync>;
+
+/// Optional request-local check installed in [`AuthenticationContext::auth`].
+///
+/// Verify facts that may change while waiting for the body or a handler,
+/// without authenticating a second time with a single-use credential.
+pub type Revalidate = Arc<dyn Fn() -> BoxFuture<'static, Result<(), XrpcError>> + Send + Sync>;
 
 /// Makes token-authenticated responses readable by independent browser clients.
 /// Do not apply this policy to cookie-authenticated login or consent routes.
@@ -236,15 +244,25 @@ async fn serve<S: Clone + Send + Sync + 'static>(
     } else {
         None
     };
-    let body = axum::body::to_bytes(body, method.max_body)
-        .await
-        .map_err(|_| XrpcError::PayloadTooLarge(method.max_body))?;
+    let mut auth = auth.into_inner().unwrap_or_default();
+    let revalidate = auth.remove::<Revalidate>();
+    let (result, waited) = {
+        let mut read = pin!(axum::body::to_bytes(body, method.max_body));
+        match futures::poll!(&mut read) {
+            Poll::Ready(result) => (result, false),
+            Poll::Pending => (read.await, true),
+        }
+    };
+    let body = result.map_err(|_| XrpcError::PayloadTooLarge(method.max_body))?;
     let params = parse_query(parts.uri.query())?;
-    handler(
+    if waited && let Some(check) = &revalidate {
+        check().await?;
+    }
+    let response = handler(
         shared.state.clone(),
         caller,
         Input {
-            auth: auth.into_inner().unwrap_or_default(),
+            auth,
             params,
             body,
             headers: parts.headers,
@@ -252,7 +270,23 @@ async fn serve<S: Clone + Send + Sync + 'static>(
             stream_permit: parts.extensions.remove::<crate::limits::StreamPermit>(),
         },
     )
-    .await
+    .await?;
+    if let Some(check) = revalidate {
+        check().await.map_err(|error| {
+            // A procedure may have committed. Never report a definitive
+            // rejection or release the original result after authority loss.
+            if kind == Kind::Procedure {
+                XrpcError::Protocol {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    name: "UpstreamFailure",
+                    message: "could not confirm the operation outcome".into(),
+                }
+            } else {
+                error
+            }
+        })?;
+    }
+    Ok(response)
 }
 
 fn preflight(registry: &Registry, nsid: &str, headers: &HeaderMap) -> Result<Response, XrpcError> {

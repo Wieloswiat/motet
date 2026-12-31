@@ -14,6 +14,8 @@ export interface MembershipInput {
   action: string;
   /** Target account. Required only for invite, cancel and remove. */
   member?: string;
+  /** On status, true allows members-only discovery as well as public Worlds. On changes, pin the audience the player saw. Converted Worlds require true, including retries. Omit only for older clients and Worlds that never changed audience. */
+  membersOnly?: boolean;
   /** Unique operation key. Required except for status. Keep it unchanged on retry. */
   op?: string;
   /** Exact invitation for accept, decline or cancel; current membership CID for remove or leave. */

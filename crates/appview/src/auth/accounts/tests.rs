@@ -517,8 +517,11 @@ async fn renewal_replaces_only_the_pinned_current_account() {
     let alice = login(&server, &HeaderMap::new(), ALICE).await.unwrap();
     let both = login(&server, &headers(&alice, ALICE), BOB).await.unwrap();
     let current = bound(headers(&both, BOB));
-    assert_eq!(server.can_manage_worlds(&current, BOB).await, Some(false));
-    assert_eq!(server.can_manage_worlds(&current, ALICE).await, None);
+    assert!(matches!(server.can_manage_worlds(&current, BOB).await, Ok(false)));
+    assert!(matches!(
+        server.can_manage_worlds(&current, ALICE).await,
+        Err(XrpcError::AuthRequired)
+    ));
     let renew = || Login::start(&server, &current, Mode::Renew(BOB));
     assert!(matches!(
         Login::start(&server, &current, Mode::Renew(ALICE)).await,
@@ -536,8 +539,11 @@ async fn renewal_replaces_only_the_pinned_current_account() {
     updated.scope = super::super::login::SCOPE.into();
     let cookie = renewal.finish(&server, &current, &updated, &state).await.unwrap();
     let bob = headers(&cookie, BOB);
-    assert_eq!(server.can_manage_worlds(&bob, BOB).await, Some(true));
-    assert_eq!(server.can_manage_worlds(&current, BOB).await, None);
+    assert!(matches!(server.can_manage_worlds(&bob, BOB).await, Ok(true)));
+    assert!(matches!(
+        server.can_manage_worlds(&current, BOB).await,
+        Err(XrpcError::AuthRequired)
+    ));
     assert!(write(&server, &current).await.is_err());
     assert!(write(&server, &bob).await.is_ok());
     let session = authenticate(&server.store, &cookie, true).await.unwrap().unwrap();

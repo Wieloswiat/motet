@@ -1,7 +1,17 @@
 <script module lang="ts">
-	export type Panel = 'Overview' | 'Play' | 'Characters' | 'Lore' | 'Away' | 'Manage World';
+	export type Panel =
+		'Overview' | 'Play' | 'Characters' | 'Lore' | 'Away' | 'Campaign' | 'GM desk' | 'Manage World';
 
-	const tabs: Panel[] = ['Overview', 'Play', 'Characters', 'Lore', 'Away', 'Manage World'];
+	const tabs: Panel[] = [
+		'Overview',
+		'Play',
+		'Characters',
+		'Lore',
+		'Campaign',
+		'Away',
+		'GM desk',
+		'Manage World'
+	];
 </script>
 
 <script lang="ts">
@@ -13,6 +23,7 @@
 		handle,
 		active,
 		owner,
+		gm = false,
 		archived,
 		disabled,
 		onchange,
@@ -23,6 +34,7 @@
 		handle?: string;
 		active: Panel;
 		owner: boolean;
+		gm?: boolean;
 		archived: boolean;
 		disabled: boolean;
 		onchange: (panel: Panel) => void;
@@ -71,7 +83,7 @@
 	</div>
 	<nav class="m-tabs__root" aria-label="World">
 		{#each tabs as tab (tab)}
-			{#if tab !== 'Manage World' || owner}
+			{#if (tab !== 'Manage World' || owner) && (tab !== 'GM desk' || (!owner && gm))}
 				<button
 					class="m-tabs__tab"
 					type="button"

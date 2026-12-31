@@ -404,11 +404,14 @@ async fn reenter_world(state: &State, caller: &Caller, input: &Input) -> Result<
     }
     let browser = Browser::new(state, caller, &input.headers)?;
     let current = browser.current().await?;
-    let row = browser
-        .store()
-        .created(current.owner, &world)
-        .await
-        .map_err(journal_error)?;
+    let row = match browser.store().created(current.owner, &world).await {
+        Err(store::Error::NotFound)
+            if matches!(resume, Some(auth::private_consent::OwnerResume::Play)) && input.params.is_empty() =>
+        {
+            return Box::pin(delegate_entry(state, caller, input, &current, &world)).await;
+        }
+        result => result.map_err(journal_error)?,
+    };
     if !row.matches_owner(&current) {
         return Err(XrpcError::NotFound);
     }
@@ -467,6 +470,38 @@ async fn reenter_world(state: &State, caller: &Caller, input: &Input) -> Result<
         Json(json!({"did":created.world,"handle":created.handle,"sceneRead":"membersOnly","access":"member"}))
             .into_response(),
     )
+}
+
+async fn delegate_entry(
+    state: &State,
+    caller: &Caller,
+    input: &Input,
+    current: &Current<'_>,
+    world: &str,
+) -> Result<Response, XrpcError> {
+    let session = super::management::session(state, caller, input, current.owner).await?;
+    if session.reference != current.session {
+        return Err(XrpcError::AuthRequired);
+    }
+    let check = || super::member_table::require_scene_delegate(state, &session, world);
+    check().await?;
+    let (generation, redirect) = state
+        .auth
+        .delegate_open_consent(&input.headers, session.reference, session.actor, world)
+        .await
+        .map_err(|_| super::upstream())?;
+    // The provider confirms the player's permission, not the current appointment.
+    check().await?;
+    if !state
+        .auth
+        .scene_open_grant_current(&input.headers, session.reference, generation)
+        .await
+        .map_err(|_| super::upstream())?
+    {
+        return Err(XrpcError::AuthRequired);
+    }
+    Ok(redirect
+        .unwrap_or_else(|| Json(json!({"did":world,"sceneRead":"membersOnly","access":"member"})).into_response()))
 }
 
 async fn creation_token(

@@ -14,6 +14,9 @@ pub struct ManageWorldInput {
     pub actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<super::at_motet_pilot_worlddefs::Details>,
+    /// The owner opened the private management panel. Required after conversion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

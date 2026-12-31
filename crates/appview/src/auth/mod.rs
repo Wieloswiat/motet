@@ -4,7 +4,7 @@
 //! PKCE/DPoP state are sealed outside PostgreSQL's trust boundary.
 
 mod accounts;
-pub(crate) use accounts::matches_account;
+pub(crate) use accounts::{browser_binding, matches_account};
 mod inbox_email;
 pub use inbox_email::check_inbox_email;
 pub mod login;
@@ -243,18 +243,35 @@ impl Server {
 
     /// Check before the owner fills out the form. There is no World DID yet,
     /// so only a permission covering any audience can be relied on here.
-    pub(crate) async fn can_manage_worlds(&self, headers: &HeaderMap, did: &str) -> Option<bool> {
-        let (_, session) = self.browser_session(headers).await.ok()?;
-        let grant = session.grant;
-        (grant.did == did).then(|| {
-            atproto_oauth::scopes::ScopesSet::from_scope_string_for(&grant.scope, &grant.did)
-                .allows_rpc(motet_lexicons::at_motet_pilot_play_manageworld::NSID, "*")
-        })
+    pub(crate) async fn can_manage_worlds(&self, headers: &HeaderMap, did: &str) -> Result<bool, XrpcError> {
+        let grant = self.current_grant(headers).await?;
+        if grant.did != did {
+            return Err(XrpcError::AuthRequired);
+        }
+        Ok(
+            atproto_oauth::scopes::ScopesSet::from_scope_string_for(&grant.scope, did)
+                .allows_rpc(motet_lexicons::at_motet_pilot_play_manageworld::NSID, "*"),
+        )
     }
 
-    /// Recheck the selected account and permission before returning personal
-    /// activity. The PDS can narrow the grant while refreshing its token.
+    /// Recheck the selected account and permission. The PDS can narrow
+    /// the grant while refreshing its token.
     pub(crate) async fn check_browser_rpc(
+        &self,
+        headers: &HeaderMap,
+        did: &str,
+        audience: &str,
+        method: &str,
+    ) -> Result<(), XrpcError> {
+        if !headers.contains_key(accounts::ACCOUNT) {
+            return Err(XrpcError::AuthRequired);
+        }
+        self.check_legacy_browser_rpc(headers, did, audience, method).await
+    }
+
+    /// Only the original scene methods allow an unbound single-account
+    /// cookie without the account header. A supplied header must still match.
+    pub(crate) async fn check_legacy_browser_rpc(
         &self,
         headers: &HeaderMap,
         did: &str,
@@ -264,20 +281,32 @@ impl Server {
         let cookie = accounts::browser_cookie(headers)
             .map_err(|_| XrpcError::AuthRequired)?
             .ok_or(XrpcError::AuthRequired)?;
+        if !matches_account(headers, did, cookie.contains('.')) {
+            return Err(XrpcError::AuthRequired);
+        }
         let session = accounts::authenticate(&self.store, cookie, false)
             .await
             .map_err(|_| XrpcError::Internal)?
             .ok_or(XrpcError::AuthRequired)?;
-        let grant = session.grant;
-        if grant.did != did || !matches_account(headers, did, true) {
-            return Err(XrpcError::AuthRequired);
-        }
-        if grant.expires_at <= Utc::now().timestamp()
-            || !atproto_oauth::scopes::ScopesSet::from_scope_string_for(&grant.scope, did).allows_rpc(method, audience)
-        {
-            return Err(oauth_session_required());
-        }
-        Ok(())
+        require_rpc(&session.grant, did, audience, method)
+    }
+
+    /// Only for a service caller already authorized by `delegated_session`.
+    /// Never spend its token again or switch to a newer session for this DID.
+    pub(crate) async fn check_delegated_rpc(
+        &self,
+        reference: &SessionRef,
+        did: &str,
+        audience: &str,
+        method: &str,
+    ) -> Result<(), XrpcError> {
+        let session = self
+            .store
+            .get_session_by_ref::<Grant>(reference)
+            .await
+            .map_err(|_| XrpcError::Internal)?
+            .ok_or_else(oauth_session_required)?;
+        require_rpc(&session.grant, did, audience, method)
     }
 
     /// Authorizes an AppView PDS or tenor delegation for either a browser
@@ -683,6 +712,18 @@ fn bare_account_did(did: &str) -> Result<&str, XrpcError> {
         Ok(InputType::Plc(parsed) | InputType::Web(parsed)) if parsed == did => Ok(did),
         _ => Err(XrpcError::AuthRequired),
     }
+}
+
+fn require_rpc(grant: &Grant, did: &str, audience: &str, method: &str) -> Result<(), XrpcError> {
+    if grant.did != did {
+        return Err(XrpcError::AuthRequired);
+    }
+    if grant.expires_at <= Utc::now().timestamp()
+        || !atproto_oauth::scopes::ScopesSet::from_scope_string_for(&grant.scope, did).allows_rpc(method, audience)
+    {
+        return Err(oauth_session_required());
+    }
+    Ok(())
 }
 
 fn oauth_session_required() -> XrpcError {

@@ -681,6 +681,24 @@ export async function openPublicScene(
 	return opened.scene;
 }
 
+export async function inviteToScene(owner: Page, player: Page, account: Account, world: string) {
+	await owner.getByRole('button', { name: 'Edit cast', exact: true }).click();
+	await owner.getByLabel('Add cast member').fill(account.did);
+	await owner.getByRole('button', { name: 'Save cast', exact: true }).click();
+	await expect(owner.getByRole('status').filter({ hasText: 'Cast updated.' })).toBeVisible({
+		timeout: projectionTimeout
+	});
+	const members = `/w/${encodeURIComponent(world)}/members`;
+	await owner.goto(members);
+	await owner.getByLabel('Player handle or DID', { exact: true }).fill(`@${account.handle}`);
+	await owner.getByRole('button', { name: 'Check account' }).click();
+	await owner.getByRole('button', { name: 'Invite player', exact: true }).click();
+	await expect(owner.getByRole('button', { name: 'Cancel invitation' })).toBeVisible();
+	await player.goto(members);
+	await player.getByRole('button', { name: 'Accept invitation' }).click();
+	await expect(player.getByText('You’re a member of this World.', { exact: true })).toBeVisible();
+}
+
 export function postFeedback(page: Page) {
 	return page.getByRole('region', { name: 'Write a post' }).getByRole('status');
 }

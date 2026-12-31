@@ -1,14 +1,18 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { setActivityVisit } from '#lib/activity/automatic.svelte.js';
 	import Activity from '#lib/activity/Activity.svelte';
+	import MemberActivity from '#lib/activity/MemberActivity.svelte';
 	import { messages, type Filter } from '#lib/inbox/client.js';
 	import { onAccountLeave, onSafetyChange, resource } from '#lib/inbox/resource.svelte.js';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import Entry from './Entry.svelte';
 
-	let { did }: { did: string } = $props();
+	let { did, memberPlayEnabled = false }: { did: string; memberPlayEnabled?: boolean } = $props();
 	const prefs = localPreferences();
+
+	setActivityVisit({ fresh: !import.meta.env.SSR && !document.hidden });
 
 	const filters = [
 		['all', 'All', 'inbox'],
@@ -54,8 +58,8 @@
 
 	const groups = $derived([
 		{
-			title: filter === 'needs' ? 'Replies to you' : 'Needs you',
-			items: inbox.data?.items.filter((item) => item.kind === 'reply')
+			title: filter === 'needs' ? 'Replies and mentions' : 'Needs you',
+			items: inbox.data?.items.filter((item) => item.kind === 'reply' || item.kind === 'mention')
 		},
 		{ title: 'New activity', items: inbox.data?.items.filter((item) => item.kind === 'post') }
 	]);
@@ -86,13 +90,18 @@
 			>
 				<span class="m-icon" aria-hidden="true">{icon}</span>
 				<span>{label}</span>
-				{#if count}<span class="m-count" title={id === 'needs' ? 'Unread replies' : 'Unread posts'}
-						>{count}</span
+				{#if count}<span
+						class="m-count"
+						title={id === 'needs' ? 'Unread replies and mentions' : 'Unread posts'}>{count}</span
 					>{/if}
 			</button>
 		{/each}
 		<hr />
-		<a class="m-page__navItem" href={resolve('/settings#notifications')}>
+		<a
+			class="m-page__navItem"
+			data-sveltekit-preload-data="false"
+			href={resolve('/settings#notifications')}
+		>
 			<span class="m-icon" aria-hidden="true">tune</span> Notification settings
 		</a>
 	</nav>
@@ -103,18 +112,25 @@
 			<button
 				class="m-button m-button--variant_text"
 				type="button"
-				title="Across all filters"
+				title="Public posts across all filters"
 				disabled={inbox.busy || !inbox.data?.counts.all}
 				onclick={() => {
 					cursors = [];
 					void inbox.refresh({ all: true, read: true });
 				}}
 			>
-				<span class="m-icon" aria-hidden="true">done_all</span>Mark all posts as read
+				<span class="m-icon" aria-hidden="true">done_all</span>{memberPlayEnabled
+					? 'Mark all public posts as read'
+					: 'Mark all posts as read'}
 			</button>
 		</header>
-		{#if !left}
+		{#if !left && inbox.active}
 			<SafetyReader actor={did}>
+				{#if memberPlayEnabled && !cursors.length && (filter === 'all' || filter === 'needs' || filter === 'unread')}
+					{#key activityVersion}
+						<MemberActivity actor={did} {filter} />
+					{/key}
+				{/if}
 				{#if !cursors.length && (filter === 'all' || filter === 'needs')}
 					{#key activityVersion}
 						<Activity actor={did} surface="inbox" needs={filter === 'needs'} />
@@ -150,9 +166,9 @@
 			{#if !inbox.data.items.length}
 				<p class="empty">
 					{filter === 'unread'
-						? 'No unread posts.'
+						? 'No unread public posts.'
 						: filter === 'needs'
-							? 'No replies.'
+							? 'No public replies or mentions.'
 							: 'No public posts.'}
 				</p>
 			{/if}

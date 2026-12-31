@@ -1,7 +1,7 @@
 <script module lang="ts">
-	import { flushSync, onMount } from 'svelte';
 	import { at_motet_pilot_listmemberworlds as listing } from '@motet/lexicons';
 	import { procedure, XrpcError } from '#lib/api.js';
+	import { activeReader } from '#lib/inbox/resource.svelte.js';
 	import { isString } from '#lib/text.js';
 	import { clearOnLeave } from '#lib/moderation/api.js';
 	import { storedWorldDid, worldLabel, worldHandle } from '#lib/motet/world-name.js';
@@ -19,6 +19,7 @@
 		let issue = $state<'renew' | 'failed'>();
 		let cursor = $state<string>();
 		const left = clearOnLeave(hide);
+		const active = activeReader(actor);
 
 		function hide() {
 			pending?.abort();
@@ -31,19 +32,11 @@
 		$effect(() => {
 			actor();
 
-			return hide;
-		});
-
-		onMount(() => {
-			function conceal() {
-				if (document.hidden) flushSync(hide);
-			}
-
-			document.addEventListener('visibilitychange', conceal, { signal: left });
+			if (active()) return hide;
 		});
 
 		async function load(next?: string) {
-			if (pending || left.aborted || document.hidden) return;
+			if (pending || left.aborted || !active()) return;
 			const account = actor();
 			const request = new AbortController();
 			pending = request;
@@ -62,7 +55,7 @@
 					account
 				);
 
-				if (request.signal.aborted || actor() !== account) return;
+				if (request.signal.aborted || actor() !== account || !active()) return;
 
 				// A contradictory audience for the same DID could turn a private card into a public link.
 				const { worlds } = result;
@@ -87,9 +80,12 @@
 
 				page = result;
 			} catch (error) {
-				if (request.signal.aborted || actor() !== account) return;
+				if (request.signal.aborted || actor() !== account || !active()) return;
 
-				if (error instanceof XrpcError && error.status === 401) {
+				if (
+					error instanceof XrpcError &&
+					(error.status === 401 || error.error === 'AuthRequired')
+				) {
 					window.dispatchEvent(new Event('motet:stale-account'));
 
 					return;
@@ -105,6 +101,9 @@
 		return {
 			load,
 			hide,
+			get active() {
+				return active();
+			},
 			get page() {
 				return page;
 			},

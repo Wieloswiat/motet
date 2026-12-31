@@ -277,6 +277,24 @@ async fn json_response(response: Response) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&body).expect("JSON response"))
 }
 
+// An older scene response can still list the player. Admission must use the
+// current cast on the shard, not the public record the AppView saw.
+async fn stale_cast(request: Request<Body>, next: axum::middleware::Next) -> Response {
+    let read = request.uri().path() == "/xrpc/com.atproto.repo.getRecord";
+    let response = next.run(request).await;
+    if !read || response.status() != StatusCode::OK {
+        return response;
+    }
+    let (_, mut record) = json_response(response).await;
+    let value = record.get_mut("value").expect("getRecord returns the record value");
+    if value.get("$type").and_then(Value::as_str) == Some(SCENE_COLLECTION) {
+        *value.get_mut("cast").expect("fixture scene has a cast") = json!([OWNER, AUTHOR]);
+        let cid = atproto_dasl::compute_cid_from_json(value).expect("scene CID");
+        *record.get_mut("cid").expect("getRecord includes the CID") = json!(cid.to_string());
+    }
+    Json(record).into_response()
+}
+
 /// A non-cast member's published post is refused and remains absent from the
 /// public scene. Only its author can track a pending retry through refusal.
 /// Catches bypassed cast checks, leaked outcomes, and stale pending statuses.
@@ -359,7 +377,8 @@ async fn non_cast_member_post_is_refused_and_never_appears_in_the_public_scene()
         }),
         tenor_auth,
     )
-    .unwrap();
+    .unwrap()
+    .layer(axum::middleware::from_fn(stale_cast));
     let tenor_task = tokio::spawn(async move { axum::serve(tenor_listener, tenor).await.unwrap() });
 
     let pool = motet_testkit::services::database().await;

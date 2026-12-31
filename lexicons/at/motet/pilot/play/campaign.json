@@ -1,0 +1,74 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.campaign",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read one audience at a time. Only the owner and appointed Lore editors can read or change GM notes. Only other kinds belong to members. Links stay within an audience. Except for list and pinned, send a new operation key. To change an existing item, send its ID and current revision. Retry unchanged for the live first page, not a stored response. Use pinned with audience members, no cursor or operation key, for the three most recently updated pinned announcements, newest first.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "membersOnly", "action", "audience"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["list", "pinned", "create", "save", "delete", "rsvp"]
+						},
+						"audience": {
+							"type": "string",
+							"enum": ["members", "gm"]
+						},
+						"cursor": {
+							"type": "string",
+							"format": "tid"
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key",
+							"maxLength": 128
+						},
+						"id": {
+							"type": "string",
+							"format": "tid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						},
+						"content": {
+							"type": "ref",
+							"ref": "at.motet.pilot.campaignDefs#content"
+						},
+						"answer": {
+							"type": "string",
+							"enum": ["yes", "no", "maybe", "clear"]
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.campaignDefs#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				}
+			]
+		}
+	}
+}

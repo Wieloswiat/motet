@@ -18,7 +18,7 @@ use super::{Fixture, OTHER_AUTHOR, OTHER_WORLD, SCENE, WORLD, cutoff_receipt, pa
 const KEY: &str = "3jzfcijpj2z2a";
 const POST: &str = "at.motet.pilot.post";
 
-fn record(did: &str, key: &str, rev: u32, value: Value) -> RecordEvent {
+pub(super) fn record(did: &str, key: &str, rev: u32, value: Value) -> RecordEvent {
     RecordEvent {
         did: did.into(),
         rev: format!("3l{rev:011}"),
@@ -34,16 +34,19 @@ fn record(did: &str, key: &str, rev: u32, value: Value) -> RecordEvent {
     }
 }
 
-fn admission(key: &str, rev: u32, scene: &str, pin: &Value) -> Event {
-    Event::Record(record(
-        WORLD,
-        key,
-        rev,
-        json!({
-            "$type":"at.motet.pilot.admission", "scene":scene, "author":OTHER_AUTHOR,
-            "place":{"epoch":1,"seq":1}, "post":pin
-        }),
-    ))
+fn admission(key: &str, rev: u32, scene: &str, pin: &Value, previous: Option<&Value>) -> Event {
+    let mut value = json!({
+        "$type":"at.motet.pilot.admission", "scene":scene, "author":OTHER_AUTHOR,
+        "place":{"epoch":1,"seq":1}, "post":pin
+    });
+    if let Some(first) = previous {
+        let cid = first.get("cid").expect("original post pin includes its CID");
+        value
+            .as_object_mut()
+            .expect("admission record")
+            .insert("replaces".into(), cid.clone());
+    }
+    Event::Record(record(WORLD, key, rev, value))
 }
 
 async fn targets(fixture: &Fixture, scene: &str) -> (Indexer, Value, Value) {
@@ -53,7 +56,7 @@ async fn targets(fixture: &Fixture, scene: &str) -> (Indexer, Value, Value) {
         WORLD,
         scene,
         1,
-        json!({"$type":"at.motet.pilot.scene","title":"Outside"}),
+        json!({"$type":"at.motet.pilot.scene","title":"Outside","state":"open"}),
     );
     let post = |rev, body: &str| {
         record(
@@ -75,7 +78,7 @@ async fn targets(fixture: &Fixture, scene: &str) -> (Indexer, Value, Value) {
         .ingest(&[
             Event::Record(room),
             Event::Record(first),
-            admission(KEY, 2, scene, &original),
+            admission(KEY, 2, scene, &original, None),
             Event::Record(edit),
         ])
         .await
@@ -161,7 +164,7 @@ async fn replies_pin_the_admitted_version_and_survive_target_withdrawal() {
     assert_eq!(fixture.network.values.lock().expect("records")[uri]["reply"], first);
 
     indexer
-        .ingest(&[admission("3jzfcijpj2z2b", 3, SCENE, &edited)])
+        .ingest(&[admission("3jzfcijpj2z2b", 3, SCENE, &edited, Some(&first))])
         .await
         .expect("replace admission");
     assert_eq!(fixture.create_post(&reply(&first)).await.0, StatusCode::NOT_FOUND);

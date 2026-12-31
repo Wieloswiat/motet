@@ -585,7 +585,7 @@
 				{invitations ? 'Hide invitations' : 'Manage invitations'}
 			</button>
 			{#if invitations}
-				<Membership world={memberDid} {actor} />
+				<Membership world={memberDid} {actor} privatePortal />
 			{/if}
 			<MemberSceneOpen bind:this={scene} {actor} world={memberDid} onrecheck={() => run(enter)} />
 			<a

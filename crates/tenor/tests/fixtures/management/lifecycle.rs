@@ -363,7 +363,10 @@ async fn archiving_preserves_the_turn_and_disables_scene_controls() {
         f.controls(WORLD, &f.token(OWNER, WORLD, CONTROLS)).await,
         (
             StatusCode::OK,
-            json!({"setCast":false,"close":false,"orderedTurns":true,"characterCast":true})
+            json!({
+                "setCast":false,"close":false,"orderedTurns":true,"characterCast":true,
+                "exactPublicEdits":true,"sceneTools":true,"moveScene":true
+            })
         )
     );
     let paused = call(&f, TURN, status.clone(), OWNER).await;

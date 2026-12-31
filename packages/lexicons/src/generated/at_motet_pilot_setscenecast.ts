@@ -7,6 +7,8 @@ export interface SetSceneCastInput {
   cast: string[];
   /** Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. Omit to keep the roles of remaining players. An empty array removes all roles. */
   characters?: string[];
+  /** Optionally move this scene at the same time. Omit to keep its location and arc. */
+  moveTo?: Placement;
   /** A caller-chosen operation ID, unique to this World and actor. */
   op: string;
   scene: string;
@@ -21,6 +23,14 @@ export interface SetSceneCastOutput {
   cid: string;
   scene: string;
   uri: string;
+  /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
+  [extra: string]: unknown;
+}
+
+/** Specify a location, arc or both. Use an active World catalogue ID to set a value or an empty string to clear it. An omitted field stays unchanged. */
+export interface Placement {
+  arc?: string;
+  location?: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }

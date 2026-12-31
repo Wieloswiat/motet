@@ -324,9 +324,14 @@ async fn public_record(state: &State, author: &str, rkey: &str, pin: Option<&str
 async fn public(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
     api::validate_params(&input, &["author", "rkey"])?;
     let (author, rkey) = public_key(&input)?;
-    let record = public_record(&state, author, rkey, None).await?;
-    let card = record.card(author).map_err(|_| XrpcError::NotFound)?;
-    Ok(api::scene_response(card))
+    Ok(api::scene_response(current_public_card(&state, author, rkey).await?))
+}
+
+pub(super) async fn current_public_card(state: &State, author: &str, rkey: &str) -> Result<Card, XrpcError> {
+    public_record(state, author, rkey, None)
+        .await?
+        .card(author)
+        .map_err(|_| XrpcError::NotFound)
 }
 
 #[derive(Deserialize)]

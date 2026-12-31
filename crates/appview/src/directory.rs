@@ -11,7 +11,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 
 use crate::api::{State, database_error, invalid, limit, optional_param, scene_response, valid_did, validate_params};
-use crate::world_details::{WorldRow, with_worlds};
+use crate::world_details::{WorldRow, with_public_posts, with_worlds};
 use crate::{auth, search};
 
 const SEARCH: Method = Method {
@@ -55,7 +55,7 @@ struct Page<'a> {
 
 // A World can name anyone in a cast. Start from the author's posts (including
 // old versions) and require an exact, still-visible admission instead.
-const PARTICIPATION: &str = with_worlds!(concat!(
+const PARTICIPATION: &str = with_public_posts!(concat!(
     include_str!("inbox/visible.sql"),
     r#"
     , candidates AS (

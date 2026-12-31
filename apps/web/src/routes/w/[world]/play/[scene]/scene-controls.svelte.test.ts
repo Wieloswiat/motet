@@ -1,3 +1,4 @@
+import { page as app } from '$app/state';
 import type { at_motet_pilot_createpost } from '@motet/lexicons';
 import { DEFAULT_PREFERENCES } from '#lib/motet/preferences.js';
 import { replies } from '../../../../../../test/member-requests.js';
@@ -15,6 +16,7 @@ import PublicComposer from './PublicComposer.svelte';
 import type { PageProps } from './$types';
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	window.localStorage.clear();
 });
@@ -237,13 +239,69 @@ it('keeps the saved draft readable when the member turn sees the archive before 
 	expect(readDraft(destination)?.draft.body).toBe(savedText);
 });
 
-// World archive outranks a stale scene version. Another scene's reply cannot close this editor.
+function notebook() {
+	vi.spyOn(app, 'data', 'get').mockReturnValue({ session: member });
+
+	return Response.json({
+		actor: member.did,
+		world: world.did,
+		action: 'get',
+		revision: crypto.randomUUID(),
+		body: 'Check the inn.'
+	});
+}
+
+// A fresh post check can discover a sign-out before the next account poll.
+// Closing only the post picker would leave the private notebook visible.
+it.each(['account switch', 'expired session', 'expired write'])(
+	'clears visible notes and rejects late reads on %s without a browser notification',
+	async (failure) => {
+		const saved = notebook();
+		const delayed = Promise.withResolvers<Response>();
+		let reading: AbortSignal | undefined;
+		const revoked = () => Response.json({ error: 'AuthRequired' }, { status: 401 });
+		vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+			if (url.endsWith('.playerNotes')) {
+				reading = init.signal ?? undefined;
+
+				return failure === 'expired session' ? delayed.promise : saved;
+			}
+
+			if (url.endsWith('.getSession')) {
+				if (failure === 'account switch') return Response.json({ did: 'did:web:river.test' });
+
+				return failure === 'expired session' ? revoked() : Response.json(member);
+			}
+
+			return revoked();
+		});
+		const screen = await showScene(props());
+		const notes = screen.getByRole('group', { name: 'Personal notes' });
+		await screen.getByRole('button', { name: 'My notes' }).click();
+		const field = screen.getByRole('textbox', { name: 'Notebook text' });
+
+		if (failure !== 'expired session') await expect.element(field).toHaveValue('Check the inn.');
+		await screen.getByRole('textbox', { name: 'Write a post' }).fill('We leave at dawn.');
+		await screen.getByRole('button', { name: 'Post', exact: true }).click();
+		await expect.element(notes).not.toBeInTheDocument();
+
+		if (failure === 'expired session') expect(reading?.aborted).toBe(true);
+		delayed.resolve(saved);
+		notifyAccounts([member]);
+		await expect.element(notes).not.toBeInTheDocument();
+	}
+);
+
+// World archive outranks a stale scene version. A late archive must make
+// unsaved notes read-only for copying, not destroy them with the post form.
 it('accepts only a matching archive hint without exposing turns for a newer cast', async () => {
 	const archived = { ...turn, archived: true, canPass: false, sceneCid: 'new-cast' };
 	replies(
 		Response.json({ ...archived, world: 'did:plc:elsewhere' }),
 		Response.json({ ...archived, scene: 'scene2' }),
-		Response.json(archived)
+		notebook(),
+		Response.json(archived),
+		Response.json({ error: 'AuthRequired' }, { status: 401 })
 	);
 
 	const screen = await showScene(props('open', [member.did], 7), { setCast: true, close: true });
@@ -253,7 +311,13 @@ it('accepts only a matching archive hint without exposing turns for a newer cast
 	await refresh.click();
 	await expect.element(refresh).toBeVisible();
 	await editor.fill('My unfinished reply');
+	await screen.getByRole('button', { name: 'My notes' }).click();
+	await screen.getByRole('textbox', { name: 'Notebook text' }).fill('Keep the ledger safe.');
 	await refresh.click();
+	const notes = screen.getByRole('textbox', { name: 'Unsaved notes' });
+	await expect.element(notes).toHaveValue('Keep the ledger safe.');
+	await expect.element(notes).toHaveAttribute('readonly');
+	await expect.element(screen.getByRole('button', { name: 'Save notes' })).not.toBeInTheDocument();
 	await expect.element(screen.getByText('Archived', { exact: true })).toBeVisible();
 	await expect.element(screen.getByText('My unfinished reply')).toBeVisible();
 	await expect.element(screen.getByRole('button', { name: 'Reload scene' })).toBeVisible();
@@ -263,6 +327,13 @@ it('accepts only a matching archive hint without exposing turns for a newer cast
 	await expect
 		.element(screen.getByRole('button', { name: /Edit cast|Close scene|^Post$/ }))
 		.not.toBeInTheDocument();
+	window.dispatchEvent(new Event('motet:account-check-failed'));
+	await expect.element(notes).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Resume notes' }).click();
+	await expect
+		.element(screen.getByRole('group', { name: 'Personal notes' }))
+		.not.toBeInTheDocument();
+	await expect.element(notes).not.toBeInTheDocument();
 });
 
 // A denied pass cannot keep the old deadline, offer another write or start consent.
@@ -341,9 +412,84 @@ it('fetches a fresh turn only for the revalidated player and hides it on the nex
 	await expect.element(editor).toHaveValue('Keep this draft');
 });
 
+// On an empty scene the late arrival of another player's safety settings
+// must not reveal their tools or cancel a choice made by the current player.
+it('keeps prose editable but waits for this player’s safety check before showing scene tools', async () => {
+	const first = 'did:web:alice.test';
+	const second = 'did:web:river.test';
+	const harbour = { ...world, did: 'did:web:harbour.test' };
+
+	function visit(did: string) {
+		const current = props();
+		current.data.session = { did, handle: did.slice(8) };
+		current.data.world = harbour;
+		const scene = sceneRecord('open', [did]);
+		scene.uri = `at://${harbour.did}/at.motet.pilot.scene/scene1`;
+		scene.value.openedBy = did;
+		current.data.scenePage = { world: harbour, posts: [], scene };
+
+		return current;
+	}
+
+	const late = Promise.withResolvers<Response>();
+	const current = Promise.withResolvers<Response>();
+	const prompt = { prompt: nextTid(), target: second, roll: { count: 2, sides: 6, modifier: 3 } };
+	const name = 'Lantern keeper';
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		const actor = new Headers(init.headers).get('X-Motet-Account');
+
+		if (url.endsWith('.moderationSafety')) return actor === first ? late.promise : current.promise;
+
+		if (!url.endsWith('.sceneTools')) return Response.error();
+
+		return Response.json({
+			actor,
+			world: harbour.did,
+			scene: 'scene1',
+			sceneCid: 'bafy-scene',
+			revision: nextTid(),
+			canAsk: false,
+			canAssign: false,
+			prompts: [prompt],
+			grants: [
+				{
+					controller: second,
+					author: first,
+					card: nextTid(),
+					grant: nextTid(),
+					name,
+					cid: 'bafy-card'
+				}
+			]
+		});
+	});
+	const screen = await showScene(visit(first));
+	const tools = screen.getByRole('button', { name: 'NPCs and roll requests' });
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	await editor.fill('First draft');
+	await expect.element(tools).not.toBeInTheDocument();
+	await screen.rerender(visit(second));
+	late.resolve(Response.json(safety));
+	await editor.fill('On the wharf');
+	await expect.element(tools).not.toBeInTheDocument();
+	current.resolve(Response.json({ ...safety, blocked: [first] }));
+	await tools.click();
+	await screen.getByRole('button', { name: /Use roll/ }).click();
+	expect(screen.container.textContent).not.toContain(name);
+	await expect.element(editor).toHaveValue('On the wharf');
+	await expect.element(screen.getByRole('button', { name: /Remove requested roll/ })).toBeVisible();
+	window.dispatchEvent(new Event('motet:safety-changed'));
+	await expect
+		.element(screen.getByRole('button', { name: /Remove requested roll/ }))
+		.not.toBeInTheDocument();
+	await expect.element(editor).toHaveValue('On the wharf');
+});
+
 // A slow host must not hold up the composer or give a later player the old controls.
 it('keeps writing live while checking scene permissions and ignores a departed player’s grants', async () => {
 	const pending = Promise.withResolvers<Response>();
+	// The new reader asks for the original opener’s display name.
+	replies(Response.json([]));
 
 	const screen = await showScene(props(), async (actor) => {
 		if (actor === member.did) return pending.promise;
@@ -425,7 +571,9 @@ it.each([{ status: 'member' }, { membersOnly: true }, { archived: true }])(
 		await expect.element(screen.getByRole('alert')).toBeVisible();
 		await expect.element(screen.getByText(did)).not.toBeInTheDocument();
 		await expect.element(screen.getByRole('combobox', { name: 'Add cast member' })).toBeEnabled();
-		expect(requests).toEqual([{ action: 'status', world: world.did, actor: member.did }]);
+		expect(requests).toEqual([
+			{ action: 'status', world: world.did, actor: member.did, membersOnly: false }
+		]);
 	}
 );
 
@@ -450,6 +598,177 @@ it('allows changes to an ordered cast without promising to reorder it', async ()
 	await expect.element(remove).not.toBeInTheDocument();
 	await expect.element(screen.getByRole('button', { name: 'Save cast' })).toBeEnabled();
 });
+
+const pier = { id: '3jzfcijpj2z2b', name: 'Old pier', archived: true };
+const cave = { id: '3jzfcijpj2z2c', name: 'Blue cavern' };
+const arc = { id: '3jzfcijpj2z2d', name: 'The shipwreck' };
+const moving = { setCast: true, close: false, moveScene: true };
+
+function placedScene() {
+	const scene = sceneRecord('open', [member.did]);
+
+	return {
+		world: { ...world, config: { locations: [pier, cave], arcs: [arc] } },
+		scene: { ...scene, value: { ...scene.value, location: pier.id, arc: arc.id } },
+		posts: []
+	};
+}
+
+// A retry after projection advances must not take a new swap, drop a missing
+// character card or infer a clear from an arc whose catalogue hasn't loaded.
+it('moves one axis with an exact retry while preserving unseen roles, notes and prose', async () => {
+	const initial = props();
+	const page = placedScene();
+	page.world.config.arcs = [];
+	const roles = [speakerCard('Ellis').uri];
+	const scene = { ...page.scene, value: { ...page.scene.value, characters: roles } };
+	initial.data.scenePage = { ...page, scene };
+	const saved = notebook();
+	const updated = { ...scene, cid: 'moved', value: { ...scene.value, location: cave.id } };
+	const sent: string[] = [];
+	const actors: (string | null)[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url.endsWith('.moderationSafety')) return Response.json(safety);
+
+		if (url.endsWith('.playerNotes')) return saved;
+
+		if (url.endsWith('.getSession')) return Response.json(member);
+
+		if (url.includes('.getScene?'))
+			return Response.json(sent.length ? { ...page, scene: updated } : initial.data.scenePage);
+
+		if (!url.endsWith('.setSceneCast')) return Response.json([]);
+		actors.push(new Headers(init.headers).get('X-Motet-Account'));
+		sent.push(String(init.body));
+
+		if (sent.length === 1) throw new Error('Lost reply');
+
+		return Response.json({ scene: 'scene1', uri: updated.uri, cid: updated.cid });
+	});
+	const screen = await showScene(initial, { ...moving, characterCast: true });
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	await editor.fill('The lantern dims.');
+	await screen.getByRole('button', { name: 'My notes' }).click();
+	const notes = screen.getByRole('textbox', { name: 'Notebook text' });
+	await expect.element(notes).toHaveValue('Check the inn.');
+	await notes.fill('Keep this private.');
+	await screen.getByRole('button', { name: 'Move scene' }).click();
+	const location = screen.getByRole('combobox', { name: 'Location' });
+	await expect.element(location).toHaveValue(pier.id);
+	await expect
+		.element(screen.getByRole('option', { name: 'Keep Old pier (archived)' }))
+		.toBeInTheDocument();
+	await expect.element(screen.getByRole('combobox', { name: 'Arc' })).not.toBeInTheDocument();
+	await location.selectOptions(cave.id);
+	await screen.getByRole('button', { name: 'Save scene changes' }).click();
+	const retry = screen.getByRole('button', { name: 'Retry scene change' });
+	await expect.element(retry).toBeVisible();
+	await expect.element(location).toBeDisabled();
+	expect(JSON.parse(sent[0])).toEqual({
+		world: world.did,
+		scene: 'scene1',
+		swapRecord: scene.cid,
+		op: expect.any(String),
+		cast: [member.did],
+		characters: roles,
+		moveTo: { location: cave.id }
+	});
+	await retry.click();
+	await expect.element(screen.getByText('Scene moved.')).toBeVisible();
+	expect(sent).toEqual([sent[0], sent[0]]);
+	expect(actors).toEqual([member.did, member.did]);
+	await expect.element(screen.getByText(cave.name, { exact: true })).toBeVisible();
+	await expect.element(editor).toHaveValue('The lantern dims.');
+	await expect.element(notes).toHaveValue('Keep this private.');
+});
+
+// Returning to Keep must not trigger a recast or submit an archived ID.
+// An older host must not receive the cast alone after refusing the move.
+it('clears only an explicitly removed arc and never retries a refused move as a cast change', async () => {
+	const initial = props();
+	initial.data.scenePage = placedScene();
+	const sent: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url.includes('.getScene?')) return Response.json(initial.data.scenePage);
+
+		if (!url.endsWith('.setSceneCast')) return Response.json([]);
+		sent.push(String(init.body));
+
+		return Response.json({ error: 'SceneMoveUnavailable' }, { status: 409 });
+	});
+	const screen = await showScene(initial, moving);
+	await screen.getByRole('button', { name: 'Edit cast' }).click();
+	const location = screen.getByRole('combobox', { name: 'Location' });
+	await location.selectOptions(cave.id);
+	await location.selectOptions(pier.id);
+	await screen.getByRole('button', { name: 'Save cast' }).click();
+	await expect.element(screen.getByText('No changes to save.')).toBeVisible();
+	await screen.getByRole('combobox', { name: 'Arc' }).selectOptions('');
+	const added = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+	await screen.getByRole('combobox', { name: 'Add cast member' }).fill(added);
+	await screen.getByRole('button', { name: 'Save scene changes' }).click();
+	await expect.element(screen.getByText(/Move not sent/)).toBeVisible();
+	expect(sent.map((body) => JSON.parse(body))).toEqual([
+		{
+			world: world.did,
+			scene: 'scene1',
+			swapRecord: 'bafy-scene',
+			op: expect.any(String),
+			cast: [member.did, added],
+			moveTo: { arc: '' }
+		}
+	]);
+	await expect
+		.element(screen.getByRole('button', { name: 'Retry scene change' }))
+		.not.toBeInTheDocument();
+});
+
+// A World can change its settings, host or GM duties without changing a scene CID.
+it.each(['lost duty', 'older host', 'retired location', 'new scene version', 'hidden tab'])(
+	'refuses a move before sending when the dispatch check sees a %s',
+	async (reason) => {
+		const initial = props();
+		initial.data.scenePage = placedScene();
+		const fresh = placedScene();
+
+		if (reason === 'retired location')
+			fresh.world.config.locations = [pier, { ...cave, archived: true }];
+
+		if (reason === 'new scene version') fresh.scene.cid = 'another';
+		const sent: string[] = [];
+		vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+			if (url.includes('.getScene?')) return Response.json(fresh);
+
+			if (url.endsWith('.setSceneCast')) sent.push(String(init.body));
+
+			return Response.error();
+		});
+		const check = Promise.withResolvers<Response>();
+		let editing = false;
+
+		const screen = await showScene(initial, async (actor) => {
+			if (actor !== member.did) return Response.error();
+
+			return editing ? check.promise : Response.json(moving);
+		});
+
+		await screen.getByRole('button', { name: 'Move scene' }).click();
+		await screen.getByRole('combobox', { name: 'Location' }).selectOptions(cave.id);
+		editing = true;
+		await screen.getByRole('button', { name: 'Save scene changes' }).click();
+
+		if (reason === 'hidden tab') window.dispatchEvent(new Event('pagehide'));
+		check.resolve(
+			Response.json({
+				...moving,
+				setCast: reason !== 'lost duty',
+				moveScene: reason === 'older host' ? undefined : true
+			})
+		);
+		await expect.element(screen.getByText(/Move not sent/)).toBeVisible();
+		expect(sent).toEqual([]);
+	}
+);
 
 // A post refresh can reveal a removal made in another tab. Saving the old
 // cast against that newer CID would silently restore the removed player.
@@ -891,7 +1210,9 @@ it('requires a new IC speaker after reassignment but keeps OOC by player and the
 	await post.click();
 	await expect.element(screen.getByText(/Your account changed/)).toBeVisible();
 	expect(sent).toEqual([]);
+	await expect.element(post).toBeDisabled();
 	active = member.did;
+	notifyAccounts([member]);
 	await post.click();
 	await expect.element(screen.getByText(/The cast changed/)).toBeVisible();
 	await screen.rerender(castPage([old, current], []));
@@ -1090,11 +1411,25 @@ it.each(['a different owner', 'a switch during lookup'])(
 		const linked = props();
 		linked.data.requestedCharacter = card.uri;
 		const screen = await showScene(linked);
-		await expect.element(screen.getByText(/Could not load this character/)).toBeVisible();
-		await screen.getByRole('textbox', { name: 'Write a post' }).fill(savedText);
+		const speaker = screen.getByRole('combobox', { name: 'Character', exact: true });
 		const post = screen.getByRole('button', { name: 'Post', exact: true });
+		await expect.element(screen.getByText('Choose a speaker before posting.')).toBeVisible();
+
+		if (cause === 'a different owner') {
+			await expect.element(screen.getByText(/Could not load this character/)).toBeVisible();
+		} else {
+			// A saved account is not the active writer. Only a fresh match may unlock the choice.
+			await expect.element(speaker).toBeDisabled();
+			notifyAccounts([{ ...member, did: 'did:plc:other' }, member]);
+			await expect.element(speaker).toBeDisabled();
+			notifyAccounts([member]);
+		}
+
+		await expect.element(speaker).toBeEnabled();
+		await expect.element(screen.getByRole('option', { name: card.name })).not.toBeInTheDocument();
+		await screen.getByRole('textbox', { name: 'Write a post' }).fill(savedText);
 		await expect.element(post).toBeDisabled();
-		await screen.getByRole('combobox', { name: 'Character', exact: true }).selectOptions('');
+		await speaker.selectOptions('');
 		await expect.element(post).toBeEnabled();
 	}
 );

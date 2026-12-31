@@ -105,8 +105,11 @@ struct Intent {
     sequence: u64,
     world: Did,
     admission: Admission,
+    previous_admission: Option<StrongRef>,
     #[serde(default)]
     roll: Option<RollResult>,
+    npc_grant: Option<String>,
+    roll_prompt: Option<String>,
     closing: bool,
     previous: Option<u64>,
     destination: Destination,
@@ -148,6 +151,45 @@ fn first_in_audience(admission: &Admission, destination: &Destination, previous:
     }
 }
 
+/// The latest decision may have changed while the author’s PDS was being read.
+/// Never fall back to an older publication when the latest is still queued.
+pub(crate) async fn current_public_admission(
+    txn: &Txn<'_>,
+    world: &Did,
+    post: &motet_rules::RecordUri,
+    previous: &motet_rules::StrongRef,
+) -> Result<bool, QueueError> {
+    let Some(latest) = txn.get(&keys::publication_latest(world, post)).await? else {
+        return Ok(false);
+    };
+    let Some(value) = txn.get(&keys::publication(sequence(&latest)?)).await? else {
+        return Ok(false);
+    };
+    let receipt: Receipt = serde_json::from_slice(&value)?;
+    if !matches!(receipt.destination, Destination::Public)
+        || receipt.record.uri != previous.uri.as_str()
+        || receipt.record.cid != previous.cid.as_str()
+        || receipt.record.uri != format!("at://{world}/{}/{}", AdmissionRecord::NSID, receipt.rkey)
+    {
+        return Ok(false);
+    }
+    let index = txn
+        .get(&keys::repo_record(world, AdmissionRecord::NSID, &receipt.rkey))
+        .await?;
+    Ok(index
+        .is_some_and(|raw| atproto_dasl::Cid::from_bytes(&raw).is_ok_and(|cid| cid.to_string() == receipt.record.cid)))
+}
+
+/// Only the first admission can spend a prompt or a turn. Record the
+/// assignment ID, not another copy of the owner's card or its name.
+#[derive(Default)]
+pub(crate) struct PostEffects {
+    pub(crate) in_character: bool,
+    pub(crate) roll: Option<RollRequest>,
+    pub(crate) npc_grant: Option<String>,
+    pub(crate) roll_prompt: Option<String>,
+}
+
 /// Capture the decision identity and audience while the command owns the writer.
 /// The operation's effects are logged, so replay never re-resolves the audience.
 pub(crate) async fn enqueue(
@@ -155,8 +197,7 @@ pub(crate) async fn enqueue(
     world: &Did,
     operation: &OperationId,
     outcome: &Outcome,
-    roll: Option<&RollRequest>,
-    register: Option<&str>,
+    effects: PostEffects,
 ) -> Result<(), QueueError> {
     #[derive(Serialize)]
     struct Pending<'a> {
@@ -164,7 +205,13 @@ pub(crate) async fn enqueue(
         world: &'a Did,
         admission: &'a Admission,
         #[serde(skip_serializing_if = "Option::is_none")]
+        previous_admission: Option<&'a motet_rules::StrongRef>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         roll: Option<RollResult>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        npc_grant: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        roll_prompt: Option<String>,
         closing: bool,
         previous: Option<u64>,
         destination: &'a Destination,
@@ -191,15 +238,22 @@ pub(crate) async fn enqueue(
     } else {
         destination(txn, world, admission.scene.as_str()).await?
     };
-    let roll = roll
-        .map(|request| {
-            if !first_in_audience(admission, &destination, previous, closing) {
-                return Err(QueueError::InvalidRoll);
-            }
-            crate::dice::roll_post(request).ok_or(QueueError::RollFailed)
-        })
+    let first = first_in_audience(admission, &destination, previous, closing);
+    if effects.npc_grant.is_some() && (!first || !effects.in_character) {
+        return Err(QueueError::State("invalid NPC placement"));
+    }
+    if (!first && effects.roll.is_some()) || (effects.roll_prompt.is_some() && effects.roll.is_none()) {
+        return Err(QueueError::InvalidRoll);
+    }
+    let roll = effects
+        .roll
+        .as_ref()
+        .map(|request| crate::dice::roll_post(request).ok_or(QueueError::RollFailed))
         .transpose()?;
-    if register == Some("in-character") && first_in_audience(admission, &destination, previous, closing) {
+    if let Some(prompt) = &effects.roll_prompt {
+        crate::scene_tools::consume_prompt(txn, world, &admission.scene, &admission.author, prompt).await?;
+    }
+    if effects.in_character && first {
         crate::turns::admitted(txn, world, admission, &destination).await?;
     }
     let next = next_sequence(txn).await?;
@@ -210,7 +264,10 @@ pub(crate) async fn enqueue(
         sequence: next,
         world,
         admission,
+        previous_admission: txn.world(world).and_then(|state| state.edit_predecessor(operation)),
         roll,
+        npc_grant: effects.npc_grant,
+        roll_prompt: effects.roll_prompt,
         closing,
         previous,
         destination: &destination,
@@ -224,6 +281,32 @@ pub(crate) async fn enqueue(
         Bytes::copy_from_slice(&following.to_be_bytes()),
     );
     Ok(())
+}
+
+/// Every queued public decision will add one more record to the frozen set.
+/// The queue is shard-wide. Never declare a World drained from a partial scan.
+pub(crate) async fn pending_public(txn: &Txn<'_>, world: &Did, before: u64) -> Result<usize, SpaceError> {
+    const MAX_QUEUE: usize = 4096;
+    let rows = txn.scan(keys::PUBLICATIONS, MAX_QUEUE + 1).await?;
+    if rows.len() > MAX_QUEUE || next_sequence(txn).await.map_err(|_| SpaceError::Conflict)? < before {
+        return Err(SpaceError::Conflict);
+    }
+    let mut pending = 0;
+    for (key, value) in rows {
+        let intent: Intent = serde_json::from_slice(&value)?;
+        if intent.world != *world {
+            continue;
+        }
+        if intent.sequence >= before
+            || key.as_ref() != keys::publication_queue(intent.sequence)
+            || !matches!(intent.destination, Destination::Public)
+        {
+            return Err(SpaceError::Conflict);
+        }
+        crate::conversion::check_pending(txn, world, &intent.admission).await?;
+        pending += 1;
+    }
+    Ok(pending)
 }
 
 /// Drop a deleted World's unpublished decisions.
@@ -422,8 +505,10 @@ async fn verify_private_receipt(
         return Err(bad());
     }
     let record: AdmissionRecord = serde_json::from_value(value)?;
-    if record.post != post_ref(admission)
+    if record.previous_admission.is_some()
+        || record.post != post_ref(admission)
         || record.roll.as_ref().is_some_and(|roll| !roll.is_simple())
+        || (record.roll_prompt.is_some() && record.roll.is_none())
         || record.author != admission.author.as_str()
         || record.scene != admission.scene.as_str()
         || record.place != place(admission)?
@@ -465,11 +550,20 @@ async fn publish_intent(
             return Err(PublicationError::StaleAudience);
         }
     }
-    if let Some(roll) = &intent.roll
-        && (!roll.is_simple()
-            || !first_in_audience(&intent.admission, &intent.destination, intent.previous, intent.closing))
+    if let Some(pin) = &intent.previous_admission
+        && (intent.closing
+            || intent.admission.replaces.is_none()
+            || !matches!(&intent.destination, Destination::Public)
+            || !matches!(&previous, Some(receipt) if matches!(receipt.destination, Destination::Public) && receipt.record == *pin))
     {
-        return Err(QueueError::State("invalid post roll").into());
+        return Err(QueueError::State("edit does not follow its public admission").into());
+    }
+    if intent.roll.as_ref().is_some_and(|roll| !roll.is_simple())
+        || (intent.roll_prompt.is_some() && intent.roll.is_none())
+        || ((intent.roll.is_some() || intent.npc_grant.is_some())
+            && !first_in_audience(&intent.admission, &intent.destination, intent.previous, intent.closing))
+    {
+        return Err(QueueError::State("invalid post roll or NPC grant").into());
     }
     let receipt = if intent.closing {
         let closing = Closing {
@@ -484,7 +578,13 @@ async fn publish_intent(
         };
         write_record(txn, &intent.world, intent.destination, &closing).await?
     } else {
-        let record = admission_record(&intent.admission, intent.roll)?;
+        let record = admission_record(
+            &intent.admission,
+            intent.previous_admission,
+            intent.roll,
+            intent.npc_grant,
+            intent.roll_prompt,
+        )?;
         write_record(txn, &intent.world, intent.destination, &record).await?
     };
     txn.put(index, serde_json::to_vec(&receipt)?.into());
@@ -508,8 +608,15 @@ fn place(admission: &Admission) -> Result<Place, PublicationError> {
     })
 }
 
-fn admission_record(admission: &Admission, roll: Option<RollResult>) -> Result<AdmissionRecord, PublicationError> {
+fn admission_record(
+    admission: &Admission,
+    previous_admission: Option<StrongRef>,
+    roll: Option<RollResult>,
+    npc_grant: Option<String>,
+    roll_prompt: Option<String>,
+) -> Result<AdmissionRecord, PublicationError> {
     Ok(AdmissionRecord {
+        previous_admission,
         post: post_ref(admission),
         author: admission.author.to_string(),
         scene: admission.scene.to_string(),
@@ -517,6 +624,8 @@ fn admission_record(admission: &Admission, roll: Option<RollResult>) -> Result<A
         authority_rev: i64::try_from(admission.authority_rev).map_err(|_| PublicationError::IntegerRange)?,
         replaces: admission.replaces.as_ref().map(ToString::to_string),
         roll,
+        npc_grant,
+        roll_prompt,
         created_at: Datetime::now().into_string(),
         extra: serde_json::Map::new(),
     })
@@ -550,15 +659,14 @@ async fn write_record<T: Record + Serialize + Sync>(
                 .as_object_mut()
                 .ok_or_else(|| RepoError::InvalidRecord("publication must be a record object".into()))?
                 .insert("$type".into(), T::NSID.into());
-            let committed = repo::commit(
+            let committed = repo::publish(
                 txn,
                 world,
-                vec![repo::Write::Create {
+                repo::Write::Create {
                     collection: repo::Nsid::new(T::NSID)?,
                     rkey: rkey.clone(),
                     record: repo::record_from_json(&value)?,
-                }],
-                None,
+                },
             )
             .await?;
             let (uri, cid) = committed

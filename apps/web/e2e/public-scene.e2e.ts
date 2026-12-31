@@ -268,7 +268,10 @@ test('anonymous readers navigate a public World and reload its exact admitted sc
 		await expect(reader.getByText(fixture.world.did, { exact: true })).not.toBeVisible();
 		await expect(reader.getByRole('link', { name: 'Open scene', exact: true })).toHaveCount(0);
 		await reader.getByRole('link', { name: 'Play', exact: true }).click();
-		await expect(reader.getByRole('heading', { name: 'Scenes', exact: true })).toBeVisible();
+		// Overview also has a Scenes section. Measure the new tabs, not the outgoing ones.
+		await expect(
+			reader.getByRole('heading', { level: 1, name: 'Scenes', exact: true })
+		).toBeVisible();
 		// A narrower list layout used to move the tabs away from the pointer.
 		expect(await tabs.boundingBox()).toEqual(bounds);
 		await expect(reader.getByRole('link', { name: 'Open scene', exact: true })).toHaveCount(0);

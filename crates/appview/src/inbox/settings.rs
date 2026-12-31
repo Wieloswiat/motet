@@ -9,17 +9,17 @@ use motet_lexicons::at_motet_pilot_inboxupdate::InboxUpdateInput;
 use motet_xrpc::server::Input;
 use motet_xrpc::{Caller, XrpcError};
 use sqlx::PgConnection;
-use sqlx::types::Json;
 
-use super::{Saved, account, database_error, transaction};
+use super::{Saved, account, check, database_error, lock, page};
 use crate::api::{State, invalid, scene_response, valid_did, valid_rkey, validate_params};
-use crate::world_details::with_worlds;
+use crate::world_details::with_public_posts;
 
 macro_rules! with_choices {
     ($query:literal) => {
-        with_worlds!(concat!(
+        with_public_posts!(concat!(
             include_str!("visible.sql"),
             include_str!("choices.sql"),
+            include_str!("checkpoint.sql"),
             include_str!($query)
         ))
     };
@@ -28,14 +28,10 @@ macro_rules! with_choices {
 pub(super) async fn get(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     let actor = account(&caller, &input)?;
     validate_params(&input, &[])?;
-    let mut tx = transaction(&state.pool).await?;
-    let Json(settings) = sqlx::query_scalar::<_, Json<InboxSettingsOutput>>(with_choices!("settings.sql"))
-        .bind(actor)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| database_error(&e))?;
-    tx.commit().await.map_err(|e| database_error(&e))?;
-    Ok(scene_response(settings))
+    page::<InboxSettingsOutput>(&state, &caller, &input, || {
+        sqlx::query_as(with_choices!("settings.sql")).bind(actor)
+    })
+    .await
 }
 
 const fn clock(value: &str) -> bool {
@@ -51,6 +47,7 @@ fn validate(patch: &InboxUpdateInput) -> Result<(), XrpcError> {
         || patch.watching.is_some()
         || patch.email.is_some()
         || patch.push.is_some()
+        || patch.mentions.is_some()
         || patch.quiet_start.is_some()
         || patch.quiet_end.is_some()
         || patch.time_zone.is_some();
@@ -104,7 +101,7 @@ pub(super) async fn update(state: Arc<State>, caller: Caller, input: Input) -> R
         return Err(XrpcError::AuthRequired);
     }
     validate(&patch)?;
-    let mut tx = transaction(&state.pool).await?;
+    let (session, mut tx) = lock(&state, &caller, &input).await?;
     sqlx::query("INSERT INTO service.inbox_preferences(actor) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(actor)
         .execute(&mut *tx)
@@ -127,7 +124,8 @@ pub(super) async fn update(state: Arc<State>, caller: Caller, input: Input) -> R
     } else {
         let saved = sqlx::query(
             "UPDATE service.inbox_preferences SET player = coalesce($2,player), watching = coalesce($3,watching), \
-             email = coalesce($4,email), push = coalesce($5,push), time_zone = coalesce($6,time_zone), \
+             mentions = coalesce($9,mentions), email = coalesce($4,email), push = coalesce($5,push), \
+             time_zone = coalesce($6,time_zone), \
              quiet_start = nullif(coalesce($7,quiet_start), ''), quiet_end = nullif(coalesce($8,quiet_end), '') \
              WHERE actor = $1 AND ($6::text IS NULL OR EXISTS (SELECT FROM pg_timezone_names WHERE name = $6))",
         )
@@ -139,6 +137,7 @@ pub(super) async fn update(state: Arc<State>, caller: Caller, input: Input) -> R
         .bind(patch.time_zone)
         .bind(patch.quiet_start)
         .bind(patch.quiet_end)
+        .bind(patch.mentions)
         .execute(&mut *tx)
         .await
         .map_err(|e| database_error(&e))?;
@@ -146,6 +145,7 @@ pub(super) async fn update(state: Arc<State>, caller: Caller, input: Input) -> R
             return Err(invalid("time zone"));
         }
     }
+    check(&mut tx, actor, session, &[], None).await?;
     tx.commit().await.map_err(|e| database_error(&e))?;
     Ok(scene_response(Saved { actor, ok: true }))
 }
@@ -167,11 +167,13 @@ async fn subscription(conn: &mut PgConnection, patch: &InboxUpdateInput, world: 
     if patch.following == Some(false) && patch.level.as_deref() == Some("inherit") {
         return remove(conn, &patch.actor, world, scene).await;
     }
-    let (old_follow, old_level): (Option<bool>, Option<String>) = sqlx::query_as(with_worlds!(concat!(
+    let (old_follow, old_level): (Option<bool>, Option<String>) = sqlx::query_as(with_public_posts!(concat!(
         include_str!("visible.sql"),
         "SELECT sub.following, sub.level FROM worlds w \
          LEFT JOIN service.inbox_subscriptions sub ON sub.actor = $1 AND sub.world = w.did AND sub.scene = $3 \
-         WHERE w.did = $2 AND NOT w.restricted AND ($3 = '' OR EXISTS ( \
+         WHERE w.did = $2 AND NOT w.restricted \
+           AND NOT EXISTS (SELECT FROM service.moderation_safety WHERE actor = w.did AND $1 = ANY(blocked)) \
+           AND ($3 = '' OR EXISTS ( \
              SELECT FROM visible_scenes s WHERE s.world_did = w.did AND s.rkey = $3))"
     )))
     .bind(&patch.actor)

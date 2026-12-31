@@ -54,7 +54,7 @@ pub enum ReaderError {
 }
 
 /// A live reader check before any private content is staged.
-pub(super) struct CheckedReader<'client, 'pds> {
+pub(crate) struct CheckedReader<'client, 'pds> {
     client: &'client Client<'pds>,
     session: SessionRef,
     reader: String,
@@ -62,8 +62,7 @@ pub(super) struct CheckedReader<'client, 'pds> {
     started: Instant,
     lease: ReaderLease,
     audience: SpaceGeneration,
-    // The next read refreshes this marker. An archive during staging does not revoke access to history.
-    pub(super) archived: bool,
+    verdict: ReaderVerdict,
     proof: ReaderProof,
 }
 
@@ -132,7 +131,7 @@ impl<'pds> Client<'pds> {
         let verdict = self
             .verify_scene_reader(session, &reader, &space, &credential, usage)
             .await?;
-        if expected_generation.is_some_and(|expected| expected != verdict.generation) {
+        if expected_generation.is_some_and(|expected| expected != verdict.generation.as_u64()) {
             return Err(ReaderError::Audience);
         }
         self.checked_reader(
@@ -160,7 +159,7 @@ impl<'pds> Client<'pds> {
                 kind: space.space_type.as_str().into(),
                 key: space.space_key.as_str().into(),
             },
-            generation: verdict.generation,
+            generation: verdict.generation.as_u64(),
         };
         let mut lease = ReaderLease::new(reader.clone(), audience.clone());
         let check = lease.start_verification(0);
@@ -181,7 +180,7 @@ impl<'pds> Client<'pds> {
             started,
             lease,
             audience,
-            archived: verdict.archived,
+            verdict,
             proof,
         })
     }
@@ -341,6 +340,15 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
         &self.audience
     }
 
+    pub(crate) const fn generation(&self) -> Tid {
+        self.verdict.generation
+    }
+
+    // An archive during staging does not revoke access to history.
+    pub(super) const fn archived(&self) -> bool {
+        self.verdict.archived
+    }
+
     fn scene_holder(&self) -> Result<&MemberCredential, ReaderError> {
         match &self.proof {
             ReaderProof::SceneCredential(credential, _) => Ok(credential),
@@ -453,7 +461,7 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
         self.recheck_reader().await
     }
 
-    async fn recheck_reader(&self) -> Result<(), ReaderError> {
+    pub(crate) async fn recheck_reader(&self) -> Result<(), ReaderError> {
         let verdict = match &self.proof {
             ReaderProof::ServiceToken => {
                 self.client
@@ -466,7 +474,7 @@ impl<'client, 'pds> CheckedReader<'client, 'pds> {
                     .await?
             }
         };
-        if verdict.generation != self.audience.generation {
+        if verdict.generation != self.verdict.generation {
             return Err(ReaderError::Audience);
         }
         if self.lease.decision(elapsed_millis(self.started)) != Decision::Serve {
@@ -549,7 +557,7 @@ impl ReaderRequest<'_, '_> {
 
 #[derive(Clone, Copy)]
 struct ReaderVerdict {
-    generation: u64,
+    generation: Tid,
     archived: bool,
 }
 
@@ -598,6 +606,7 @@ fn checked_verdict(body: Option<Value>, usage: SceneUse) -> Result<ReaderVerdict
         generation: String,
         #[serde(default)]
         archived: bool,
+        suspended: Option<bool>,
     }
 
     let verdict: Verdict =
@@ -606,11 +615,15 @@ fn checked_verdict(body: Option<Value>, usage: SceneUse) -> Result<ReaderVerdict
     if generation.encode() != verdict.generation {
         return Err(ReaderError::Unavailable);
     }
-    if verdict.archived && matches!(usage, SceneUse::Post) {
+    if verdict.archived && !matches!(usage, SceneUse::Read) {
+        return Err(ReaderError::NotFound);
+    }
+    // Older hosts can still serve history, but silence cannot authorize a PDS write.
+    if matches!(usage, SceneUse::Publish) && verdict.suspended.ok_or(ReaderError::Unavailable)? {
         return Err(ReaderError::NotFound);
     }
     Ok(ReaderVerdict {
-        generation: generation.as_u64(),
+        generation,
         archived: verdict.archived,
     })
 }
@@ -648,6 +661,39 @@ async fn a_later_post_can_refresh_retained_prose_but_a_fork_cannot() {
     assert!(matches!(
         author_advanced(&updated, first.commit()),
         Err(ReaderError::Stale)
+    ));
+}
+
+/// A cached or missing sanction check cannot authorize new prose. Treating
+/// suspension as revoked consent would also block recovery and private drafts.
+#[test]
+fn only_new_publication_requires_an_explicit_unsuspended_reader() {
+    let tid = "3k5c5oqqa2222";
+    let verdict = |suspended: Value| Some(json!({"generation":tid, "suspended":suspended}));
+    assert!(checked_verdict(verdict(json!(false)), SceneUse::Publish).is_ok());
+    assert!(matches!(
+        checked_verdict(verdict(json!(true)), SceneUse::Publish),
+        Err(ReaderError::NotFound)
+    ));
+    for usage in [SceneUse::Read, SceneUse::Post] {
+        assert!(checked_verdict(verdict(json!(true)), usage).is_ok());
+    }
+    for invalid in [
+        Some(json!({"generation":tid})),
+        verdict(Value::Null),
+        verdict(json!("false")),
+    ] {
+        assert!(matches!(
+            checked_verdict(invalid, SceneUse::Publish),
+            Err(ReaderError::Unavailable)
+        ));
+    }
+    assert!(matches!(
+        checked_verdict(
+            Some(json!({"generation":tid,"archived":true,"suspended":false})),
+            SceneUse::Publish
+        ),
+        Err(ReaderError::NotFound)
     ));
 }
 

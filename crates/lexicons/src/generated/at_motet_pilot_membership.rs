@@ -26,6 +26,9 @@ pub struct MembershipInput {
     /// Target account. Required only for invite, cancel and remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
+    /// On status, true allows members-only discovery as well as public Worlds. On changes, pin the audience the player saw. Converted Worlds require true, including retries. Omit only for older clients and Worlds that never changed audience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members_only: Option<bool>,
     /// Unique operation key. Required except for status. Keep it unchanged on retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,

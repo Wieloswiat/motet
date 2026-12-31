@@ -967,7 +967,7 @@ impl Op for Prepare {
             stale_reason(txn, &intent, self.now_ms).await?
         };
         if let Some(reason) = reason {
-            tracing::info!(space = %intent.space, audience = %intent.audience, reason, "retiring Space notification");
+            tracing::info!(reason, "retiring Space notification");
             txn.delete(self.key);
             return Ok(None);
         }
@@ -1048,7 +1048,7 @@ async fn deliver(
     } else {
         repo_host = match resolve_repo_host(resolver, &intent.audience).await {
             Ok(endpoint) => endpoint,
-            Err(error) => return Ok(Delivery::Retry(format!("repo host resolution: {error}"))),
+            Err(_) => return Ok(Delivery::Retry("repo host resolution failed".into())),
         };
         &repo_host
     };
@@ -1089,7 +1089,7 @@ async fn deliver(
             Delivery::Retry(format!("HTTP {}", response.status()))
         }
         Ok(response) => Delivery::Terminal(format!("HTTP {}", response.status())),
-        Err(error) => Delivery::Retry(format!("transport: {}", error.without_url())),
+        Err(_) => Delivery::Retry("transport failed".into()),
     })
 }
 
@@ -1132,7 +1132,7 @@ impl Op for Finish {
             Delivery::Delivered => {}
             Delivery::Terminal(reason) => {
                 retire_expiry_notice(txn, &current).await?;
-                tracing::warn!(space = %current.space, audience = %current.audience, reason, "Space notification refused permanently");
+                tracing::warn!(reason, "Space notification refused permanently");
             }
             Delivery::Retry(reason) => {
                 if current.deadline_ms <= self.now_ms {
@@ -1140,7 +1140,10 @@ impl Op for Finish {
                     return Ok(());
                 }
                 if stale_reason(txn, &current, self.now_ms).await?.is_some() {
-                    tracing::info!(space = %current.space, audience = %current.audience, reason, "Space notification retired after retry deadline or generation change");
+                    tracing::info!(
+                        reason,
+                        "Space notification retired after retry deadline or generation change"
+                    );
                     return Ok(());
                 }
                 let mut next = current;
@@ -1149,7 +1152,7 @@ impl Op for Finish {
                     .now_ms
                     .saturating_add(retry_delay_ms(next.attempts)?)
                     .min(next.deadline_ms);
-                tracing::debug!(space = %next.space, audience = %next.audience, reason, attempts = next.attempts, "retrying Space notification later");
+                tracing::debug!(reason, attempts = next.attempts, "retrying Space notification later");
                 enqueue(txn, &next)?;
             }
         }

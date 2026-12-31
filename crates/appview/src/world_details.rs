@@ -42,6 +42,26 @@ macro_rules! with_worlds {
 
 pub(crate) use with_worlds;
 
+// A link to a hidden post must not produce an Inbox item, search hit or
+// character appearance that a public reader cannot open. Member history
+// supplies its own readable_admissions under the current member check.
+macro_rules! with_public_posts {
+    ($query:expr) => {
+        $crate::world_details::with_worlds!(concat!(
+            ", readable_admissions AS NOT MATERIALIZED ( \
+                 SELECT v.* FROM projection.admitted_posts v WHERE NOT v.withheld",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/post_history/public_links.sql"
+            )),
+            ") ",
+            $query
+        ))
+    };
+}
+
+pub(crate) use with_public_posts;
+
 #[derive(sqlx::FromRow)]
 pub(crate) struct WorldRow {
     did: String,

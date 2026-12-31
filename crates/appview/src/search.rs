@@ -13,7 +13,7 @@ use sqlx::types::Json;
 use crate::api::{
     State, database_error, invalid, limit, optional_param, scene_response, valid_did, valid_handle, validate_params,
 };
-use crate::world_details::with_worlds;
+use crate::world_details::with_public_posts;
 
 const SEARCH: Method = Method {
     nsid: at_motet_pilot_search::NSID,
@@ -156,7 +156,7 @@ async fn search(state: Arc<State>, _caller: Caller, input: Input) -> Result<Resp
         return Err(invalid("limit"));
     }
     let limit = limit.min(WINDOW - offset);
-    let mut hits = sqlx::query_scalar::<_, Json<Hit>>(with_worlds!(concat!(
+    let mut hits = sqlx::query_scalar::<_, Json<Hit>>(with_public_posts!(concat!(
         ", lore_scope AS (SELECT * FROM worlds WHERE $1::text = 'lore') ",
         include_str!("lore/pages.sql"),
         include_str!("search.sql")

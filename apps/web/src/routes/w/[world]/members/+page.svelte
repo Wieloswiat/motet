@@ -29,6 +29,7 @@
 					</a>
 				{/if}
 				<Membership
+					privatePlay={data.conversionEnabled === true}
 					archived={data.world.config?.archived}
 					world={data.world.did}
 					actor={data.session.did}

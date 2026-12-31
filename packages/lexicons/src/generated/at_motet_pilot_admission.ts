@@ -10,11 +10,17 @@ export interface Admission {
   /** The authority revision the post was checked against. */
   authorityRev: number;
   createdAt: string;
+  /** The NPC assignment verified for this post. */
+  npcGrant?: string;
   place: Place;
   post: com_atproto_repo_strongref.StrongRef;
+  /** On a public edit, the exact World admission this edit supersedes. */
+  previousAdmission?: com_atproto_repo_strongref.StrongRef;
   /** For an edit, the version this supersedes. */
   replaces?: string;
   roll?: at_motet_pilot_dicedefs.Result;
+  /** The request answered by the admitted roll. */
+  rollPrompt?: string;
   scene: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;

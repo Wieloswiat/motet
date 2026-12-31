@@ -1,10 +1,13 @@
+import { isDeepStrictEqual } from 'node:util';
 import { expect, test, type Page, type Response } from '@playwright/test';
 import {
 	type at_motet_pilot_dicedefs as dice,
+	at_motet_pilot_memberactivity as activity,
 	at_motet_pilot_memberaway as away,
 	at_motet_pilot_membercharacters as characters,
 	at_motet_pilot_memberdraft as drafts,
 	at_motet_pilot_memberprogress as progress,
+	at_motet_pilot_membersceneedit as edits,
 	at_motet_pilot_memberturn as turns,
 	type at_motet_pilot_readmemberscene as scenes
 } from '@motet/lexicons';
@@ -34,6 +37,8 @@ const enabled = process.env.MOTET_E2E_MEMBERS_POST === 'enabled';
 const play = `${app}/play/continue`;
 const postMethod = '/xrpc/at.motet.pilot.submitMembersPost';
 const readMethod = '/xrpc/at.motet.pilot.readMemberScene';
+const activityMethod = `/xrpc/${activity.MemberActivityNsid}`;
+const editMethod = `/xrpc/${edits.MemberSceneEditNsid}`;
 const characterMethod = `/xrpc/${characters.MemberCharactersNsid}`;
 const draftMethod = `/xrpc/${drafts.MemberDraftNsid}`;
 const turnMethod = `/xrpc/${turns.MemberTurnNsid}`;
@@ -68,16 +73,20 @@ async function findSceneThroughRoster(page: Page, account: Account, world: strin
 	await checkKnownWorld(page, world, 'authorized', account);
 }
 
+async function waitForScenePage(page: Page) {
+	const read = await page.waitForResponse(`${app}${readMethod}`, { timeout: interactionTimeout });
+	expect(read.status(), 'the reader must receive the authorized scene page').toBe(200);
+	expect(read.headers()['cache-control']).toBe('private, no-store');
+
+	return read;
+}
+
 async function viewScene(page: Page, title: string): Promise<Response> {
 	const [read] = await Promise.all([
-		page.waitForResponse((response) => response.url() === `${app}${readMethod}`, {
-			timeout: interactionTimeout
-		}),
+		waitForScenePage(page),
 		page.getByRole('button', { name: 'View scene', exact: true }).click()
 	]);
 
-	expect(read.status(), 'the reader must receive the authorized scene page').toBe(200);
-	expect(read.headers()['cache-control']).toBe('private, no-store');
 	await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible({
 		timeout: interactionTimeout
 	});
@@ -106,7 +115,7 @@ async function waitForAction(page: Page, method: string, action: string): Promis
 }
 
 function expectNoSceneRead(urls: string[]) {
-	for (const method of [readMethod, turnMethod, progressMethod, draftMethod]) {
+	for (const method of [readMethod, turnMethod, progressMethod, draftMethod, editMethod]) {
 		expect(urls.includes(`${app}${method}`), `unexpected ${method}`).toBe(false);
 	}
 }
@@ -123,6 +132,142 @@ async function catchUp(page: Page, title: string) {
 	expect(turn.id === id && id === read.request().postDataJSON().id).toBe(true);
 
 	return { read, turn, bookmark };
+}
+
+// Listing a turn is not permission to load the page. A callback that auto-opens
+// it could expose prose on Home or skip the first unread post on another device.
+async function readFromHome(
+	page: Page,
+	account: Account,
+	world: string,
+	urls: string[],
+	expected: scenes.ReadMemberSceneOutput,
+	bookmark: scenes.Place,
+	withheld: string[]
+) {
+	await page.goto('/');
+	const shelf = page.getByRole('region', { name: 'Private activity' });
+	const check = shelf.getByRole('button', { name: 'Check private activity' });
+	await expect(check).toBeVisible();
+	expect(urls.includes(`${app}/xrpc/at.motet.pilot.listMemberWorlds`)).toBe(false);
+	expect(urls.includes(`${app}${activityMethod}`)).toBe(false);
+
+	const [listed] = await Promise.all([waitForAction(page, activityMethod, 'list'), check.click()]);
+	const list: activity.MemberActivityOutput = await listed.json();
+	expect(list.actor === account.did && list.world === world).toBe(true);
+	const entry = list.entries?.[0];
+
+	if (!entry?.choice || !entry.code) throw new Error('Missing private activity choice');
+	expect(entry.label === undefined).toBe(true);
+	const row = shelf.getByRole('button', { name: /Unnamed scene/ });
+	await expect(row).toContainText('Your turn');
+	await expect(row).toContainText('Unread posts');
+	expect((await row.innerText()).includes(entry.code)).toBe(true);
+	expect(urls.filter((url) => url === `${app}${activityMethod}`).length).toBe(1);
+	const home = await browserState(page);
+
+	const [selected] = await Promise.all([
+		waitForAction(page, activityMethod, 'select'),
+		row.click()
+	]);
+
+	const { pending }: activity.MemberActivityOutput = await selected.json();
+	expect(selected.request().postDataJSON().choice === entry.choice).toBe(true);
+
+	if (!pending?.id || pending.purpose !== 'read' || pending.status !== 'selected')
+		throw new Error('Expected a pending read choice, not a grant');
+	await expect(page).toHaveURL(play);
+	const allow = page.getByRole('button', { name: 'Allow scene reading' });
+	await expect(allow).toBeVisible();
+	const approval = await browserState(page);
+
+	for (const reply of [listed, selected]) {
+		expect((await reply.request().headerValue('X-Motet-Account')) === account.did).toBe(true);
+		const body = await reply.body();
+		expect(
+			withheld.some((value) => body.includes(value)),
+			'private text in activity'
+		).toBe(false);
+	}
+
+	await allow.click();
+	await consent(page, account, true, '/play/continue', false);
+	await expect(page.getByRole('button', { name: 'View scene', exact: true })).toBeVisible();
+	expectNoSceneRead(urls);
+	const result = await catchUp(page, expected.title);
+	expect(result.turn.id === pending.id).toBe(true);
+	expect(result.bookmark).toEqual(bookmark);
+	expect(isDeepStrictEqual(await result.read.json(), expected), 'same admitted page').toBe(true);
+	await expect(page.getByRole('button', { name: 'Jump to unread' })).toBeVisible();
+	await page.getByRole('button', { name: 'Back to scenes' }).click();
+	await page.getByRole('button', { name: 'Cancel request' }).click();
+	await expect(page.getByLabel('World DID', { exact: true })).toBeVisible();
+
+	return { secrets: [entry.choice, entry.code, pending.id], home, approval };
+}
+
+async function expectByline(page: Page, name: string, story: string) {
+	const posts = page.getByRole('region', { name: 'Admitted posts' }).getByRole('article');
+	await expect(posts).toHaveCount(2);
+	await expect(posts.first().getByText(name, { exact: true })).toHaveCount(0);
+	await expect(posts.last().getByText(story, { exact: true })).toBeVisible();
+	await expect(posts.last().getByText(name, { exact: true })).toBeVisible();
+	await expect(posts.last().locator('strong')).toHaveText(story);
+}
+
+// Only the role is removed. Bob can still write as a narrator, but using the
+// current assignments to render older posts would lose the admitted speaker.
+async function editScene(
+	owner: Page,
+	action: 'set' | 'close' | 'reopen',
+	admitted: scenes.ReadMemberSceneOutput
+) {
+	const panel = owner.getByRole('region', { name: 'Scene management' });
+	const button = (name: string) => panel.getByRole('button', { name, exact: true });
+	await button('Manage scene').click();
+
+	if (action === 'set') {
+		await panel.getByRole('list', { name: 'Assigned characters' }).getByRole('button').click();
+		await button('Review cast').click();
+	} else await button(action === 'close' ? 'Close scene' : 'Reopen scene').click();
+
+	const [edit, refresh] = await Promise.all([
+		waitForAction(owner, editMethod, action),
+		waitForScenePage(owner),
+		button(action === 'set' ? 'Save cast' : `Confirm ${action}`).click()
+	]);
+
+	const saved: edits.MemberSceneEditOutput = await edit.json();
+	expect(saved.op === edit.request().postDataJSON().op).toBe(true);
+	expect(saved.id === refresh.request().postDataJSON().id).toBe(true);
+	expect(saved.closed).toBe(action === 'close');
+	const current: scenes.ReadMemberSceneOutput = await refresh.json();
+	expect(!!current.closed).toBe(saved.closed);
+	expect(current.memberRoles ?? []).toHaveLength(0);
+	expect(isDeepStrictEqual(current.memberHistory, admitted.memberRoles), 'original speaker').toBe(
+		true
+	);
+	expect(isDeepStrictEqual(current.places, admitted.places), 'admissions unchanged').toBe(true);
+	await expect(button('Manage scene')).toBeEnabled();
+
+	return saved.sceneCid;
+}
+
+async function checkClosedDraft(owner: Page, reply: string) {
+	await expect(owner.getByRole('group', { name: 'Protected draft' })).toContainText(
+		'This scene is closed.'
+	);
+	const saved = owner.getByRole('textbox', { name: 'Saved draft text' });
+	await expect(saved).toHaveCount(0);
+	await loadDraft(owner);
+	await expect(saved).toBeVisible();
+	await expect(saved).toBeEnabled();
+	await expect(saved).not.toBeEditable();
+	expect((await saved.inputValue()) === reply).toBe(true);
+	await expect(owner.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
+
+	for (const name of ['Post', 'Quote', 'Save draft', 'Pass this turn'])
+		await expect(owner.getByRole('button', { name, exact: true })).toHaveCount(0);
 }
 
 async function approvePosting(page: Page, account: Account, title: string) {
@@ -381,15 +526,21 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		await alice
 			.getByRole('link', { name: 'Continue to scene' })
 			.click({ timeout: interactionTimeout });
-		const ownerNavigation: string[] = [];
 		let marks = 0;
 
-		alice.on('request', (request) => {
-			ownerNavigation.push(request.url());
+		function watchOwner(page: Page) {
+			const urls: string[] = [];
+			page.on('request', (request) => {
+				urls.push(request.url());
 
-			if (request.url() === `${app}${progressMethod}` && request.postDataJSON().action === 'mark')
-				marks++;
-		});
+				if (request.url() === `${app}${progressMethod}` && request.postDataJSON().action === 'mark')
+					marks++;
+			});
+
+			return urls;
+		}
+
+		const ownerNavigation = watchOwner(alice);
 		await approveSceneRead(alice, aliceAccount);
 		await expect(alice.getByRole('button', { name: 'View scene' })).toBeVisible();
 		expectNoSceneRead(ownerNavigation);
@@ -633,10 +784,8 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		await expect(article).toHaveCount(2);
 		await alice.getByRole('button', { name: 'Jump to unread' }).click();
 		await expect(alicePosts.getByText('Unread', { exact: true })).toBeFocused();
-		await expect(article.first().getByText(name, { exact: true })).toHaveCount(0);
-		await expect(article.last().getByText(story, { exact: true })).toBeVisible();
-		await expect(article.last().getByText(name, { exact: true })).toBeVisible();
-		await expect(article.last().locator('strong')).toHaveText(story);
+		await expectByline(alice, name, story);
+		const admitted: scenes.ReadMemberSceneOutput = await resumed.read.json();
 
 		// Reload alone would pass if drafts or marks were keyed to the browser session.
 		memberPlayStage(info, 'Resume the saved place and draft in a fresh browser');
@@ -644,17 +793,35 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		const reply = `  A reply ${replyMarker}…\n`;
 		await attachRoll(alice, request);
 		await saveDraft(alice, reply, replyMarker);
+		const privatePlay = [...privateSheet, text, title, revised, story, marker, replyMarker];
 		const device = await browser.newContext({ baseURL: app });
-		const deviceUrls: string[] = [];
-		let deviceState: string;
+		let deviceUrls: string[];
+		const deviceStates: string[] = [];
+		const privateChoices: string[] = [];
 
 		try {
 			const other = await device.newPage();
 			observeMemberPlay(other, info);
-			other.on('request', (request) => deviceUrls.push(request.url()));
+			deviceUrls = watchOwner(other);
 			await other.goto('/sign-in');
 			await signIn(other, aliceAccount);
 			await assertMemberPlayAvailable(other, info, true);
+			memberPlayStage(info, 'Choose unread private activity on Home and approve only that scene');
+
+			const activityChoice = await readFromHome(
+				other,
+				aliceAccount,
+				world,
+				deviceUrls,
+				admitted,
+				place,
+				privatePlay
+			);
+
+			privateChoices.push(...activityChoice.secrets);
+			deviceStates.push(activityChoice.home, activityChoice.approval);
+			memberPlayStage(info, 'Find the same scene through the roster and restore the saved draft');
+			const rosterStart = deviceUrls.length;
 			await other.goto(play);
 			await selectListedWorld(other, aliceAccount, world, 'owner');
 			await other.getByRole('button', { name: 'Find scenes', exact: true }).click();
@@ -662,7 +829,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 			await consent(other, aliceAccount, true, '/play/continue');
 			await other.getByRole('button', { name: 'Continue to scenes' }).click();
 			await approveSceneRead(other, aliceAccount);
-			expectNoSceneRead(deviceUrls);
+			expectNoSceneRead(deviceUrls.slice(rosterStart));
 			const fresh = await catchUp(other, title);
 			expect(fresh.bookmark).toEqual(place);
 			await expect(other.getByRole('button', { name: 'Jump to unread' })).toBeVisible();
@@ -682,10 +849,42 @@ test('a cast member explicitly posts and a different member reads the exact admi
 			expect((await writer.inputValue()) === `“${story}”\n\n${reply}`).toBe(true);
 			expectNoSceneRead(deviceUrls.slice(seen));
 			expect(deviceUrls.includes(`${app}${postMethod}`)).toBe(false);
-			deviceState = await browserState(other);
+			deviceStates.push(await browserState(other));
+			await writer.fill('');
+
+			memberPlayStage(info, 'Remove the assignment without changing the admitted speaker');
+			privateChoices.push(await editScene(other, 'set', admitted));
+			await expectByline(other, name, story);
+			memberPlayStage(info, 'Read the saved draft in a closed scene without enabling posting');
+			privateChoices.push(await editScene(other, 'close', admitted));
+			await expectByline(other, name, story);
+			await checkClosedDraft(other, reply);
+			deviceStates.push(await browserState(other));
+			memberPlayStage(
+				info,
+				'Reopen the scene with its original bylines and ordinary post controls'
+			);
+			privateChoices.push(await editScene(other, 'reopen', admitted));
+			await expect(writer).toBeEditable();
+			await expect(other.getByRole('button', { name: 'Post', exact: true })).toBeEnabled();
+			await expect(other.getByRole('button', { name: 'Quote', exact: true }).last()).toBeEnabled();
+			expect(deviceUrls.includes(`${app}${postMethod}`)).toBe(false);
+			expect(deviceUrls.filter((url) => url === `${app}${draftMethod}`).length).toBe(2);
+			deviceStates.push(await browserState(other));
 		} finally {
 			await device.close();
 		}
+
+		await bob.getByRole('button', { name: 'Write another post' }).click();
+		await bob.reload();
+		const reopened = await catchUp(bob, title);
+		expect(reopened.turn.current === aliceAccount.did).toBe(true);
+		await expectByline(bob, name, story);
+		const composer = bob.getByRole('region', { name: 'Write a post' });
+		await expect(composer.getByText('Narrate', { exact: true })).toBeVisible();
+		await expect(composer.getByText(name, { exact: true })).toHaveCount(0);
+		await expect(composer.getByRole('button', { name: 'Post', exact: true })).toBeEnabled();
+		expect(actions).toEqual(['send', 'status', 'send']);
 
 		await expect(alice.getByRole('textbox', { name: 'Write a post' })).toHaveValue(reply);
 		expect(ownerNavigation.includes(`${app}${postMethod}`)).toBe(false);
@@ -694,7 +893,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 		expect(marks, 'jumping to unread must not mark new posts as read').toBe(1);
 		const [current, ownerState] = await Promise.all([browserState(bob), browserState(alice)]);
 		expect(draftActions).toEqual(['save', 'get', 'delete', 'get']);
-		const privatePlay = [...privateSheet, text, title, revised, story, note, marker, replyMarker];
+		privatePlay.push(note, ...privateChoices);
 		await expectNotPublic(reader, world, [author, aliceAccount.did], privatePlay);
 		const urls = [...ownerNavigation, ...navigation, ...deviceUrls];
 
@@ -711,7 +910,7 @@ test('a cast member explicitly posts and a different member reads the exact admi
 			expect(beforePosting.includes(value)).toBe(false);
 			expect(current.includes(value)).toBe(false);
 			expect(ownerState.includes(value)).toBe(false);
-			expect(deviceState.includes(value)).toBe(false);
+			expect(deviceStates.some((state) => state.includes(value))).toBe(false);
 			expect(
 				urls.some((url) => url.includes(value) || url.includes(encodeURIComponent(value)))
 			).toBe(false);

@@ -13,6 +13,7 @@ use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use motet_xrpc::XrpcError;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
@@ -61,19 +62,32 @@ pub(super) async fn search(
     request: Request,
 ) -> Result<Json<Vec<Player>>, StatusCode> {
     static CAPACITY: Semaphore = Semaphore::const_new(8);
-    server
-        .browser_account(request.headers())
-        .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let body = to_bytes(request.into_body(), 8192)
-        .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let (parts, body) = request.into_parts();
+    let account_error = |error| match error {
+        XrpcError::AuthRequired => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let actor = server.browser_account(&parts.headers).await.map_err(account_error)?;
+    let body = to_bytes(body, 8192).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let search = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let _slot = CAPACITY.try_acquire().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    timeout(Duration::from_secs(10), lookup(&server, search))
+    let epoch = sqlx::query_scalar::<_, i64>("SELECT epoch FROM service.public_read_epoch")
+        .fetch_one(&server.pool)
         .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let players = timeout(Duration::from_secs(10), lookup(&server, search))
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)??;
+    // The projected names may predate a slow refresh at the hosted PDS.
+    let (active, current, tx) = server.lock_public_reader(&parts.headers).await.map_err(account_error)?;
+    if active != actor {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if current != epoch {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    tx.commit().await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(players))
 }
 
 async fn lookup(server: &Server, request: Search) -> Result<Vec<Player>, StatusCode> {
@@ -109,19 +123,22 @@ async fn local(server: &Server, prefix: &str, dids: &[String]) -> Result<Vec<Pla
 }
 
 async fn projected(pool: &PgPool, prefix: &str, dids: &[String]) -> Result<Vec<Player>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         r#"SELECT a.did, a.handle FROM projection.accounts a
            WHERE a.active AND a.handle IS NOT NULL
              AND CASE WHEN cardinality($2::text[]) > 0 THEN a.did = ANY($2)
                       ELSE starts_with(lower(a.handle COLLATE "C"), $1) END
-             AND EXISTS (SELECT 1 FROM projection.records r WHERE r.did = a.did
-                 AND r.collection IN ('at.motet.pilot.profile','at.motet.pilot.character','at.motet.pilot.post')
-                 AND r.cid IS NOT NULL AND r.record->>'$type' = r.collection
-                 AND (r.collection <> 'at.motet.pilot.post' OR NOT EXISTS (
-                     SELECT 1 FROM service.public_post_cutoff c
-                     WHERE c.world = r.record->>'world' AND c.reads_restricted)))
-           ORDER BY lower(a.handle COLLATE "C"), a.did COLLATE "C" LIMIT 64"#,
-    )
+             AND EXISTS (SELECT 1 FROM projection.records v WHERE v.did = a.did
+                 AND v.collection IN ('at.motet.pilot.profile','at.motet.pilot.character','at.motet.pilot.post')
+                 AND v.cid IS NOT NULL AND v.record->>'$type' = v.collection AND NOT (v.record ? 'labels')
+                 AND (v.collection <> 'at.motet.pilot.post' OR (
+                     jsonb_typeof(v.record->'world') = 'string' AND NOT EXISTS (
+                        SELECT FROM service.public_post_cutoff c
+                        WHERE c.world = v.record->>'world' AND c.reads_restricted)"#,
+        include_str!("../post_history/public_links.sql"),
+        r#")))
+           ORDER BY lower(a.handle COLLATE "C"), a.did COLLATE "C" LIMIT 64"#
+    ))
     .bind(prefix)
     .bind(dids)
     .fetch_all(pool)

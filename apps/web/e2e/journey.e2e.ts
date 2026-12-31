@@ -11,6 +11,7 @@ import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import {
 	app,
+	pds,
 	projectionTimeout,
 	interactionTimeout,
 	uniqueLabel,
@@ -348,8 +349,8 @@ test('failed admission reports its reason and edited drafts get new operations',
 	await expect(posts).toContainText(edited);
 });
 
-// A missing cast or membership check could admit an outsider, or the AppView
-// could display a refused version alongside the owner's first post.
+// A late cast check could publish an outsider’s prose. Even if added to the
+// cast, a nonmember’s post must not appear beside the owner’s first post.
 test('the first admitted post is place 1 and a nonmember is refused without appearing', async ({
 	page,
 	browser
@@ -368,20 +369,31 @@ test('the first admitted post is place 1 and a nonmember is refused without appe
 		const immediateText = `Immediately refused post ${uniqueLabel('p')}`;
 		await expect(outsider.getByRole('textbox', { name: 'Write a post' })).toHaveCount(0);
 
+		const op = nextTid();
+
 		const request = await outsider.request.post(`/xrpc/${createPost.CreatePostNsid}`, {
 			headers: { origin: app, 'sec-fetch-site': 'same-origin', 'X-Motet-Account': stranger.did },
 			data: {
 				world: world.did,
 				scene,
 				author: stranger.did,
-				op: nextTid(),
+				op,
 				register: 'in-character',
 				body: immediateText
 			}
 		});
 
-		expect(request.status()).toBe(200);
-		expect(await request.json()).toMatchObject({ status: 'refused', reason: 'Forbidden' });
+		expect(request.status()).toBe(404);
+		expect(await request.json()).toMatchObject({ error: 'NotFound' });
+
+		const lookup = new URLSearchParams({
+			repo: stranger.did,
+			collection: postRecord.PostNsid,
+			rkey: op
+		});
+
+		const absent = await outsider.request.get(`${pds}/xrpc/com.atproto.repo.getRecord?${lookup}`);
+		expect(await absent.json()).toMatchObject({ error: 'RecordNotFound' });
 
 		// Even a cast member cannot publish into the scene without World membership.
 		await page.getByRole('button', { name: 'Edit cast' }).click();

@@ -25,8 +25,6 @@ export async function directoryPage(
 
 	const [world, page] = await Promise.all([pendingWorld, listing]);
 
-	if (did && world.did !== did) error(502, 'Unexpected World from the AppView.');
-
 	return { world, listing: page, paged: cursor !== undefined, returnTo: url.pathname + url.search };
 }
 

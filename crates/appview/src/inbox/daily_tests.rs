@@ -68,22 +68,29 @@ fn admission(rev: &str, cid: &str, post: &str, created: &str) -> Event {
     )
 }
 
-/// On a fresh archive, the live admission first appears at position 1.
+/// A reader verified at position zero should hear about the first post, even
+/// when the author's clock puts it before verification.
 pub(crate) async fn seed(indexer: &mut Indexer) {
-    before_opt_in(indexer).await;
-    admit_edit(indexer).await;
+    indexer.ingest(&[scene()]).await.unwrap();
+    indexer
+        .ingest(&[post("1", "text", PAST), admission("2", "a", "text", PAST)])
+        .await
+        .unwrap();
 }
 
-async fn before_opt_in(indexer: &mut Indexer) {
-    let scene = record(
+fn scene() -> Event {
+    record(
         WORLD,
         "1",
         "scene",
         json!({"$type":"at.motet.pilot.scene", "title":"Room", "state":"open"}),
-    );
+    )
+}
+
+async fn before_opt_in(indexer: &mut Indexer) {
     indexer
         .ingest(&[
-            scene,
+            scene(),
             post("1", "text", FUTURE),
             admission("2", "a", "text", FUTURE),
             post("2", "edit", PAST),
@@ -93,7 +100,12 @@ async fn before_opt_in(indexer: &mut Indexer) {
 }
 
 async fn admit_edit(indexer: &mut Indexer) {
-    indexer.ingest(&[admission("3", "b", "edit", PAST)]).await.unwrap();
+    let mut correction = admission("3", "b", "edit", PAST);
+    if let Event::Record(r) = &mut correction {
+        r.rkey = "correction".into();
+        r.record.as_mut().unwrap()["replaces"] = json!("text");
+    }
+    indexer.ingest(&[correction]).await.unwrap();
 }
 
 async fn window(conn: &mut PgConnection, after: i64) -> Option<(i64, bool)> {
@@ -121,8 +133,8 @@ async fn an_empty_archive_baseline_includes_the_first_batch() {
     assert_eq!(window(&mut conn, 0).await, Some((0, false)));
 }
 
-/// Even a future-dated admission recreated under a newer revision must not
-/// count again. Joining by URI alone would pick up the edit's first position.
+/// Neither a correction nor redelivering a future-dated admission can notify
+/// twice. Using the newest decision's archive position would send both.
 #[tokio::test]
 #[ignore = "integration: needs PostgreSQL"]
 async fn only_the_first_observation_of_the_exact_admission_can_trigger_mail() {
@@ -132,10 +144,12 @@ async fn only_the_first_observation_of_the_exact_admission_can_trigger_mail() {
     before_opt_in(&mut indexer).await;
     assert_eq!(window(&mut conn, 0).await, Some((0, false)));
     admit_edit(&mut indexer).await;
-    assert_eq!(window(&mut conn, 0).await, Some((1, true)));
+    assert_eq!(window(&mut conn, -1).await, Some((1, true)));
+    assert_eq!(window(&mut conn, 0).await, Some((1, false)));
     assert_eq!(window(&mut conn, 1).await, Some((1, false)));
     assert_eq!(window(&mut conn, 2).await, None);
     indexer.ingest(&[admission("4", "a", "text", FUTURE)]).await.unwrap();
+    assert_eq!(window(&mut conn, -1).await, Some((2, true)));
     assert_eq!(window(&mut conn, 0).await, Some((2, false)));
 }
 

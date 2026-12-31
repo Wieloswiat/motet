@@ -1,0 +1,90 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.convertWorld",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Only the owner can make a public World members-only. Check status and the current settings revision before confirming. Already-public records remain available from ATProto endpoints, including those Motet operates. Resume with the original operation after an interruption.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "convert", "resume"]
+						},
+						"op": {
+							"type": "string",
+							"format": "tid"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 43,
+							"maxLength": 43
+						},
+						"acknowledge": {
+							"type": "boolean"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "phase"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"phase": {
+							"type": "string",
+							"enum": ["public", "closing", "checking", "membersOnly"]
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 43,
+							"maxLength": 43
+						},
+						"op": {
+							"type": "string",
+							"format": "tid"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

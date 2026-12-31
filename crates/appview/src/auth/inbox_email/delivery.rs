@@ -104,6 +104,11 @@ async fn claim(
     let Some(window) = daily_window(conn, &check.actor, check.after_seq, None).await? else {
         return Ok(None);
     };
+    // A conversion must not commit between the final cutoff check and the
+    // send decision. Do not hold this lock while ranking or contacting SMTP.
+    if window.unread_id.is_some() {
+        crate::api::lock_public_reads(conn).await?;
+    }
     consume(conn, store, check, &window, None).await
 }
 
@@ -135,6 +140,8 @@ async fn consume(
          WHERE e.revision = r.revision AND e.next_check > clock_timestamp() AND s.archive_seq >= $7
            AND (NOT s.active OR $9 IS NULL OR (
                s.archive_seq = $7 AND s.settings = $8 AND $10::text IS NOT NULL
+               AND $11::text IS NOT NULL
+               AND NOT EXISTS (SELECT FROM service.moderation_safety WHERE actor IN ($10, $11) AND $1 = ANY(blocked))
                AND NOT EXISTS (SELECT FROM service.inbox_reads WHERE actor = $1 AND id = $9)
                AND NOT EXISTS (SELECT FROM service.public_post_cutoff WHERE world = $10 AND reads_restricted)
            ))
@@ -150,6 +157,7 @@ async fn consume(
     .bind(&window.settings)
     .bind(&window.unread_id)
     .bind(&window.world)
+    .bind(&window.author)
     .fetch_optional(conn)
     .await?;
     let Some(sealed) = sealed.flatten() else {

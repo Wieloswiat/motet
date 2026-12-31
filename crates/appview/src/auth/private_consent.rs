@@ -112,6 +112,7 @@ enum Target {
     },
     OwnerReentry(SpaceUri),
     PlayReentry(SpaceUri),
+    DelegateOpen(SpaceUri),
     Receipt(ReceiptBinding),
     Roster(SpaceUri),
     Scene {
@@ -231,6 +232,11 @@ impl Target {
             Self::Prepare => &config.reserve,
             Self::Manage { space, .. } => &format!("{} {}", management_scope(&space.space_did), config.create),
             Self::OwnerReentry(space) | Self::PlayReentry(space) => &management_scope(&space.space_did),
+            Self::DelegateOpen(space) => &format!(
+                "{} {}",
+                delegate_open_rpc(&space.space_did),
+                exact_space_read_scope(space)
+            ),
             Self::Receipt(_) => &config.receipt,
             Self::Roster(space)
             | Self::Scene {
@@ -249,6 +255,7 @@ impl Target {
             Self::Manage { space, .. }
             | Self::OwnerReentry(space)
             | Self::PlayReentry(space)
+            | Self::DelegateOpen(space)
             | Self::Roster(space)
             | Self::Scene { space, .. } => Some(space),
         }
@@ -264,13 +271,16 @@ impl Target {
     fn resume(&self, origin: &str, attempt: Uuid, status: &str) -> Result<Url, Error> {
         let path = match self {
             Self::Prepare | Self::Manage { .. } | Self::OwnerReentry(_) | Self::Receipt(_) => "/new-world",
-            Self::Scene { .. } | Self::Roster(_) | Self::PlayReentry(_) => "/play/continue",
+            Self::Scene { .. } | Self::Roster(_) | Self::PlayReentry(_) | Self::DelegateOpen(_) => "/play/continue",
         };
         let mut resume = Url::parse(origin)
             .and_then(|url| url.join(path))
             .map_err(|_| Error::Internal)?;
-        // Play rechecks the owner receipt. Never put its creation ID in a play URL.
-        if !matches!(self, Self::Receipt(_) | Self::Scene { .. } | Self::PlayReentry(_)) {
+        // Neither the creation receipt nor a request to open a scene belongs in a play URL.
+        if matches!(
+            self,
+            Self::Prepare | Self::Manage { .. } | Self::OwnerReentry(_) | Self::Roster(_)
+        ) {
             resume
                 .query_pairs_mut()
                 .append_pair("consentAttempt", &attempt.to_string());
@@ -278,6 +288,10 @@ impl Target {
         resume.query_pairs_mut().append_pair("consent", status);
         Ok(resume)
     }
+}
+
+fn delegate_open_rpc(world: &str) -> String {
+    format!("rpc:{OPEN_SCENE}?aud={world}%23motet_tenor")
 }
 
 fn management_scope(world: &str) -> String {
@@ -450,6 +464,15 @@ impl Server {
         if !matches!(intent.target, Target::Receipt(_)) && covers(&current.grant, &requested) {
             return Ok(no_store(Json(json!({})).into_response()));
         }
+        self.request_private_consent(current, intent, requested).await
+    }
+
+    async fn request_private_consent(
+        &self,
+        current: super::store::Session<Grant>,
+        intent: Intent,
+        requested: String,
+    ) -> Result<Response, ConsentError> {
         let (started, consent) = self
             .start_scoped_consent(
                 current,
@@ -523,6 +546,7 @@ impl Server {
             Target::Manage { .. } => CREATE_WORLD,
             Target::OwnerReentry(_)
             | Target::PlayReentry(_)
+            | Target::DelegateOpen(_)
             | Target::Roster(_)
             | Target::Scene { .. }
             | Target::Receipt(_) => return Ok(None),
@@ -801,7 +825,8 @@ impl Server {
     ) -> Option<Grant> {
         let config = self.private_consent.as_ref()?;
         let current = self.store.stable_session::<Grant>(&reference).await.ok()??;
-        if current.generation != consent.generation
+        if (matches!(consent.target, Target::DelegateOpen(_)) && !self.member_scene_continuation_enabled())
+            || current.generation != consent.generation
             || !consent.matches(&current.grant)
             || !config.accepts(&current.grant)
             || !consent.target.matches_owner(config, &current.grant)

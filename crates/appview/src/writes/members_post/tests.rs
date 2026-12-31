@@ -24,6 +24,8 @@ fn draft(body: &str) -> Draft {
         register: Register::InCharacter,
         member_character: None,
         roll: None,
+        npc: None,
+        roll_prompt: None,
     }
 }
 
@@ -38,6 +40,7 @@ fn pin(draft: &Draft, created_at: &str, rkey: &str) -> Pin {
         cid: cid.to_string(),
         created_at: created_at.into(),
         register: draft.register,
+        tools: draft.npc.is_some() || draft.roll_prompt.is_some(),
         op: Uuid::now_v7(),
     }
 }
@@ -59,6 +62,39 @@ fn a_private_attempt_cannot_change_or_drop_the_speaking_role() {
     for different in [Some("3k5c5oqqa2225".into()), None] {
         original.member_character = different;
         assert!(speaking.record(&space(), &original).is_err());
+    }
+}
+
+/// Replacing a request with the same dice or renaming an NPC must not
+/// change an accepted post. The journal binds the bytes without keeping them.
+#[test]
+fn private_attempt_pins_both_scene_choices_without_keeping_the_card() {
+    let input = json!({
+        "body":PRIVATE_MARKER, "register":"in-character",
+        "roll":{"count":1,"sides":20,"modifier":0}, "rollPrompt":"3k5c5oqqa2224",
+        "npc":{"grant":"3k5c5oqqa2225", "author":"did:web:owner.example", "controller":AUTHOR,
+               "name":"Moonlit falcon", "card":"3k5c5oqqa2226", "revision":"3k5c5oqqa2227"}
+    });
+    let original: Draft = serde_json::from_value(input.clone()).unwrap();
+    let held = pin(&original, "2026-12-01T00:00:00Z", "3k5c5oqqa2223");
+    let exact = held.record(&space(), &original).unwrap();
+    assert_eq!(exact["npc"], input["npc"]);
+    assert_eq!(exact["rollPrompt"], input["rollPrompt"]);
+    let saved = serde_json::to_string(&held).unwrap();
+    for private in [PRIVATE_MARKER, "Moonlit falcon", "3k5c5oqqa2224", "3k5c5oqqa2225"] {
+        assert!(!saved.contains(private));
+    }
+    for path in ["/rollPrompt", "/npc/grant", "/npc/revision", "/npc/name"] {
+        let mut next = input.clone();
+        *next.pointer_mut(path).unwrap() = json!("3k5c5oqqa2232");
+        let changed: Draft = serde_json::from_value(next).unwrap();
+        assert!(held.record(&space(), &changed).is_err());
+    }
+    for key in ["rollPrompt", "npc"] {
+        let mut next = input.clone();
+        next.as_object_mut().unwrap().remove(key);
+        let changed: Draft = serde_json::from_value(next).unwrap();
+        assert!(held.record(&space(), &changed).is_err());
     }
 }
 
@@ -106,6 +142,248 @@ async fn peer(pool: &PgPool) -> PgPool {
         .connect_with((*pool.connect_options()).clone())
         .await
         .expect("peer AppView pool")
+}
+
+struct WorldHost(String);
+
+#[async_trait::async_trait]
+impl atproto_identity::traits::IdentityResolver for WorldHost {
+    async fn resolve(&self, did: &str) -> anyhow::Result<atproto_identity::model::Document> {
+        assert_eq!(did, WORLD);
+        Ok(serde_json::from_value(json!({"id":WORLD, "service":[{
+            "id":"#motet_tenor", "type":"MotetTenor", "serviceEndpoint":self.0,
+        }]}))?)
+    }
+}
+
+async fn posting_browser(provider: &str, tenor: &str, scope: &str) -> (State, HeaderMap, Caller) {
+    use std::sync::Arc;
+
+    use atproto_identity::traits::IdentityResolver;
+    use axum::http::header;
+    use motet_net::{Fetcher, Policy};
+
+    use crate::auth::{Server, pds::Grant};
+    use crate::writes::client::Client;
+
+    const APP: &str = "https://app.example.test";
+    const HOST: &str = "did:web:tenor.example.com";
+    let pool = motet_testkit::services::database().await;
+    crate::MIGRATOR.run(&pool).await.unwrap();
+    let keys = tempfile::tempdir().unwrap();
+    let signing = keys.path().join("signing");
+    let session = keys.path().join("session");
+    std::fs::write(&signing, [1; 32]).unwrap();
+    std::fs::write(&session, [2; 32]).unwrap();
+    let fetcher = Fetcher::new(Policy::default().allow_private()).unwrap();
+    let resolver: Arc<dyn IdentityResolver> = Arc::new(WorldHost(tenor.into()));
+    let client = Arc::new(Client::new(fetcher.clone(), Arc::clone(&resolver), tenor, HOST).unwrap());
+    let auth = Server::new(
+        pool.clone(),
+        APP.into(),
+        provider.into(),
+        &signing,
+        &session,
+        fetcher,
+        resolver,
+    )
+    .unwrap()
+    .with_private_consent(provider, HOST)
+    .unwrap();
+    let grant = Grant {
+        did: AUTHOR.into(),
+        handle: "person.example.test".into(),
+        pds: provider.into(),
+        issuer: provider.into(),
+        token_endpoint: format!("{provider}/token"),
+        revocation_endpoint: None,
+        access_token: "fixture".into(),
+        refresh_token: "fixture".into(),
+        expires_at: Utc::now().timestamp() + 600,
+        scope: scope.into(),
+        dpop_private_key: vec![1; 32],
+    };
+    let cookie = auth
+        .members_world_seal()
+        .create_session(&grant, Utc::now() + Duration::minutes(10))
+        .await
+        .unwrap();
+    let caller = Caller::AppviewSession {
+        did: grant.did,
+        handle: grant.handle,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ORIGIN, APP.parse().unwrap());
+    headers.insert(
+        header::COOKIE,
+        format!("__Host-motet_session={cookie}").parse().unwrap(),
+    );
+    headers.insert("x-motet-account", AUTHOR.parse().unwrap());
+    (State { pool, auth, client }, headers, caller)
+}
+
+async fn service_token(
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl axum::response::IntoResponse {
+    use atproto_identity::key::{KeyType, generate_key};
+    use atproto_oauth::jwt::{Claims, Header, JoseClaims, mint};
+
+    let mut claims = Claims::new(JoseClaims {
+        issuer: Some(AUTHOR.into()),
+        audience: Some(params["aud"].clone()),
+        issued_at: Some(u64::try_from(Utc::now().timestamp()).unwrap()),
+        expiration: Some(params["exp"].parse().unwrap()),
+        json_web_token_id: Some(Uuid::now_v7().to_string()),
+        ..JoseClaims::default()
+    });
+    claims.private.insert("lxm".into(), params["lxm"].as_str().into());
+    let key = generate_key(KeyType::K256Private).unwrap();
+    let token = mint(&key, &Header::try_from(key.clone()).unwrap(), &claims).unwrap();
+    ([("DPoP-Nonce", "fixture-nonce")], axum::Json(json!({"token":token})))
+}
+
+/// A private scene can close after admission. The journal must be able to
+/// confirm publication without asking for the consumed prompt or resending prose.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn an_unconfirmed_private_prompt_can_recover_and_confirm_its_publication() {
+    use axum::response::IntoResponse as _;
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use std::sync::{Arc, Mutex};
+
+    let submissions = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&submissions);
+    let router = Router::new()
+        .route("/xrpc/com.atproto.server.getServiceAuth", get(service_token))
+        .route(
+            "/xrpc/at.motet.pilot.play.getSceneControls",
+            get(async || Json(json!({"setCast":false,"close":false,"sceneTools":true}))),
+        )
+        .route(
+            "/xrpc/at.motet.pilot.play.sceneTools",
+            post(async || StatusCode::FORBIDDEN),
+        )
+        .route(
+            "/xrpc/at.motet.pilot.play.submitAdmission",
+            post(move |Json(body): Json<Value>| {
+                let received = Arc::clone(&received);
+                async move {
+                    let mut requests = received.lock().unwrap();
+                    requests.push(body);
+                    if requests.len() == 1 {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    Json(json!({"status":"admitted","epoch":1,"seq":5,"published":requests.len()==3})).into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let space = space();
+    let base = format!("space:{}?authority={WORLD}&skey={}", space.space_type, space.space_key);
+    let scope = format!(
+        "atproto rpc:at.motet.pilot.play.getSceneControls?aud=* rpc:at.motet.pilot.play.sceneTools?aud=* \
+        rpc:{SUBMIT}?aud=* {base}&action=read {base}&action=create&collection={POST}"
+    );
+    let (state, headers, caller) = posting_browser(&endpoint, &endpoint, &scope).await;
+    let id = Uuid::now_v7();
+    let request = Request::new(&state, &caller, &headers, id).await.unwrap();
+    let binding = &request.binding;
+    let target = request.tenor(&space).await.unwrap();
+    let draft: Draft = serde_json::from_value(json!({"body":PRIVATE_MARKER,"register":"in-character",
+        "roll":{"count":2,"sides":6,"modifier":0},"rollPrompt":"3k5c5oqqa2224"}))
+    .unwrap();
+    let pin = Pin::new(&space, 1, &target, &draft).unwrap();
+    let uri = RecordUri::new(space.clone(), AUTHOR.into(), POST.into(), pin.rkey.clone());
+    let expected = json!({"op":pin.op,"world":WORLD,"post":{"uri":uri.to_string(),"cid":pin.cid}});
+    request.journal.accept(binding, id, pin).await.unwrap();
+    let grant = state
+        .auth
+        .pds()
+        .member_post_grant(binding.session, AUTHOR, &endpoint, &space)
+        .await
+        .unwrap();
+    // Start at the boundary after the original Space write and reader check.
+    let claim = request.journal.claim(binding, id).await.unwrap();
+    request.progress(&claim, Progress::AwaitingAdmission).await.unwrap();
+    request.journal.release(binding, id, claim).await.unwrap();
+    for attempt in 1..=3 {
+        let claim = request.journal.claim(binding, id).await.unwrap();
+        let reply = request.admit(&claim, &grant, &space, &target).await;
+        request.journal.release(binding, id, claim).await.unwrap();
+        let saved = request.load().await.unwrap().progress;
+        if attempt == 1 {
+            assert!(reply.is_err());
+            assert!(
+                matches!(saved, Progress::AdmissionUnconfirmed),
+                "{saved:?} after {reply:?}"
+            );
+        } else {
+            assert!(reply.is_ok());
+            assert!(matches!(saved, Progress::Admitted {epoch:1,seq:5,published} if published == (attempt==3)));
+        }
+    }
+    server.abort();
+    assert_eq!(*submissions.lock().unwrap(), vec![expected; 3]);
+}
+
+/// The account stays signed in after a switch. Checking its saved session ID
+/// alone would dispatch a stale request and reveal its receipt to the wrong tab.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn changing_browser_during_author_check_stops_dispatch_without_erasing_earlier_uncertainty() {
+    for previous_send in [false, true] {
+        let (state, headers, caller) = posting_browser(PROVIDER, TENOR, "atproto").await;
+        let id = Uuid::now_v7();
+        let request = Request::new(&state, &caller, &headers, id).await.unwrap();
+        let journal = &request.journal;
+        let account = &request.binding;
+        let pinned = pin(&draft(PRIVATE_MARKER), "2026-12-01T00:00:00Z", "3k5c5oqqa2223");
+        journal.accept(account, id, pinned).await.unwrap();
+        assert!(matches!(
+            retry(&state, &caller, &headers, id).await,
+            Ok(Progress::Prepared)
+        ));
+        if previous_send {
+            let first = journal.claim(account, id).await.unwrap();
+            request.before_create(&first, async { Ok(()) }).await.unwrap();
+            journal.release(account, id, first).await.unwrap();
+        }
+        let claim = journal.claim(account, id).await.unwrap();
+        assert!(matches!(
+            request.before_create(&claim, async { Err(XrpcError::NotFound) }).await,
+            Err(XrpcError::NotFound)
+        ));
+        let held = status(&state, &caller, &headers, id).await.unwrap();
+        assert!(matches!(
+            (previous_send, &held),
+            (true, Progress::WriteUnconfirmed) | (false, Progress::Prepared)
+        ));
+        let switch = async {
+            // Rotate the browser binding without expiring the original session.
+            sqlx::query("UPDATE service.oauth_sessions SET browser_binding = $2 WHERE id = $1")
+                .bind(account.session.as_bytes())
+                .bind([7_u8; 32].as_slice())
+                .execute(&state.pool)
+                .await
+                .unwrap();
+            Ok(())
+        };
+        assert!(matches!(
+            request.before_create(&claim, switch).await,
+            Err(XrpcError::AuthRequired)
+        ));
+        assert!(matches!(request.release(held).await, Err(XrpcError::AuthRequired)));
+        let saved = request.load().await.unwrap();
+        assert!(matches!(
+            (previous_send, saved.progress),
+            (true, Progress::WriteUnconfirmed) | (false, Progress::Prepared)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -171,7 +449,13 @@ async fn racing_different_drafts_commit_one_immutable_pin_without_retaining_pros
         .get("pin")
         .and_then(Value::as_object)
         .expect("sealed pin object");
-    assert_eq!(pin.len(), 8);
+    // Allow only the routing and reconciliation fields. Counting keys alone
+    // would miss a private value that took the place of an existing field.
+    assert!(pin.keys().all(|key| matches!(
+        key.as_str(),
+        "space" | "generation" | "tenor" | "rkey" | "cid" | "created_at" | "register" | "tools" | "op"
+    )));
+    assert_eq!(pin.get("tools"), Some(&Value::Bool(false)));
     assert!(!payload.to_string().contains(PRIVATE_MARKER));
     assert!(!payload.to_string().contains("a different private draft"));
     assert!(!pin.contains_key("body"));

@@ -1,0 +1,79 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.gmRoles",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check your GM duties in one World. Only the owner sees eligible members or changes their duties. Set replaces the complete list at the current revision. An empty list revokes all duties without ending membership.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "membersOnly", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "set"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"member": {
+							"type": "string",
+							"format": "did"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						},
+						"duties": {
+							"type": "array",
+							"maxLength": 4,
+							"items": {
+								"type": "string",
+								"enum": ["scenes", "characters", "lore", "moderation"]
+							}
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.play.gmRoles#status"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

@@ -20,6 +20,7 @@ use super::credential::{RosterError, SoleScene};
 use crate::api::State;
 use crate::auth::matches_account;
 use crate::auth::scene_continuation::{ContinuationError, Phase, Posting, Purpose, Stamp};
+use crate::auth::store::SessionRef;
 use crate::writes::world::members_scene;
 
 const STATUS: Method = Method {
@@ -188,6 +189,24 @@ async fn select_roster(state: &State, input: &Input, world: &str, choice: Option
             json!({"directory":"sole", "pending":pending})
         }
     };
+    release_directory(state, input, viewer, body).await
+}
+
+// A saved account can retain its roster grant after the browser switched away.
+async fn release_directory(
+    state: &State,
+    input: &Input,
+    viewer: SessionRef,
+    body: impl serde::Serialize,
+) -> Result<Response, XrpcError> {
+    let current = state
+        .auth
+        .scene_continuation_session(&input.headers)
+        .await
+        .map_err(|cause| error(&cause))?;
+    if current != viewer {
+        return Err(XrpcError::AuthRequired);
+    }
     Ok(Json(body).into_response())
 }
 
@@ -242,24 +261,14 @@ async fn directory(state: Arc<State>, caller: Caller, input: Input) -> Result<Re
         .await
         .map_err(|cause| roster_error(&cause))?
     {
-        ResultPage::Listed(page) => {
-            let current = state
-                .auth
-                .scene_continuation_session(&input.headers)
-                .await
-                .map_err(|cause| error(&cause))?;
-            if current != viewer {
-                return Err(XrpcError::AuthRequired);
-            }
-            Ok(Json(page).into_response())
-        }
+        ResultPage::Listed(page) => release_directory(&state, &input, viewer, page).await,
         ResultPage::Selected(selection) => {
             let pending = state
                 .auth
                 .select_roster_scene(&input.headers, selection)
                 .await
                 .map_err(|cause| error(&cause))?;
-            Ok(Json(json!({"pending":pending})).into_response())
+            release_directory(&state, &input, viewer, json!({"pending":pending})).await
         }
     }
 }

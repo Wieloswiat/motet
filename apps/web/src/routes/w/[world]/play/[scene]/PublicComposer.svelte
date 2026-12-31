@@ -1,5 +1,15 @@
 <script lang="ts">
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
+	import { subscribeAccounts } from '#lib/components/accounts.js';
+	import { onAccountLeave } from '#lib/inbox/resource.svelte.js';
+	import MentionPicker from '#lib/mentions/MentionPicker.svelte';
+	import type { Filters } from '#lib/moderation/api.js';
+	import Attachments from '#lib/post-images/Attachments.svelte';
+	import SceneTools from '#lib/scene-tools/SceneTools.svelte';
+	import { sceneChoices } from '#lib/scene-tools/choices.svelte.js';
+	import PlayerNotes from '#lib/notes/PlayerNotes.svelte';
+	import ReferenceDrawer from '#lib/writing-reference/ReferenceDrawer.svelte';
+	import { quotePrefix } from '#lib/member-play/prose/format.js';
 	import WordCount from '#lib/components/WordCount.svelte';
 	import RollPicker from '#lib/components/RollPicker.svelte';
 	import { notation, rollRequest, type RollRequest } from '#lib/components/dice.js';
@@ -19,7 +29,7 @@
 		at_motet_pilot_listcharacters as listCharacters,
 		type at_motet_pilot_createpost
 	} from '@motet/lexicons';
-	import { query } from '#lib/api.js';
+	import { query, XrpcError } from '#lib/api.js';
 	import { cardMatches } from '../../../../characters/card.js';
 	import { portraitUrl } from '../../../../characters/portrait.js';
 	import CharacterMark from '../../../../characters/CharacterMark.svelte';
@@ -48,14 +58,21 @@
 		opening?: string;
 		requestedCharacter?: string;
 		castPending?: boolean;
+		managementOnly?: boolean;
+		exactPublicEdits?: boolean;
+		mentionCast?: string[];
+		mentionName?: (did: string) => string;
+		filters?: Filters;
 		characters?: CastCharacter[];
 		placeOf?: (target: Reply) => Place | undefined;
 		blocked: boolean;
 		closed: boolean;
+		archived?: boolean;
 		onpost: (
 			post: at_motet_pilot_createpost.CreatePostInput,
 			onadmitted: () => void,
-			onunsent: (character?: boolean) => void
+			onunsent: (character?: boolean) => void,
+			ondenied: () => void
 		) => Promise<void>;
 	};
 
@@ -65,16 +82,28 @@
 		scene,
 		blocked,
 		closed,
+		archived = false,
 		onpost,
 		player,
 		placeOf,
 		opening,
 		characters: cast = [],
 		castPending = false,
+		managementOnly = false,
+		exactPublicEdits = false,
+		mentionCast,
+		mentionName,
+		filters,
 		requestedCharacter
 	}: Props = $props();
 
-	let destination = $derived({ author, world, scene });
+	const destination = $derived({ author, world, scene });
+	const original = untrack(() => destination);
+
+	const moved = $derived(
+		author !== original.author || world !== original.world || scene !== original.scene
+	);
+
 	const prefs = localPreferences();
 	let body = $state(untrack(() => opening ?? ''));
 	let tooLong = $derived(byteLength(body) > 65_536);
@@ -83,6 +112,7 @@
 	const parent = $derived(reply && placeOf?.(reply));
 	let editor = $state<HTMLTextAreaElement>();
 	let panel = $state<HTMLDialogElement>();
+	let notes = $state<PlayerNotes>();
 	let shortcut = $state<HTMLButtonElement>();
 	let expanded = $state(false);
 	let folded = $state(false);
@@ -116,17 +146,26 @@
 	let speaker = $state(untrack(() => (requestedCharacter ? pendingSpeaker : (first ?? ''))));
 	let roll = $state<RollRequest>();
 	const inCharacter = $derived(register === 'in-character');
+	let sceneTools = $state<SceneTools>();
+
+	const choices = sceneChoices(
+		() => inCharacter,
+		() => (speaker = ''),
+		() => (roll = undefined)
+	);
+
+	const npc = $derived(choices.npc);
 	const role = $derived(assigned.find((item) => item.uri === speaker));
 
 	const needsSpeaker = $derived(
-		inCharacter && (speaker === pendingSpeaker || (assigned.length > 0 && !role?.name))
+		inCharacter && !npc && (speaker === pendingSpeaker || (assigned.length > 0 && !role?.name))
 	);
 
 	// A cast change can block publishing, but shouldn't prevent saving the original speaker.
 	const pendingLink = $derived(inCharacter && speaker === pendingSpeaker);
 
 	const character = $derived(
-		inCharacter && speaker && speaker !== pendingSpeaker ? speaker : undefined
+		inCharacter && !npc && speaker && speaker !== pendingSpeaker ? speaker : undefined
 	);
 
 	let characters = $state.raw<listCharacters.Card[]>();
@@ -157,7 +196,11 @@
 	);
 
 	const prompt = $derived(
-		!inCharacter ? 'Talk to the table…' : character ? `Write as ${byline}…` : 'Write a post…'
+		!inCharacter
+			? 'Talk to the table…'
+			: npc || character
+				? `Write as ${npc?.name ?? byline}…`
+				: 'Write a post…'
 	);
 
 	let cursor = $state<string>();
@@ -170,26 +213,99 @@
 	let busy = $derived(!!action);
 	const linkLocked = $derived(blocked || busy || closed || folded);
 	let unsaved = $derived(hasText() && !matches(saved?.draft));
-	let attempt = $state.raw<Draft>();
+	let images = $state.raw<at_motet_pilot_createpost.CreatePostInput['images']>();
+	let imageBusy = $state(false);
+	let mentions = $state.raw<string[]>([]);
+	let suspended = $state(false);
+	const canChoose = $derived(exactPublicEdits === true && !closed && !suspended && !moved);
+	const toolsEnabled = $derived(opening === undefined && !castPending && !suspended && !moved);
+
+	$effect.pre(() => {
+		if (closed || !toolsEnabled) choices.clear(true);
+	});
+
+	const nameLink = $derived(
+		canChoose
+			? 'Link a name · Mention a player or character without an alert'
+			: 'Mention a player or character'
+	);
+
+	// Every edit replaces a selected object. Track its identity, not a second
+	// copy of the choices that would survive when a picker clears them.
+	const selection = $derived.by(() => {
+		const count = (images?.length ?? 0) + mentions.length;
+		const { npc, prompt } = choices;
+
+		return count || npc || prompt ? { count } : undefined;
+	});
+
+	let attempt = $state.raw<{ draft: Draft; selection?: { count: number } }>();
 	let unsentOp = $state('');
 	let unsentCharacter = $state(false);
 	let replaced = $state.raw<Draft>();
 
-	const currentDraft = $derived.by(() => {
+	const plainDraft = $derived.by(() => {
 		if (saved && matches(saved.draft)) return saved.draft;
 
-		if (attempt && matches(attempt)) return attempt;
+		if (attempt && !attempt.selection && matches(attempt.draft)) return attempt.draft;
 
 		return replaced && matches(replaced) ? replaced : undefined;
 	});
 
+	const currentDraft = $derived.by(() => {
+		if (!selection) return plainDraft;
+
+		if (attempt?.selection === selection && matches(attempt.draft)) return attempt.draft;
+	});
+
 	const ended = $derived(currentDraft?.op === unsentOp ? currentDraft : undefined);
+
+	const uncertain = $derived(
+		!!attempt && !!(attempt.selection || selection) && attempt.draft.op !== unsentOp
+	);
+
+	const changed = $derived(uncertain && currentDraft !== attempt?.draft);
+	let removed = $state(false);
+	let previousCount = 0;
+
+	// A cast, account or safety change can remove a choice without the writer noticing.
+	$effect.pre(() => {
+		const count = selection?.count ?? 0;
+
+		if (count < previousCount) removed = true;
+		previousCount = count;
+	});
+
+	$effect.pre(() => {
+		if (!canChoose && selection?.count) {
+			images = undefined;
+			mentions = [];
+		}
+	});
+
+	const postBlocked = $derived(
+		blocked ||
+			closed ||
+			castPending ||
+			suspended ||
+			needsSpeaker ||
+			tooLong ||
+			!!insertion ||
+			imageBusy ||
+			removed ||
+			choices.removed ||
+			changed ||
+			moved ||
+			sceneTools?.isBusy() ||
+			(!!selection?.count && !canChoose)
+	);
+
 	const controller = new AbortController();
 	const { signal } = controller;
 
 	// A cast edit can arrive while a player writes. Only default an untouched editor.
 	$effect(() => {
-		if (body || busy || requestedCharacter || role?.name) return;
+		if (body || busy || npc || requestedCharacter || role?.name) return;
 
 		if (first) speaker = first;
 		else if (!assigned.length && !selected) speaker = '';
@@ -230,7 +346,22 @@
 		editor?.focus({ preventScroll: true });
 	}
 
+	// Only submitting an opening post ends the whole editor. An archive or
+	// cast change can close posting while the player still needs their notes.
+	const showPanel = $derived(!moved && !(opening !== undefined && closed && blocked));
+	const notesArchived = $derived(archived || (opening !== undefined && closed));
+
+	$effect(() => {
+		if (closed && expanded) expand();
+	});
+
+	export function canLeaveNotes(): boolean {
+		return !notes || notes.canLeave();
+	}
+
 	function fold() {
+		if (!canLeaveNotes()) return;
+
 		if (expanded) expand();
 		folded = true;
 		void tick().then(() => shortcut?.focus());
@@ -328,6 +459,27 @@
 		composerKeydown(event);
 	}
 
+	function addQuote(text: string, keepSelection = false) {
+		// Insert a literal excerpt, not another player's executable Typst.
+		const prefix = quotePrefix(text).replace(/([\\/#*_`$@<>[\]~])/gu, '\\$1');
+		const start = keepSelection && editor ? editor.selectionStart : 0;
+		const end = keepSelection && editor ? editor.selectionEnd : 0;
+
+		if (!prefix || byteLength(prefix + body) > 65_536) {
+			notice = prefix
+				? 'Not enough room for the quote. Your text is unchanged.'
+				: 'No text to quote.';
+
+			return false;
+		}
+
+		body = prefix + body;
+		notice = '';
+		void tick().then(() => editor?.setSelectionRange(start + prefix.length, end + prefix.length));
+
+		return true;
+	}
+
 	export function answer({ uri, cid }: Reply, quote?: string) {
 		if (closed || busy || blocked) return;
 		const target = { uri, cid };
@@ -339,23 +491,7 @@
 			return;
 		}
 
-		if (quote !== undefined) {
-			// Insert a literal excerpt, not another player's executable Typst.
-			const source = quote.trim();
-			const line = source.slice(0, 320).split(/[\r\n]/u, 1)[0];
-			const excerpt = Array.from(line).slice(0, 160).join('');
-			const literal = excerpt.replace(/([\\/#*_`$@<>[\]~])/gu, '\\$1');
-			const prefix = `“${literal}${excerpt.length < source.length ? '…' : ''}”\n\n`;
-
-			if (byteLength(prefix + body) > 65_536) {
-				notice = 'Not enough room for the quote. Your text is unchanged.';
-
-				return;
-			}
-
-			body = prefix + body;
-			void tick().then(() => editor?.setSelectionRange(prefix.length, prefix.length));
-		}
+		if (quote !== undefined && !addQuote(quote)) return;
 
 		reply = target;
 		notice = '';
@@ -381,11 +517,18 @@
 		roll = undefined;
 		reply = undefined;
 
+		previousCount = 0;
+		removed = false;
+		choices.clear();
+		sceneTools?.reset();
+		images = undefined;
+		mentions = [];
+
 		if (expanded) expand();
 	}
 
-	function snapshot(): Draft {
-		if (currentDraft) return currentDraft;
+	function snapshot(previous?: Draft): Draft {
+		if (previous) return previous;
 
 		const request = roll && rollRequest(roll);
 
@@ -415,19 +558,25 @@
 		}
 	}
 
-	guardProse(() => unsaved);
+	guardProse(() => unsaved || !!selection || imageBusy || uncertain);
 
 	let accountVersion = 0;
 
+	function suspend() {
+		accountVersion++;
+		insertion = undefined;
+		suspended = true;
+	}
+
 	onMount(() => {
-		window.addEventListener(
-			'motet:stale-account',
-			() => {
-				accountVersion++;
-				insertion = undefined;
-			},
-			{ signal }
-		);
+		const leave = onAccountLeave(suspend);
+		window.addEventListener('motet:changing-account', suspend, { signal });
+
+		const unsubscribe = subscribeAccounts(([current]) => {
+			if (current?.did !== author) suspend();
+			else suspended = false;
+		});
+
 		checkStorage();
 
 		if (requestedCharacter && !closed) {
@@ -439,6 +588,11 @@
 			)
 				speaker = requestedCharacter;
 		}
+
+		return () => {
+			unsubscribe();
+			leave();
+		};
 	});
 
 	onDestroy(() => controller.abort());
@@ -455,7 +609,7 @@
 
 	// A different tab can sign in as another writer while this editor is open.
 	async function run(name: string, perform: () => Promise<void> | void): Promise<void> {
-		if (busy || blocked) return;
+		if (busy || blocked || moved) return;
 
 		action = name;
 		notice = '';
@@ -468,9 +622,10 @@
 				getSession.GetSessionNsid
 			);
 
-			if (signal.aborted) return;
+			if (signal.aborted || moved) return;
 
 			if (version !== accountVersion || session.did !== author) {
+				if (version === accountVersion) window.dispatchEvent(new Event('motet:stale-account'));
 				notice = 'Your account changed. Copy any unsaved text, then reload this scene.';
 
 				return;
@@ -479,8 +634,17 @@
 			checked = true;
 			await perform();
 		} catch (error) {
-			if (!checked) notice = 'Could not verify your account. Check your connection and sign-in.';
-			else if (error instanceof DraftLimit)
+			if (signal.aborted || moved || version !== accountVersion) return;
+
+			if (
+				error instanceof XrpcError &&
+				(error.status === 401 || (!checked && error.status === 403))
+			)
+				window.dispatchEvent(new Event('motet:stale-account'));
+
+			if (!checked) {
+				notice = 'Could not verify your account. Check your connection and sign-in.';
+			} else if (error instanceof DraftLimit)
 				notice = 'Draft not saved. Discard a saved copy in another scene to make room.';
 			else if (error instanceof UnreadableDraft) {
 				saved = null;
@@ -552,7 +716,7 @@
 
 	function resume(): void {
 		void run('resume the draft', async () => {
-			if (body) return;
+			if (body || selection || imageBusy) return;
 
 			const copy = readDraft(destination);
 
@@ -560,6 +724,8 @@
 
 			saved = copy;
 			unreadable = null;
+			notice =
+				'Draft loaded without images, mentions, NPCs or requested rolls. Check the scene before posting again.';
 			body = copy.draft.body;
 			register = copy.draft.register;
 			speaker = copy.draft.character ?? '';
@@ -569,7 +735,8 @@
 			if (speaker && !closed && !selected && !assigned.length) {
 				try {
 					retained = await currentCard(speaker);
-				} catch {
+				} catch (error) {
+					if (error instanceof XrpcError && error.status === 401) throw error;
 					// The same operation may already have succeeded before the card disappeared.
 					notice = 'Could not load the saved character. The draft keeps its original speaker.';
 				}
@@ -580,7 +747,7 @@
 	function save(): void {
 		void run('save the draft', async () => {
 			if (!prefs.current.saveDrafts || pendingLink) return;
-			saved = await changeDraft(destination, saved, snapshot(), signal);
+			saved = await changeDraft(destination, saved, snapshot(plainDraft), signal);
 			available = true;
 		});
 	}
@@ -608,14 +775,13 @@
 	function prepare(): void {
 		const expected = saved;
 		void run('prepare another attempt', async () => {
-			if (closed || !ended || ended.op === replaced?.op) return;
-			const next = { ...ended, op: nextTid() };
+			if (closed || !ended || ended.op === replaced?.op || removed || changed) return;
 
-			// A resumed copy must keep the new key even if the next reply is lost.
+			// Only a resumed copy needs a key before dispatch to survive a lost reply.
 			if (expected?.draft.op === ended.op)
-				saved = await changeDraft(destination, expected, next, signal);
+				saved = await changeDraft(destination, expected, { ...ended, op: nextTid() }, signal);
 
-			attempt = next;
+			attempt = undefined;
 			unsentOp = '';
 		});
 	}
@@ -623,7 +789,10 @@
 	function post(event: SubmitEvent): void {
 		event.preventDefault();
 
-		if (closed || castPending || tooLong || needsSpeaker || ended || insertion) return;
+		if (postBlocked || ended || document.hidden) return;
+
+		// Sending an opening post removes this composer, even before admission.
+		if (opening !== undefined && !canLeaveNotes()) return;
 
 		if (!hasText()) {
 			notice = 'Write something before posting.';
@@ -631,24 +800,41 @@
 			return;
 		}
 
+		const reviewed = selection;
+		const version = accountVersion;
 		void run('post', async () => {
-			if (closed || castPending || needsSpeaker) return;
+			if (postBlocked || ended || document.hidden || selection !== reviewed) return;
 
 			// The admission status is outside the modal.
 			if (expanded) expand();
-			const sent = snapshot();
-			attempt = sent;
+
+			// A text draft cannot retry a post with extra choices under its own key.
+			const sent = snapshot(currentDraft);
+			const copy = saved && matches(saved.draft) ? saved : undefined;
+			const submitted = { draft: sent, selection };
+			attempt = submitted;
 			let cleanup: Promise<void> | undefined;
 
+			function current() {
+				return attempt === submitted && !signal.aborted && !moved && version === accountVersion;
+			}
+
 			function admitted() {
-				if (signal.aborted) return;
+				if (!current()) return;
 
 				attempt = undefined;
 
 				if (replaced?.op === sent.op) replaced = undefined;
+
+				if (selection !== reviewed) {
+					notice = 'Your post was admitted. Check this text before using it again.';
+
+					return;
+				}
+
 				clearIfUnchanged(sent);
 
-				if (saved?.draft.op === sent.op) {
+				if (copy && copy === saved) {
 					cleanup = discard().catch(() => {
 						checkStorage();
 						notice = 'Your post was admitted. Check the saved draft before using it again.';
@@ -656,11 +842,30 @@
 				}
 			}
 
-			await onpost({ ...destination, ...sent }, admitted, (changed) => {
-				if (signal.aborted) return;
-				unsentOp = sent.op;
-				unsentCharacter = !!changed;
-			});
+			const post = {
+				...destination,
+				...sent,
+				...choices.forPost(),
+				...(images && { images }),
+				...(mentions.length > 0 && { mentions })
+			};
+
+			function denied() {
+				if (!current()) return;
+				choices.clear(true);
+				sceneTools?.reset();
+			}
+
+			await onpost(
+				post,
+				admitted,
+				(characterChanged) => {
+					if (!current()) return;
+					unsentOp = sent.op;
+					unsentCharacter = !!characterChanged;
+				},
+				denied
+			);
 			await cleanup;
 		});
 	}
@@ -695,7 +900,30 @@
 	{/if}
 {/snippet}
 
-{#if closed}
+{#snippet sceneActions()}
+	{#if toolsEnabled}
+		<SceneTools
+			bind:this={sceneTools}
+			actor={author}
+			{world}
+			{scene}
+			{filters}
+			playerName={mentionName}
+			{managementOnly}
+			ic={inCharacter}
+			{npc}
+			prompt={choices.prompt}
+			onnpc={choices.onnpc}
+			onprompt={choices.onprompt}
+			disabled={blocked || busy || (folded && !managementOnly) || !!insertion}
+		/>
+	{/if}
+{/snippet}
+
+{#if moved}
+	<p role="status">Reopen the scene to write here.</p>
+{:else if closed}
+	{#if managementOnly}{@render sceneActions()}{/if}
 	{#if body}
 		<pre class="closed-draft">{body}</pre>
 		{#if roll}<p class="m-field__help">Requested roll: {notation(roll)}</p>{/if}
@@ -718,19 +946,22 @@
 			</button>
 		</div>
 	{/if}
-	<dialog
-		bind:this={panel}
-		open
-		aria-label="Public composer"
-		class:folded
-		oncancel={(event) => {
-			event.preventDefault();
-			if (insertion) cancelReference();
-			else if (expanded) expand();
-		}}
-	>
+{/if}
+<dialog
+	bind:this={panel}
+	open={showPanel}
+	aria-label={closed ? 'Personal notes' : 'Public composer'}
+	class:folded
+	oncancel={(event) => {
+		event.preventDefault();
+		if (insertion) cancelReference();
+		else if (expanded) expand();
+	}}
+>
+	{#if !moved && !closed}
 		<form
 			class={`m-composer__root m-marked live-composer ${register === 'out-of-character' ? 'live-composer--ooc' : ''}`}
+			autocomplete="off"
 			onsubmit={post}
 		>
 			<div class="m-composer__head composer-head">
@@ -759,19 +990,22 @@
 					id="post-register"
 					class="m-field__control register-select"
 					bind:value={register}
-					disabled={busy}
+					disabled={busy || suspended}
 				>
 					<option value="in-character">In character</option>
 					<option value="out-of-character">Out of character</option>
 				</select>
-				{#if inCharacter}
+				{#if npc}
+					<bdi class="m-composer__speakerName">NPC · {npc.name}</bdi>
+					<span class="m-meta">by <bdi>{player ?? author}</bdi></span>
+				{:else if inCharacter}
 					{#if assigned.length || options.size || speaker}
 						<label class="m-composer__speaker picker">
 							{@render face()}
 							<select
 								class="m-composer__speakerName"
 								bind:value={speaker}
-								disabled={busy}
+								disabled={busy || suspended}
 								aria-label="Character"
 							>
 								{#if speaker === pendingSpeaker}<option value={pendingSpeaker} disabled
@@ -895,6 +1129,50 @@
 					oncancel={cancelReference}
 				/>
 			{/if}
+			{#if canChoose}
+				<Attachments
+					{author}
+					{world}
+					{scene}
+					disabled={linkLocked || !!insertion}
+					bind:images
+					bind:busy={imageBusy}
+				/>
+				<div class="mentions">
+					<MentionPicker
+						{author}
+						{filters}
+						cast={mentionCast}
+						name={mentionName}
+						disabled={linkLocked || !!insertion}
+						bind:mentions
+					/>
+				</div>
+			{/if}
+			{@render sceneActions()}
+			{#if removed || choices.removed || changed}
+				<p class="m-field__help" role="alert">
+					{#if removed}Some images or mentions were removed. Check your choices.{/if}
+					{#if choices.removed}An NPC or requested roll was cleared. Check your choices.{/if}
+					{#if changed}The earlier post may already be public. Check the scene before starting
+						another post.{/if}
+					<button
+						type="button"
+						class="m-button m-button--variant_outline m-button--size_sm"
+						disabled={blocked || busy}
+						onclick={() => {
+							if (changed) attempt = undefined;
+							removed = false;
+							choices.accept();
+						}}>{changed ? 'Prepare a different post' : 'Use current selection'}</button
+					>
+				</p>
+			{:else if uncertain && !busy}
+				<p class="m-field__help" role="status">
+					Check the scene first. Post retries the same version. Leaving this tab clears images,
+					mentions, NPCs and requested rolls.
+				</p>
+			{/if}
 			<div class="m-composer__foot composer-foot">
 				<div class="m-composer__tools" role="group" aria-label="Formatting">
 					{#each tools as tool (tool.mark)}
@@ -911,12 +1189,14 @@
 					<button
 						type="button"
 						class="m-button m-button--variant_text m-button--size_sm mention"
-						title="Mention a player or character (Ctrl+K or ⌘K)"
-						aria-label="Mention a player or character"
+						title="{nameLink} (Ctrl+K or ⌘K)"
+						aria-label={nameLink}
 						aria-keyshortcuts="Control+k Meta+k"
 						disabled={linkLocked || !!insertion}
 						onclick={() => chooseReference('people')}
-						><span class="m-icon" aria-hidden="true">alternate_email</span>Mention</button
+						><span class="m-icon" aria-hidden="true">alternate_email</span>{canChoose
+							? 'Link a name'
+							: 'Mention'}</button
 					>
 					<button
 						type="button"
@@ -928,7 +1208,13 @@
 						><span class="m-icon" aria-hidden="true">link</span></button
 					>
 				</div>
-				<RollPicker bind:roll disabled={blocked || busy} />
+				{#if choices.prompt}
+					<span class="m-field__help"
+						>Requested roll: <strong>{notation(choices.prompt.roll)}</strong></span
+					>
+				{:else}
+					<RollPicker bind:roll disabled={blocked || busy} />
+				{/if}
 				{#if linkedProse}
 					<button
 						type="button"
@@ -960,7 +1246,7 @@
 					<button
 						type="button"
 						class="m-button m-button--variant_outline m-button--size_sm"
-						disabled={blocked || busy || !!body}
+						disabled={blocked || busy || !!body || !!selection || imageBusy}
 						onclick={resume}>Resume draft</button
 					>
 				{/if}
@@ -970,14 +1256,14 @@
 						<button
 							type="button"
 							class="m-button m-button--variant_outline"
-							disabled={blocked || busy || ended.op === replaced?.op}
+							disabled={blocked || busy || ended.op === replaced?.op || removed || changed}
 							onclick={prepare}>Prepare new attempt</button
 						>
 					{:else}
 						<button
 							type="submit"
 							class="m-button m-button--variant_filled"
-							disabled={blocked || busy || castPending || needsSpeaker || tooLong || !!insertion}
+							disabled={postBlocked || busy}
 						>
 							<span class="m-icon" aria-hidden="true">send</span>{action === 'post'
 								? 'Posting…'
@@ -986,6 +1272,26 @@
 					{/if}
 				</div>
 			</div>
+			{#key destination}
+				<ReferenceDrawer
+					actor={author}
+					{world}
+					audience="public"
+					speaker={character?.split('/').at(-1)}
+					disabled={linkLocked || !!insertion}
+					onreturn={() => editor?.focus()}
+					oninsert={({ row, target }) => {
+						if (!target || linkLocked) return;
+						chooseReference(target.kind === 'lore' ? 'lore' : 'people');
+						insertReference(target, row.title);
+					}}
+					onquote={(text) => {
+						if (linkLocked) return;
+						editor?.focus();
+						addQuote(text, true);
+					}}
+				/>
+			{/key}
 			{#if linkedProse && preview}
 				<section
 					class="m-prose preview"
@@ -1002,6 +1308,9 @@
 		</form>
 		<p class="m-field__help" id="post-format-help">
 			Posting publishes the text on your public account, even if this World refuses it.
+			{#if canChoose}Images and mentions are public too. Saved drafts don’t include them.{/if}
+			{#if npc || choices.prompt}Your NPC or requested roll will also be public, but isn’t saved in
+				drafts.{/if}
 			{#if prefs.current.saveDrafts}
 				Saved drafts stay in this browser after sign-out. Avoid shared devices.
 			{:else}
@@ -1009,8 +1318,17 @@
 			{/if}
 		</p>
 		{@render draftStatus()}
-	</dialog>
-{/if}
+	{/if}
+	{#if showPanel && !folded}
+		<PlayerNotes
+			bind:this={notes}
+			actor={author}
+			{world}
+			archived={notesArchived}
+			concealed={suspended}
+		/>
+	{/if}
+</dialog>
 {#if closed || folded}{@render draftStatus()}{/if}
 {#snippet draftStatus()}
 	<p class="m-field__help" aria-live="polite">
@@ -1022,7 +1340,9 @@
 		{:else if ended}Posting closed before your post was sent. Prepare a new attempt when posting
 			reopens.
 		{:else if saved}{matches(saved.draft)
-				? 'Draft saved in this browser.'
+				? selection
+					? 'Draft saved without images, mentions, NPCs or requested rolls.'
+					: 'Draft saved in this browser.'
 				: 'An earlier draft is saved. Changes are not saved automatically.'}
 		{:else if available}{body
 				? 'A draft is saved. Empty the editor to resume it.'
@@ -1058,7 +1378,10 @@
 	dialog::backdrop {
 		background: var(--scrim);
 	}
-	dialog:modal textarea {
+	.mentions {
+		padding-inline: 14px;
+	}
+	dialog:modal .m-composer__editor {
 		height: 55dvh;
 	}
 	dialog p {

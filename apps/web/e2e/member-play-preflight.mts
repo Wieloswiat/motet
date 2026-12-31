@@ -87,6 +87,15 @@ async function check() {
 		'Only the local .test service origins are allowed.'
 	);
 
+	if (env.MOTET_TEST_WORLD_CONVERSION === 'true') {
+		const credential = env.MOTET_WORLD_CONVERSION_KEY_FILE;
+		requireFixture(
+			credential && isAbsolute(credential),
+			'Set the local World conversion key path.'
+		);
+		privateFile(credential, 'The World conversion key must be 32 raw bytes and private.', 32);
+	}
+
 	const path = env.MOTET_APPVIEW_PRIVATE_ARCHIVE_CONFIG;
 
 	requireFixture(

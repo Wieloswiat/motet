@@ -67,7 +67,21 @@
 							"ref": "at.motet.pilot.worldDefs#memberRole"
 						},
 						"maxLength": 100,
-						"description": "Character names at opening. Only for a members-only scene."
+						"description": "Names of currently assigned characters. Only for a members-only scene."
+					},
+					"memberHistory": {
+						"type": "array",
+						"items": {
+							"type": "ref",
+							"ref": "at.motet.pilot.worldDefs#memberRole"
+						},
+						"maxLength": 100,
+						"description": "Former members-only assignments retained for historical bylines. Not a grant to post."
+					},
+					"editRevision": {
+						"type": "string",
+						"format": "tid",
+						"description": "Changes on each members-only edit so returning to an earlier cast cannot revive a stale form."
 					}
 				}
 			}

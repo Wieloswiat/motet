@@ -27,6 +27,9 @@ pub struct CheckMembersSceneReaderOutput {
     pub archived: Option<bool>,
     /// Current incarnation of the requested Space.
     pub generation: String,
+    /// True while this reader cannot post because the World suspended them. Reading remains available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended: Option<bool>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

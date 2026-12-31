@@ -1,5 +1,6 @@
 import { decodeRoll, type RollResult } from '../components/dice.js';
 import { validRole, type MemberRole } from './characters.js';
+import { nameTooLong } from '../text.js';
 import { playerDid } from '../components/players.js';
 
 const maxScenePlaces = 16;
@@ -21,6 +22,9 @@ export type MemberPlace = { place: Place } & (
 			register: 'in-character' | 'out-of-character';
 			author: string;
 			memberCharacter?: string;
+			npcName?: string;
+			npcAuthor?: string;
+			answeredRoll?: true;
 			createdAt?: string;
 			roll?: RollResult;
 	  }
@@ -30,6 +34,8 @@ export type MemberPlace = { place: Place } & (
 export type MemberScenePage = {
 	title: string;
 	archived?: true;
+	closed?: true;
+	memberHistory?: MemberRole[];
 	memberRoles?: MemberRole[];
 	places: MemberPlace[];
 	next?: Place;
@@ -89,7 +95,11 @@ function decodeRoles(value: JsonValue | undefined): MemberRole[] | null {
 	return roles;
 }
 
-function decodeMemberPlace(value: JsonValue, roles: MemberRole[]): MemberPlace | null {
+function decodeMemberPlace(
+	value: JsonValue,
+	roles: MemberRole[],
+	edited: boolean
+): MemberPlace | null {
 	if (!isObject(value)) return null;
 
 	const place = decodePlace(value.place);
@@ -99,18 +109,34 @@ function decodeMemberPlace(value: JsonValue, roles: MemberRole[]): MemberPlace |
 	if (value.kind === 'withheld')
 		return hasFields(value, ['kind', 'place']) ? { kind: 'withheld', place } : null;
 
-	const { kind, register, body, author, createdAt, memberCharacter } = value;
+	const { kind, register, body, author, createdAt, memberCharacter, npcName, npcAuthor } = value;
 	const fields = ['kind', 'place', 'body', 'register', 'author'];
 	let roll: RollResult | undefined;
 
-	if (Object.hasOwn(value, 'memberCharacter')) {
+	if (Object.hasOwn(value, 'npcName')) {
+		if (
+			register !== 'in-character' ||
+			!isText(npcAuthor) ||
+			!playerDid(npcAuthor) ||
+			!isText(npcName) ||
+			!npcName.trim() ||
+			nameTooLong(npcName) ||
+			/\p{Cc}/u.test(npcName)
+		)
+			return null;
+		fields.push('npcName', 'npcAuthor');
+	} else if (Object.hasOwn(value, 'memberCharacter')) {
 		if (
 			register !== 'in-character' ||
 			!roles.some((role) => role.id === memberCharacter && role.author === author)
 		)
 			return null;
 		fields.push('memberCharacter');
-	} else if (register === 'in-character' && roles.some((role) => role.author === author)) {
+	} else if (
+		!edited &&
+		register === 'in-character' &&
+		roles.some((role) => role.author === author)
+	) {
 		return null;
 	}
 
@@ -121,6 +147,8 @@ function decodeMemberPlace(value: JsonValue, roles: MemberRole[]): MemberPlace |
 		if (!result) return null;
 		roll = result;
 		fields.push('roll');
+
+		if (value.answeredRoll === true) fields.push('answeredRoll');
 	}
 
 	if (Object.hasOwn(value, 'createdAt')) {
@@ -149,7 +177,14 @@ function decodeMemberPlace(value: JsonValue, roles: MemberRole[]): MemberPlace |
 
 	if (isText(memberCharacter)) post.memberCharacter = memberCharacter;
 
+	if (isText(npcName) && isText(npcAuthor)) {
+		post.npcName = npcName;
+		post.npcAuthor = npcAuthor;
+	}
+
 	if (roll) post.roll = roll;
+
+	if (value.answeredRoll === true) post.answeredRoll = true;
 
 	return post;
 }
@@ -174,6 +209,20 @@ export function decodeMemberScenePage(value: JsonValue, after?: Place): MemberSc
 
 	if (hasRoles) fields.push('memberRoles');
 
+	// A narrator may have received a role later. Former roles are bylines, not assignments.
+	const edited = Object.hasOwn(value, 'memberHistory');
+	const history = edited ? decodeRoles(value.memberHistory) : [];
+
+	if (!history || history.length > maxScenePlaces) return null;
+	const speakers = edited ? roles.concat(history) : roles;
+
+	if (speakers.length > 100 || new Set(speakers.map((role) => role.id)).size !== speakers.length)
+		return null;
+
+	if (edited) fields.push('memberHistory');
+
+	if (value.closed === true) fields.push('closed');
+
 	if (hasNext) fields.push('next');
 
 	if (value.archived === true) fields.push('archived');
@@ -190,7 +239,7 @@ export function decodeMemberScenePage(value: JsonValue, after?: Place): MemberSc
 	let previous = after;
 
 	for (const raw of value.places) {
-		const entry = decodeMemberPlace(raw, roles);
+		const entry = decodeMemberPlace(raw, speakers, edited);
 
 		if (!entry || (previous && !laterThan(entry.place, previous))) return null;
 
@@ -201,6 +250,19 @@ export function decodeMemberScenePage(value: JsonValue, after?: Place): MemberSc
 	const page: MemberScenePage = { title: value.title, places };
 
 	if (hasRoles) page.memberRoles = roles;
+
+	if (value.closed === true) page.closed = true;
+
+	if (edited) {
+		const named = new Set(
+			places.flatMap((entry) =>
+				entry.kind === 'post' && entry.memberCharacter ? [entry.memberCharacter] : []
+			)
+		);
+
+		if (history.some((role) => !named.has(role.id))) return null;
+		page.memberHistory = history;
+	}
 
 	if (value.archived === true) page.archived = true;
 

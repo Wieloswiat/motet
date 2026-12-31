@@ -473,7 +473,13 @@ const hiddenWorld = {
 
 // A cursor can follow an empty page. Neither its contents nor a private owner link
 // may turn into a public URL, a saved shortcut or the next account's shelf.
-it.each(['motet:stale-account', 'motet:leaving-account', 'pagehide'])(
+it.each([
+	'motet:changing-account',
+	'motet:account-check-failed',
+	'motet:stale-account',
+	'motet:leaving-account',
+	'pagehide'
+])(
 	'keeps private membership off public routes and clears it synchronously on %s',
 	async (event) => {
 		const { requests, pages } = signedIn();

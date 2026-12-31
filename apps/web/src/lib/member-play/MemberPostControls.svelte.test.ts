@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import '../../app.css';
+import { nextTid } from '#lib/tid.js';
 import Writing from '../../routes/settings/Writing.svelte';
 import MemberPostControls from './MemberPostControls.svelte';
 import { storedPostAttempt, storePostAttempt } from './post.js';
@@ -151,63 +152,69 @@ it('drops a hidden tab’s late draft and compares new edits made during a fresh
 
 // Switching to history must not carry a previously fetched copy into view or
 // silently replace the writer's later edits with the draft on another device.
-it('lets an archived reader copy and delete the current saved version without changing paused edits', async () => {
-	const remote = { id: selection, revision: original, body: 'From another device' };
-	const newer = { id: selection, revision: crypto.randomUUID(), body: 'A later version' };
+it.each([false, true])(
+	'keeps copy and delete available without changing paused edits (scene closed: %s)',
+	async (closed) => {
+		const remote = { id: selection, revision: original, body: 'From another device' };
+		const newer = { id: selection, revision: crypto.randomUUID(), body: 'A later version' };
 
-	const requests = replies(
-		Response.json(remote),
-		Response.json(remote),
-		Response.json({ error: 'Conflict' }, { status: 409 }),
-		Response.json(newer),
-		Response.json({ id: selection })
-	);
+		const requests = replies(
+			Response.json(remote),
+			Response.json(remote),
+			Response.json({ error: 'Conflict' }, { status: 409 }),
+			Response.json(newer),
+			Response.json({ id: selection })
+		);
 
-	const screen = await render(MemberPostControls, { actor, selection, protectedDraft: true });
-	const button = (name: string) => screen.getByRole('button', { name, exact: true });
-	const editor = screen.getByRole('textbox', { name: 'Write a post' });
-	const copy = screen.getByRole('textbox', { name: 'Saved draft text' });
-	const paused = screen.getByRole('textbox', { name: 'Your draft text' });
-	const text = 'Unpublished local edit';
-	await button('Load draft').click();
-	await expect.element(editor).toHaveValue(remote.body);
-	await editor.fill(text);
-	await screen.rerender({ archived: true });
-	await expect.element(paused).toHaveValue(text);
-	await expect.element(copy).not.toBeInTheDocument();
-	await expect.element(button('Post')).not.toBeInTheDocument();
-	await expect.element(button('Save draft')).not.toBeInTheDocument();
-	const get = { actor, id: selection, action: 'get' };
-	expect(requests).toEqual([get]);
-	await button('Load draft').click();
-	await expect.element(copy).toHaveValue(remote.body);
-	await expect.element(copy).toHaveAttribute('readonly');
-	await expect.element(paused).toHaveValue(text);
-	await button('Delete saved draft').click();
-	await button('Cancel').click();
-	await expect.element(copy).toHaveValue(remote.body);
-	expect(requests).toEqual([get, get]);
-	await button('Delete saved draft').click();
-	await button('Confirm deletion').click();
-	await expect.element(screen.getByRole('alert')).toHaveTextContent('changed');
-	await expect.element(copy).not.toBeInTheDocument();
-	await button('Load draft').click();
-	await expect.element(copy).toHaveValue(newer.body);
-	await button('Delete saved draft').click();
-	await button('Confirm deletion').click();
-	await expect.element(screen.getByRole('status')).toHaveTextContent('deleted');
-	await expect.element(copy).not.toBeInTheDocument();
-	await screen.rerender({ archived: false });
-	await expect.element(editor).toHaveValue(text);
-	const remove = { actor, id: selection, action: 'delete' };
-	expect(requests).toEqual([
-		get,
-		get,
-		{ ...remove, revision: original },
-		get,
-		{ ...remove, revision: newer.revision }
-	]);
-});
+		const screen = await render(MemberPostControls, { actor, selection, protectedDraft: true });
+		const button = (name: string) => screen.getByRole('button', { name, exact: true });
+		const editor = screen.getByRole('textbox', { name: 'Write a post' });
+		const copy = screen.getByRole('textbox', { name: 'Saved draft text' });
+		const paused = screen.getByRole('textbox', { name: 'Your draft text' });
+		const text = 'Unpublished local edit';
+		await button('Load draft').click();
+		await expect.element(editor).toHaveValue(remote.body);
+		await editor.fill(text);
+		await screen.rerender({ archived: !closed, closed });
+		await expect
+			.element(screen.getByRole('group', { name: 'Protected draft' }))
+			.toHaveTextContent(closed ? 'This scene is closed.' : 'This World is archived.');
+		await expect.element(paused).toHaveValue(text);
+		await expect.element(copy).not.toBeInTheDocument();
+		await expect.element(button('Post')).not.toBeInTheDocument();
+		await expect.element(button('Save draft')).not.toBeInTheDocument();
+		const get = { actor, id: selection, action: 'get' };
+		expect(requests).toEqual([get]);
+		await button('Load draft').click();
+		await expect.element(copy).toHaveValue(remote.body);
+		await expect.element(copy).toHaveAttribute('readonly');
+		await expect.element(paused).toHaveValue(text);
+		await button('Delete saved draft').click();
+		await button('Cancel').click();
+		await expect.element(copy).toHaveValue(remote.body);
+		expect(requests).toEqual([get, get]);
+		await button('Delete saved draft').click();
+		await button('Confirm deletion').click();
+		await expect.element(screen.getByRole('alert')).toHaveTextContent('changed');
+		await expect.element(copy).not.toBeInTheDocument();
+		await button('Load draft').click();
+		await expect.element(copy).toHaveValue(newer.body);
+		await button('Delete saved draft').click();
+		await button('Confirm deletion').click();
+		await expect.element(screen.getByRole('status')).toHaveTextContent('deleted');
+		await expect.element(copy).not.toBeInTheDocument();
+		await screen.rerender({ archived: false, closed: false });
+		await expect.element(editor).toHaveValue(text);
+		const remove = { actor, id: selection, action: 'delete' };
+		expect(requests).toEqual([
+			get,
+			get,
+			{ ...remove, revision: original },
+			get,
+			{ ...remove, revision: newer.revision }
+		]);
+	}
+);
 
 // A fresh archived page has no editor. A denied recheck must not
 // resurrect protected prose from a previous choice or a hidden tab.
@@ -384,6 +391,45 @@ it('offers only assigned roles, binds the chosen role to the attempt and omits i
 	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted and published.');
 	expect(requests[2]).not.toHaveProperty('memberCharacter');
 });
+
+// A recast may remove the selector entirely. Returning from a hidden tab
+// must not silently attribute the preserved text to a new speaker.
+it.each([true, false])(
+	'requires review before sending a recast draft (one remaining role: %s)',
+	async (one) => {
+		const requests = replies(receipt);
+		const screen = await render(MemberPostControls, { actor, selection, memberRoles });
+		const editor = screen.getByRole('textbox', { name: 'Write a post' });
+		const body = 'My turn at the oars';
+		await screen
+			.getByRole('combobox', { name: 'Character', exact: true })
+			.selectOptions(memberRoles[0].id);
+		await editor.fill(body);
+		await screen.rerender({ selection: null, pausedSelection: selection, memberRoles: undefined });
+		await screen.rerender({
+			selection,
+			pausedSelection: undefined,
+			memberRoles: one ? [memberRoles[2]] : []
+		});
+		await expect.element(editor).toHaveValue(body);
+		await editor.click();
+		await userEvent.keyboard('{Control>}{Enter}{/Control}');
+		expect(requests).toEqual([]);
+		await screen.getByRole('button', { name: 'Use current selection' }).click();
+		await screen.getByRole('button', { name: 'Post', exact: true }).click();
+		await expect.element(screen.getByRole('button', { name: 'Write another post' })).toBeVisible();
+		expect(requests).toEqual([
+			{
+				action: 'send',
+				attempt: storedPostAttempt(actor),
+				selection,
+				body,
+				register: 'in-character',
+				...(one && { memberCharacter: memberRoles[2].id })
+			}
+		]);
+	}
+);
 
 // A public preview would send the draft off the page. A hidden full editor could
 // leave prose in the DOM, or re-opening it could publish the display text instead.
@@ -745,28 +791,31 @@ it.each([false, true])(
 
 // A write may have reached the PDS just before the archive. Keep the receipt check,
 // but don't offer to send that draft again or start a new one when it completes.
-it('recovers an uncertain post without sending prose again in an archived World', async () => {
-	const uncertain = { status: 'writeUnconfirmed' } as const;
-	const requests = replies(uncertain, uncertain, receipt);
-	const screen = await render(MemberPostControls, { actor, selection });
-	await screen.getByRole('textbox').fill('Before archive');
-	await screen.getByRole('button', { name: 'Post', exact: true }).click();
-	const resend = screen.getByRole('button', { name: 'Send the same draft again' });
-	await expect.element(resend).toBeVisible();
-	const attempt = storedPostAttempt(actor);
-	await screen.rerender({ archived: true });
-	await expect.element(resend).not.toBeInTheDocument();
-	expect(requests).toHaveLength(1);
-	await screen.getByRole('button', { name: 'Check post status' }).click();
-	await screen.getByRole('button', { name: 'Check and retry admission' }).click();
-	await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted and published.');
-	await screen.getByRole('button', { name: 'Dismiss post result' }).click();
-	await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
-	expect(requests.slice(1)).toEqual([
-		{ action: 'status', attempt },
-		{ action: 'retry', attempt }
-	]);
-});
+it.each([false, true])(
+	'recovers an uncertain post without sending prose again (scene closed: %s)',
+	async (closed) => {
+		const uncertain = { status: 'writeUnconfirmed' } as const;
+		const requests = replies(uncertain, uncertain, receipt);
+		const screen = await render(MemberPostControls, { actor, selection });
+		await screen.getByRole('textbox').fill('Before archive');
+		await screen.getByRole('button', { name: 'Post', exact: true }).click();
+		const resend = screen.getByRole('button', { name: 'Send the same draft again' });
+		await expect.element(resend).toBeVisible();
+		const attempt = storedPostAttempt(actor);
+		await screen.rerender({ archived: !closed, closed });
+		await expect.element(resend).not.toBeInTheDocument();
+		expect(requests).toHaveLength(1);
+		await screen.getByRole('button', { name: 'Check post status' }).click();
+		await screen.getByRole('button', { name: 'Check and retry admission' }).click();
+		await expect.element(screen.getByRole('status')).toHaveTextContent('Admitted and published.');
+		await screen.getByRole('button', { name: 'Dismiss post result' }).click();
+		await expect.element(screen.getByRole('textbox')).not.toBeInTheDocument();
+		expect(requests.slice(1)).toEqual([
+			{ action: 'status', attempt },
+			{ action: 'retry', attempt }
+		]);
+	}
+);
 
 // An account switch can revoke the session before navigation. Cancelling it
 // must preserve unsaved text, and a confirmed change must not prompt again.
@@ -808,6 +857,211 @@ it('preserves the first player’s pending post when the second dismisses their 
 	await expect.element(first.getByRole('status')).toHaveTextContent('Admitted and published.');
 	expect(requests).toHaveLength(2);
 	expect(requests[1]).toEqual({ action: 'status', attempt: original });
+});
+
+const npc = {
+	author: other,
+	card: nextTid(),
+	name: 'River guide',
+	controller: actor,
+	grant: nextTid(),
+	revision: nextTid()
+};
+
+const prompt = {
+	prompt: nextTid(),
+	target: actor,
+	roll: { count: 2, sides: 8, modifier: -3 }
+};
+
+const tools = {
+	actor,
+	id: selection,
+	sceneCid: 'bafy-pier',
+	revision: nextTid(),
+	canAssign: false,
+	canAsk: false,
+	grants: [npc],
+	prompts: [prompt]
+};
+
+const safety = {
+	revision: 'v1',
+	words: [],
+	muted: [],
+	blocked: [],
+	content: 'warn',
+	spoilers: 'warn'
+};
+
+// Neither pin can be written twice while the first write might have landed.
+it.each(['Use NPC: River guide', 'Use roll: 2d8-3'])(
+	'requires a body-free check before resending an uncertain post with %s',
+	async (choice) => {
+		const requests = replies(
+			Response.json(tools),
+			Response.json(safety),
+			{ status: 'writeUnconfirmed' },
+			{ status: 'prepared' },
+			receipt
+		);
+
+		const screen = await render(MemberPostControls, { actor, selection });
+		const button = (name: string) => screen.getByRole('button', { name, exact: true });
+		await screen.getByRole('textbox', { name: 'Write a post' }).fill('Across the river');
+		await button('NPCs and roll requests').click();
+		await button(choice).click();
+		await button('Hide tools').click();
+		await button('Post').click();
+		const resend = button('Send the same draft again');
+		await expect.element(button('Check and retry admission')).toBeEnabled();
+		await expect.element(resend).not.toBeInTheDocument();
+		const attempt = storedPostAttempt(actor);
+		await button('Check and retry admission').click();
+		await resend.click();
+		await expect.element(button('Write another post')).toBeVisible();
+		expect(requests.slice(3)).toEqual([{ action: 'retry', attempt }, requests[2]]);
+	}
+);
+
+// A retry must send the chosen pins or no body at all. Falling back to a role,
+// saving the NPC with the draft or sending the dice to a status check breaks that boundary.
+it('sends one frozen private NPC and requested roll without saving either', async () => {
+	const requests = replies(
+		Response.json(tools),
+		Response.json(safety),
+		Response.json({ id: selection, revision: original }),
+		{ status: 'prepared' },
+		{ status: 'writeUnconfirmed' },
+		{ status: 'admissionUnconfirmed' },
+		receipt
+	);
+
+	const screen = await render(MemberPostControls, {
+		actor,
+		selection,
+		memberRoles,
+		protectedDraft: true
+	});
+
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	const body = 'Under the old bridge';
+	await screen.getByRole('textbox', { name: 'Write a post' }).fill(body);
+	const role = screen.getByRole('combobox', { name: 'Character', exact: true });
+	await role.selectOptions(memberRoles[0].id);
+	expect(requests).toEqual([]);
+	await button('NPCs and roll requests').click();
+	await button('Use NPC: River guide').click();
+	await button('Use roll: 2d8-3').click();
+	await button('Hide tools').click();
+	await expect.element(role).not.toBeInTheDocument();
+	await expect.element(screen.getByText('NPC · River guide')).toBeVisible();
+	await expect.element(screen.getByText('2d8-3', { exact: true })).toBeVisible();
+	await button('Save draft').click();
+	await button('Post').click();
+	await button('Send the same draft again').click();
+	await button('Check post status').click();
+	await button('Check and retry admission').click();
+	const stored = JSON.stringify([localStorage, sessionStorage, history.state, location.href]);
+
+	for (const value of [body, selection, npc.name, npc.card, npc.grant, npc.revision, prompt.prompt])
+		expect(stored).not.toContain(value);
+
+	const attempt = storedPostAttempt(actor);
+	await button('Write another post').click();
+	await expect.element(role).toHaveValue('');
+	await expect.element(button('Add roll')).toBeVisible();
+
+	const send = {
+		action: 'send',
+		attempt,
+		selection,
+		body,
+		register: 'in-character',
+		npc,
+		rollPrompt: prompt.prompt,
+		roll: prompt.roll
+	};
+
+	expect(requests).toEqual([
+		{ actor, id: selection, action: 'status' },
+		{ actor, action: 'get' },
+		{ actor, id: selection, action: 'save', body },
+		send,
+		send,
+		{ action: 'status', attempt },
+		{ action: 'retry', attempt }
+	]);
+});
+
+// A scene recheck can return the same choice. Losing the NPC while keeping
+// the prose must not quietly post it as the player's default character.
+it('requires review after a pause instead of sending a stale private speaker or roll', async () => {
+	const requests = replies(Response.json(tools), Response.json(safety), receipt);
+
+	const screen = await render(MemberPostControls, {
+		actor,
+		selection,
+		memberRoles: [memberRoles[0]]
+	});
+
+	const button = (name: string) => screen.getByRole('button', { name, exact: true });
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	const body = 'The water rises';
+	await editor.fill(body);
+	await button('NPCs and roll requests').click();
+	await button('Use NPC: River guide').click();
+	await button('Use roll: 2d8-3').click();
+	await screen.rerender({ selection: null, pausedSelection: selection });
+	expect(screen.container.textContent).not.toContain(npc.name);
+	await screen.rerender({ selection, pausedSelection: undefined });
+	await expect.element(editor).toHaveValue(body);
+	await expect.element(button('Post')).toBeDisabled();
+	await editor.click();
+	await userEvent.keyboard('{Control>}{Enter}{/Control}');
+	expect(storedPostAttempt(actor)).toBeNull();
+	await button('Use current selection').click();
+	await button('Post').click();
+	await expect.element(button('Write another post')).toBeVisible();
+	expect(requests.at(-1)).toEqual({
+		action: 'send',
+		attempt: storedPostAttempt(actor),
+		selection,
+		body,
+		register: 'in-character',
+		memberCharacter: memberRoles[0].id
+	});
+});
+
+// Confusing a reading choice with posting consent would expose a live editor
+// to the GM or carry the GM's earlier status into a fresh posting session.
+it('lets a private reader manage requests without enabling posting', async () => {
+	const requests = replies(
+		Response.json({ ...tools, canAsk: true, players: [actor] }),
+		Response.json(safety)
+	);
+
+	const screen = await render(MemberPostControls, {
+		actor,
+		selection: null,
+		readSelection: selection
+	});
+
+	const editor = screen.getByRole('textbox', { name: 'Write a post' });
+	const player = screen.getByRole('combobox', { name: 'Cast player' });
+	expect(requests).toEqual([]);
+	await screen.getByRole('button', { name: 'NPCs and roll requests' }).click();
+	await player.selectOptions(actor);
+	await expect.element(screen.getByRole('button', { name: 'Cancel request' })).toBeVisible();
+	await expect.element(editor).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('button', { name: /Use roll/ })).not.toBeInTheDocument();
+	await screen.rerender({ selection: crypto.randomUUID(), readSelection: undefined });
+	await expect.element(player).not.toBeInTheDocument();
+	await expect.element(editor).toBeVisible();
+	expect(requests).toEqual([
+		{ actor, id: selection, action: 'status' },
+		{ actor, action: 'get' }
+	]);
 });
 
 // A private retry must not re-open the dice picker or issue a second attempt.

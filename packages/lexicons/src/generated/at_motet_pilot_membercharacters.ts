@@ -12,6 +12,9 @@ export interface MemberCharactersInput {
   id?: string;
   name?: string;
   op?: string;
+  portrait?: at_motet_pilot_play_membercharacters.Portrait;
+  /** On update, set true instead of sending a portrait to remove it. Omit both to keep it. */
+  removePortrait?: boolean;
   revision?: string;
   sheet?: at_motet_pilot_character.Sheet;
   summary?: string;

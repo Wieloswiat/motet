@@ -122,7 +122,10 @@ impl Op for Overview {
             return Ok(None);
         };
         let archived = details.config.as_ref().and_then(|config| config.archived) == Some(true);
+        let duties = crate::gm_roles::duties(txn, &actor).await?;
         Ok(Some(MemberOverviewOutput {
+            converted: crate::world::converted(txn, &actor.world).await?.then_some(true),
+            duties: (!duties.is_empty()).then(|| duties.into_iter().map(|duty| duty.as_str().to_owned()).collect()),
             actor: actor.member.to_string(),
             world: actor.world.to_string(),
             archived,

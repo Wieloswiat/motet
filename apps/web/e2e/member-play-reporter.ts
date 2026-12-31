@@ -53,12 +53,12 @@ export default class MembersPlayReporter implements Reporter {
 	async onEnd(result: FullResult) {
 		if (result.status !== 'passed') return;
 
-		if (
-			this.incomplete ||
-			!this.passed.has('member-play.e2e.ts') ||
-			!this.passed.has('member-post.e2e.ts')
-		) {
-			console.error('Members-play needs both enabled journeys to pass without skips.');
+		const required = ['member-play.e2e.ts', 'member-post.e2e.ts', 'member-duties.e2e.ts'];
+
+		if (process.env.MOTET_TEST_WORLD_CONVERSION === 'true') required.push('visibility.e2e.ts');
+
+		if (this.incomplete || required.some((name) => !this.passed.has(name))) {
+			console.error('Members-play needs all enabled journeys to pass without skips.');
 
 			return { status: 'failed' } as const;
 		}

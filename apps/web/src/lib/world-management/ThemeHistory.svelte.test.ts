@@ -120,5 +120,5 @@ it('keeps public themes and their history out of the members-only editor', async
 		.element(screen.getByRole('button', { name: 'Earlier versions' }))
 		.not.toBeInTheDocument();
 	expect(fetches).toHaveBeenCalledTimes(1);
-	expect(requests).toEqual([{ world, actor, action: 'get' }]);
+	expect(requests).toEqual([{ world, actor, action: 'get', membersOnly: true }]);
 });

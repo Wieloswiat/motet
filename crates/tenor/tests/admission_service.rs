@@ -35,6 +35,12 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
 
+#[path = "fixtures/scene_tools_post.rs"]
+mod scene_tools_post;
+
+#[path = "fixtures/public_edits.rs"]
+mod public_edits;
+
 #[path = "fixtures/audit_space.rs"]
 mod audit_space;
 
@@ -184,6 +190,7 @@ impl AuthorRepos {
         self.posts.lock().expect("author repo lock").insert(
             post.uri,
             Fetched {
+                public: motet_tenor::admission::PublicFields::default(),
                 register: register.into(),
                 character: None,
                 member_character: None,
@@ -200,6 +207,7 @@ impl AuthorRepos {
 impl Records for AuthorRepos {
     async fn fetch(&self, post: &StrongRef) -> Result<Option<Fetched>, FetchError> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
+        let fetched = self.posts.lock().expect("author repo lock").get(&post.uri).cloned();
         if let Some(gate) = &self.gate
             && gate.first.swap(false, Ordering::SeqCst)
         {
@@ -209,7 +217,7 @@ impl Records for AuthorRepos {
         if post.uri.as_str().ends_with("/unreachable") {
             return Err(FetchError::Unavailable("author's PDS unavailable".into()));
         }
-        Ok(self.posts.lock().expect("author repo lock").get(&post.uri).cloned())
+        Ok(fetched)
     }
 }
 
@@ -254,7 +262,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(gate: Option<Gate>) -> Self {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        Self::open(Arc::new(InMemory::new()), gate, true).await
+    }
+
+    async fn open(store: Arc<dyn ObjectStore>, gate: Option<Gate>, initialize: bool) -> Self {
         let shard = Shard::open(Arc::clone(&store), SHARD, Arc::new(MasterKey::from_bytes(&[37; 32])))
             .await
             .expect("fresh shard opens");
@@ -265,11 +276,13 @@ impl Fixture {
                 checkpoint_every: Duration::from_secs(3600),
             },
         );
-        handle
-            .run(Initialize)
-            .await
-            .expect("writer accepts setup")
-            .expect("World initializes");
+        if initialize {
+            handle
+                .run(Initialize)
+                .await
+                .expect("writer accepts setup")
+                .expect("World initializes");
+        }
         let keys: BTreeMap<String, KeyData> = [OWNER, ALICE, BOB]
             .into_iter()
             .map(|did| {
@@ -493,11 +506,10 @@ async fn only_the_first_admission_of_an_in_character_post_advances_the_turn() {
         assert_eq!(owner.call(METHOD, body(OWNER, rkey, rkey)).await["status"], "admitted");
         assert_eq!(owner.turn(scene).await, initial);
     }
-    let first = post(OWNER, "first");
-    fixture
-        .records
-        .publish(first.clone(), OWNER, WORLD, scene, "in-character");
-    let request = body(OWNER, "first", "first");
+    let original = public_edits::original(scene);
+    let key = atproto_record::tid::Tid::new().to_string();
+    let first = fixture.records.version(OWNER, &key, &original);
+    let request = json!({"world":WORLD,"post":first,"op":"first"});
     let receipt = owner.call(METHOD, request.clone()).await;
     assert_eq!(receipt["status"], "admitted");
     assert_eq!(owner.turn(scene).await["current"], ALICE);
@@ -520,18 +532,18 @@ async fn only_the_first_admission_of_an_in_character_post_advances_the_turn() {
     assert_eq!(wrapped["current"], OWNER);
     assert_ne!(wrapped["revision"], initial["revision"]);
     assert_eq!(fixture.drain().await, (4, 0));
-    assert_eq!(owner.call(METHOD, request).await, receipt);
-    assert_eq!(
-        owner.call(METHOD, body(OWNER, "first", "alias")).await["status"],
-        "refused"
-    );
+    assert_eq!(owner.call(METHOD, request.clone()).await, receipt);
+    let mut alias = request.clone();
+    alias["op"] = "alias".into();
+    assert_eq!(owner.call(METHOD, alias).await["status"], "refused");
     assert_eq!(owner.turn(scene).await, wrapped);
 
-    let cid = Cid::new(atproto_dasl::cid::compute_cid(b"edited version").to_string());
-    let edit = StrongRef::new(first.uri.clone(), cid);
-    let update = json!({"world":WORLD,"op":"edit","post":edit,"replaces":first.cid});
-    fixture.records.publish(edit, OWNER, WORLD, scene, "in-character");
-    assert_eq!(owner.call(METHOD, update).await["status"], "admitted");
+    let (previous, _) = fixture.publication(&first).await;
+    let corrected = public_edits::correction(&original, &previous);
+    let edit = fixture.records.version(OWNER, &key, &corrected);
+    let update = json!({"world":WORLD,"op":"edit","post":edit,"replaces":first.cid,
+        "previousAdmission":previous,"previousPost":original});
+    assert_eq!(owner.call(METHOD, update).await, receipt);
     assert_eq!(owner.turn(scene).await, wrapped);
     let closed = fixture
         .handle
@@ -546,11 +558,10 @@ async fn only_the_first_admission_of_an_in_character_post_advances_the_turn() {
         .expect("writer accepts deletion")
         .expect("deletion applies");
     assert!(matches!(closed, Outcome::Closed(_)));
-    fixture.records.publish(first, OWNER, WORLD, scene, "in-character");
-    assert_eq!(
-        owner.call(METHOD, body(OWNER, "first", "recreate")).await["status"],
-        "admitted"
-    );
+    fixture.records.version(OWNER, &key, &original);
+    let mut recreate = request;
+    recreate["op"] = "recreate".into();
+    assert_eq!(owner.call(METHOD, recreate).await["status"], "admitted");
     assert_eq!(fixture.drain().await, (3, 0));
     assert_eq!(owner.turn(scene).await, wrapped);
 }

@@ -5,6 +5,8 @@ export interface Entry {
   /** Plain text. An empty body marks a stub. */
   body: string;
   info: at_motet_pilot_loredefs.Fact[];
+  /** Only true if the writer chose to include this version in history. */
+  keepVersion?: boolean;
   links: string[];
   matches: boolean;
   page: string;
@@ -17,16 +19,22 @@ export interface Entry {
   [extra: string]: unknown;
 }
 
-/** Read a members-only Lore tree. Get, create and save return one full page. Only list and get accept a search term. Mutations need an operation key. Save and delete require the current revision. Retry with unchanged input. */
+/** Only list and get accept a search. History, save, restore and delete require the live revision. History returns the current page and at most one previous version, newest first. Restore makes a new edit from the exact source and content. Mutations need an operation key. Retry with unchanged input. */
 export const MemberLoreNsid = 'at.motet.pilot.play.memberLore' as const;
 
 export interface MemberLoreInput {
   action: string;
+  /** For history, continue before this previously returned revision. */
+  before?: string;
   content?: at_motet_pilot_loredefs.Content;
+  /** Set true on create, save or restore to share the new version with current members after replacement. Keep at most eight previous versions until deletion. */
+  keepVersion?: boolean;
   op?: string;
   page?: string;
   q?: string;
   revision?: string;
+  /** For restore, the reviewed version of this page. */
+  source?: string;
   world: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
@@ -39,7 +47,10 @@ export interface Result {
   archived?: boolean;
   canEdit: boolean;
   current?: Entry;
+  /** Present only for history. True if an older version follows previous. */
+  more?: boolean;
   pages: Summary[];
+  previous?: Entry;
   world: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;

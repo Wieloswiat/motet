@@ -73,6 +73,11 @@
 					"type": "object",
 					"required": ["moderator", "available", "reports"],
 					"properties": {
+						"op": {
+							"type": "string",
+							"maxLength": 36,
+							"description": "Only on a successful report submission or its exact retry. Confirms the operation even when the World now hides the post reference."
+						},
 						"moderator": {
 							"type": "boolean"
 						},

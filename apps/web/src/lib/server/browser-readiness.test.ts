@@ -1,6 +1,12 @@
+import { fileURLToPath } from 'node:url';
 import { errors } from '@playwright/test';
 import { describe, expect, it } from 'vitest';
-import { assertSignInDocument, safePreviewFailure } from '../../../e2e/preview-ready.js';
+import { diagnostics } from '../../../e2e/journey-reporter.js';
+import {
+	assertSignInDocument,
+	checkReporter,
+	safePreviewFailure
+} from '../../../e2e/preview-ready.js';
 import { signupNavigationFailure } from '../../../e2e/signup-navigation.js';
 
 const html = { 'content-type': 'text/html; charset=utf-8' };
@@ -48,4 +54,45 @@ it('emits only complete allowlisted readiness messages from the runner', () => {
 
 	expect(safePreviewFailure(`Error: ${known}`)).toBe(known);
 	expect(safePreviewFailure(`Error: ${known} PRIVATE_SENTINEL`)).toBeUndefined();
+});
+
+it('a second reporter must not retain every fill, even with the protected reporter first', () => {
+	const normal = fileURLToPath(new URL('../../../e2e/journey-reporter.ts', import.meta.url));
+	const members = fileURLToPath(new URL('../../../e2e/member-play-reporter.ts', import.meta.url));
+
+	expect(() => checkReporter([[normal]], false)).not.toThrow();
+	expect(() => checkReporter([[members]], true)).not.toThrow();
+	expect(() => checkReporter([[normal]], true)).toThrow();
+	expect(() => checkReporter([[members], ['html']], true)).toThrow();
+	expect(() => checkReporter([['list']], false)).toThrow();
+});
+
+it('reports where a new account journey failed without copying the failed input or page', () => {
+	const location = { file: '/PRIVATE_SENTINEL/new.e2e.ts', line: 3, column: 7 };
+
+	const error = {
+		location: { ...location, line: 9 },
+		message: 'Fill "PRIVATE_SENTINEL"',
+		stack: 'Error: PRIVATE_SENTINEL',
+		snippet: 'PRIVATE_SENTINEL'
+	};
+
+	const result = {
+		status: 'failed' as const,
+		duration: 12,
+		annotations: [{ type: 'issue', description: 'PRIVATE_SENTINEL' }],
+		errors: [error],
+		steps: [{ title: 'Fill "PRIVATE_SENTINEL"' }],
+		stdout: ['PRIVATE_SENTINEL']
+	};
+
+	const test = { title: 'account setup', location };
+	const lines = diagnostics(test, result).join('\n');
+
+	expect(lines).toContain('account setup: failed');
+	expect(lines).toContain('new.e2e.ts:9:7');
+	expect(lines).not.toContain('PRIVATE_SENTINEL');
+	expect(diagnostics(test, { ...result, status: 'passed' }).join('\n')).not.toContain(
+		'PRIVATE_SENTINEL'
+	);
 });

@@ -20,6 +20,9 @@ pub struct InboxUpdateInput {
     pub following: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// Show explicit public mentions under Needs you for posts already in Inbox. Off by default. Does not change replies-only subscriptions or email delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

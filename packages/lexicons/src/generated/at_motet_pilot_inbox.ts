@@ -33,7 +33,7 @@ export interface Item {
   [extra: string]: unknown;
 }
 
-/** The latest 500 eligible public admissions in Worlds you follow or have posted in, including followed scenes. A reply is to your exact admitted post in that scene. Player means visible posting history, not membership. Counts are unread across filters. Requires X-Motet-Account. */
+/** The latest 500 eligible public admissions in Worlds you follow or have posted in, including followed scenes. A reply is to your exact admitted post in that scene. Optional public mentions only highlight existing items. Replies take precedence. Both count under needs; needsUnread omits read items. Player means visible posting history, not membership. Counts are unread across filters. Requires X-Motet-Account. */
 export const InboxNsid = 'at.motet.pilot.inbox' as const;
 
 export interface InboxParams {

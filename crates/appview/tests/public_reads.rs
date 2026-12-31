@@ -10,19 +10,24 @@ mod directory;
 mod inbox;
 #[path = "public_reads/lore.rs"]
 mod lore;
+#[path = "public_reads/post_history.rs"]
+mod post_history;
 mod support;
 
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use chrono::{Duration, Utc};
 use motet_appview::api::{self, State};
 use motet_appview::archive::Archive;
+use motet_appview::auth::{pds::Grant, store::SessionStore};
 use motet_appview::event::{Action, Event, RecordEvent, SpaceRecordEvent};
 use motet_appview::indexer::Indexer;
 use motet_appview::{MIGRATOR, projection};
 use motet_xrpc::Caller;
 use motet_xrpc::server::Authenticate;
+use object_store::memory::InMemory;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -172,6 +177,27 @@ fn expected_post(key: &str, post_key: &str, cid: &str, epoch: u32, seq: u32, val
 
 fn expected_scene(key: &str) -> Value {
     json!({"uri": uri(WORLD, SCENES, key), "cid": format!("scene-{key}"), "value": scene_value(key)})
+}
+
+async fn browser_cookie(pool: &PgPool, actor: &str) -> String {
+    let grant = Grant {
+        did: actor.into(),
+        handle: "player.test".into(),
+        pds: "https://pds.example".into(),
+        issuer: "https://pds.example".into(),
+        token_endpoint: "https://pds.example/oauth/token".into(),
+        revocation_endpoint: None,
+        access_token: "fixture-access".into(),
+        refresh_token: "fixture-refresh".into(),
+        expires_at: Utc::now().timestamp() + 600,
+        scope: "atproto".into(),
+        dpop_private_key: vec![3; 32],
+    };
+    let cookie = SessionStore::new(pool.clone(), [2; 32])
+        .create_session(&grant, Utc::now() + Duration::hours(1))
+        .await
+        .expect("signed-in test reader");
+    format!("__Host-motet_session={cookie}")
 }
 
 async fn setup() -> (PgPool, Archive, Indexer, axum::Router) {
@@ -376,6 +402,97 @@ async fn scene_rolls_follow_only_matching_world_and_post_pins() {
             .iter()
             .all(|post| post.get("roll").is_none())
     );
+}
+
+/// Replacing only the prose must not detach the original World roll or let a
+/// later decision supply a new one. Reissuing the first pin cannot undo the edit.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn an_edit_keeps_only_the_roll_from_the_first_admitted_pair() {
+    let (pool, archive, mut indexer, router) = setup_with(Archive::new(Arc::new(InMemory::new()), "archive")).await;
+    let mut original = post_value(WORLD, SCENE, "I look at the door.");
+    original["roll"] = json!({"count":1,"sides":6,"modifier":0});
+    let result = json!({"count":1,"sides":6,"modifier":0,"faces":[2],"total":2});
+    let admission = rolled_admission("a", "p", "A", 1, Some(result.clone()));
+    let pin = json!({"uri":uri(WORLD,ADMISSION,"a"),"cid":"admit-a"});
+    let mut body = post_value(WORLD, SCENE, "I listen at the door.");
+    body["previousAdmission"] = pin.clone();
+    let mut correction = rolled_admission("b", "p", "B", 1, None);
+    if let Event::Record(r) = &mut correction {
+        r.rev = "3l00000000005".into();
+        let fields = r.record.as_mut().expect("World decision");
+        fields["replaces"] = json!("A");
+        fields["previousAdmission"] = pin;
+    }
+    let mut repeat = admission.clone();
+    if let Event::Record(r) = &mut repeat {
+        r.rev = "3l00000000006".into();
+    }
+    indexer
+        .ingest(&[
+            scene(SCENE),
+            post("p", 1, "A", original),
+            correction,
+            post_edit("p", 2, "B", body.clone()),
+            repeat,
+            admission,
+        ])
+        .await
+        .unwrap();
+    let exact = version(WORLD, ADMISSION, "a", "admit-a");
+    let observed = async || {
+        let page = ok(&router, &scene_path("")).await;
+        let mut expected = expected_post("b", "p", "B", 1, 1, &body);
+        expected["roll"] = result.clone();
+        assert_eq!(page["posts"], json!([expected]));
+        assert_eq!(ok(&router, &exact).await["value"]["roll"], result);
+    };
+    observed().await;
+    projection::rebuild(&pool, &archive).await.unwrap();
+    observed().await;
+
+    indexer
+        .ingest(&[rolled_admission("c", "p", "A", 2, Some(result))])
+        .await
+        .unwrap();
+    let page = ok(&router, &scene_path("")).await;
+    assert_eq!(page["posts"].as_array().unwrap().len(), 2);
+    assert!(
+        page["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p.get("roll").is_none())
+    );
+    assert_eq!(query(&router, &exact).await.0, StatusCode::NOT_FOUND);
+}
+
+/// The latest World decision is still a barrier after withdrawal. Deleting
+/// an edit cannot make the previous text the newest visible text again.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn withdrawing_a_correction_does_not_restore_superseded_prose() {
+    let (pool, archive, mut indexer, router) = setup_with(Archive::new(Arc::new(InMemory::new()), "archive")).await;
+    let mut edit = admission("b", "p", "B", AUTHOR, SCENE, 0, 1);
+    if let Event::Record(r) = &mut edit {
+        r.rev = "3l00000000005".into();
+        r.record.as_mut().unwrap()["replaces"] = json!("A");
+    }
+    indexer
+        .ingest(&[
+            scene(SCENE),
+            admission("a", "p", "A", AUTHOR, SCENE, 0, 1),
+            post("p", 1, "A", post_value(WORLD, SCENE, "Original")),
+            edit,
+            post_edit("p", 2, "B", post_value(WORLD, SCENE, "Correction")),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(ok(&router, &scene_path("")).await["posts"][0]["cid"], "B");
+    indexer.ingest(&[delete(WORLD, ADMISSION, "b", 6)]).await.unwrap();
+    assert_eq!(ok(&router, &scene_path("")).await["posts"], json!([]));
+    projection::rebuild(&pool, &archive).await.unwrap();
+    assert_eq!(ok(&router, &scene_path("")).await["posts"], json!([]));
 }
 
 /// A World cannot present two rolls for the same pin by placing it on different

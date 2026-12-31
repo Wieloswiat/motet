@@ -20,7 +20,7 @@
 //! | `a/`        | private applications, pending index and receipts       |
 //! | `m/`        | pending World invitations by recipient                 |
 //! | `t/`        | spent member service tokens and their expiry order     |
-//! | `u/`        | suggested turns, Away and members-only cards           |
+//! | `u/`        | scene tools, private settings and table records        |
 //! | `z/`        | deleted Worlds whose data is still being removed       |
 //!
 //! DIDs contain no `/`, so they can be a path component as they are. A
@@ -209,6 +209,38 @@ pub(crate) fn character_listing_operation(world: &Did, actor: &Did, op: &str) ->
     format!("c/character-listing/{world}/{actor}/{op}").into_bytes()
 }
 
+pub(crate) fn campaign(world: &Did, audience: &str) -> Vec<u8> {
+    format!("u/{world}/campaign/{audience}").into_bytes()
+}
+
+pub(crate) fn campaign_item(world: &Did, audience: &str, id: &str) -> Vec<u8> {
+    format!("u/{world}/campaign-item/{audience}/{id}").into_bytes()
+}
+
+pub(crate) fn campaign_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    private_operation(world, "campaign-op", actor, op)
+}
+
+pub(crate) fn scene_tools(world: &Did, scene: &str) -> Vec<u8> {
+    private_operation(world, "scene-tools", world, scene)
+}
+
+pub(crate) fn scene_tools_member(world: &Did, member: &str) -> Vec<u8> {
+    private_operation(world, "scene-tools-member", world, member)
+}
+
+pub(crate) fn scene_tools_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    private_operation(world, "scene-tools-op", actor, op)
+}
+
+pub(crate) fn character_review(world: &Did) -> Vec<u8> {
+    format!("u/{world}/character-review").into_bytes()
+}
+
+pub(crate) fn character_review_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    private_operation(world, "character-review-op", actor, op)
+}
+
 pub(crate) fn member_character(world: &Did, id: &str) -> Vec<u8> {
     format!("u/{world}/character/{id}").into_bytes()
 }
@@ -223,6 +255,10 @@ pub(crate) fn last_character_tid(world: &Did) -> Vec<u8> {
 
 // Keep the player's DID and any free text in the operation key out of the log.
 pub(crate) fn member_character_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    private_operation(world, "character-op", actor, op)
+}
+
+fn private_operation(world: &Did, kind: &str, actor: &Did, op: &str) -> Vec<u8> {
     use sha2::{Digest as _, Sha256};
 
     let digest = Sha256::new()
@@ -230,7 +266,7 @@ pub(crate) fn member_character_operation(world: &Did, actor: &Did, op: &str) -> 
         .chain_update(b"/")
         .chain_update(op)
         .finalize();
-    join(&[format!("u/{world}/character-op/").as_bytes(), &digest])
+    join(&[format!("u/{world}/{kind}/").as_bytes(), &digest])
 }
 
 pub(crate) fn scene_turn(world: &Did, scene: &str) -> Vec<u8> {
@@ -275,6 +311,35 @@ pub(crate) fn invitation(world: &Did, member: &str) -> Vec<u8> {
 
 pub(crate) fn application(world: &Did, member: &str) -> Vec<u8> {
     format!("a/{world}/current/{member}").into_bytes()
+}
+
+pub(crate) fn converted_settings(world: &Did) -> Vec<u8> {
+    format!("u/{world}/converted-settings").into_bytes()
+}
+
+pub(crate) fn converted_settings_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    private_operation(world, "converted-settings-op", actor, op)
+}
+
+pub(crate) fn roster_consent(world: &Did, player: &str) -> Vec<u8> {
+    // One sealed slot per World and player. Keep the raw player DID out of the key.
+    private_operation(world, "roster-consent", world, player)
+}
+
+pub(crate) fn gm_role(world: &Did, member: &str) -> Vec<u8> {
+    format!("u/{world}/gm-role/{member}").into_bytes()
+}
+
+pub(crate) fn moderation_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    private_operation(world, "moderation-op", actor, op)
+}
+
+pub(crate) fn moderation_revision(world: &Did, member: &Did) -> Vec<u8> {
+    format!("u/{world}/moderation-rev/{member}").into_bytes()
+}
+
+pub(crate) fn gm_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
+    private_operation(world, "gm-op", actor, op)
 }
 
 pub(crate) fn application_reviewer(world: &Did, member: &str) -> Vec<u8> {
@@ -770,18 +835,15 @@ pub(crate) fn member_lore_index(world: &Did) -> Vec<u8> {
     format!("u/{world}/lore-index").into_bytes()
 }
 
+pub(crate) fn member_lore_history(world: &Did, page: &str) -> Vec<u8> {
+    format!("u/{world}/lore-history/{page}").into_bytes()
+}
+
 pub(crate) fn member_lore_page(world: &Did, page: &str) -> Vec<u8> {
     format!("u/{world}/lore-page/{page}").into_bytes()
 }
 
 // A client can put private text in the operation key.
 pub(crate) fn member_lore_operation(world: &Did, actor: &Did, op: &str) -> Vec<u8> {
-    use sha2::{Digest as _, Sha256};
-
-    let digest = Sha256::new()
-        .chain_update(actor.as_str())
-        .chain_update(b"/")
-        .chain_update(op)
-        .finalize();
-    join(&[format!("u/{world}/lore-op/").as_bytes(), &digest])
+    private_operation(world, "lore-op", actor, op)
 }

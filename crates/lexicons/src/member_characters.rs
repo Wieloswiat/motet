@@ -3,7 +3,7 @@
 use atproto_lexicon::validation::syntax::{validate_did, validate_record_key, validate_tid};
 
 use crate::at_motet_pilot_character::Sheet;
-use crate::at_motet_pilot_play_membercharacters::{Entry, MemberCharactersInput};
+use crate::at_motet_pilot_play_membercharacters::{Entry, MemberCharactersInput, Portrait};
 use crate::valid_member_name;
 
 fn details(summary: Option<&str>, sheet: Option<&Sheet>) -> bool {
@@ -24,7 +24,25 @@ fn details(summary: Option<&str>, sheet: Option<&Sheet>) -> bool {
         })
 }
 
+impl Portrait {
+    /// Maximum decoded JPEG size, before and after the tenor removes metadata.
+    pub const MAX_BYTES: usize = 96_000;
+    /// Maximum width and height in pixels.
+    pub const MAX_EDGE: u32 = 512;
+
+    // Services still have to decode the base64 and check the image itself.
+    fn valid(&self) -> bool {
+        self.extra.is_empty()
+            && (1..=Self::MAX_BYTES.div_ceil(3) * 4).contains(&self.jpeg.len())
+            && !self.alt.trim().is_empty()
+            && self.alt.len() <= 480
+    }
+}
+
 impl MemberCharactersInput {
+    /// Keep room for the original sheet plus one padded base64 portrait and description.
+    pub const MAX_BODY: usize = (256 + 128) * 1024;
+
     /// Both services reject unrelated parameters and unrecognized sheet data.
     /// Only the tenor can check which template and revision apply.
     #[must_use]
@@ -47,6 +65,10 @@ impl MemberCharactersInput {
             && self.name.is_some() == save
             && self.name.as_deref().is_none_or(valid_member_name)
             && (save || (self.summary.is_none() && self.sheet.is_none()))
+            && self.portrait.as_ref().is_none_or(|portrait| save && portrait.valid())
+            && self
+                .remove_portrait
+                .is_none_or(|remove| remove && action == "update" && self.portrait.is_none())
             && details(self.summary.as_deref(), self.sheet.as_ref())
     }
 }
@@ -60,6 +82,7 @@ impl Entry {
             && validate_tid(&self.id).is_ok()
             && validate_tid(&self.revision).is_ok()
             && valid_member_name(&self.name)
+            && self.portrait.as_ref().is_none_or(Portrait::valid)
             && details(self.summary.as_deref(), self.sheet.as_ref())
     }
 }

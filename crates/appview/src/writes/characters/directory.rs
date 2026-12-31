@@ -19,7 +19,7 @@ use sqlx::types::Json;
 
 use super::{CREATE, PUBLIC, Published, upstream};
 use crate::api::{self, State, invalid, optional_param, valid_did, valid_handle};
-use crate::world_details::with_worlds;
+use crate::world_details::with_public_posts;
 use crate::writes::post::decode_input;
 use crate::writes::world::management;
 
@@ -157,7 +157,7 @@ pub(super) async fn list(state: Arc<State>, _caller: Caller, input: Input) -> Re
     }
     let offset = cursor.parse::<u32>().map_err(|_| invalid("cursor"))?;
     let page_size = i64::try_from(PAGE).map_err(|_| XrpcError::Internal)?;
-    let mut rows = sqlx::query_as::<_, Row>(with_worlds!(include_str!("directory.sql")))
+    let mut rows = sqlx::query_as::<_, Row>(with_public_posts!(include_str!("directory.sql")))
         .bind(world)
         .bind(author)
         .bind(uri.as_deref())

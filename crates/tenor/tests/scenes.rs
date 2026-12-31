@@ -46,11 +46,31 @@ mod away;
 
 use audit_space::MarkAuditSpaceDeleted;
 
+#[path = "fixtures/campaign.rs"]
+mod campaign;
+
+#[path = "fixtures/scene_tools.rs"]
+mod scene_tools;
+
+#[path = "fixtures/character_review.rs"]
+mod character_review;
+
+#[path = "fixtures/roster_consent.rs"]
+mod roster_consent;
+
+#[path = "fixtures/conversion.rs"]
+mod conversion;
+
 #[path = "fixtures/cutoff.rs"]
 mod cutoff;
 
 #[path = "fixtures/deletion.rs"]
 mod deletion;
+
+#[path = "fixtures/gm_roles.rs"]
+mod gm_roles;
+#[path = "fixtures/world_moderation.rs"]
+mod world_moderation;
 
 #[path = "fixtures/invited.rs"]
 mod invited;
@@ -60,8 +80,14 @@ mod lore;
 #[path = "fixtures/management.rs"]
 mod management;
 
+#[path = "fixtures/member_activity.rs"]
+mod member_activity;
+
 #[path = "fixtures/member_characters.rs"]
 mod member_characters;
+
+#[path = "fixtures/member_edit.rs"]
+mod member_edit;
 
 #[path = "fixtures/member_lore.rs"]
 mod member_lore;
@@ -77,6 +103,9 @@ mod memberships;
 
 #[path = "fixtures/private_admission.rs"]
 mod private_admission;
+
+#[path = "fixtures/public_scene.rs"]
+mod public_scene;
 
 #[path = "fixtures/turns.rs"]
 mod turns;
@@ -107,6 +136,7 @@ impl Records for AuthorRepos {
         let author = post.uri.as_str().split('/').nth(2).expect("post URI has an author");
         let scene = self.scene.lock().expect("fixture scene mutex is not poisoned").clone();
         std::future::ready(Ok(Some(Fetched {
+            public: motet_tenor::admission::PublicFields::default(),
             register: if self.aside { "out-of-character" } else { "in-character" }.into(),
             character: self.character.clone(),
             member_character: None,
@@ -324,6 +354,22 @@ impl Fixture {
             members_play: false,
             invited: None,
         }
+    }
+
+    fn enable_conversion(&mut self, key: [u8; 32]) {
+        self.members_play = true;
+        self.hosting = Arc::new(
+            Hosting::new(
+                &"https://tenor.motet.test".parse().expect("tenor origin"),
+                vec![".motet.test".into()],
+                self.plc.origin().into(),
+                self.fetcher.clone(),
+                Vec::new(),
+            )
+            .expect("conversion host")
+            .with_members_world_writes(true)
+            .with_conversion_key(key),
+        );
     }
 
     fn handle(&self) -> &Handle {
@@ -1384,7 +1430,10 @@ async fn scene_controls_are_read_only_and_lose_removed_roles_before_mutation() {
         assert_eq!(status, StatusCode::OK, "{controls}");
         assert_eq!(
             controls,
-            json!({"setCast":true,"close":true,"orderedTurns":true,"characterCast":true})
+            json!({
+                "setCast":true,"close":true,"orderedTurns":true,"characterCast":true,
+                "exactPublicEdits":true,"sceneTools":true,"moveScene":true
+            })
         );
     }
     let claims = signed.split('.').nth(1).expect("JWT claims");

@@ -20,9 +20,10 @@ use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Visibility, client_error, forbidden, invalid, service_token_error, upstream};
+use super::{client_error, forbidden, invalid, release, service_token_error, upstream};
 use crate::api::{State, valid_did};
 use crate::auth::{self, store::SessionRef};
+use crate::outbox::cutoff;
 use crate::writes::client::{ClientError, Target};
 use crate::writes::post::decode_input;
 
@@ -60,6 +61,14 @@ pub(crate) struct BrowserSession<'a> {
 }
 
 impl BrowserSession<'_> {
+    pub(crate) fn delegation(&self) -> release::Delegation<'_> {
+        release::Delegation {
+            reference: self.reference,
+            actor: self.actor,
+            browser: Some(self.headers),
+        }
+    }
+
     async fn check(&self, state: &State, target: &Target, method: &str) -> Result<(), XrpcError> {
         state
             .auth
@@ -96,19 +105,42 @@ pub(crate) async fn send(
     request: &(impl Serialize + Sync),
 ) -> Result<Value, XrpcError> {
     let target = state.client.world_target(world).await.map_err(client_error)?;
-    send_to(state, session, &target, method, request).await
+    let access = if method == host::NSID {
+        release::Access::Host
+    } else {
+        release::Access::History(world)
+    };
+    send_to_checked(state, session, &target, method, request, access, || async { Ok(()) }).await
 }
 
-pub(super) async fn send_to(
+/// The World is public, not the reply. A visibility change can start
+/// while either the PDS or the World is responding.
+pub(super) async fn send_public(
     state: &State,
     session: &BrowserSession<'_>,
-    target: &Target,
+    world: &str,
     method: &str,
     request: &(impl Serialize + Sync),
 ) -> Result<Value, XrpcError> {
-    send_to_checked(state, session, target, method, request, &Visibility::Public, || async {
+    let target = state.client.world_target(world).await.map_err(client_error)?;
+    let check = || async {
+        if cutoff::is_closed(&state.pool, world)
+            .await
+            .map_err(|_| XrpcError::Internal)?
+        {
+            return Err(XrpcError::NotFound);
+        }
         Ok(())
-    })
+    };
+    send_to_checked(
+        state,
+        session,
+        &target,
+        method,
+        request,
+        release::Access::Open(world),
+        check,
+    )
     .await
 }
 
@@ -119,7 +151,7 @@ pub(super) async fn send_to_checked<F: Future<Output = Result<(), XrpcError>> + 
     target: &Target,
     method: &str,
     request: &(impl Serialize + Sync),
-    visibility: &Visibility,
+    access: release::Access<'_>,
     recheck: impl Fn() -> F + Send + Sync,
 ) -> Result<Value, XrpcError> {
     let token = state
@@ -131,23 +163,29 @@ pub(super) async fn send_to_checked<F: Future<Output = Result<(), XrpcError>> + 
     let body = serde_json::to_value(request).map_err(|_| XrpcError::Internal)?;
     // Either the PDS or the World can be slow. A switch during the first
     // wait must prevent a write; one during the second must withhold answers.
-    let check = || async {
-        session.check(state, target, method).await?;
-        recheck().await
-    };
-    check().await?;
+    recheck().await?;
+    session.check(state, target, method).await?;
     let result = state.client.post(target, &token, method, &body).await;
-    release_reply(visibility, result, body.get("op").is_some(), check).await
+    let write = method == host::NSID || body.get("op").is_some();
+    release_reply(access, result, write, || async {
+        recheck().await?;
+        if matches!(access, release::Access::Members) {
+            session.check(state, target, method).await
+        } else {
+            session.delegation().check(state, target, method, access).await
+        }
+    })
+    .await
 }
 
 async fn release_reply<F: Future<Output = Result<(), XrpcError>>>(
-    visibility: &Visibility,
+    access: release::Access<'_>,
     result: Result<Value, ClientError>,
     write: bool,
     recheck: impl FnOnce() -> F,
 ) -> Result<Value, XrpcError> {
     let reply = result.map_err(|error| match error {
-        ClientError::Unauthorized if matches!(visibility, Visibility::Private) => forbidden(),
+        ClientError::Unauthorized if matches!(access, release::Access::Members) => forbidden(),
         // Never echo a remote validation message that may contain an answer.
         ClientError::InvalidRequest(_) => invalid("the World refused this request"),
         other => client_error(other),
@@ -175,6 +213,10 @@ async fn manage(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
     if !request.valid() {
         return Err(invalid("invalid World settings"));
     }
+    let private = form.members_only == Some(true);
+    if !private && restricted(&state, &request.world).await? {
+        return Err(XrpcError::NotFound);
+    }
     let (target, current) = Box::pin(current_settings(
         &state,
         &current_session,
@@ -183,15 +225,34 @@ async fn manage(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
         &request.world,
     ))
     .await?;
+    if (private && !current.members_only) || (!private && restricted(&state, &request.world).await?) {
+        return Err(XrpcError::NotFound);
+    }
     if request.action == "get" {
+        if current.members_only {
+            current_session.check(&state, &target, owner::NSID).await?;
+        } else {
+            current_session
+                .delegation()
+                .check(&state, &target, owner::NSID, release::Access::History(&request.world))
+                .await?;
+        }
         return Ok(Json(current).into_response());
     }
     let session = session(&state, &caller, &input, &form.actor).await?;
-    let saved = settings(&state, &session, &target, &request).await?;
+    let saved = settings(&state, &session, &target, &request, current.members_only).await?;
     if saved.members_only != current.members_only || saved.public != current.public {
         return Err(upstream());
     }
     Ok(Json(saved).into_response())
+}
+
+pub(super) async fn restricted(state: &State, world: &str) -> Result<bool, XrpcError> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT FROM service.public_post_cutoff WHERE world = $1 AND reads_restricted)")
+        .bind(world)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| XrpcError::Internal)
 }
 
 pub(crate) async fn current_settings(
@@ -213,8 +274,15 @@ pub(crate) async fn current_settings(
     // Never send an edit first and only then discover that this session
     // cannot manage a members-only World. The tenor checks visibility in
     // the revision under its write lock and recognizes completed retries.
-    let current = settings(state, session, &target, &read).await?;
+    let private = restricted(state, world).await?;
+    let current = settings(state, session, &target, &read, private).await?;
+    if private && !current.members_only {
+        return Err(upstream());
+    }
     if current.members_only {
+        if target.endpoint() != state.client.default_target().endpoint() {
+            return Err(XrpcError::NotFound);
+        }
         super::member_worlds::require_private_session(state, &input.headers, actor).await?;
     }
     Ok((target, current))
@@ -225,8 +293,26 @@ async fn settings(
     session: &BrowserSession<'_>,
     target: &Target,
     request: &ManageWorldInput,
+    private: bool,
 ) -> Result<ManageWorldOutput, XrpcError> {
-    let reply = send_to(state, session, target, owner::NSID, request).await?;
+    let check = || async {
+        if private {
+            if target.endpoint() != state.client.default_target().endpoint() {
+                return Err(XrpcError::NotFound);
+            }
+            super::member_worlds::require_private_session(state, session.headers, session.actor).await
+        } else if restricted(state, &request.world).await? {
+            Err(XrpcError::NotFound)
+        } else {
+            Ok(())
+        }
+    };
+    let access = if private {
+        release::Access::Members
+    } else {
+        release::Access::History(&request.world)
+    };
+    let reply = send_to_checked(state, session, target, owner::NSID, request, access, check).await?;
     let settings: ManageWorldOutput = serde_json::from_value(reply).map_err(|_| upstream())?;
     if !matches_settings(request, &settings) {
         return Err(upstream());
@@ -350,7 +436,8 @@ mod tests {
     /// submit the same intent under a new operation key.
     #[tokio::test]
     async fn private_writes_distinguish_denial_from_uncertain_delivery() {
-        let send = |result, access| release_reply(&Visibility::Private, result, true, || std::future::ready(access));
+        let send =
+            |result, access| release_reply(release::Access::Members, result, true, || std::future::ready(access));
         assert_eq!(send(Err(ClientError::Unauthorized), Ok(())).await, Err(forbidden()));
         assert_eq!(send(Err(ClientError::Upstream), Ok(())).await, Err(upstream()));
         assert_eq!(

@@ -34,6 +34,26 @@ fn only_the_exact_roster_approval_can_supply_the_selector() {
     }
 }
 
+/// Reusing the owner's approval would request opening permission at every
+/// World, and retaining an earlier grant could allow creation or posting.
+#[test]
+fn a_scene_delegate_requests_only_opening_and_roster_read_for_one_world() {
+    use atproto_oauth::scopes::ScopesSet;
+
+    let target = Target::DelegateOpen(members(ROSTER).unwrap());
+    let previous = format!("{SCOPE} {} {}", management_scope(WORLD), config().create);
+    let requested = target.scope(&config(), &previous);
+    let scopes = ScopesSet::from_scope_string_for(&requested, WORLD);
+    assert!(scopes.allows_rpc(OPEN_SCENE, &format!("{ROSTER}#motet_tenor")));
+    assert!(!scopes.allows_rpc(OPEN_SCENE, &format!("{WORLD}#motet_tenor")));
+    assert!(!scopes.allows_rpc(CREATE_WORLD, &config().tenor_audience.0));
+    assert!(!scopes.allows_rpc(CHECK_READER, &format!("{ROSTER}#motet_tenor")));
+    assert!(single_space(&requested));
+    let read = format!("space:{MEMBERS}?authority={ROSTER}&skey=self&action=read");
+    assert!(scope_set(&requested).contains(read.as_str()));
+    assert!(!exact_grant(&previous, &requested));
+}
+
 async fn resume(router: &axum::Router, cookie: &str, body: &Value, expected: StatusCode) {
     let request = Request::post(format!("/xrpc/{NSID}"))
         .header(header::ORIGIN, CAP_ORIGIN)

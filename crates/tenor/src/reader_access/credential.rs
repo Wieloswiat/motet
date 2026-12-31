@@ -153,6 +153,9 @@ impl Op for Check {
         Ok(Some(CheckMembersSceneReaderOutput {
             generation,
             archived: archived.then_some(true),
+            suspended: txn
+                .world(self.credential.audience())
+                .map(|rules| rules.is_suspended(&self.reader)),
             extra: serde_json::Map::new(),
         }))
     }

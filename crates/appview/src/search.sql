@@ -44,10 +44,10 @@
            p.record->>'body' AS body, s.world, s.world_name, s.title, s.scene, s.archived,
            CASE p.record->>'register' WHEN 'in-character' THEN 'ic' WHEN 'out-of-character' THEN 'ooc' END AS lane,
            c.uri AS card, c.title AS speaker, p.record ? 'labels' AS labeled
-    FROM projection.admitted_posts p
+    FROM readable_admissions p
     JOIN scenes s ON s.world = p.world_did AND s.scene = p.scene
     JOIN projection.records d ON d.uri = p.admission_uri AND d.cid = p.admission_cid
-        AND d.record->>'$type' = d.collection AND NOT p.withheld
+        AND d.record->>'$type' = d.collection
     LEFT JOIN projection.accounts a ON a.did = p.author
     LEFT JOIN cards c ON c.uri = p.record->>'character' AND c.did = p.author
       AND p.record->>'register' = 'in-character'

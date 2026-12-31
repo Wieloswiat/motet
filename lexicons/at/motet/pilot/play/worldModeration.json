@@ -1,0 +1,107 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.worldModeration",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "List members whose play you may suspend or reinstate. Only the owner may act on appointed GMs. Suspension stops new admissions, scene rolls and player turns, not reading or separate duties. It survives rejoining. For a change include member, current revision and a unique operation key. Retry unchanged with fresh service auth. Returns current status, not a saved roster.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "membersOnly", "action"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "suspend", "reinstate"]
+						},
+						"member": {
+							"type": "string",
+							"format": "did"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "#status"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				}
+			]
+		},
+		"status": {
+			"type": "object",
+			"required": ["actor", "world", "membersOnly", "owner", "archived", "members"],
+			"properties": {
+				"actor": {
+					"type": "string",
+					"format": "did"
+				},
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"membersOnly": {
+					"type": "boolean"
+				},
+				"owner": {
+					"type": "boolean"
+				},
+				"archived": {
+					"type": "boolean"
+				},
+				"members": {
+					"type": "array",
+					"maxLength": 100,
+					"items": {
+						"type": "ref",
+						"ref": "#entry"
+					}
+				}
+			}
+		},
+		"entry": {
+			"type": "object",
+			"required": ["member", "revision", "suspended"],
+			"properties": {
+				"member": {
+					"type": "string",
+					"format": "did"
+				},
+				"revision": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 512
+				},
+				"suspended": {
+					"type": "boolean"
+				}
+			}
+		}
+	}
+}

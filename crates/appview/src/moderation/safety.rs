@@ -2,12 +2,12 @@ use std::collections::BTreeSet;
 
 use axum::response::Response;
 use motet_lexicons::at_motet_pilot_moderationsafety::{ModerationSafetyInput, ModerationSafetyOutput};
+use motet_xrpc::XrpcError;
 use motet_xrpc::server::Input;
-use motet_xrpc::{Caller, XrpcError};
-use sqlx::PgPool;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{account, conflict, forbidden, invalid};
+use super::{conflict, forbidden, invalid};
 use crate::{api, auth};
 
 #[derive(sqlx::FromRow)]
@@ -20,17 +20,21 @@ struct Filters {
     spoilers: String,
 }
 
-pub(super) async fn handle(pool: &PgPool, caller: &Caller, input: &Input) -> Result<Response, XrpcError> {
-    let actor = account(caller, input)?;
+pub(super) fn parse(actor: &str, input: &Input) -> Result<ModerationSafetyInput, XrpcError> {
     let request: ModerationSafetyInput = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
     if actor != request.actor {
         return Err(forbidden());
     }
+    Ok(request)
+}
+
+pub(super) async fn handle(conn: &mut PgConnection, actor: &str, input: &Input) -> Result<Response, XrpcError> {
+    let request = parse(actor, input)?;
     let mut filters = sqlx::query_as(
         "SELECT revision, muted, blocked, words, content, spoilers FROM service.moderation_safety WHERE actor = $1",
     )
     .bind(actor)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|_| XrpcError::Internal)?
     .unwrap_or_else(|| Filters {
@@ -44,7 +48,7 @@ pub(super) async fn handle(pool: &PgPool, caller: &Caller, input: &Input) -> Res
     let save = request.action != "get";
     filters.apply(request)?;
     if save {
-        filters.persist(pool, actor).await?;
+        filters.persist(conn, actor).await?;
     }
     Ok(api::scene_response(ModerationSafetyOutput {
         revision: filters.revision.to_string(),
@@ -107,7 +111,7 @@ impl Filters {
         Ok(())
     }
 
-    async fn persist(&mut self, pool: &PgPool, actor: &str) -> Result<(), XrpcError> {
+    async fn persist(&mut self, conn: &mut PgConnection, actor: &str) -> Result<(), XrpcError> {
         // Never upsert a stale edit. If another tab created or deleted the
         // row while this request was running, the player must load it again.
         let create = self.revision.is_nil();
@@ -131,7 +135,7 @@ impl Filters {
             write = write.bind(self.revision);
         }
         if write
-            .execute(pool)
+            .execute(conn)
             .await
             .map_err(|_| XrpcError::Internal)?
             .rows_affected()

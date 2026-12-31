@@ -15,7 +15,14 @@
 		world: at_motet_pilot_querydefs.World;
 		archived?: boolean;
 		current:
-			'Overview' | 'All scenes' | 'Characters' | 'Lore' | 'Members' | 'Manage' | 'Your settings';
+			| 'Overview'
+			| 'All scenes'
+			| 'Characters'
+			| 'Lore'
+			| 'Campaign'
+			| 'Members'
+			| 'Manage'
+			| 'Your settings';
 	} = $props();
 
 	const handle = $derived(worldHandle(world));
@@ -37,6 +44,9 @@
 		{ label: 'Play', href: resolve('/w/[world]/play', params) },
 		{ label: 'Characters', href: resolve('/w/[world]/characters', params) },
 		{ label: 'Lore', href: resolve('/w/[world]/lore', params) },
+		...(page.data.session
+			? [{ label: 'Campaign', href: resolve('/w/[world]/campaign', params) }]
+			: []),
 		{ label: 'Members', href: resolve('/w/[world]/members', params) },
 		...(page.data.session ? [{ label: 'Manage', href: resolve('/w/[world]/manage', params) }] : [])
 	]);

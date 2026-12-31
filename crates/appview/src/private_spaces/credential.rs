@@ -34,14 +34,15 @@ pub(super) mod roster;
 pub use roster::{MemberScenes, RosterError};
 #[path = "scene.rs"]
 mod scene;
-pub(super) use scene::MAX_PLAY_SEQUENCE;
-pub(crate) use scene::SoleScene;
+pub(crate) use scene::{MAX_PLAY_SEQUENCE, SoleScene};
 pub use scene::{SceneError, SceneSelection, SelectionError, StagedScene};
 #[path = "draft.rs"]
 pub(super) mod draft;
 #[path = "progress.rs"]
 mod progress;
 pub(super) use progress::Progress;
+pub(crate) use progress::activity_marks;
+pub(crate) use roster::directory::DirectoryScope;
 #[path = "coordinator.rs"]
 mod coordinator;
 pub(super) use coordinator::REQUEST_TIMEOUT;

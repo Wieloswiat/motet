@@ -6,6 +6,8 @@
 		at_motet_pilot_listworldcharacters as directory
 	} from '@motet/lexicons';
 	import Inline from '#lib/links/Inline.svelte';
+	import type { Portrait } from '#lib/member-play/characters.js';
+	import MemberPortrait from '#lib/member-play/MemberPortrait.svelte';
 	import AccountSafety from '#lib/moderation/AccountSafety.svelte';
 	import ReportDialog from '#lib/moderation/ReportDialog.svelte';
 	import { portraitUrl } from './portrait.js';
@@ -25,7 +27,7 @@
 		publicReferences = false,
 		membersOnly = false
 	}: {
-		card: list.Card | Pick<list.Card, 'name' | 'summary' | 'sheet'>;
+		card: list.Card | (Pick<list.Card, 'name' | 'summary' | 'sheet'> & { portrait?: Portrait });
 		portrait?: string;
 		player: string;
 		author: string;
@@ -41,6 +43,7 @@
 
 	const sheet = $derived(card.sheet);
 	const record = $derived(!membersOnly && 'cid' in card ? card : undefined);
+	const privatePortrait = $derived(membersOnly && !('cid' in card) ? card.portrait : undefined);
 
 	const answers = $derived(
 		sheet?.fields?.flatMap(({ id, label, kind }) => {
@@ -88,10 +91,14 @@
 <div class="m-world__layout">
 	<article>
 		<header>
-			{#if !membersOnly}
+			{#if !membersOnly || privatePortrait}
 				<div class="portrait m-ornamented">
 					<div>
-						<CharacterMark name={card.name} src={portrait ?? portraitUrl(author, record)} />
+						{#if privatePortrait}
+							<MemberPortrait portrait={privatePortrait} />
+						{:else if !membersOnly}
+							<CharacterMark name={card.name} src={portrait ?? portraitUrl(author, record)} />
+						{/if}
 					</div>
 				</div>
 			{/if}

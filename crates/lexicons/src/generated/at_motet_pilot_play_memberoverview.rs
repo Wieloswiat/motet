@@ -21,7 +21,13 @@ pub struct MemberOverviewInput {
 pub struct MemberOverviewOutput {
     pub actor: String,
     pub archived: bool,
+    /// The World changed to members-only. Earlier scenes require a separate access check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted: Option<bool>,
     pub details: super::at_motet_pilot_worlddefs::Details,
+    /// Your current co-GM appointments. Each action checks your permissions again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duties: Option<Vec<String>>,
     pub owner: bool,
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.

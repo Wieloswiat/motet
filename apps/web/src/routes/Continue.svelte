@@ -4,7 +4,10 @@
 	import { resolve } from '$app/paths';
 	import { at_motet_pilot_getscene as api } from '@motet/lexicons';
 	import { query } from '#lib/api.js';
+	import NeedsYou from '#lib/inbox/NeedsYou.svelte';
 	import Activity from '#lib/activity/Activity.svelte';
+	import MemberActivity from '#lib/activity/MemberActivity.svelte';
+	import { readerFilters } from '#lib/moderation/reading.js';
 	import SafePost from '#lib/moderation/SafePost.svelte';
 	import { validWorldHandle, worldLabel } from '#lib/motet/world-name.js';
 	import type { StoredPreferences } from '#lib/motet/preferences.js';
@@ -21,8 +24,14 @@
 		draft: boolean;
 	}
 
-	let { account, reader }: { account: string; reader?: StoredPreferences } = $props();
+	let {
+		account,
+		reader,
+		memberPlayEnabled
+	}: { account: string; reader?: StoredPreferences; memberPlayEnabled: boolean } = $props();
+
 	const prefs = localPreferences();
+	const filters = readerFilters();
 	const controller = new AbortController();
 	let rows = $state<{ item: Destination; summary: ReturnType<typeof loadScene> }[]>([]);
 	let remaining = $state<Destination[]>([]);
@@ -255,7 +264,11 @@
 				</p>{/if}
 		</section>
 	{/if}
-	<Activity actor={account} surface="home" />
+	<div class="updates">
+		{#if filters()}<NeedsYou actor={account} />{/if}
+		{#if memberPlayEnabled}<MemberActivity actor={account} />{/if}
+		<Activity actor={account} surface="home" />
+	</div>
 </div>
 
 <style>
@@ -265,7 +278,14 @@
 		gap: 1.5rem 2rem;
 		align-items: start;
 	}
-	.play:not(:has(> :global(section))) {
+	.updates {
+		display: grid;
+		min-width: 0;
+		flex: 1 1 19rem;
+		gap: 0.75rem;
+	}
+	.updates:not(:has(> :global(section))),
+	.play:not(:has(:global(section))) {
 		display: none;
 	}
 	section {

@@ -1,16 +1,20 @@
-// Only the navigation that replaces Home may pass a choice to the picker.
+export type ActivitySelection = { choice: string; cursor?: string };
+
+// Pass a private destination only to the next mounted picker, never to the browser history.
 // A World ID is not a grant. The picker still checks the current membership.
-type Choice = { actor: string; world: string; expires: number; cancel: () => void };
+type Destination = { world: string; scene?: ActivitySelection };
+
+type Choice = Destination & { actor: string; expires: number; cancel: () => void };
 
 let arriving: Choice | undefined;
 
-export function prepareWorld(actor: string, world: string) {
+export function prepareWorld(actor: string, world: string, scene?: ActivitySelection) {
 	if (import.meta.env.SSR) return;
 	const lifetime = 15_000;
 	const controller = new AbortController();
 	const { signal } = controller;
 	const timer = window.setTimeout(cancel, lifetime);
-	let choice: Choice | undefined = { actor, world, expires: Date.now() + lifetime, cancel };
+	let choice: Choice | undefined = { actor, world, scene, expires: Date.now() + lifetime, cancel };
 
 	function cancel() {
 		if (arriving === choice) arriving = undefined;
@@ -22,6 +26,7 @@ export function prepareWorld(actor: string, world: string) {
 	for (const event of [
 		'motet:changing-account',
 		'motet:stale-account',
+		'motet:account-check-failed',
 		'motet:leaving-account',
 		'pagehide'
 	]) {
@@ -41,9 +46,11 @@ export function prepareWorld(actor: string, world: string) {
 }
 
 // Consume on mount, before awaiting anything. Even a mismatch spends the choice.
-export function consumeWorld(actor: string): string | undefined {
+export function consumeWorld(actor: string): Destination | undefined {
 	const choice = arriving;
 	choice?.cancel();
 
-	if (choice && choice.actor === actor && Date.now() < choice.expires) return choice.world;
+	if (choice && choice.actor === actor && Date.now() < choice.expires) {
+		return { world: choice.world, scene: choice.scene };
+	}
 }

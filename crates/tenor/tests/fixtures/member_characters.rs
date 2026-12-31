@@ -2,6 +2,9 @@ use std::sync::atomic::Ordering;
 
 use atproto_space::space_repo::OpAction;
 use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use image::codecs::jpeg::JpegEncoder;
 use motet_lexicons::at_motet_pilot_play_manageworld::NSID as MANAGE;
 use motet_lexicons::at_motet_pilot_play_membercharacters::NSID;
 use motet_lexicons::at_motet_pilot_play_membership::NSID as MEMBERSHIP;
@@ -26,6 +29,14 @@ pub(super) async fn create(f: &Fixture, actor: &str, name: &str) -> Value {
         .pointer_mut("/entries/0")
         .expect("new character")
         .take()
+}
+
+fn jpeg(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    JpegEncoder::new(&mut bytes)
+        .encode_image(&image::RgbImage::new(width, height))
+        .expect("RGB portrait encodes as JPEG");
+    bytes
 }
 
 fn list() -> Value {
@@ -126,6 +137,11 @@ async fn assigning_a_members_character_requires_current_directory_access() {
         StatusCode::OK
     );
     assert_eq!(f.post(OPEN_MEMBERS, open, GM).await.0, StatusCode::FORBIDDEN);
+    // The GM can still open, but the member role alone cannot add another
+    // player who can no longer read the roster.
+    let mut blocked = private_input("lost-roster");
+    blocked["cast"] = json!([MEMBER]);
+    assert_eq!(f.post(OPEN_MEMBERS, blocked, GM).await.0, StatusCode::CONFLICT);
 }
 
 /// A cached cast choice must not admit a departed author or report that the
@@ -202,19 +218,32 @@ async fn private_cards_survive_replay_without_plaintext_or_public_events() {
     let events = f.handle().reader().scan(keys::EVENTS, None, usize::MAX).await.unwrap();
     let name = "Ari-of-the-Lanterns";
     let secret = "Owes the ferryman one silver coin";
-    let body =
-        json!({"world":WORLD,"action":"create","op":name,"name":name,"sheet":{"motive":secret},"summary":secret});
+    let mut upload = jpeg(17, 23);
+    upload.splice(2..2, [0xff, 0xfe, 0, 6, b'h', b'o', b'm', b'e']);
+    let body = json!({"world":WORLD,"action":"create","op":name,"name":name,"sheet":{"motive":secret},"summary":secret,
+        "portrait":{"jpeg":STANDARD.encode(&upload),"alt":"The keeper at dusk"}});
     let saved = call(&f, body.clone(), PLAYER).await;
     let entry = &saved["entries"][0];
+    let portrait = &entry["portrait"];
+    assert_eq!(portrait["alt"], "The keeper at dusk");
+    let encoded = portrait["jpeg"].as_str().unwrap();
+    let clean = STANDARD.decode(encoded).unwrap();
+    assert!(!clean.windows(4).any(|part| part == b"home"));
+    let view = image::load_from_memory(&clean).unwrap();
+    assert_eq!((view.width(), view.height()), (17, 23));
     for pair in f.handle().reader().scan(b"", None, usize::MAX).await.unwrap() {
         for bytes in <[_; 2]>::from(pair) {
-            for private in [name, secret] {
+            for private in [name, secret, encoded, "The keeper at dusk"] {
                 assert!(!bytes.windows(private.len()).any(|part| part == private.as_bytes()));
             }
         }
     }
     f.reopen().await;
     assert_eq!(call(&f, body.clone(), PLAYER).await, saved);
+    // Different source bytes are not an exact retry even when the pixels match.
+    let mut changed = body.clone();
+    changed["portrait"]["jpeg"] = STANDARD.encode(jpeg(17, 23)).into();
+    assert_eq!(f.post(NSID, changed, PLAYER).await.0, StatusCode::CONFLICT);
     let mut changed = body;
     changed["summary"] = "Changed".into();
     assert_eq!(f.post(NSID, changed, PLAYER).await.0, StatusCode::CONFLICT);
@@ -224,10 +253,86 @@ async fn private_cards_survive_replay_without_plaintext_or_public_events() {
         json!([{"id":entry["id"],"revision":entry["revision"],"author":PLAYER,"name":name}])
     );
     let get = json!({"world":WORLD,"action":"get","id":entry["id"]});
-    assert_eq!(call(&f, get, MEMBER).await["entries"][0]["summary"], secret);
+    let read = call(&f, get, MEMBER).await;
+    assert_eq!(read["entries"][0]["summary"], secret);
+    assert_eq!(read["entries"][0]["portrait"], *portrait);
     assert_eq!(
         f.handle().reader().scan(keys::EVENTS, None, usize::MAX).await.unwrap(),
         events
+    );
+}
+
+/// An older editor must not erase a portrait. Retrying an earlier save after
+/// explicit removal must not return the removed image or hide the later edit.
+#[tokio::test]
+async fn only_an_explicit_author_edit_can_remove_a_portrait() {
+    let f = members_play().await;
+    let joined = join(&f, "sit").await;
+    let entry = create(&f, STRANGER, "Tern").await;
+    let upload = json!({"world":WORLD,"action":"update","op":"draw","id":entry["id"],
+        "revision":entry["revision"],"name":"Tern","portrait":{"jpeg":STANDARD.encode(jpeg(8, 8)),"alt":"Tern by the jetty"}});
+    assert_eq!(f.post(NSID, upload.clone(), OWNER).await.0, StatusCode::FORBIDDEN);
+    let painted = call(&f, upload.clone(), STRANGER).await;
+    let portrait = &painted["entries"][0]["portrait"];
+    assert_eq!(portrait["alt"], "Tern by the jetty");
+    let rename = json!({"world":WORLD,"action":"update","op":"rename","id":entry["id"],
+        "revision":painted["entries"][0]["revision"],"name":"Gull"});
+    let renamed = call(&f, rename, STRANGER).await;
+    assert_eq!(renamed["entries"][0]["portrait"], *portrait);
+    let get = json!({"world":WORLD,"action":"get","id":entry["id"]});
+    let leave = memberships::respond(&joined["revision"], "leave");
+    assert_eq!(f.post(MEMBERSHIP, leave, STRANGER).await.0, StatusCode::OK);
+    assert_eq!(f.post(NSID, get.clone(), OWNER).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(f.post(NSID, upload.clone(), STRANGER).await.0, StatusCode::FORBIDDEN);
+    join(&f, "return").await;
+    assert_eq!(call(&f, get.clone(), MEMBER).await["entries"][0]["portrait"], *portrait);
+    let remove = json!({"world":WORLD,"action":"update","op":"erase","id":entry["id"],
+        "revision":renamed["entries"][0]["revision"],"name":"Gull","removePortrait":true});
+    let removed = call(&f, remove, STRANGER).await;
+    assert!(removed["entries"][0].get("portrait").is_none());
+    let replay = call(&f, upload, STRANGER).await;
+    assert_eq!(replay["superseded"], true);
+    assert_eq!(replay["entries"], removed["entries"]);
+    assert_eq!(call(&f, get, MEMBER).await["entries"], removed["entries"]);
+}
+
+/// Checking only the encoded size would admit oversized frames or arbitrary
+/// attachments. Reject ambiguous edits without consuming the sheet revision.
+#[tokio::test]
+async fn invalid_portraits_leave_the_current_revision_usable() {
+    let f = members_play().await;
+    let entry = create(&f, PLAYER, "Kite").await;
+    let edit = json!({"world":WORLD,"action":"update","op":"draw","id":entry["id"],
+        "revision":entry["revision"],"name":"Kite"});
+    let encoded = STANDARD.encode(jpeg(512, 8));
+    let good = json!({"jpeg":encoded,"alt":"é".repeat(240)});
+    let mut oversized = jpeg(1, 1);
+    oversized.resize(95_999, 0);
+    oversized.extend_from_slice(&[0xff, 0xd9]);
+    for portrait in [
+        Value::Null,
+        json!({"jpeg":encoded,"alt":" "}),
+        json!({"jpeg":encoded,"alt":"é".repeat(241)}),
+        json!({"jpeg":encoded,"alt":"Kite","url":"https://elsewhere.invalid"}),
+        json!({"jpeg":format!("{encoded}="),"alt":"Kite"}),
+        json!({"jpeg":STANDARD.encode(b"\xff\xd8<html>\xff\xd9"),"alt":"Kite"}),
+        json!({"jpeg":STANDARD.encode(oversized),"alt":"Kite"}),
+        json!({"jpeg":STANDARD.encode(jpeg(513, 1)),"alt":"Kite"}),
+        json!({"jpeg":STANDARD.encode(jpeg(1, 513)),"alt":"Kite"}),
+    ] {
+        let mut bad = edit.clone();
+        bad["portrait"] = portrait;
+        assert_eq!(f.post(NSID, bad, PLAYER).await.0, StatusCode::BAD_REQUEST);
+    }
+    let mut both = edit.clone();
+    both["portrait"] = good.clone();
+    both["removePortrait"] = true.into();
+    assert_eq!(f.post(NSID, both, PLAYER).await.0, StatusCode::BAD_REQUEST);
+    let mut save = edit;
+    save["portrait"] = good.clone();
+    assert_eq!(
+        call(&f, save, PLAYER).await["entries"][0]["portrait"]["alt"],
+        good["alt"]
     );
 }
 

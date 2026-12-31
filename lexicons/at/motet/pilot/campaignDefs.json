@@ -1,0 +1,163 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.campaignDefs",
+	"defs": {
+		"content": {
+			"type": "object",
+			"required": ["kind", "title", "body", "links"],
+			"properties": {
+				"kind": {
+					"type": "string",
+					"enum": [
+						"chapter",
+						"event",
+						"location",
+						"journal",
+						"relationship",
+						"session",
+						"note",
+						"announcement"
+					]
+				},
+				"title": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 240
+				},
+				"body": {
+					"type": "string",
+					"maxLength": 8192
+				},
+				"links": {
+					"type": "array",
+					"maxLength": 8,
+					"items": {
+						"type": "string",
+						"format": "tid"
+					}
+				},
+				"pinned": {
+					"type": "boolean",
+					"description": "Required for announcements only. Only the owner and current Scenes delegates can write announcements. Announcements have no date or links in either direction."
+				},
+				"date": {
+					"type": "string",
+					"minLength": 10,
+					"maxLength": 10,
+					"description": "Calendar date (YYYY-MM-DD). Required for events. Sessions use startsAt instead."
+				},
+				"startsAt": {
+					"type": "string",
+					"format": "datetime",
+					"maxLength": 40,
+					"description": "Sessions only. Keep the UTC offset supplied by the organizer."
+				},
+				"fromName": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 120
+				},
+				"toName": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 120
+				}
+			}
+		},
+		"attendance": {
+			"type": "object",
+			"required": ["member", "answer"],
+			"properties": {
+				"member": {
+					"type": "string",
+					"format": "did"
+				},
+				"answer": {
+					"type": "string",
+					"enum": ["yes", "no", "maybe"]
+				}
+			}
+		},
+		"entry": {
+			"type": "object",
+			"required": ["id", "revision", "author", "content", "attendance"],
+			"properties": {
+				"id": {
+					"type": "string",
+					"format": "tid"
+				},
+				"revision": {
+					"type": "string",
+					"format": "tid"
+				},
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"content": {
+					"type": "ref",
+					"ref": "#content"
+				},
+				"attendance": {
+					"type": "array",
+					"maxLength": 101,
+					"items": {
+						"type": "ref",
+						"ref": "#attendance"
+					}
+				}
+			}
+		},
+		"result": {
+			"type": "object",
+			"required": [
+				"actor",
+				"world",
+				"membersOnly",
+				"audience",
+				"archived",
+				"lore",
+				"scenes",
+				"entries"
+			],
+			"properties": {
+				"actor": {
+					"type": "string",
+					"format": "did"
+				},
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"membersOnly": {
+					"type": "boolean"
+				},
+				"audience": {
+					"type": "string",
+					"enum": ["members", "gm"]
+				},
+				"archived": {
+					"type": "boolean"
+				},
+				"lore": {
+					"type": "boolean"
+				},
+				"scenes": {
+					"type": "boolean"
+				},
+				"entries": {
+					"type": "array",
+					"maxLength": 12,
+					"items": {
+						"type": "ref",
+						"ref": "#entry"
+					}
+				},
+				"cursor": {
+					"type": "string",
+					"format": "tid"
+				}
+			}
+		}
+	}
+}

@@ -41,6 +41,7 @@ SELECT EXISTS (
           -- Activity stops as soon as closing starts, before history becomes restricted.
           SELECT FROM service.public_post_cutoff WHERE world = d.did AND started IS NOT NULL
       )
+      AND NOT EXISTS (SELECT FROM service.moderation_safety WHERE actor = d.did AND $1 = ANY(blocked))
       AND (d.did = ANY(safety.blocked) OR d.did = ANY(safety.muted)) IS NOT TRUE
       AND NOT EXISTS (
           SELECT FROM unnest(safety.words) word

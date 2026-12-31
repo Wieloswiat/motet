@@ -16,7 +16,11 @@ export interface ReadMemberSceneInput {
 export interface ReadMemberSceneOutput {
   /** True when the World was archived at the reader check. Omitted otherwise. Posting requires a separate check. */
   archived?: boolean;
-  /** Character names at opening. Only for a members-only scene. */
+  /** True if the scene is closed to new posts. Omitted otherwise. */
+  closed?: boolean;
+  /** After an edit, bylines for previous assignments used on this page. Never a posting choice. Even an empty list means the current assignments may differ from those at admission. */
+  memberHistory?: at_motet_pilot_worlddefs.MemberRole[];
+  /** Current character assignments. Each name is fixed at assignment. */
   memberRoles?: at_motet_pilot_worlddefs.MemberRole[];
   /** Position to send as after on the same read choice. Omitted when this page has no continuation; never null. */
   next?: Place;

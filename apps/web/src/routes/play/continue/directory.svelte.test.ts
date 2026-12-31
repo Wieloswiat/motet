@@ -250,7 +250,9 @@ it.each([
 		await expect
 			.element(screen.getByRole('button', { name: 'Find scenes' }))
 			.not.toBeInTheDocument();
-		expect(requests).toEqual([{ action: 'status', world, actor }]);
+		expect(requests).toEqual([
+			{ action: 'status', world, actor, membersOnly: memberPlay === 'available' }
+		]);
 	}
 );
 
@@ -395,7 +397,7 @@ it('checks the owner directly to resume a private edit without a member overview
 	expect(document.body.textContent).not.toContain(draft);
 	await screen.getByRole('button', { name: 'Check World access' }).click();
 	await expect.element(about).toHaveValue(draft);
-	const check = { actor, world, action: 'get' };
+	const check = { actor, world, action: 'get', membersOnly: true };
 	expect(requests.slice(1)).toEqual([check, check]);
 });
 
@@ -501,7 +503,7 @@ it.each([false, true])(
 	async (removed) => {
 		const { screen, input, requests } = await assignedScene(
 			Response.json({ error: 'Forbidden' }, { status: 403 }),
-			Response.json({ error: 'AuthRequired' }, { status: 401 }),
+			Response.json({ error: 'Forbidden' }, { status: 403 }),
 			names()
 		);
 
@@ -556,7 +558,24 @@ it.each([
 		await expect.element(review).toHaveTextContent(birch.name);
 		await expect.element(review).toHaveTextContent(birch.author);
 		await review.getByRole('button', { name: 'Open scene', exact: true }).click();
+
+		if (status === 401) {
+			// No retry in an unverified tab. Only the original player's opaque
+			// hint and a matching live continuation can unlock it on return.
+			await expect.element(screen.getByRole('button', { name: 'Reload' })).toBeVisible();
+			await expect.element(review).not.toBeInTheDocument();
+			expect(screen.container.innerHTML).not.toContain(world);
+			expect(screen.container.innerHTML).not.toContain(birch.author);
+			expect(opening.read(actor)).toBe(attempt);
+			expect(requests.slice(5)).toEqual([{ attempt }]);
+
+			return;
+		}
+
 		await expect.element(review.getByRole('alert')).toBeVisible();
+		await expect
+			.element(screen.getByRole('button', { name: 'Refresh membership' }))
+			.not.toBeInTheDocument();
 		await expect.element(review).not.toHaveTextContent(birch.name);
 		await expect.element(review).not.toHaveTextContent(birch.author);
 		await expect
@@ -704,7 +723,7 @@ it('keeps the roster read-only until the owner agrees to close scene setup', asy
 	await refresh.click();
 	await expect.element(screen.getByRole('alert')).toBeVisible();
 	await expect.element(invite).not.toBeInTheDocument();
-	expect(requests).toEqual([{ action: 'status', world, actor }]);
+	expect(requests).toEqual([{ action: 'status', world, actor, membersOnly: true }]);
 });
 
 // A veto after resetting the World would already have lost the picker or the staged attempt.
@@ -793,7 +812,7 @@ it('holds World navigation during staging and opening, then lets the owner conti
 });
 
 // A forced account change cannot wait for the owner to discard a draft or for staging to finish.
-it.each(['motet:stale-account', 'motet:leaving-account'])(
+it.each(['motet:changing-account', 'motet:stale-account', 'motet:leaving-account'])(
 	'clears the private scene editor immediately on %s despite a pending review',
 	async (event) => {
 		const { screen } = await sceneSetup();

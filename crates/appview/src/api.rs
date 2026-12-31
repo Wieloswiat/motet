@@ -75,6 +75,9 @@ pub const GET_POST_STATUS: Method = Method {
     max_body: 0,
 };
 
+mod visibility;
+pub(crate) use visibility::lock_public_reads;
+
 /// Health, OAuth and optional operator methods share the API's admission budget and deadline.
 pub fn served_router(
     state: Arc<State>,
@@ -97,8 +100,10 @@ pub fn served_router(
     let service = crate::moderation::register(service, moderators);
     let service = crate::preview::register(service, worker);
     let oauth = state.auth.router_with_scene_posting(posting);
+    let pool = state.pool.clone();
     Ok(service
         .into_router(state)?
+        .layer(axum::middleware::from_fn_with_state(pool, visibility::fence))
         .merge(oauth)
         .route("/_health", axum::routing::get(|| async { "ok" }))
         .layer(axum::middleware::from_fn_with_state(
@@ -131,6 +136,8 @@ fn register(
     let service = crate::inbox::register(service);
     let service = crate::lore::register(service);
     let service = crate::theme_history::register(service);
+    let service = crate::post_history::register(service);
+    let service = crate::post_images::register(service);
     let service = writes::characters::register(service);
     let service = writes::profile::register(service);
     let service = writes::records::register(service);
@@ -138,10 +145,27 @@ fn register(
     let service = writes::delete_post::register(service);
     let controlled = state.auth.private_consent_enabled();
     let service = if controlled { entry::register(service) } else { service };
+    let service = writes::world::membership::register(service, runtime.is_some());
+    let service = writes::world::world_moderation::register(service, runtime.is_some());
+    let service = crate::player_notes::register(service, runtime.is_some());
+    let service = writes::world::campaign::register(service, runtime.is_some());
+    let service = writes::world::scene_tools::register(service, runtime.is_some());
+    let service = writes::world::gm_roles::register(service, runtime.is_some());
+    let service = writes::world::character_review::register(service, runtime.is_some());
     let (service, posting) = match runtime {
         Some(runtime) => {
             let posting = Posting::Mounted;
+            let service = writes::world::roster_consent::register(service);
+            let service = writes::world::conversion::register(service).method(
+                writes::world::legacy_history::METHOD,
+                writes::world::legacy_history::handle,
+            );
+            let service = service.method(
+                writes::world::member_activity::METHOD,
+                writes::world::member_activity::handle,
+            );
             let service = writes::world::member_characters::register(service);
+            let service = writes::world::member_edit::register(service);
             let service = writes::world::member_table::register(service);
             let service = writes::world::turns::register_members(service);
             let service = writes::members_post::register(service);
@@ -151,7 +175,9 @@ fn register(
         None => (service, Posting::Unavailable),
     };
     (
-        writes::world::register(service, controlled).method(writes::post::CREATE_POST, writes::post::create_post),
+        writes::world::register(service, controlled)
+            .method(writes::post::CREATE_POST, writes::post::create_post)
+            .method(writes::post::EDIT_POST, writes::post::edit_post),
         posting,
     )
 }
@@ -159,8 +185,8 @@ fn register(
 async fn get_session(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     let (did, handle, can_manage_worlds) = match caller {
         Caller::AppviewSession { did, handle } => {
-            let can_manage = state.auth.can_manage_worlds(&input.headers, &did).await;
-            (did, handle, can_manage)
+            let can_manage = state.auth.can_manage_worlds(&input.headers, &did).await?;
+            (did, handle, Some(can_manage))
         }
         caller @ Caller::Service { .. } => {
             let did = auth::account_did(&caller)?.to_owned();
@@ -188,9 +214,12 @@ async fn get_post_status(state: Arc<State>, caller: Caller, input: Input) -> Res
     validate_params(&input, &["uri"])?;
     let uri = param(&input, "uri")?;
     let row: Option<(String, serde_json::Value, Option<serde_json::Value>)> = sqlx::query_as(
-        "SELECT state, payload, outcome FROM service.outbox \
-         WHERE account = $1 AND kind = 'create-post' AND payload->>'stage' = 'admission' \
-           AND payload->>'uri' = $2 ORDER BY sequence DESC LIMIT 1",
+        "SELECT state, payload, outcome FROM ( \
+             SELECT state, payload, outcome FROM service.outbox \
+             WHERE account = $1 AND kind = 'create-post' AND payload->>'stage' = 'admission' \
+               AND payload->>'uri' = $2 ORDER BY sequence DESC LIMIT 1 \
+         ) AS latest WHERE NOT EXISTS (SELECT FROM service.public_post_cutoff \
+             WHERE world = latest.payload->>'world' AND reads_restricted)",
     )
     .bind(did)
     .bind(uri)
@@ -201,6 +230,9 @@ async fn get_post_status(state: Arc<State>, caller: Caller, input: Input) -> Res
         XrpcError::Internal
     })?;
     let (status, payload, outcome) = row.ok_or(XrpcError::NotFound)?;
+    if matches!(caller, Caller::AppviewSession { .. }) {
+        state.auth.delegated_session(&caller, &input.headers).await?;
+    }
     let private_no_store = [(axum::http::header::CACHE_CONTROL, "private, no-store")];
     if status == "queued" {
         let cid = payload
@@ -256,27 +288,37 @@ pub(crate) fn scene_response(value: impl Serialize) -> Response {
 }
 
 async fn get_record_version(state: Arc<State>, _caller: Caller, input: Input) -> Result<Response, XrpcError> {
+    #[derive(sqlx::FromRow)]
+    struct Version {
+        value: serde_json::Value,
+        current: bool,
+        has_roll: bool,
+        requested_by: Option<serde_json::Value>,
+    }
+
     let (uri, cid) = (param(&input, "uri")?, param(&input, "cid")?);
     // A personal record can change Worlds between edits. Check this version,
     // not the latest record or an admission that might never arrive. A roll
     // requires this exact admission to be the pin's only visible placement.
     // World config is served only with its matching public Space profile.
     // Profiles and characters appear by current URI, never by historical CID.
-    let row: Option<(serde_json::Value, bool)> = sqlx::query_as(
-        "SELECT v.record, r.cid IS NOT DISTINCT FROM v.cid \
+    let row: Option<Version> = sqlx::query_as(concat!(
+        "SELECT v.record AS value, r.cid IS NOT DISTINCT FROM v.cid AS current, \
+              r.collection = 'at.motet.pilot.admission' AND v.record ? 'roll' AS has_roll, \
+              CASE WHEN r.collection = 'at.motet.pilot.admission' AND v.record ? 'roll' THEN ( \
+                 SELECT p.requested_by FROM projection.scene_posts p JOIN projection.world_dids w ON w.did = p.world_did \
+                 WHERE p.world_did = r.did AND p.scene = v.record->>'scene' AND p.roll IS NOT NULL \
+                   AND p.original_admission_uri = v.uri AND p.original_admission_cid = v.cid \
+              ) END AS requested_by \
          FROM projection.record_versions v JOIN projection.records r USING (uri) \
-         WHERE v.uri = $1 AND v.cid = $2 AND r.collection NOT IN ( \
+         WHERE v.uri = $1 AND v.cid = $2 AND v.record->>'$type' = r.collection \
+           AND r.collection NOT IN ( \
              'at.motet.pilot.worldConfig', 'at.motet.pilot.page', 'at.motet.pilot.worldCharacter') \
            AND (r.collection NOT IN ('at.motet.pilot.scene', 'at.motet.pilot.admission') OR \
                 NOT (v.record ? 'labels' OR coalesce(r.record ? 'labels', false))) \
-           AND (r.collection <> 'at.motet.pilot.admission' OR NOT (v.record ? 'roll') OR EXISTS ( \
-                SELECT 1 FROM projection.admitted_posts p JOIN projection.world_dids w ON w.did = p.world_did \
-                WHERE p.world_did = r.did AND p.scene = v.record->>'scene' \
-                  AND p.post_uri = v.record#>>'{post,uri}' AND p.post_cid = v.record#>>'{post,cid}' \
-                HAVING count(*) = 1 AND bool_and(NOT p.withheld AND p.admission_uri = v.uri AND p.admission_cid = v.cid))) \
            AND CASE \
            WHEN r.collection IN ('at.motet.pilot.profile', 'at.motet.pilot.character') THEN \
-               r.cid = v.cid AND v.record->>'$type' = r.collection AND NOT (v.record ? 'labels') \
+               r.cid = v.cid AND NOT (v.record ? 'labels') \
                AND NOT EXISTS (SELECT 1 FROM projection.accounts WHERE did = r.did AND NOT active) \
            WHEN r.collection IN ('at.motet.pilot.post', 'at.motet.pilot.roll.request') THEN \
                jsonb_typeof(v.record->'world') = 'string' AND NOT EXISTS ( \
@@ -285,7 +327,8 @@ async fn get_record_version(state: Arc<State>, _caller: Caller, input: Input) ->
                                  'at.motet.pilot.closing', 'at.motet.pilot.roll.result') THEN \
                NOT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world = r.did AND reads_restricted) \
            ELSE true END",
-    )
+        include_str!("post_history/public_links.sql")
+    ))
     .bind(uri)
     .bind(cid)
     .fetch_optional(&state.pool)
@@ -295,7 +338,15 @@ async fn get_record_version(state: Arc<State>, _caller: Caller, input: Input) ->
         XrpcError::Internal
     })?;
     // A restricted version and a missing version give the same response.
-    let (value, current) = row.ok_or(XrpcError::NotFound)?;
+    let Version {
+        value,
+        current,
+        has_roll,
+        requested_by,
+    } = row.ok_or(XrpcError::NotFound)?;
+    if has_roll && public_roll(requested_by.as_ref(), value.get("roll")).is_none() {
+        return Err(XrpcError::NotFound);
+    }
     Ok(scene_response(RecordVersion {
         uri: uri.to_owned(),
         cid: cid.to_owned(),
@@ -333,6 +384,10 @@ struct AdmittedPost {
     #[serde(skip_serializing_if = "Option::is_none")]
     character_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    npc_name: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    answered_roll: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     roll: Option<Roll>,
     admission: StrongRef,
     uri: String,
@@ -347,6 +402,8 @@ struct PostRow {
     author_handle: Option<String>,
     author_name: Option<String>,
     character_name: Option<String>,
+    npc_card: Option<sqlx::types::Json<writes::characters::Published>>,
+    roll_prompt: Option<String>,
     admission_uri: String,
     admission_cid: String,
     post_uri: String,
@@ -355,6 +412,7 @@ struct PostRow {
     epoch: i64,
     place_seq: i64,
     roll: Option<serde_json::Value>,
+    requested_by: Option<serde_json::Value>,
     record: serde_json::Value,
 }
 
@@ -467,7 +525,7 @@ pub(crate) fn valid_rkey(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-' | b':'))
 }
 
-fn page_cursor(value: &str) -> Result<(i64, i64), XrpcError> {
+pub(crate) fn page_cursor(value: &str) -> Result<(i64, i64), XrpcError> {
     let parse = |part: &str| {
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return Err(invalid("cursor"));
@@ -550,7 +608,15 @@ fn valid_label(name: &str) -> bool {
 
 impl From<PostRow> for AdmittedPost {
     fn from(row: PostRow) -> Self {
+        let roll = public_roll(row.requested_by.as_ref(), row.roll.as_ref());
+        let npc_name = row.npc_card.and_then(|published| {
+            let grant = npc_grant(&row.record, &row.author, false)?;
+            let card = published.0.card(&grant.author).ok()?;
+            (card.name == grant.name).then_some(card.name)
+        });
         Self {
+            npc_name,
+            answered_roll: answered_roll(&row.record, row.roll_prompt.as_deref(), roll.as_ref()),
             admission: StrongRef {
                 uri: row.admission_uri,
                 cid: row.admission_cid,
@@ -567,13 +633,43 @@ impl From<PostRow> for AdmittedPost {
                 epoch: row.epoch,
                 seq: row.place_seq,
             },
-            roll: row
-                .roll
-                .and_then(|value| serde_json::from_value(value).ok())
-                .and_then(|result| admitted_roll(&row.record, result)),
+            roll,
             value: row.record,
         }
     }
+}
+
+// A post can request this speaker, but cannot confer the assignment. Callers
+// also require the original World's matching grant on the exact placement.
+pub(crate) fn npc_grant(
+    post: &serde_json::Value,
+    author: &str,
+    members_only: bool,
+) -> Option<motet_lexicons::at_motet_pilot_scenetooldefs::Grant> {
+    use motet_lexicons::at_motet_pilot_scenetooldefs::Grant;
+
+    let npc = post.get("npc")?;
+    if post.get("register")?.as_str()? != "in-character"
+        || post.get("character").is_some()
+        || post.get("memberCharacter").is_some()
+        || npc.get(if members_only { "cid" } else { "revision" }).is_some()
+    {
+        return None;
+    }
+    let grant = Grant::deserialize(npc).ok()?;
+    (grant.controller == author && grant.valid(members_only)).then_some(grant)
+}
+
+pub(crate) fn answered_roll(post: &serde_json::Value, prompt: Option<&str>, roll: Option<&Roll>) -> bool {
+    roll.is_some()
+        && prompt.is_some_and(|id| {
+            atproto_lexicon::validation::syntax::validate_tid(id).is_ok()
+                && post.get("rollPrompt").and_then(serde_json::Value::as_str) == Some(id)
+        })
+}
+
+pub(crate) fn public_roll(post: Option<&serde_json::Value>, result: Option<&serde_json::Value>) -> Option<Roll> {
+    admitted_roll(post?, Roll::deserialize(result?).ok()?)
 }
 
 // Only a World result that answers the exact admitted post can be displayed.
@@ -668,13 +764,12 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
     let characters = scene_characters(&mut snapshot, &scene_record).await?;
     // Two placements of one pin could show different results. Count them across
     // the whole scene, then page the prose and look up only this page's labels.
-    let mut rows: Vec<PostRow> = sqlx::query_as(
-        "WITH placed AS ( \
-             SELECT p.*, count(*) OVER (PARTITION BY post_uri, post_cid) AS placements \
-             FROM projection.admitted_posts p WHERE world_did = $1 AND scene = $2 \
-         ), page AS ( \
-             SELECT * FROM placed WHERE NOT withheld AND ($3::bigint IS NULL OR (epoch, place_seq) > ($3, $4)) \
-             ORDER BY epoch, place_seq LIMIT $5 \
+    let mut rows: Vec<PostRow> = sqlx::query_as(concat!(
+        "WITH page AS ( \
+             SELECT * FROM projection.scene_posts v WHERE world_did = $1 AND scene = $2 \
+             AND NOT withheld AND ($3::bigint IS NULL OR (epoch, place_seq) > ($3, $4))",
+        include_str!("post_history/public_links.sql"),
+        "ORDER BY epoch, place_seq LIMIT $5 \
          ) \
          SELECT admission_uri, admission_cid, post_uri, post_cid, author, epoch, place_seq, p.record, \
             CASE WHEN a.active THEN a.handle END AS author_handle, \
@@ -682,12 +777,10 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
                  THEN f.record->>'displayName' END AS author_name, \
             CASE WHEN jsonb_typeof(c.record->'name') = 'string' AND octet_length(c.record->>'name') <= 640 \
                  THEN c.record->>'name' END AS character_name, \
-            CASE WHEN p.placements = 1 AND p.record->>'$type' = 'at.motet.pilot.post' \
-                      AND d.record->>'$type' = d.collection \
-                      AND NOT (d.record ? 'replaces') AND octet_length((d.record->'roll')::text) <= 512 \
-                 THEN d.record->'roll' END AS roll \
+            CASE WHEN n.cid IS NOT NULL AND owner.active IS DISTINCT FROM false AND a.active IS DISTINCT FROM false \
+                 THEN jsonb_build_object('uri', n.uri, 'cid', n.cid, 'value', n.record) END AS npc_card, \
+            p.roll, p.requested_by, CASE WHEN a.active IS DISTINCT FROM false THEN p.roll_prompt END AS roll_prompt \
          FROM page p \
-         LEFT JOIN projection.records d ON d.uri = p.admission_uri AND d.cid = p.admission_cid \
          LEFT JOIN projection.accounts a ON a.did = p.author \
          LEFT JOIN projection.records f ON f.uri = 'at://' || p.author || '/at.motet.pilot.profile/self' \
             AND a.active IS DISTINCT FROM false AND f.cid IS NOT NULL AND f.record->>'$type' = 'at.motet.pilot.profile' \
@@ -696,8 +789,13 @@ async fn get_scene(state: Arc<State>, _caller: Caller, input: Input) -> Result<R
             AND a.active IS DISTINCT FROM false AND p.record->>'register' = 'in-character' AND c.did = p.author \
             AND c.collection = 'at.motet.pilot.character' AND c.record->>'$type' = c.collection AND c.cid IS NOT NULL \
             AND NOT (c.record ? 'labels') \
-         ORDER BY epoch, place_seq",
-    )
+         LEFT JOIN projection.records n ON p.npc_grant IS NOT NULL \
+            AND n.uri = 'at://' || (p.record#>>'{npc,author}') || '/at.motet.pilot.character/' \
+                       || (p.record#>>'{npc,card}') \
+            AND n.cid = p.record#>>'{npc,cid}' AND NOT (n.record ? 'labels') \
+         LEFT JOIN projection.accounts owner ON owner.did = n.did \
+         ORDER BY epoch, place_seq"
+    ))
     .bind(&world.did)
     .bind(scene)
     .bind(cursor.map(|c| c.0))

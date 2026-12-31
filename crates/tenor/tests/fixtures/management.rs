@@ -1,3 +1,6 @@
+#[path = "management/converted.rs"]
+mod converted;
+
 #[path = "management/lifecycle.rs"]
 mod lifecycle;
 
@@ -46,11 +49,11 @@ impl Op for LegacyProfileName {
     }
 }
 
-fn get() -> Value {
+pub(super) fn get() -> Value {
     json!({"action":"get", "world": WORLD})
 }
 
-fn save(op: &str, settings: &Value) -> Value {
+pub(super) fn save(op: &str, settings: &Value) -> Value {
     json!({
         "action":"save", "world": WORLD, "op":op, "revision":settings["revision"],
         "details": {

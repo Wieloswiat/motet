@@ -8,15 +8,21 @@ use axum::Json;
 use axum::response::{IntoResponse as _, Response};
 use motet_lexicons::at_motet_pilot_membership::{MembershipInput, NSID};
 use motet_lexicons::at_motet_pilot_play_membership as tenor;
-use motet_xrpc::server::Input;
+use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 
-use super::{client_error, forbidden, invalid, service_token_error, upstream};
+use super::{
+    client_error, creation::no_store, forbidden, invalid, management, member_table, release, service_token_error,
+    upstream,
+};
 use crate::api::State;
+use crate::auth;
+use crate::outbox::cutoff;
 use crate::writes::client::ClientError;
 
-pub(super) const METHOD: Method = Method {
+const METHOD: Method = Method {
     nsid: NSID,
     kind: Kind::Procedure,
     access: Access::AppviewSession,
@@ -58,6 +64,7 @@ fn command(input: MembershipInput, actor: &str) -> Result<tenor::MembershipInput
     }
     Ok(tenor::MembershipInput {
         world: input.world,
+        members_only: input.members_only,
         action: input.action,
         member: input.member,
         revision: input.revision,
@@ -130,13 +137,108 @@ impl Relationship {
     }
 }
 
-pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
+pub(crate) fn register(service: Service<Arc<State>>, members_play: bool) -> Service<Arc<State>> {
+    service.method(METHOD, move |state, caller, input| async move {
+        Ok(no_store(perform(&state, &caller, &input, members_play).await))
+    })
+}
+
+async fn perform(state: &State, caller: &Caller, input: &Input, members_play: bool) -> Result<Response, XrpcError> {
     if !input.params.is_empty() {
         return Err(invalid("membership accepts only a request body"));
     }
-    let (actor, session) = state.auth.delegated_session(&caller, &input.headers).await?;
+    let actor = auth::account_did(caller)?;
     let action = serde_json::from_slice(&input.body).map_err(|_| invalid("invalid membership request"))?;
-    let request = command(action, &actor)?;
+    let request = command(action, actor)?;
+    let reply = if request.members_only == Some(true) {
+        if !members_play {
+            return Err(XrpcError::NotFound);
+        }
+        let session = management::session(state, caller, input, actor).await?;
+        member_table::send(state, &session, &request.world, tenor::NSID, &request, None).await?
+    } else if matches!(caller, Caller::AppviewSession { .. }) {
+        let session = management::session(state, caller, input, actor).await?;
+        let target = state.client.world_target(&request.world).await.map_err(client_error)?;
+        management::send_to_checked(
+            state,
+            &session,
+            &target,
+            tenor::NSID,
+            &request,
+            public_access(&request),
+            || check_public(&state.pool, &request),
+        )
+        .await?
+    } else {
+        delegated(state, caller, input, &request).await?
+    };
+    let relationship: Relationship = serde_json::from_value(reply).map_err(|_| upstream())?;
+    if !relationship.valid(actor) {
+        return Err(upstream());
+    }
+    // Play can also discover a public World by DID. Don't release an old
+    // public result (including a link target) if conversion has since begun.
+    if let Relationship::Owner { members_only, .. }
+    | Relationship::Member { members_only, .. }
+    | Relationship::Invited { members_only, .. } = &relationship
+        && let Some(expected) = request.members_only
+        && *members_only != Some(expected)
+    {
+        if !expected || request.op.is_some() || *members_only != Some(false) {
+            return Err(upstream());
+        }
+        let session = management::session(state, caller, input, actor).await?;
+        let target = super::members_scene::controlled_target(state, &request.world).await?;
+        session
+            .delegation()
+            .check(state, &target, tenor::NSID, public_access(&request))
+            .await?;
+    }
+    Ok(Json(relationship).into_response())
+}
+
+// An invitation or membership can change between the owner's check and
+// start. Keep cleanup possible without reopening posting. Tenor still checks
+// the explicit public audience, including when a start receipt was lost.
+fn public_access(request: &tenor::MembershipInput) -> release::Access<'_> {
+    if request.members_only == Some(false)
+        && matches!(
+            request.action.as_str(),
+            "status" | "cancel" | "decline" | "remove" | "leave"
+        )
+    {
+        release::Access::Cleanup(&request.world)
+    } else {
+        release::Access::Open(&request.world)
+    }
+}
+
+pub(super) async fn check_public(pool: &PgPool, request: &tenor::MembershipInput) -> Result<(), XrpcError> {
+    let closed = if matches!(public_access(request), release::Access::Cleanup(_)) {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM service.public_post_cutoff WHERE world = $1 AND started IS NOT NULL)",
+        )
+        .bind(&request.world)
+        .fetch_one(pool)
+        .await
+    } else {
+        cutoff::is_closed(pool, &request.world).await
+    };
+    if closed.map_err(|_| XrpcError::Internal)? {
+        return Err(XrpcError::NotFound);
+    }
+    Ok(())
+}
+
+// A service-auth caller has no private browser session. Keep the original
+// delegation for both checks; looking it up again could select a new login.
+async fn delegated(
+    state: &State,
+    caller: &Caller,
+    input: &Input,
+    request: &tenor::MembershipInput,
+) -> Result<serde_json::Value, XrpcError> {
+    let (actor, session) = state.auth.delegated_session(caller, &input.headers).await?;
     let target = state.client.world_target(&request.world).await.map_err(client_error)?;
     let token = state
         .auth
@@ -145,6 +247,11 @@ pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> R
         .await
         .map_err(service_token_error)?;
     let body = serde_json::to_value(request).map_err(|_| XrpcError::Internal)?;
+    check_public(&state.pool, request).await?;
+    state
+        .auth
+        .check_delegated_rpc(&session, &actor, target.audience(), tenor::NSID)
+        .await?;
     let reply = state
         .client
         .post(&target, &token, tenor::NSID, &body)
@@ -153,11 +260,16 @@ pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> R
             ClientError::InvalidRequest(_) => invalid("the World refused this membership request"),
             other => client_error(other),
         })?;
-    let relationship: Relationship = serde_json::from_value(reply).map_err(|_| upstream())?;
-    if !relationship.valid(&actor) {
-        return Err(upstream());
+    // After dispatch a refused release must not discard the operation ID.
+    release::Delegation {
+        reference: session,
+        actor: &actor,
+        browser: None,
     }
-    Ok(Json(relationship).into_response())
+    .check(state, &target, tenor::NSID, public_access(request))
+    .await
+    .map_err(|error| if request.op.is_some() { upstream() } else { error })?;
+    Ok(reply)
 }
 
 #[cfg(test)]

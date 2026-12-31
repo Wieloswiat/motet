@@ -48,6 +48,52 @@ describe('decodeMemberScenePage', () => {
 		}
 	});
 
+	// No named speaker on a tombstone, and no response marker without a matching result.
+	it('requires a single IC byline and a visible result even when a player has roles', () => {
+		const role = { id: '3lkpm73o53k42', name: 'Birch', author };
+		const npc = { npcName: 'Keeper', npcAuthor: 'did:web:owner.test' };
+		const named = { ...post, ...npc, roll, answeredRoll: true };
+		const scene = { ...page([named]), memberRoles: [role] };
+		expect(decodeMemberScenePage(scene)).toEqual(scene);
+
+		for (const invalid of [
+			{ ...named, memberCharacter: role.id },
+			{ ...named, register: 'out-of-character' },
+			{ ...named, npcName: ' ' },
+			{ ...named, npcAuthor: '' },
+			{ ...post, ...npc, answeredRoll: true },
+			{ ...withheld, ...npc },
+			{ ...withheld, answeredRoll: true }
+		])
+			expect(decodeMemberScenePage({ ...scene, places: [invalid] })).toBeNull();
+	});
+
+	// Re-checking the latest cast alone would erase bylines or relabel an earlier narration.
+	it('keeps an old named post and a pre-assignment narration together after a recast', () => {
+		const former = { id: '3lkpm73o53k42', name: 'Birch', author };
+		const current = { ...former, id: '3lkpm73o53k43', name: 'Elm' };
+		const named = { ...post, place: { epoch: 1, seq: 3 }, memberCharacter: former.id };
+
+		const edited = {
+			...page([post, named]),
+			closed: true,
+			memberHistory: [former],
+			memberRoles: [current]
+		};
+
+		expect(decodeMemberScenePage(edited)).toEqual(edited);
+		expect(decodeMemberScenePage({ ...edited, places: [withheld] })).toBeNull();
+		expect(decodeMemberScenePage({ ...edited, memberRoles: [former] })).toBeNull();
+		expect(decodeMemberScenePage({ ...edited, closed: 'true' })).toBeNull();
+		expect(decodeMemberScenePage({ ...edited, memberHistory: [] })).toBeNull();
+		expect(
+			decodeMemberScenePage({
+				...edited,
+				memberHistory: [{ ...former, author: 'did:web:else.test' }]
+			})
+		).toBeNull();
+	});
+
 	it('keeps archive status across cursors and never treats malformed status as live', () => {
 		for (const input of [page([post], place), page([post])]) {
 			const history = { ...input, archived: true };
@@ -153,9 +199,9 @@ describe('decodeMemberScenePage', () => {
 			);
 
 		try {
-			await expect(readMemberScene('57f3d95a-1b7a-4bfc-a4de-c097d8320ebd')).rejects.toThrow(
-				/^Invalid member scene page$/
-			);
+			await expect(
+				readMemberScene('57f3d95a-1b7a-4bfc-a4de-c097d8320ebd', undefined, author)
+			).rejects.toThrow(/^Invalid member scene page$/);
 		} finally {
 			request.mockRestore();
 		}

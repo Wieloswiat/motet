@@ -13,12 +13,20 @@
 		| 'reviewRevision'
 		| 'keepDraft'
 	>;
+
+	export type Decision = {
+		action: 'accept' | 'decline' | 'revise';
+		member: string;
+		version: string;
+		note: string;
+	};
 </script>
 
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { flushSync, untrack } from 'svelte';
 	import { procedure, XrpcError } from '#lib/api.js';
+	import { guardProse } from '#lib/member-play/leave.js';
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import Application from './Application.svelte';
 	import ApplicationReview from './ApplicationReview.svelte';
@@ -50,15 +58,40 @@
 	const sessionActor = $derived(actor);
 	const targetWorld = $derived(world);
 	let pending: AbortController;
-	let review = $state<{ canLeave: () => boolean }>();
+	let staged = $state<Decision>();
+	let cursor: string | undefined;
+	export const canLeave = guardProse(() => !!staged?.note.trim() || !!retry?.member);
 
-	export function canLeave(): boolean {
-		return review?.canLeave() ?? true;
+	function conceal() {
+		if (stale) return;
+		flushSync(() => {
+			pending.abort();
+			pending = new AbortController();
+			busy = false;
+			issue = '';
+
+			// The applicant may have unsent answers or a character draft. Keep the
+			// editor mounted without its fields until a fresh status permits recovery.
+			if (!queue) {
+				suspended = !!result;
+
+				return;
+			}
+
+			result = undefined;
+			decision = '';
+
+			if (!staged?.note.trim()) staged = undefined;
+
+			if (retry) issue = 'This decision may already be saved. Retry it or refresh to check.';
+		});
 	}
 
 	function clear() {
 		pending.abort();
 		reviewing = false;
+		staged = undefined;
+		cursor = undefined;
 		result = undefined;
 		retry = undefined;
 		busy = false;
@@ -67,17 +100,10 @@
 	}
 
 	function lock(event: Event) {
+		if (event.type === 'motet:stale-account' && result && !queue) return conceal();
 		flushSync(() => {
-			if (event.type === 'motet:stale-account' && result && !queue) {
-				pending.abort();
-				pending = new AbortController();
-				busy = false;
-				issue = '';
-				suspended = true;
-			} else {
-				stale = true;
-				issue = 'Reload to check the signed-in account.';
-			}
+			stale = true;
+			issue = 'Reload to check the signed-in account.';
 		});
 	}
 
@@ -88,7 +114,11 @@
 		const events = new AbortController();
 		window.addEventListener('motet:stale-account', lock, { signal: events.signal });
 		window.addEventListener('motet:leaving-account', lock, { signal: events.signal });
-		void request({ actor: sessionActor, world: targetWorld, action }, pending.signal);
+		window.addEventListener('motet:changing-account', conceal, { signal: events.signal });
+		window.addEventListener('motet:account-check-failed', conceal, { signal: events.signal });
+		const input = { actor: sessionActor, world: targetWorld, action };
+
+		void request(input, pending.signal);
 
 		return () => {
 			events.abort();
@@ -102,10 +132,11 @@
 		const op =
 			input.action === 'list' || input.action === 'status' ? undefined : crypto.randomUUID();
 
+		staged = undefined;
 		void request({ ...input, actor, world, op }, pending.signal);
 	}
 
-	function matchesView(reply: api.ApplicationsOutput) {
+	function matchesView(reply: api.ApplicationsOutput, list: boolean) {
 		if (
 			reply.draft &&
 			(queue ||
@@ -115,16 +146,18 @@
 		)
 			return false;
 
+		// Neither owners nor appointed reviewers get decision history in a list.
+		if (
+			(list || (reviewing && reply.reviewer)) &&
+			reply.applications.some((app) => app.status !== 'pending' && app.status !== 'revise')
+		)
+			return false;
+
 		if (player === undefined) return !reply.reviewer;
 
 		if (!reviewing) return reply.applications.every((app) => app.member === actor);
 
-		return (
-			reply.member &&
-			reply.reviewer === true &&
-			reply.reviewers === undefined &&
-			reply.applications.every((app) => app.status === 'pending' || app.status === 'revise')
-		);
+		return reply.member && reply.reviewer === true && reply.reviewers === undefined;
 	}
 
 	// Never move answers to a replacement question, or approval to a new audience.
@@ -158,16 +191,20 @@
 	}
 
 	async function request(input: api.ApplicationsInput, signal: AbortSignal, recheck = false) {
+		if (document.hidden || signal.aborted) return;
 		// An archive update must not restart the initial read over an unsent draft.
 		const pageAtStart = untrack(() => pageStatus);
 
-		if (input.action === 'list') reviewing = true;
+		if (input.action === 'list') {
+			reviewing = true;
+			cursor = input.cursor;
+		}
 
 		// A withdrawn application may no longer be shared, even when a decision times out.
 		if (!recheck && (!input.op || input.member)) result = undefined;
 
 		// A stale-account signal can abort the wait after the World commits the change.
-		if (input.op && !input.member) retry = input;
+		if (input.op) retry = input;
 		busy = true;
 		issue = '';
 		decision = '';
@@ -189,8 +226,10 @@
 			if (
 				reply.world !== input.world ||
 				(reply.draft && input.action !== 'status') ||
-				!matchesView(reply)
+				!matchesView(reply, input.action === 'list')
 			) {
+				staged = undefined;
+
 				if (result && !queue) suspended = true;
 				else retry = undefined;
 				issue = 'We couldn’t verify these applications.';
@@ -224,6 +263,18 @@
 					decision = 'Changes requested.';
 				else decision = 'The application changed. Refresh applications to see the latest decision.';
 			} else {
+				// A tab can outlive a submission or the reviewer's access to it.
+				if (
+					staged &&
+					!reply.applications.some(
+						(app) => app.member === staged?.member && app.version === staged.version
+					)
+				) {
+					staged = undefined;
+					issue =
+						'The application you were reviewing is no longer on this page. Your note was not sent.';
+				}
+
 				checkedPage = pageAtStart;
 				editor++;
 				result = reply;
@@ -250,6 +301,7 @@
 					? 'Refresh applications and check your decision.'
 					: 'Check your answers and try again.';
 			} else if (refused) {
+				staged = undefined;
 				result = undefined;
 				retry = undefined;
 				reviewing = false;
@@ -271,6 +323,11 @@
 	}
 </script>
 
+<svelte:document
+	onvisibilitychange={() => {
+		if (document.hidden) conceal();
+	}}
+/>
 <svelte:window
 	onpagehide={lock}
 	onpageshow={(event) => {
@@ -287,7 +344,7 @@
 				result.details.config?.archived === true}
 			<fieldset disabled={busy || !!retry || conflict}>
 				{#if player === undefined || reviewing}
-					<ApplicationReview bind:this={review} {result} {send} archived={readOnly} />
+					<ApplicationReview bind:staged {canLeave} {result} {send} archived={readOnly} />
 				{:else}
 					<Application
 						bind:this={applicant}
@@ -357,7 +414,8 @@
 				type="button"
 				disabled={busy}
 				onclick={() => {
-					if ((!result && !retry) || window.confirm('Refresh and discard any unsent changes?'))
+					if (staged) void request({ actor, world, action: 'list', cursor }, pending.signal);
+					else if ((!result && !retry) || window.confirm('Refresh and discard any unsent changes?'))
 						send({ action: queue ? 'list' : 'status' });
 				}}><span class="m-icon" aria-hidden="true">refresh</span>Refresh applications</button
 			>

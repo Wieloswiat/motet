@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import PinnedAnnouncements from '#lib/campaign/PinnedAnnouncements.svelte';
 	import { recordRecentWorld } from '#lib/motet/recent-worlds.js';
 	import { worldLabel } from '#lib/motet/world-name.js';
+	import PlayerNotes from '#lib/notes/PlayerNotes.svelte';
 	import WorldAbout from '#lib/world-management/WorldAbout.svelte';
 	import PendingBackup from '#lib/world-creation/PendingBackup.svelte';
 	import WorldNav from './WorldNav.svelte';
@@ -32,6 +34,10 @@
 
 {#snippet rail()}
 	{#if actor}
+		{#if !data.sessionUnavailable}
+			<PinnedAnnouncements {actor} world={world.did} membersOnly={false} />
+		{/if}
+		<PlayerNotes {actor} world={world.did} archived={world.config?.archived} />
 		<section class="cards" aria-labelledby="your-characters">
 			<h2 id="your-characters">Your characters</h2>
 			{#if played}

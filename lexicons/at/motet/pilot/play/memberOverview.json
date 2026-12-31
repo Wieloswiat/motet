@@ -35,12 +35,25 @@
 						"owner": {
 							"type": "boolean"
 						},
+						"converted": {
+							"type": "boolean",
+							"description": "The World changed to members-only. Earlier scenes require a separate access check."
+						},
 						"archived": {
 							"type": "boolean"
 						},
 						"details": {
 							"type": "ref",
 							"ref": "at.motet.pilot.worldDefs#details"
+						},
+						"duties": {
+							"type": "array",
+							"items": {
+								"type": "string",
+								"knownValues": ["scenes", "characters", "lore", "moderation"]
+							},
+							"maxLength": 4,
+							"description": "Your current co-GM appointments. Each action checks your permissions again."
 						}
 					}
 				}

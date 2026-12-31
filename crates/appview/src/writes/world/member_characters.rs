@@ -6,6 +6,8 @@ use std::sync::Arc;
 use atproto_lexicon::validation::syntax::validate_tid;
 use axum::Json;
 use axum::response::{IntoResponse as _, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use motet_lexicons::at_motet_pilot_character::Sheet;
 use motet_lexicons::at_motet_pilot_membercharacters::{MemberCharactersInput, MemberCharactersOutput, NSID};
 use motet_lexicons::at_motet_pilot_play_membercharacters as tenor;
@@ -19,7 +21,7 @@ const METHOD: Method = Method {
     nsid: NSID,
     kind: Kind::Procedure,
     access: Access::AppviewSession,
-    max_body: 256 * 1024,
+    max_body: tenor::MemberCharactersInput::MAX_BODY,
 };
 
 pub(crate) fn register(service: Service<Arc<State>>) -> Service<Arc<State>> {
@@ -41,9 +43,11 @@ async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Respon
         name: form.name,
         summary: form.summary,
         sheet: form.sheet,
+        portrait: form.portrait,
+        remove_portrait: form.remove_portrait,
         extra: form.extra,
     };
-    if !request.valid() {
+    if !request.valid() || !request.portrait.as_ref().is_none_or(bounded_jpeg) {
         return Err(invalid("invalid character request"));
     }
     let response = member_table::send(state, &session, &request.world, tenor::NSID, &request, None).await?;
@@ -54,10 +58,21 @@ async fn perform(state: &State, caller: &Caller, input: &Input) -> Result<Respon
     Ok(Json(reply).into_response())
 }
 
+// Check the envelope in both directions. Only the configured tenor decodes
+// pixels and strips metadata, so reads cannot degrade a saved image.
+fn bounded_jpeg(portrait: &tenor::Portrait) -> bool {
+    STANDARD
+        .decode(&portrait.jpeg)
+        .is_ok_and(|bytes| motet_media::bounded_jpeg(&bytes, tenor::Portrait::MAX_BYTES, tenor::Portrait::MAX_EDGE))
+}
+
 fn matches(request: &tenor::MemberCharactersInput, actor: &str, reply: &MemberCharactersOutput) -> bool {
     if reply.world != request.world
         || reply.actor != actor
         || !reply.extra.is_empty()
+        || reply
+            .superseded
+            .is_some_and(|later| !later || !matches!(request.action.as_str(), "create" | "update"))
         || !reply.sheet_fields.as_deref().is_none_or(Sheet::valid_fields)
         || reply.entries.len() > 100
         || !reply.entries.iter().all(|e| e.author != reply.world && e.valid())
@@ -66,6 +81,11 @@ fn matches(request: &tenor::MemberCharactersInput, actor: &str, reply: &MemberCh
     }
     if request.action != "list" {
         if reply.cursor.is_some() {
+            return false;
+        }
+        if let [entry] = reply.entries.as_slice()
+            && entry.portrait.as_ref().is_some_and(|portrait| !bounded_jpeg(portrait))
+        {
             return false;
         }
         // Retries return current data. Edits can change the name but never the author.
@@ -79,7 +99,11 @@ fn matches(request: &tenor::MemberCharactersInput, actor: &str, reply: &MemberCh
     }
     let mut previous = request.cursor.as_ref();
     for entry in &reply.entries {
-        if entry.sheet.is_some() || entry.summary.is_some() || previous.is_some_and(|id| id >= &entry.id) {
+        if entry.sheet.is_some()
+            || entry.summary.is_some()
+            || entry.portrait.is_some()
+            || previous.is_some_and(|id| id >= &entry.id)
+        {
             return false;
         }
         previous = Some(&entry.id);
@@ -122,6 +146,32 @@ mod tests {
         for cursor in [start, "not-a-tid"] {
             reply.cursor = Some(cursor.into());
             assert!(!matches(&list, actor, &reply));
+        }
+    }
+
+    /// A valid image on a single sheet must not make it through the directory.
+    /// A declared size or MIME type alone could admit an oversized frame.
+    #[test]
+    fn only_individual_sheets_can_return_bounded_jpegs() {
+        use crate::post_images::jpeg::fixture;
+
+        let actor = "did:web:member.test";
+        let world = "did:web:world.test";
+        let id = "3jzfcijpj2z2a";
+        let list = serde_json::from_value(json!({"world":world,"action":"list"})).unwrap();
+        let get = serde_json::from_value(json!({"world":world,"action":"get","id":id})).unwrap();
+        let response = |bytes| {
+            serde_json::from_value(json!({
+                "actor":actor, "world":world, "entries":[{"author":"did:web:other.test", "name":"Charon",
+                    "id":id,"revision":"3jzfcijpj2z2b", "portrait":{"jpeg":STANDARD.encode(bytes),"alt":"The keeper"}}]
+            }))
+            .unwrap()
+        };
+        let reply = response(fixture(512, 16));
+        assert!(matches(&get, actor, &reply));
+        assert!(!matches(&list, actor, &reply));
+        for bad in [fixture(1, 513), fixture(513, 1), b"\xff\xd8<html>\xff\xd9".to_vec()] {
+            assert!(!matches(&get, actor, &response(bad)));
         }
     }
 

@@ -80,20 +80,22 @@ fn valid_prose(body: &str, info: &[Fact]) -> bool {
 }
 
 impl MemberLoreInput {
-    /// A search never carries a write. Save and delete name the reviewed revision.
+    /// Bind history reads and edits to the live revision. Neither an ordinary
+    /// read nor a deletion can opt a version into history.
     #[must_use]
     pub fn valid(&self) -> bool {
         let action = self.action.as_str();
-        let read = matches!(action, "list" | "get");
-        let existing = matches!(action, "save" | "delete");
-        (read || existing || action == "create")
+        let search = matches!(action, "list" | "get");
+        let existing = matches!(action, "save" | "delete" | "history" | "restore");
+        let edit = matches!(action, "create" | "save" | "restore");
+        (search || existing || action == "create")
             && self.extra.is_empty()
             && validate_did(&self.world).is_ok()
             && self
                 .q
                 .as_ref()
-                .is_none_or(|q| read && q.len() <= 240 && !q.chars().any(char::is_control))
-            && self.op.is_none() == read
+                .is_none_or(|q| search && q.len() <= 240 && !q.chars().any(char::is_control))
+            && self.op.is_none() == (search || action == "history")
             && self
                 .op
                 .as_ref()
@@ -102,7 +104,14 @@ impl MemberLoreInput {
             && self.page.as_ref().is_none_or(|page| validate_tid(page).is_ok())
             && self.revision.is_some() == existing
             && self.revision.as_ref().is_none_or(|rev| validate_tid(rev).is_ok())
-            && self.content.is_some() == matches!(action, "create" | "save")
+            && self
+                .before
+                .as_ref()
+                .is_none_or(|id| action == "history" && validate_tid(id).is_ok())
+            && self.source.is_some() == (action == "restore")
+            && self.source.as_ref().is_none_or(|id| validate_tid(id).is_ok())
+            && self.keep_version.is_none_or(|keep| edit && keep)
+            && self.content.is_some() == edit
             && self.content.as_ref().is_none_or(Content::valid)
     }
 }
@@ -151,6 +160,7 @@ impl Entry {
     #[must_use]
     pub fn matches_summary(&self, summary: &Summary) -> bool {
         self.extra.is_empty()
+            && self.keep_version != Some(false)
             && self.page == summary.page
             && self.revision == summary.revision
             && self.updated_at == summary.updated_at
@@ -163,7 +173,26 @@ impl Entry {
             && valid_prose(&self.body, &self.info)
     }
 
-    fn has_content(&self, content: &Content) -> bool {
+    /// Check a retained version against the live page. Parent and related
+    /// pages can disappear; recheck the complete tree before restoring.
+    #[must_use]
+    pub fn historical_version_of(&self, current: &Self) -> bool {
+        self.keep_version == Some(true)
+            && self.page == current.page
+            && self.page <= self.revision
+            && self.revision < current.revision
+            && validate_tid(&self.revision).is_ok()
+            && validate_datetime(&self.updated_at, ValidateFlags::empty()).is_ok()
+            && self.matches
+            && self.extra.is_empty()
+            && self.stub == self.body.trim().is_empty()
+            && valid_heading(&self.title, self.parent.as_deref(), &self.links)
+            && valid_prose(&self.body, &self.info)
+    }
+
+    /// Restores may not change the reviewed version's content.
+    #[must_use]
+    pub fn has_content(&self, content: &Content) -> bool {
         self.title == content.title
             && self.parent == content.parent
             && self.links == content.links
@@ -182,6 +211,8 @@ impl MemberLoreOutput {
             || self.archived == Some(false)
             || (self.can_edit && self.archived.is_some())
             || (request.op.is_some() && !self.can_edit)
+            || self.more.is_some() != (request.action == "history")
+            || (self.previous.is_some() && self.more.is_none())
             || !Summary::valid_tree(&self.pages)
             || (request.q.as_ref().is_none_or(|q| q.trim().is_empty()) && self.pages.iter().any(|page| !page.matches))
         {
@@ -190,9 +221,25 @@ impl MemberLoreOutput {
         match (request.action.as_str(), &self.current) {
             ("list", None) => true,
             ("delete", None) => self.pages.iter().all(|p| Some(&p.page) != request.page.as_ref()),
-            ("get" | "create" | "save", Some(entry)) => {
+            ("history", Some(entry)) => {
+                Some(&entry.page) == request.page.as_ref()
+                    && Some(&entry.revision) == request.revision.as_ref()
+                    && self.pages.iter().any(|p| entry.matches_summary(p))
+                    && self.previous.as_ref().map_or_else(
+                        || self.more == Some(false) && request.before.is_none(),
+                        |prior| {
+                            prior.historical_version_of(entry)
+                                && request
+                                    .before
+                                    .as_ref()
+                                    .is_none_or(|id| &prior.revision < id && id < &entry.revision)
+                        },
+                    )
+            }
+            ("get" | "create" | "save" | "restore", Some(entry)) => {
                 request.page.as_ref().is_none_or(|id| id == &entry.page)
                     && request.revision.as_ref().is_none_or(|old| old < &entry.revision)
+                    && (request.op.is_none() || entry.keep_version == request.keep_version)
                     && request
                         .content
                         .as_ref()

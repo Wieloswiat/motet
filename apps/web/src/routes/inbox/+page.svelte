@@ -14,7 +14,7 @@
 	<main class="m-page__main" id="main-content" tabindex="-1">
 		{#if data.session}
 			{#key data.session.did}
-				<Inbox did={data.session.did} />
+				<Inbox did={data.session.did} memberPlayEnabled={data.memberPlayEnabled} />
 			{/key}
 		{:else}
 			<h1>Inbox</h1>

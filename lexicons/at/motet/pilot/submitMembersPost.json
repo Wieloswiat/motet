@@ -47,6 +47,16 @@
 							"type": "string",
 							"format": "tid",
 							"description": "The author’s assigned role in a members-only scene. Only for in-character posts."
+						},
+						"npc": {
+							"type": "ref",
+							"ref": "at.motet.pilot.sceneToolDefs#grant",
+							"description": "On send only. The author’s exact NPC assignment instead of a character. In-character only. The post alone does not verify the assignment."
+						},
+						"rollPrompt": {
+							"type": "string",
+							"format": "tid",
+							"description": "On send only. Explicitly answer this request with its exact roll."
 						}
 					}
 				}

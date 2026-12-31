@@ -1,0 +1,107 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.memberActivity",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check the caller’s activity in one hosted members-only World. Requires a single-use token for this method and World. No scene credentials are issued.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "entries"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"entries": {
+							"type": "array",
+							"maxLength": 12,
+							"items": {
+								"type": "ref",
+								"ref": "#entry"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Opaque continuation for this member and World. Even an empty page can have a continuation."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "NotSupported",
+					"description": "This World has a public profile and members-only scenes."
+				}
+			]
+		},
+		"entry": {
+			"type": "object",
+			"description": "A scene the caller may currently read. Archived Worlds and closed scenes have no active turn.",
+			"required": ["scene", "space", "generation", "yourTurn"],
+			"properties": {
+				"scene": {
+					"type": "string",
+					"format": "tid"
+				},
+				"space": {
+					"type": "string",
+					"format": "space-ref"
+				},
+				"generation": {
+					"type": "string",
+					"format": "tid"
+				},
+				"label": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 320,
+					"maxGraphemes": 80,
+					"description": "Only the explicit label from the current members directory."
+				},
+				"latest": {
+					"type": "ref",
+					"ref": "at.motet.pilot.admission#place",
+					"description": "Greatest place published by the World in this scene Space, omitted before the first admission."
+				},
+				"yourTurn": {
+					"type": "boolean"
+				},
+				"dueAt": {
+					"type": "string",
+					"format": "datetime",
+					"description": "Present only when it is the caller’s turn."
+				}
+			}
+		}
+	}
+}

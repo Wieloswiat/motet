@@ -13,12 +13,18 @@ export interface GetSceneControlsOutput {
   /** The host supports public character roles. This does not grant permission to change the cast. */
   characterCast?: boolean;
   close: boolean;
+  /** The host checks the previous admission and post on edits. This is not permission to edit. */
+  exactPublicEdits?: boolean;
   /** The host enforces private character assignments when opening a members-only scene. This does not grant permission to open one. */
   memberCharacterCast?: boolean;
   /** The host supports suggested turns in members-only scenes. This does not grant access. */
   memberOrderedTurns?: boolean;
+  /** The host supports changing an open public scene’s location and arc. This does not grant permission to move it. */
+  moveScene?: boolean;
   /** The host supports ordered public scenes. This does not grant permission to open one. */
   orderedTurns?: boolean;
+  /** The host checks NPC assignments and requested rolls on admission. This does not grant permission to post. */
+  sceneTools?: boolean;
   setCast: boolean;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;

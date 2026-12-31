@@ -382,6 +382,30 @@ pub async fn commit(
     writes: Vec<Write>,
     swap_commit: Option<Cid>,
 ) -> Result<Committed, RepoError> {
+    if !matches!(crate::world::conversion(txn, world).await, Ok(None)) {
+        return Err(RepoError::SceneWritesClosing);
+    }
+    apply(txn, world, writes, swap_commit).await
+}
+
+/// The publisher has checked the durable intent and its sequence against the
+/// cutoff. Only this path may advance a closing World's public head.
+pub(crate) async fn publish(txn: &mut Txn<'_>, world: &Did, write: Write) -> Result<Committed, RepoError> {
+    if !matches!(write, Write::Create { .. })
+        || !matches!(write.address().0, "at.motet.pilot.admission" | "at.motet.pilot.closing")
+        || !matches!(crate::world::converted(txn, world).await, Ok(false))
+    {
+        return Err(RepoError::SceneWritesClosing);
+    }
+    apply(txn, world, vec![write], None).await
+}
+
+async fn apply(
+    txn: &mut Txn<'_>,
+    world: &Did,
+    writes: Vec<Write>,
+    swap_commit: Option<Cid>,
+) -> Result<Committed, RepoError> {
     let prior = head_txn(txn, world)
         .await?
         .ok_or_else(|| RepoError::UnknownWorld(world.clone()))?;

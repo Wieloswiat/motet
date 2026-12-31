@@ -3,7 +3,7 @@
 	import { XrpcError } from '#lib/api.js';
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import type { at_motet_pilot_worlddefs as defs } from '@motet/lexicons';
-	import { memberCharacters, type CastChoice } from './characters.js';
+	import { memberCharacters, type CastChoice, type MemberRole } from './characters.js';
 
 	let {
 		actor,
@@ -11,6 +11,8 @@
 		disabled,
 		start,
 		selected,
+		retained,
+		onArchive,
 		onselect,
 		onfailure,
 		oncreate
@@ -20,8 +22,10 @@
 		disabled: boolean;
 		start?: string;
 		selected?: CastChoice[];
+		retained?: MemberRole[];
+		onArchive?: () => void;
 		onselect: (entry: CastChoice) => void;
-		onfailure?: (issue: string, renew: boolean) => void;
+		onfailure?: (issue: string, renew: boolean, error?: XrpcError) => void;
 		oncreate?: (fields?: defs.Field[]) => void;
 	} = $props();
 
@@ -57,14 +61,17 @@
 				requests.signal
 			);
 
-			if (!requests.signal.aborted) page = result;
+			if (requests.signal.aborted) return;
+
+			if (result.archived && onArchive) onArchive();
+			else page = result;
 		} catch (error) {
 			if (requests.signal.aborted) return;
 			renew = error instanceof XrpcError && error.error === 'OAuthSessionRequired';
 			issue = renew
 				? 'Update your permissions to view characters.'
 				: 'Couldn’t load characters. Check your World access and try again.';
-			onfailure?.(issue, renew);
+			onfailure?.(issue, renew, error instanceof XrpcError ? error : undefined);
 		} finally {
 			if (!requests.signal.aborted) busy = false;
 		}
@@ -128,7 +135,8 @@
 		{/if}
 		{#each matches as entry (entry.id)}
 			{@const previous = selected?.find(({ id }) => id === entry.id)}
-			{@const chosen = previous?.revision === entry.revision}
+			{@const kept = retained?.some(({ id }) => id === entry.id)}
+			{@const chosen = kept || previous?.revision === entry.revision}
 			<button
 				type="button"
 				class="m-page__navItem row"
@@ -146,7 +154,10 @@
 					<strong><bdi>{entry.name}</bdi></strong>
 					<small
 						><bdi>{entry.author === actor ? 'You' : entry.author}</bdi>
-						{#if previous}{chosen ? ' · Selected' : ' · Use updated character'}{/if}
+						{#if kept}
+							· Assigned{:else if previous}{chosen
+								? ' · Selected'
+								: ' · Use updated character'}{/if}
 					</small>
 				</span>
 				<span class="m-icon" aria-hidden="true"

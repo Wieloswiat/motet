@@ -11,6 +11,7 @@
 		id,
 		body,
 		archived,
+		closed = false,
 		readerBusy = false,
 		onrestore,
 		ondenied
@@ -19,11 +20,13 @@
 		id: string;
 		body: string;
 		archived: boolean;
+		closed?: boolean;
 		readerBusy?: boolean;
 		onrestore: (text: string) => void;
 		ondenied?: (id: string, code: string, status: number) => void;
 	} = $props();
 
+	const readOnly = $derived(archived || closed);
 	let saved = $state.raw<SavedDraft>();
 	let pending = $state.raw<AbortController>();
 	const disabled = $derived(readerBusy || !!pending);
@@ -65,7 +68,7 @@
 	function choose(action: DraftAction['action']) {
 		if (disabled || session.aborted || document.hidden || (needsLoad && action !== 'get')) return;
 
-		if (archived && action === 'save') return;
+		if (readOnly && action === 'save') return;
 		issue = '';
 		notice = '';
 
@@ -87,7 +90,7 @@
 	function confirmDraft() {
 		if (!saved || !confirming || disabled || session.aborted || document.hidden) return;
 
-		if (archived && confirming !== 'delete') return;
+		if (readOnly && confirming !== 'delete') return;
 		const { revision } = saved;
 
 		if (confirming === 'get') restore(saved.body);
@@ -131,7 +134,7 @@
 			if (change.action === 'save') notice = 'Draft saved. Nothing posted.';
 			else if (change.action === 'delete') notice = 'Saved draft deleted.';
 			else if (!result) notice = 'No saved draft.';
-			else if (!archived) {
+			else if (!readOnly) {
 				if (body === result.body || (!body && !before)) restore(result.body);
 				else decision = { action: 'get', text: body };
 			}
@@ -152,17 +155,18 @@
 
 <div class="draft" role="group" aria-label="Protected draft" aria-busy={!!pending}>
 	<p id="private-draft-note" class="m-field__help">
-		{#if archived}
-			This World is archived. You can load your saved draft to copy or delete it.
+		{#if readOnly}
+			{archived ? 'This World is archived.' : 'This scene is closed.'} You can load your saved draft to
+			copy or delete it.
 		{:else}
 			Save one draft per scene for your account. Motet encrypts just the text on the server. Nothing
 			saves automatically. Posting keeps your copy.
 		{/if}
 	</p>
-	{#if archived && saved && !pending}
-		<label for="archived-draft">Saved draft text</label>
+	{#if readOnly && saved && !pending}
+		<label for="saved-draft-text">Saved draft text</label>
 		<textarea
-			id="archived-draft"
+			id="saved-draft-text"
 			class="m-composer__editor"
 			rows="8"
 			readonly
@@ -172,7 +176,7 @@
 			onfocus={(event) => event.currentTarget.select()}></textarea>
 	{/if}
 	{#if confirming && saved}
-		{#if !archived}
+		{#if !readOnly}
 			<p>Saved text</p>
 			<pre>{saved.body}</pre>
 		{/if}
@@ -182,7 +186,7 @@
 			<p>Replace this saved draft with your editor text?</p>
 		{:else}
 			<p>Delete this saved draft from your account?</p>
-			{#if !archived}<p>Your editor text won’t change.</p>{/if}
+			{#if !readOnly}<p>Your editor text won’t change.</p>{/if}
 		{/if}
 		<div class="actions">
 			<button
@@ -207,7 +211,7 @@
 		</div>
 	{:else}
 		<div class="actions">
-			{#if !archived}
+			{#if !readOnly}
 				<button
 					type="button"
 					class="m-button m-button--variant_outline m-button--size_sm"
@@ -236,9 +240,9 @@
 			<p role="status">
 				{pending
 					? 'Checking draft…'
-					: !archived && saved && saved.body !== body
+					: !readOnly && saved && saved.body !== body
 						? 'Editor text differs from the saved draft.'
-						: notice || (archived ? 'Draft loaded.' : 'Editor matches the last saved draft.')}
+						: notice || (readOnly ? 'Draft loaded.' : 'Editor matches the last saved draft.')}
 			</p>
 		{/if}
 	{/if}

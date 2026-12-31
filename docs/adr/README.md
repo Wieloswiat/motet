@@ -49,5 +49,11 @@ prefer concrete actions and examples to new jargon.
 | [0033](0033-inbox-reminders.md)                 | Send Inbox reminders only with separate consent                       | Accepted                                                           |
 | [0034](0034-deleting-worlds.md)                 | Delete Worlds from their host                                         | Accepted; log and archive copies remain                            |
 | [0035](0035-saved-themes.md)                    | Keep saved themes in the player's repo                                | Accepted                                                           |
-| [0036](0036-characters-and-casting.md)          | Keep character drafts, listings and scene roles separate              | Accepted; amends 0021 and 0031                                     |
+| [0036](0036-characters-and-casting.md)          | Keep character drafts, listings and scene roles separate              | Accepted; amends 0021, 0031; superseded in part by 0039, 0042      |
 | [0037](0037-members-only-play.md)               | Keep members-only play out of public records                          | Accepted                                                           |
+| [0038](0038-visibility-change.md)               | Make a public World members-only without rewriting its history        | Proposed                                                           |
+| [0039](0039-january-tables.md)                  | Share the work of running a World without sharing every record        | Provisional; amends 0036 and 0037; superseded in part by 0042      |
+| [0040](0040-post-changes.md)                    | Keep a post’s place and show the version a reply answered             | Proposed; extended by 0042                                         |
+| [0041](0041-player-scene-consent.md)            | Ask to open scenes in one World at a time                             | Provisional; extends 0017 and 0029                                 |
+| [0042](0042-table-consent.md)                   | Let players choose automatic activity, portraits and borrowed roles   | Provisional; amends 0036 and 0039; extends 0040                    |
+| [0043](0043-scene-actions.md)                   | Move public scenes, return to private play and report accounts        | Provisional; extends 0039 and 0042                                 |

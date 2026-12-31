@@ -1,0 +1,168 @@
+--- a/crates/atproto-pds/src/oauth/par.rs
++++ b/crates/atproto-pds/src/oauth/par.rs
+@@ -446,9 +446,28 @@
+     if let Some(declared) = declared_ceiling {
+         let allowed: Vec<&str> = declared.split_whitespace().collect();
++        let motet = resolved
++            .client_id
++            .strip_suffix("/oauth/client-metadata.json")
++            .filter(|origin| matches!(*origin, "https://motet.at" | "https://motet.test"));
++        let scene = motet
++            .filter(|origin| {
++                resolved
++                    .redirect_uri
++                    .strip_suffix("/oauth/private-consent/callback")
++                    == Some(*origin)
++            })
++            .and_then(|_| motet_scene_rpc(resolved, &allowed));
+         if let Some(extra) = resolved
+             .scope
+             .split_whitespace()
+-            .find(|s| !scope_is_within_ceiling(s, &allowed))
++            .find(|s| Some(*s) != scene && !scope_is_within_ceiling(s, &allowed))
+         {
++            // Motet scopes can identify private Worlds and scenes.
++            if motet.is_some() {
++                return Err(refuse(
++                    "invalid_scope",
++                    "scope is not declared in the client metadata".to_string(),
++                ));
++            }
+             // Both sides of the comparison, not just the token that failed it.
+             // The refusal names one token, which reads the same whether the
+@@ -501,4 +520,44 @@
+
+     Ok(())
++}
++
++// Motet ADR 0041: let a delegate request less than the published audience.
++// This compares metadata only. Never substitute the wildcard in the request.
++fn motet_scene_rpc<'a>(request: &'a ResolvedFields, declared: &[&str]) -> Option<&'a str> {
++    use atproto_oauth::scopes::{RpcAudience, Scope};
++
++    const OPEN: &str = "rpc:at.motet.pilot.play.openMembersScene?aud=";
++    if !request
++        .prompt
++        .contains(crate::oauth::prompt::Prompt::Consent)
++        || !declared.contains(&"rpc:at.motet.pilot.play.openMembersScene?aud=*")
++    {
++        return None;
++    }
++
++    let scopes = request.scope.split_whitespace();
++    let mut openings = scopes.clone().filter(|s| s.starts_with(OPEN));
++    let token = openings.next()?;
++    let Scope::Rpc(rpc) = Scope::parse(token).ok()? else {
++        return None;
++    };
++    let RpcAudience::Did(audience) = rpc.aud.first()? else {
++        return None;
++    };
++    let world = audience.strip_suffix("#motet_tenor")?;
++    // Parsing alone loses duplicate parameters and ignores unknown ones.
++    if openings.next().is_some()
++        || !atproto_identity::validation::is_valid_did_method_plc(world)
++        || token != format!("{OPEN}{world}%23motet_tenor")
++    {
++        return None;
++    }
++
++    // The usual Space ceiling still applies to this read.
++    let roster = format!("space:group.opensocial.members?authority={world}&skey=self&action=read");
++    scopes
++        .filter(|s| s.starts_with("space:"))
++        .eq([roster.as_str()])
++        .then_some(token)
+ }
+
+@@ -1728,4 +1787,90 @@
+     }
+
++    const MOTET_OPEN: &str = "rpc:at.motet.pilot.play.openMembersScene?aud=";
++    const WORLD: &str = "did:plc:abcdefghijklmnopqrstuvwx";
++
++    fn scene_consent(origin: &str) -> (ResolvedFields, ClientMetadata) {
++        let mut request = requesting(&format!(
++            "atproto {MOTET_OPEN}{WORLD}%23motet_tenor \
++             space:group.opensocial.members?authority={WORLD}&skey=self&action=read"
++        ));
++        request.client_id = format!("{origin}/oauth/client-metadata.json");
++        request.redirect_uri = format!("{origin}/oauth/private-consent/callback");
++        request.prompt = PromptSet::parse("consent").unwrap();
++        let mut metadata = published(Some(&format!(
++            "atproto {MOTET_OPEN}* space:group.opensocial.members?authority=*&skey=self&action=read"
++        )));
++        metadata.client_id = Some(request.client_id.clone());
++        metadata.redirect_uris = vec![request.redirect_uri.clone()];
++        (request, metadata)
++    }
++
++    #[test]
++    fn motet_can_narrow_the_published_audience_but_not_widen_a_specific_one() {
++        let check = |r: &ResolvedFields, m: &ClientMetadata| {
++            assert_request_agrees_with_metadata(r, m, PromptSupport::default())
++        };
++        for origin in ["https://motet.test", "https://motet.at"] {
++            let (mut request, mut metadata) = scene_consent(origin);
++            check(&request, &metadata).expect("one World is inside Motet's declared audience");
++            metadata.scope = metadata
++                .scope
++                .map(|s| s.replace("openMembersScene", "closeScene"));
++            assert_eq!(
++                check(&request, &metadata).unwrap_err().name,
++                "invalid_scope"
++            );
++            metadata.scope = Some(request.scope.clone());
++            request.scope = request
++                .scope
++                .replace(&format!("{WORLD}%23motet_tenor"), "*");
++            assert_eq!(
++                check(&request, &metadata).unwrap_err().name,
++                "invalid_scope"
++            );
++        }
++        let (request, metadata) = scene_consent("https://other.example");
++        assert_eq!(
++            check(&request, &metadata).unwrap_err().name,
++            "invalid_scope"
++        );
++    }
++
++    #[test]
++    fn motet_must_prompt_for_one_exact_tenor_and_its_roster() {
++        let (mut request, metadata) = scene_consent("https://motet.test");
++        let reject = |r: &ResolvedFields| {
++            let err = assert_request_agrees_with_metadata(r, &metadata, PromptSupport::default())
++                .expect_err("do not infer consent from a partial scope match");
++            assert_eq!(err.name, "invalid_scope");
++            assert!(!err.message.contains(WORLD));
++        };
++        let exact = request.scope.clone();
++        for changed in [
++            exact.replace("%23", "#"),
++            exact.replace("%23", "%2523"),
++            exact.replace("motet_tenor", "another_service"),
++            exact.replace(WORLD, "did:plc:invalid"),
++            exact.replace(WORLD, "did:web:example.com"),
++            exact.replace("openMembersScene", "closeScene"),
++            exact.replace("motet_tenor", "motet_tenor&aud=*"),
++            exact.replace(
++                "motet_tenor",
++                &format!("motet_tenor&aud={WORLD}%23motet_tenor"),
++            ),
++            exact.replace("motet_tenor", "motet_tenor&lxm=*"),
++            exact.replace("authority=did:plc:a", "authority=did:plc:b"),
++            exact.replace("action=read", "action=create"),
++            format!("{exact} {MOTET_OPEN}*"),
++            format!("{exact} transition:generic"),
++        ] {
++            request.scope = changed;
++            reject(&request);
++        }
++        request.scope = exact;
++        request.prompt = PromptSet::default();
++        reject(&request);
++    }
++
+     /// The hole item 26 closes, through the code that reads the document rather
+     /// than through the predicate: a client that published no `space:` scope

@@ -15,6 +15,10 @@
 							"type": "string",
 							"format": "did"
 						},
+						"membersOnly": {
+							"type": "boolean",
+							"description": "On status, true allows members-only discovery as well as public Worlds. On changes, pin the audience the player saw. Converted Worlds require true, including retries. Omit only for older clients and Worlds that never changed audience."
+						},
 						"action": {
 							"type": "string",
 							"enum": ["status", "invite", "accept", "decline", "cancel", "remove", "leave"]

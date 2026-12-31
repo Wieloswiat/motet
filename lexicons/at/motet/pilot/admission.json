@@ -31,6 +31,11 @@
 						"minimum": 0,
 						"description": "The authority revision the post was checked against."
 					},
+					"previousAdmission": {
+						"type": "ref",
+						"ref": "com.atproto.repo.strongRef",
+						"description": "On a public edit, the exact World admission this edit supersedes."
+					},
 					"replaces": {
 						"type": "string",
 						"format": "cid",
@@ -43,6 +48,16 @@
 					"roll": {
 						"type": "ref",
 						"ref": "at.motet.pilot.diceDefs#result"
+					},
+					"npcGrant": {
+						"type": "string",
+						"format": "tid",
+						"description": "The NPC assignment verified for this post."
+					},
+					"rollPrompt": {
+						"type": "string",
+						"format": "tid",
+						"description": "The request answered by the admitted roll."
 					}
 				}
 			}

@@ -1,0 +1,128 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.gmRoles",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read your current duties. Only the owner sees ordinary members and can replace duties. For set, include member, current revision, duties in the listed order and a unique operation key. Send an empty list to revoke. Retry unchanged with fresh service auth.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "membersOnly", "action"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "set"]
+						},
+						"member": {
+							"type": "string",
+							"format": "did"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						},
+						"duties": {
+							"type": "array",
+							"maxLength": 4,
+							"items": {
+								"type": "string",
+								"enum": ["scenes", "characters", "lore", "moderation"]
+							}
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "#status"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				}
+			]
+		},
+		"status": {
+			"type": "object",
+			"required": ["actor", "world", "membersOnly", "owner", "archived", "duties"],
+			"properties": {
+				"actor": {
+					"type": "string",
+					"format": "did"
+				},
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"membersOnly": {
+					"type": "boolean"
+				},
+				"owner": {
+					"type": "boolean"
+				},
+				"archived": {
+					"type": "boolean"
+				},
+				"duties": {
+					"type": "array",
+					"maxLength": 4,
+					"items": {
+						"type": "string",
+						"enum": ["scenes", "characters", "lore", "moderation"]
+					}
+				},
+				"members": {
+					"type": "array",
+					"maxLength": 100,
+					"items": {
+						"type": "ref",
+						"ref": "#entry"
+					}
+				}
+			}
+		},
+		"entry": {
+			"type": "object",
+			"required": ["member", "revision", "duties"],
+			"properties": {
+				"member": {
+					"type": "string",
+					"format": "did"
+				},
+				"revision": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 512
+				},
+				"duties": {
+					"type": "array",
+					"maxLength": 4,
+					"items": {
+						"type": "string",
+						"enum": ["scenes", "characters", "lore", "moderation"]
+					}
+				}
+			}
+		}
+	}
+}

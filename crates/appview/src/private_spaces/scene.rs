@@ -9,11 +9,13 @@ use atproto_dasl::{DecodeConfig, from_slice_to_json_with_config};
 use atproto_identity::resolve::{InputType, parse_input};
 use atproto_lexicon::validation::{ValidateFlags, syntax::validate_datetime};
 use atproto_record::tid::Tid;
-use atproto_space::{RecordUri, SpaceUri};
+use atproto_space::{RecordUri, SpaceUri, commit::Commit};
 use motet_lexicons::at_motet_pilot_dicedefs::Result as Roll;
 use motet_lexicons::at_motet_pilot_memberscenecontinuation::DirectoryEntry;
 use motet_lexicons::at_motet_pilot_worlddefs::MemberRole;
-use motet_lexicons::{Record, at_motet_pilot_scene::Scene, valid_member_character, valid_member_roles};
+use motet_lexicons::{
+    Record, at_motet_pilot_scene::Scene, valid_member_character, valid_member_history, valid_member_roles,
+};
 use motet_rules::world::Place;
 use serde::Serialize;
 use serde_json::Value;
@@ -28,12 +30,13 @@ use crate::archive::private::PrivateStore;
 use crate::auth::scene_continuation::{RestoredSelection, SceneUse};
 use crate::auth::store::SessionRef;
 use crate::private_spaces::access::PrivateResponse;
-use crate::projection::private_scene::{self, BodyRef};
+use crate::projection::private_scene::{self, BodyRef, Proof};
+use crate::writes::world::member_activity::ActivityChoice;
 use crate::writes::world::members_scene::ValidatedOpened;
 
 const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAGE_BYTES: usize = 1024 * 1024;
-pub(in crate::private_spaces) const MAX_PLAY_SEQUENCE: u64 = (1_u64 << 53) - 1;
+pub(crate) const MAX_PLAY_SEQUENCE: u64 = (1_u64 << 53) - 1;
 // Writing a forum post can take an evening. The choice names a scene; it
 // never substitutes for the live membership and grant checks on each use.
 const SELECTION_LIFETIME: Duration = Duration::from_hours(2);
@@ -61,6 +64,16 @@ impl SceneSelection {
             space: space.clone(),
             expected_generation: Some(generation),
             expires: selected + SELECTION_LIFETIME,
+        }
+    }
+
+    pub(crate) fn from_activity(choice: ActivityChoice) -> Self {
+        let (session, space, generation) = choice.into_parts();
+        Self {
+            session,
+            space,
+            expected_generation: Some(generation),
+            expires: Instant::now() + SELECTION_LIFETIME,
         }
     }
 
@@ -162,6 +175,18 @@ impl StagedScene<'_, '_> {
     }
 }
 
+/// Journal writes can outlast the cast, the reader's grant or the World policy.
+pub(crate) struct PostAuthorCheck<'client, 'pds> {
+    reader: CheckedReader<'client, 'pds>,
+    head: Commit,
+}
+
+impl PostAuthorCheck<'_, '_> {
+    pub(crate) async fn recheck(self) -> Result<(), ReaderError> {
+        self.reader.recheck_world_snapshot(&self.head).await
+    }
+}
+
 impl<'pds> Client<'pds> {
     /// Accept only a positive verified roster hint from this reader's own session.
     /// The roster does not observe the scene's incarnation or authorize its contents.
@@ -207,7 +232,7 @@ impl<'pds> Client<'pds> {
         .map_err(|_| SceneError::Unavailable)?
     }
 
-    pub(super) async fn begin_selected_reader(
+    pub(crate) async fn begin_selected_reader(
         &self,
         session: &SessionRef,
         selection: &SceneSelection,
@@ -239,7 +264,7 @@ impl<'pds> Client<'pds> {
         session: &SessionRef,
         selection: &SceneSelection,
     ) -> Result<u64, ReaderError> {
-        let reader = self.begin_selection(session, selection, SceneUse::Post).await?;
+        let reader = self.begin_selection(session, selection, SceneUse::Publish).await?;
         Ok(reader.audience().generation)
     }
 
@@ -252,9 +277,9 @@ impl<'pds> Client<'pds> {
         generation: u64,
         author: &str,
         post: &Value,
-    ) -> Result<(), ReaderError> {
+    ) -> Result<PostAuthorCheck<'_, 'pds>, ReaderError> {
         let reader = self
-            .begin_scene_reader(session, space.clone(), Some(generation), SceneUse::Post)
+            .begin_scene_reader(session, space.clone(), Some(generation), SceneUse::Publish)
             .await?;
         let world = reader.world_snapshot().await?;
         let record = world
@@ -266,13 +291,19 @@ impl<'pds> Client<'pds> {
         let value = from_slice_to_json_with_config(&record.value, config).map_err(|_| ReaderError::Unavailable)?;
         let scene = parse_scene(value).ok_or(ReaderError::Unavailable)?;
         reader.recheck_world_snapshot(world.commit()).await?;
-        if scene.state != "open"
-            || !scene.cast.iter().any(|did| did == author)
-            || !valid_speaker(post, author, scene.member_roles.as_deref().unwrap_or_default())
-        {
+        // The sender also checks the assignment at the tenor before dispatch.
+        let speaker = if post.get("npc").is_some() {
+            crate::api::npc_grant(post, author, true).is_some()
+        } else {
+            valid_speaker(post, author, scene.member_roles.as_deref().unwrap_or_default())
+        };
+        if scene.state != "open" || !scene.cast.iter().any(|did| did == author) || !speaker {
             return Err(ReaderError::NotFound);
         }
-        Ok(())
+        Ok(PostAuthorCheck {
+            reader,
+            head: world.commit().clone(),
+        })
     }
 
     pub(crate) async fn recheck_post_scene(
@@ -405,7 +436,7 @@ async fn stage_page<'client, 'pds>(
 
 pub(super) enum PageFormat {
     Pinned,
-    Play(BTreeMap<Place, Roll>),
+    Play(BTreeMap<Place, Proof>),
 }
 
 pub(super) async fn stage_parsed_page<'client, 'pds>(
@@ -416,7 +447,7 @@ pub(super) async fn stage_parsed_page<'client, 'pds>(
     next: Option<Place>,
     format: PageFormat,
 ) -> Result<ReaderRequest<'client, 'pds>, SceneError> {
-    let output = page_bytes(store, scene, body_refs, next, format, reader.archived).await?;
+    let output = page_bytes(store, scene, body_refs, next, format, reader.archived()).await?;
     let response = PrivateResponse::new(reader.audience().clone(), output);
     reader.stage(response).map_err(SceneError::Reader)
 }
@@ -451,13 +482,9 @@ async fn page_bytes(
             page.next = Some(shorten(&mut page.places)?.place);
             Ok(())
         }),
-        PageFormat::Play(rolls) => {
-            let mut play = PlayPage::from_page(page, rolls, archived)?;
-            encode_page(&mut play, |page| {
-                let (PlayPlace::Post { place, .. } | PlayPlace::Withheld { place }) = shorten(&mut page.places)?;
-                page.next = Some(*place);
-                Ok(())
-            })
+        PageFormat::Play(proofs) => {
+            let mut play = PlayPage::from_page(page, proofs, archived)?;
+            encode_page(&mut play, PlayPage::shorten)
         }
     }
 }
@@ -470,12 +497,22 @@ struct Page {
 }
 
 fn parse_scene(value: Value) -> Option<Scene> {
-    if value.get("memberRoles").is_some_and(Value::is_null) {
+    if ["memberRoles", "memberHistory", "editRevision"]
+        .iter()
+        .any(|field| value.get(*field).is_some_and(Value::is_null))
+    {
         return None;
     }
     let scene: Scene = serde_json::from_value(value).ok()?;
     let roles = scene.member_roles.as_deref().unwrap_or_default();
-    (scene.characters.is_none() && valid_member_roles(roles, &scene.cast)).then_some(scene)
+    let history_valid = match (&scene.edit_revision, &scene.member_history) {
+        (None, None) => true,
+        (Some(revision), Some(history)) => {
+            Tid::decode(revision).is_ok_and(|tid| tid.encode() == *revision) && valid_member_history(roles, history)
+        }
+        _ => false,
+    };
+    (scene.characters.is_none() && history_valid && valid_member_roles(roles, &scene.cast)).then_some(scene)
 }
 
 fn valid_speaker(post: &Value, author: &str, roles: &[MemberRole]) -> bool {
@@ -491,11 +528,25 @@ fn valid_speaker(post: &Value, author: &str, roles: &[MemberRole]) -> bool {
     (roles.is_empty() || post.get("character").is_none()) && valid_member_character(author, register, character, roles)
 }
 
+// An admitted narrator may have received a role later. The pinned author
+// still has to match any role named in the post.
+fn valid_byline(post: &Value, author: &str, roles: &[MemberRole], history: Option<&[MemberRole]>) -> bool {
+    match history {
+        None => valid_speaker(post, author, roles),
+        Some(_) if post.get("memberCharacter").is_none() => valid_speaker(post, author, &[]),
+        Some(former) => valid_speaker(post, author, roles) || valid_speaker(post, author, former),
+    }
+}
+
 #[derive(Serialize)]
 struct PlayPage {
     title: String,
     #[serde(rename = "memberRoles", skip_serializing_if = "Option::is_none")]
     member_roles: Option<Vec<MemberRole>>,
+    #[serde(rename = "memberHistory", skip_serializing_if = "Option::is_none")]
+    member_history: Option<Vec<MemberRole>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    closed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     archived: bool,
     places: Vec<PlayPlace>,
@@ -506,7 +557,7 @@ struct PlayPage {
 impl PlayPage {
     fn from_page(
         Page { scene, places, next }: Page,
-        mut rolls: BTreeMap<Place, Roll>,
+        mut proofs: BTreeMap<Place, Proof>,
         archived: bool,
     ) -> Result<Self, SceneError> {
         let scene = parse_scene(scene.value).ok_or(SceneError::Unavailable)?;
@@ -514,17 +565,40 @@ impl PlayPage {
         let places = places
             .into_iter()
             .map(|post| {
-                let roll = rolls.remove(&post.place);
-                PlayPlace::from_placed(post, roll, assignments)
+                let proof = proofs.remove(&post.place).unwrap_or_default();
+                PlayPlace::from_placed(post, proof, assignments, scene.member_history.as_deref())
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self {
+        let mut page = Self {
             title: scene.title,
             member_roles: scene.member_roles,
+            member_history: scene.member_history,
+            closed: scene.state == "closed",
             archived,
             places,
             next: next.map(play_place).transpose()?,
-        })
+        };
+        page.retain_bylines();
+        Ok(page)
+    }
+
+    fn shorten(&mut self) -> Result<(), SceneError> {
+        let (PlayPlace::Post { place, .. } | PlayPlace::Withheld { place }) = shorten(&mut self.places)?;
+        self.next = Some(*place);
+        self.retain_bylines();
+        Ok(())
+    }
+
+    // Neither a withheld post nor a post cut to fit the byte limit should
+    // disclose a former speaker. An empty list still marks an edited scene.
+    fn retain_bylines(&mut self) {
+        if let Some(history) = &mut self.member_history {
+            history.retain(|role| {
+                self.places
+                    .iter()
+                    .any(|entry| matches!(entry, PlayPlace::Post { member_character: Some(id), .. } if id == &role.id))
+            });
+        }
     }
 }
 
@@ -538,10 +612,16 @@ enum PlayPlace {
         author: String,
         #[serde(rename = "memberCharacter", skip_serializing_if = "Option::is_none")]
         member_character: Option<String>,
+        #[serde(rename = "npcName", skip_serializing_if = "Option::is_none")]
+        npc_name: Option<String>,
+        #[serde(rename = "npcAuthor", skip_serializing_if = "Option::is_none")]
+        npc_author: Option<String>,
+        #[serde(rename = "answeredRoll", skip_serializing_if = "std::ops::Not::not")]
+        answered_roll: bool,
         #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
         created_at: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        roll: Option<Roll>,
+        roll: Option<Box<Roll>>,
     },
     Withheld {
         place: Place,
@@ -551,8 +631,9 @@ enum PlayPlace {
 impl PlayPlace {
     fn from_placed(
         PlacedPost { place, post }: PlacedPost,
-        roll: Option<Roll>,
+        proof: Proof,
         roles: &[MemberRole],
+        history: Option<&[MemberRole]>,
     ) -> Result<Self, SceneError> {
         let place = play_place(place)?;
         let Some(mut post) = post else {
@@ -560,10 +641,20 @@ impl PlayPlace {
         };
         // The archive pin fixes the author's repository. The record can claim any author.
         let author = post.uri.author_did;
-        if !valid_speaker(&post.value, &author, roles) {
+        let unlabelled = post.value.get("labels").is_none();
+        let npc = proof.npc_grant.and_then(|id| {
+            let grant = crate::api::npc_grant(&post.value, &author, true)?;
+            (unlabelled && grant.grant == id).then_some((grant.name, grant.author))
+        });
+        if npc.is_none() && !valid_byline(&post.value, &author, roles, history) {
             return Err(SceneError::Unavailable);
         }
-        let roll = roll.and_then(|result| crate::api::admitted_roll(&post.value, result));
+        let (npc_name, npc_author) = npc.unzip();
+        let roll = proof
+            .roll
+            .and_then(|result| crate::api::admitted_roll(&post.value, result));
+        let answered_roll =
+            unlabelled && crate::api::answered_roll(&post.value, proof.roll_prompt.as_deref(), roll.as_ref());
         let body = take_text(&mut post.value, "body")?;
         let register = take_text(&mut post.value, "register")?;
         let member_character = post
@@ -583,8 +674,11 @@ impl PlayPlace {
             register,
             author,
             member_character,
+            npc_name,
+            npc_author,
+            answered_roll,
             created_at,
-            roll,
+            roll: roll.map(Box::new),
         })
     }
 }
@@ -812,6 +906,60 @@ mod tests {
         }
     }
 
+    /// Current assignments cannot retroactively invalidate narration or let
+    /// a former character speak again. Unused names must stay off the page.
+    #[test]
+    fn retired_bylines_are_for_visible_admissions_not_for_new_posts() {
+        let current = json!({"id":"3k5c5oqqa2223", "author":AUTHOR, "name":"New role"});
+        let old = json!({"id":"3k5c5oqqa2224", "author":AUTHOR, "name":"Old name"});
+        let other = json!({"id":"3k5c5oqqa2225", "author":"did:plc:cccccccccccccccccccccccc", "name":"Unseen"});
+        let narration = json!({"body":"A line", "register":"in-character"});
+        let mut spoken = narration.clone();
+        spoken["memberCharacter"] = old["id"].clone();
+        let mut scene = pinned_scene();
+        scene.value["state"] = json!("closed");
+        scene.value["editRevision"] = json!("3k5c5oqqa2226");
+        scene.value["memberRoles"] = json!([current]);
+        scene.value["memberHistory"] = json!([old, other]);
+        let parsed = parse_scene(scene.value.clone()).unwrap();
+        let active = parsed.member_roles.unwrap();
+        let history = parsed.member_history.as_deref();
+        assert!(!valid_speaker(&spoken, AUTHOR, &active));
+        assert!(!valid_speaker(&narration, AUTHOR, &active));
+        let mut stolen = spoken.clone();
+        stolen["memberCharacter"] = other["id"].clone();
+        assert!(!valid_byline(&stolen, AUTHOR, &active, history));
+        let mut ambiguous = scene.value.clone();
+        ambiguous["memberHistory"] = json!([current]);
+        assert!(parse_scene(ambiguous).is_none());
+        let page = Page {
+            scene,
+            places: vec![
+                PlacedPost {
+                    place: Place { epoch: 1, seq: 1 },
+                    post: Some(pinned(narration)),
+                },
+                PlacedPost {
+                    place: Place { epoch: 1, seq: 2 },
+                    post: Some(pinned(spoken)),
+                },
+                PlacedPost {
+                    place: Place { epoch: 1, seq: 3 },
+                    post: None,
+                },
+            ],
+            next: None,
+        };
+        let mut page = PlayPage::from_page(page, BTreeMap::new(), false).unwrap();
+        let wire = serde_json::to_value(&page).unwrap();
+        assert_eq!(wire["closed"], true);
+        assert_eq!(wire["memberRoles"], json!([current]));
+        assert_eq!(wire["memberHistory"], json!([old]));
+        assert_eq!(wire["places"][1]["memberCharacter"], old["id"]);
+        page.shorten().unwrap();
+        assert_eq!(serde_json::to_value(page).unwrap()["memberHistory"], json!([]));
+    }
+
     /// Spoofed author fields must not change the byline. Withheld places
     /// reveal neither author nor time, and older posts need no invented time.
     #[test]
@@ -903,7 +1051,15 @@ mod tests {
         let place = |seq| Place { epoch: 1, seq };
         let outcome = serde_json::json!({"count":2,"sides":6,"modifier":-3,"faces":[2,1],"total":0});
         let rolls = (1..=4)
-            .map(|seq| (place(seq), serde_json::from_value(outcome.clone()).unwrap()))
+            .map(|seq| {
+                (
+                    place(seq),
+                    Proof {
+                        roll: Some(serde_json::from_value(outcome.clone()).unwrap()),
+                        ..Proof::default()
+                    },
+                )
+            })
             .collect();
         let post = |seq, request| PlacedPost {
             place: place(seq),
@@ -934,6 +1090,58 @@ mod tests {
         assert_eq!(places[3]["roll"], outcome);
     }
 
+    /// A grant is a substitute for a role only at its matching admission.
+    /// A stale ID must not reveal a name or turn an ordinary roll into an answer.
+    #[test]
+    fn private_scene_tools_require_matching_decisions_and_disclose_no_ids() {
+        let owner = "did:plc:cccccccccccccccccccccccc";
+        let grant = "3k5c5oqqa2224";
+        let prompt = "3k5c5oqqa2225";
+        let old = "3k5c5oqqa2226";
+        let place = Place { epoch: 1, seq: 1 };
+        let post = json!({
+            "register":"in-character", "body":"Stay outside.", "rollPrompt":prompt,
+            "roll":{"count":1, "sides":6, "modifier":0},
+            "npc":{"controller":AUTHOR, "grant":grant, "author":owner, "card":"3k5c5oqqa2227",
+                "revision":"3k5c5oqqa222a", "name":"Keeper"}
+        });
+        let result = json!({"count":1, "sides":6, "modifier":0, "faces":[3], "total":3});
+        let render = |post: Option<Value>, npc: &str, request: &str, roles: &[MemberRole]| {
+            let proof = Proof {
+                npc_grant: Some(npc.into()),
+                roll_prompt: Some(request.into()),
+                roll: Some(serde_json::from_value(result.clone()).unwrap()),
+            };
+            let placed = PlacedPost {
+                place,
+                post: post.map(pinned),
+            };
+            PlayPlace::from_placed(placed, proof, roles, None).map(|p| serde_json::to_value(p).unwrap())
+        };
+        let role = json!({"id":"3k5c5oqqa222b", "name":"Usual role", "author":AUTHOR});
+        let roles = [serde_json::from_value(role).unwrap()];
+        assert_eq!(
+            render(Some(post.clone()), grant, prompt, &roles).unwrap(),
+            json!({
+                "kind":"post", "place":place, "body":"Stay outside.", "author":AUTHOR, "register":"in-character",
+                "npcName":"Keeper", "npcAuthor":owner, "roll":result, "answeredRoll":true
+            })
+        );
+        assert_eq!(
+            render(None, grant, prompt, &roles).unwrap(),
+            json!({"kind":"withheld","place":place})
+        );
+        assert!(render(Some(post.clone()), old, prompt, &roles).is_err());
+        let unconfirmed = render(Some(post.clone()), old, old, &[]).unwrap();
+        assert!(unconfirmed.get("npcName").is_none());
+        assert!(unconfirmed.get("npcAuthor").is_none());
+        assert!(unconfirmed.get("answeredRoll").is_none());
+        assert_eq!(unconfirmed["roll"], result);
+        let mut stolen = post;
+        stolen["npc"]["controller"] = json!(owner);
+        assert!(render(Some(stolen), grant, prompt, &roles).is_err());
+    }
+
     /// A malformed post must not smuggle arbitrary text into the byline or become a withheld place.
     #[test]
     fn play_presentation_rejects_malformed_admitted_post() {
@@ -946,7 +1154,7 @@ mod tests {
                 post: Some(pinned(value)),
             };
             assert!(matches!(
-                PlayPlace::from_placed(placed, None, &[]),
+                PlayPlace::from_placed(placed, Proof::default(), &[], None),
                 Err(SceneError::Unavailable)
             ));
         }

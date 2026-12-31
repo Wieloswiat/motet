@@ -1,0 +1,159 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.characterReview",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Review exact character versions for new assignments only. Members see their own entries. Owners and appointed character reviewers see all. Mutations need an operation key and the current list version. Only the owner can enable or disable review. Disabling clears all decisions. For listed public cards supply the author, record key as id and CID. For members-only cards supply the author, id and revision. This never publishes a card.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "membersOnly", "action"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": [
+								"list",
+								"enable",
+								"disable",
+								"request",
+								"withdraw",
+								"approve",
+								"decline",
+								"retire",
+								"reinstate"
+							]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"version": {
+							"type": "string",
+							"format": "tid"
+						},
+						"author": {
+							"type": "string",
+							"format": "did"
+						},
+						"id": {
+							"type": "string",
+							"format": "tid"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				}
+			]
+		},
+		"result": {
+			"type": "object",
+			"required": [
+				"world",
+				"actor",
+				"owner",
+				"reviewer",
+				"archived",
+				"membersOnly",
+				"enabled",
+				"version",
+				"entries"
+			],
+			"properties": {
+				"world": {
+					"type": "string",
+					"format": "did"
+				},
+				"actor": {
+					"type": "string",
+					"format": "did"
+				},
+				"owner": {
+					"type": "boolean"
+				},
+				"reviewer": {
+					"type": "boolean"
+				},
+				"archived": {
+					"type": "boolean"
+				},
+				"membersOnly": {
+					"type": "boolean"
+				},
+				"enabled": {
+					"type": "boolean"
+				},
+				"version": {
+					"type": "string",
+					"format": "tid"
+				},
+				"entries": {
+					"type": "array",
+					"items": {
+						"type": "ref",
+						"ref": "#entry"
+					},
+					"maxLength": 100
+				}
+			}
+		},
+		"entry": {
+			"type": "object",
+			"required": ["author", "id", "status"],
+			"properties": {
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"id": {
+					"type": "string",
+					"format": "tid"
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"revision": {
+					"type": "string",
+					"format": "tid"
+				},
+				"status": {
+					"type": "string",
+					"enum": ["pending", "approved", "declined", "retired"]
+				}
+			}
+		}
+	}
+}

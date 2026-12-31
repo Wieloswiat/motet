@@ -8,6 +8,8 @@ import type { LayoutServerLoad } from './$types';
 // its own index well inside this bound.
 const SESSION_LOOKUP_TIMEOUT_MS = 2000;
 
+type WorldFeatures = { conversionEnabled?: true };
+
 export type SessionStatus = {
 	session: getSession.GetSessionOutput | null;
 	/**
@@ -52,12 +54,19 @@ export const load: LayoutServerLoad = async ({ request, setHeaders }) => {
 	setHeaders({ 'cache-control': 'private, no-store' });
 
 	const status = await _sessionStatus(request);
+	const memberPlayEnabled = process.env.MOTET_WEB_MEMBERS_PLAY === 'true';
 	const operators = process.env.MOTET_ADMIN_DIDS?.split(',').map((did) => did.trim());
+	const features: WorldFeatures = {};
+
+	if (memberPlayEnabled && process.env.MOTET_WEB_WORLD_CONVERSION === 'true') {
+		features.conversionEnabled = true;
+	}
 
 	return {
 		...status,
 		canManageInvites: status.session !== null && operators?.includes(status.session.did) === true,
 		playerDomain: process.env.MOTET_WEB_PLAYER_HANDLE_DOMAIN ?? null,
-		memberPlayEnabled: process.env.MOTET_WEB_MEMBERS_PLAY === 'true'
+		memberPlayEnabled,
+		...features
 	};
 };

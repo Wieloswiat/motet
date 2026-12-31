@@ -2,7 +2,9 @@
 
 This is the map from Motet's design to its code. The background research and
 motivation live in [the backend plan](../plan.md); the active architectural
-decisions live in [the ADRs](../adr/README.md).
+decisions live in [the ADRs](../adr/README.md). This describes the source,
+including the [January playtest candidate](../../deploy/k8s/README.md#january-playtest-candidate),
+not the version running on motet.at.
 
 ## The parts
 
@@ -19,7 +21,7 @@ decisions live in [the ADRs](../adr/README.md).
   storage, and applies them to the PostgreSQL **projections** pages read from.
   Its API serves Motet's XRPC methods to the SvelteKit web app and to
   independent `atproto-proxy` service-auth clients alike. Its outbox worker
-  drives public post creation and `play.submitAdmission` calls to tenors.
+  sends public posts and edits to PDSes and `play.submitAdmission` to tenors.
   Members-only play uses a separate, request-driven path through private
   Spaces, not Tap or the public outbox.
 - **The tenor** (`crates/tenor`), which anyone can run. It hosts each World as
@@ -132,7 +134,9 @@ Each implementation contract has one home in the workspace:
   codes, World management, applications, public listing changes, members-only
   cards and Lore, turns, Away, reading progress, protected drafts, player
   activity, Inbox and moderation require a browser session at the AppView,
-  not a service token.
+  not a service token. So do GM appointments, campaign entries, character
+  review, notebooks, public post edits, history, image requests, scene
+  tools, roster sharing and World conversion.
 - **Sign out everywhere** ends one account’s Motet sessions across browsers,
   including saved sessions. It does not sign out at the PDS. Migration
   `0017_remote_sign_out.sql` gives each login attempt a sequence number.
@@ -154,8 +158,8 @@ Each implementation contract has one home in the workspace:
   not the separate approval needed to read or post in private Spaces.
 - **AppView write grants and delegation**: ordinary OAuth sign-in requests
   `atproto`, repo access for Motet posts, profiles, characters and themes,
-  `blob:image/jpeg` for portraits and `rpc:` permissions with `aud=*` for
-  specific tenor methods. This does not grant access to private scenes.
+  `blob:image/jpeg` for public portraits and post images, and `rpc:` grants
+  for specific tenor methods with `aud=*`. None grants private scene access.
   AppView methods that delegate to a member's PDS or a World's tenor
   (`beginWorld`, `finishWorld`, `openScene`, `setSceneCast`, `closeScene`,
   `getSceneControls`, `createPost`) call
@@ -186,11 +190,10 @@ Each implementation contract has one home in the workspace:
   `MOTET_APPVIEW_TENOR_DID` select the default tenor for World creation, with
   the owner's sole PLC rotation key kept in the browser. Later World-scoped
   calls resolve the World's `#motet_tenor` endpoint through `motet-net`.
-  Public posting allocates an author-scoped TID in `service.outbox`, persists the
-  `publishing` stage before calling `createRecord`, reconciles lost PDS
-  responses by read-back, and retries `at.motet.pilot.play.submitAdmission`
-  with fresh service tokens up to six attempts before failing that head item so
-  later posts proceed.
+  The AppView queues each public post or edit in `service.outbox`. It saves
+  the `publishing` stage before `createRecord` or `putRecord` and checks the
+  PDS record after a lost reply. Each `play.submitAdmission` attempt uses a
+  fresh service token. After six admission failures the job fails.
 - **OAuth key custody**: `MOTET_APPVIEW_SERVICE_DID` names the AppView's
   service-auth audience, `MOTET_APPVIEW_PUBLIC_ORIGIN` sets the canonical HTTPS
   origin, and `MOTET_APPVIEW_DEFAULT_PDS` selects the signup PDS or OAuth
@@ -201,8 +204,9 @@ Each implementation contract has one home in the workspace:
   PostgreSQL across restarts.
 - **World authorization and maintenance**: `tenor::authorization` checks the
   verified member's current World roles and opensocial grants inside the shard
-  transaction, consumes each mutation token's `jti` once, and appends the
-  member-attributed audit record in the GM Space atomically. Background
+  transaction and consumes each mutation token's `jti` once. When a World
+  action requires a GM audit, the writer records the actor in the same
+  transaction. It does not copy private notes into the audit. Background
   maintenance sweeps expired World reservations, service-token `jti`s, issued
   Space credentials and delegation/attestation replay entries in bounded
   batches. `rules::world::World::apply` deduplicates retries by `OperationId`
@@ -270,9 +274,11 @@ update `at.motet.pilot.worldConfig`. The shard writer checks the revision
 against the World, audience, meta Space commit and configuration CID. It
 saves the profile in the meta Space and the configuration in the public World
 repo or private GM Space. Editing settings cannot switch audiences.
+[Converted Worlds](#changing-a-public-world-to-members-only) keep a
+separate private copy instead of changing either public record.
 
 Owners can edit a theme for either audience. Only public Worlds can save
-an announcement, locations and story arcs.
+an announcement, locations and story arcs in World settings.
 The announcement is one message on the overview, not an Inbox item. Each
 list holds up to 48 entries, including archived ones. The owner can rename,
 archive or restore an entry, but cannot drop its ID or move it between lists.
@@ -325,13 +331,57 @@ changes the draft, not the revision used to save it.
 **Joining.** Invitations target a DID, even when the owner looks up a handle.
 The tenor checks the invitation revision, signed permissions and caller on
 acceptance or refusal. Ordinary members can leave; the owner can remove them.
-There is no public roster or role editor. Members-only Worlds require an
-invitation. Public Worlds may instead allow open joining or require approval.
+There is no public roster. Members-only Worlds require an invitation. Public
+Worlds may instead allow open joining or require approval.
 `tenor::applications` checks capacity on the shard writer at join, submission
 and approval. Ordinary members and outstanding invitations take seats;
 pending applications do not. The deadline stops open joins, new applications
 and unsolicited edits. Review, withdrawal and requested changes can continue
 after it.
+
+**Delegating duties** ([provisional ADR 0039](../adr/0039-january-tables.md)).
+Only the owner can appoint ordinary members in `tenor::gm_roles`. Each
+appointment names a membership revision. A membership write cancels it.
+The AppView checks the browser account and method grant before sending and
+before returning data. On each operation, including retries, the shard writer
+checks the duty and the owner's current permissions. An appointment does
+not grant a Space role, control of settings or invitations, or access to
+applications.
+
+- **Scenes:** open, recast and close scenes, manage turns, request rolls
+  and schedule sessions. Opening a private scene needs separate consent.
+- **Characters:** review the exact version of a listed public card or
+  private sheet. New reviewers can see pending requests. Only the owner
+  can require approval. It is off by default. Delegates cannot approve
+  their own requests. Approval and retirement affect new assignments,
+  not existing casts or earlier bylines.
+- **Lore:** edit existing and new pages and manage campaign material.
+  This includes access to earlier GM notes.
+- **Moderation:** suspend or reinstate ordinary members without duties.
+  Only the owner can also act on co-GMs. Suspension blocks new admissions,
+  rolls and turns even after rejoining. It preserves reading access,
+  duties and earlier posts. World moderation grants no access to site reports.
+
+Archiving stops these changes. Owners can still revoke all duties for a
+member and authors can withdraw character requests.
+
+**Campaign entries.** Even for public Worlds, `tenor::campaign` encrypts
+entries and receipts on the shard, outside repos and Spaces. Current
+members can read shared entries, including journals and attendance plans.
+Lore editors can remove but not rewrite another player's journal. Only the
+owner and current Lore delegates can read GM notes. A separate index keeps
+those notes and their count out of the shared list. A pinned campaign
+announcement is for members, not the public announcement in World settings.
+The owner or a Scenes delegate can manage it. A separate request returns
+up to three of the most recently revised pinned announcements.
+
+**Personal notes.** `appview::player_notes` encrypts one notebook per
+account and World with the AppView session key. Saving requires an active,
+unarchived World. The author can still read or delete it by World DID after
+leaving. Deletion keeps a new revision without text so a stale save cannot
+restore it. Migration 0022 stores these revisions in `service.player_notes`,
+not the archive. Hosts process the text. Logs and backups can retain copies
+of earlier data; removing access cannot recall them.
 
 **Applications.** Every form requires a character name and posting pace.
 The applicant and current owner can read active answers. The owner can
@@ -373,9 +423,10 @@ these actions removes earlier encrypted log entries.
 **Posting.** In both kinds of World, posting requires membership, a place in
 the cast and an open scene. The World must not be archived. Publishing to
 the author's PDS does not guarantee admission. The cast lists players, not
-characters. A player with assignments must use one of them for each
-in-character post. A player without assignments can narrate or, in public,
-use one of their own cards. Out-of-character posts name only the player.
+characters. Unless speaking as a borrowed NPC, a player with assignments
+must use one for each in-character post. A player without assignments can
+narrate or, in public, use one of their own cards. Out-of-character posts
+name only the player.
 
 The AppView checks host support before sending assignments: `characterCast`
 for public scenes, `memberCharacterCast` for members-only scenes. Older
@@ -383,6 +434,33 @@ hosts could silently ignore the fields. `tenor::admission` checks the speaker
 on the exact author record against the scene on the shard writer. Neither a
 new assignment nor a retry changes an earlier decision. Both readers let
 players filter in-character and out-of-character posts.
+
+**Scene tools.** `sceneTools` works in open public and members-only scenes
+of unarchived Worlds. For private scenes the browser supplies a choice, not
+a Space address. The AppView rechecks that choice, reader, account and grant
+before sending and before releasing the reply. The tenor encrypts the
+controls on the shard. A change names the scene CID, controls revision and
+operation ID. An exact retry returns current controls, not the old choices.
+
+- With character approval enabled, only the owner can lend one of their
+  own approved characters to a cast member as an NPC. Each player can
+  borrow one NPC per scene, and each card has at most one borrower there.
+  The player can speak as that NPC instead of a regular character. The
+  player remains the author. A new post requires the exact grant and
+  approved public card CID or private sheet revision.
+- The owner or a Scenes delegate can ask a cast member to roll or cancel
+  the request. The player can decline or answer in a post. The tenor
+  checks the request ID, player and dice at admission. Only the first
+  successful placement consumes the request, in the same transaction as
+  the roll. A request alone never rolls dice.
+
+Neither feature grants posting rights or changes turn order. The original
+admission attests the NPC grant or roll request used in a post. A later
+edit cannot use the grant for another speaker or answer the request again.
+
+For both posts and roll requests, the browser can combine like dice and
+modifiers. It sends the count, sides and modifier, not the typed expression.
+Applying the preview neither sends a request nor rolls the dice.
 
 **Public play.** Anyone can read public scenes. Players with permission can
 open scenes, change casts and close scenes. The overview and Play use the
@@ -397,7 +475,23 @@ In a public, unarchived World, the owner can request the list of ordinary
 members while choosing the cast. Permission to edit the cast alone does not
 grant roster access.
 
-Opening a scene and publishing its opening post are separate operations.
+**Moving a public scene** ([provisional ADR 0043](../adr/0043-scene-actions.md)).
+`setSceneCast` can include `moveTo` for an open scene. The AppView checks
+for `moveScene` before sending so an older tenor cannot apply just the cast
+change. The tenor checks the current scene CID and each new location or arc
+ID. Omitting either keeps it, even if archived. An empty string clears it.
+
+Moving without changing players or assignments preserves turns, deadlines,
+NPC loans and roll requests. The tenor advances the scene tools revision so
+moving back to an earlier CID cannot restore stale controls. A cast or role
+change cancels loans and requests instead.
+
+The AppView checks the caller’s grant and the World’s public visibility
+before sending a scene change and before returning the reply. A failed
+final check can hide a committed change. An authorized exact retry returns
+the original receipt without undoing a later move.
+
+**Opening posts.** Opening a scene does not publish the opening post.
 The browser keeps the optional prose in the tab until the scene opens and
 it rechecks the author's account. The author then reviews and sends a normal
 public post. If a reply is lost, retry only that operation with the same ID
@@ -408,16 +502,17 @@ CID. A refusal does not undo the scene or recall a published post.
 `play.away`. Members-only Worlds use `play.memberTurn` and `play.memberAway`.
 The tenor spends a service token and checks membership even on reads. The
 scene records cast order and `turnDays` (3, 7 or 14) for its own audience.
-Omitting it means free posting, including for older scenes. Only public casts
-can change. Edits preserve the order of remaining players and append new
-players in DID order.
+Omitting it means free posting, including for older scenes. Public cast edits
+preserve the order of remaining players and append new players in DID order.
+For members-only scenes, the new cast specifies the order.
 
 `tenor::turns` keeps the current player and due time on the shard. It skips
 ineligible and Away players when it checks the turn. No timer advances it.
-The current player can pass. An owner with `setSceneCast` permission can
-assign an eligible player without changing the order. In public scenes a GM
-with that permission can also assign. Both actions need the scene CID and
-turn revision. Private queues are encrypted and separate from public activity.
+The current player can pass. The owner or a Scenes delegate can assign an
+eligible player without changing the order if the owner's grants allow
+`setSceneCast`. In public scenes a GM with direct permission can also
+assign. Both actions need the scene CID and turn revision. Private queues
+are encrypted and separate from public activity.
 Passing or assigning a private turn records the actor and World in the GM
 audit, not the scene.
 
@@ -440,9 +535,9 @@ publishing from an application, the web app requests draft removal after
 confirming the listing. Public bylines can link to the current card. Editing
 or deleting it does not rewrite old posts.
 
-`appview::writes::characters::portrait` decodes and re-encodes the cropped
-JPEG before upload to the author’s PDS. The AppView checks the returned blob
-reference against the uploaded bytes. To serve a portrait it requires the
+`appview::writes::characters::portrait` uses `motet-media` to decode and
+re-encode the cropped JPEG before upload to the author’s PDS. The AppView
+checks the returned blob reference against the bytes. Serving requires the
 exact, unlabelled public card version. It fetches the blob without the
 reader’s credentials, checks its type, size and CID, re-encodes the pixels
 and rechecks the card. This is not a general image proxy.
@@ -454,11 +549,44 @@ Neither feature stores private scenes. Replies pin the URI and CID of an
 admitted post in that scene. A quote copies text into the new post; deleting
 the original does not delete the quote.
 
+**Public post changes** ([proposed ADR 0040](../adr/0040-post-changes.md)).
+The AppView checks `exactPublicEdits` on the tenor before sending an edit,
+mention or image. Only the author can edit the prose. `editPost` needs a
+new operation ID, the existing post URI and CID and the current World
+admission URI and CID. The outbox uses `putRecord` with `swapRecord`. A
+lost reply calls for checking the exact record on the original PDS, not
+creating a post or choosing a newer base. The record may already be public
+even if the World refuses the edit.
+
+The tenor checks the previous record against `replaces` and reads the new
+record back from the author. The shard writer checks `previousAdmission`:
+the same post CID can occur more than once. `Command::Edit` records that
+check for replay. A successful edit keeps the place, speaker, reply,
+mentions and attachments. It neither requests a new roll nor takes another
+turn. Projection v14 keeps the original admission alongside the current
+one. `observed_versions.first_rev` preserves repo order even if the same
+bytes reappear. `scene_posts` checks the original pair for dice, roll
+requests and NPCs. The original admission identifies the Inbox event.
+
+`appview::post_history` walks back from a current public admission, one
+version per request. A reply can lead only to the exact version it names
+in that scene. Missing, ambiguous and hidden versions are unavailable;
+the reader never substitutes today's text. The AppView rechecks the
+account, safety settings and World read restriction before returning data.
+
+A new public post can include up to four JPEGs with descriptions.
+`appview::post_images` re-encodes them before upload. The outbox uploads
+them to the author's PDS before publishing the blob references. To serve
+an image the AppView checks the visible admission and post, verifies the
+blob's type, size and CID, re-encodes it and checks visibility again.
+An image can reach the PDS even if the post fails.
+
 Authors can delete their own admitted public post at its exact version. Once
 Tap delivers the deletion, Motet hides earlier versions without waiting for a
-World closing. Recreating identical bytes at the same URI has the same CID;
-without a closing the old admission cannot be distinguished by CID alone.
-Neither deletion nor a World visibility change recalls public copies.
+World closing. Recreating identical bytes at the same URI has the same CID.
+Projection v14 tracks each deletion by URI and revision. Before showing a
+new placement it requires a distinct earlier closed place for each observed
+withdrawal. Neither deletion nor a World visibility change recalls copies.
 
 **Public records in Settings.** `appview::writes::records` lists the active
 browser account’s Motet posts, cards and profile directly from the PDS.
@@ -491,24 +619,30 @@ different account or World, or one containing recruiting or sheet settings.
 The browser applies the theme after the check, not in server-rendered HTML.
 
 `tenor::member_lore` encrypts the tree, pages and receipts on the shard,
-outside repos and Spaces. Edits require the owner's current role and
-`play.memberLore` grant, even on retry. Save and delete require the current
+outside repos and Spaces. The owner or a Lore delegate can edit if the
+owner's grants allow `play.memberLore`. Save and delete require the current
 revision. A retry cannot return superseded text. The GM audit records the
-actor, action, World and time, not the page. Search covers only this World's
-live page titles and bodies.
+actor, action, World and time, not the page. Search covers only live pages.
+The writer of each version decides whether members can read it after the
+next edit. The tenor keeps up to eight such versions per live page, without
+copying older saves. Restoring one makes a new edit. Deletion removes the
+page's history from Lore, not from earlier log segments or backups.
 
 **Members-only characters.** The shard encrypts cards, the name index and
 receipts outside repos and Spaces. Listing returns names, IDs, authors and
 revisions. Each sheet needs a separate request. New sheets must match the
-World template. Edits keep the original fields.
-Edits and deletions require the current revision. Former members’ cards
-stay hidden unless they return.
+World template. Edits keep the original fields. Edits and deletions require
+the current revision. Former members’ cards stay hidden unless they return.
+The tenor uses `motet-media` to re-encode private portraits. Only the
+encrypted sheet contains the image, never the name index, scene, byline or
+a public PDS blob. Omitting the portrait on an edit preserves it.
 
-Owners can open members-only scenes and choose the cast. Opening checks the
+The owner or a Scenes delegate can open members-only scenes. Opening checks
 selected card revisions and authors, then copies IDs, authors and names into
 `memberRoles` in the private scene. An in-character post can name an assigned
-ID in `memberCharacter`, never a public card URI. The private reader checks
-that assignment and takes the character name from the scene, not a live sheet.
+ID in `memberCharacter`, never a public card URI. Only current assignments
+count for posting as that character. The private scene's `memberHistory`
+field preserves older bylines without retrieving a live sheet.
 
 **Members-only scenes.** The audience is the World, not just the cast.
 `memberSceneDirectory` lists choices one page at a time. It returns a short
@@ -517,8 +651,41 @@ label. Motet requests separate consent for the roster, the selected scene
 and posting. The AppView rechecks access before releasing prose. Private
 posts and admissions go to Space repos, not the public firehose.
 
+**Opening as a co-GM** ([provisional ADR 0041](../adr/0041-player-scene-consent.md)).
+Neither a Scenes delegate nor the owner of a converted World needs a private
+World creation receipt. They use the private consent callback and an explicit
+prompt for `play.openMembersScene` at the selected World’s `<DID>%23motet_tenor`.
+The only Space permission requested is read access to that World’s members
+Space. The patched player PDS accepts this narrower audience under Motet's
+`aud=*` declaration. It does not replace the request with the wildcard.
+The AppView rechecks the duty or ownership, account and grant before sending
+and before returning data. The tenor checks authority even on retries. Archiving
+blocks new openings, not recovery of an authorized receipt. This approval
+cannot create a World or replace consent to read a scene or post in it.
+
+`memberSceneEdit` lets the owner or a Scenes delegate close, recast or
+reopen the selected scene, not edit posts. A change requires the current
+scene CID and Space generation. The shard writer changes the signed scene,
+admission rules and turn queue together. Recasting a closed scene does not
+reopen it. A cast change cannot grant reading access.
+
+**Members-only activity.** `memberActivity` checks one World on request,
+not the public Inbox. The tenor checks membership and access to each listed
+scene. The AppView compares the greatest published place with the player's
+saved mark, then rechecks the list. The World never receives the mark.
+The browser gets a code, optional shared label, unread status and the
+player's own turn deadline, not titles or posts. The browser passes a
+choice once, in memory, to `/play/continue`. The AppView checks the scene
+on the same activity page again before and after reserving the choice.
+This neither replaces a pending request nor grants reading access. Keep
+these results out of URLs, browser storage, public search and email.
+
 **Resuming across devices.** `memberProgress` uses the same scene choice
-and reader checks. Only an explicit mark advances the furthest place read.
+and reader checks. After reading consent, **Continue from saved place**
+requests the current mark before fetching any prose. It starts at the first
+page only if the matching reply confirms there is no mark. Only an explicit
+mark advances the furthest place read.
+
 `memberDraft` requires a ready posting choice, even to load or delete. A
 save keeps only the exact prose. Replacing or deleting requires the current
 draft revision, not a post CID. Neither action publishes a post or resolves
@@ -528,6 +695,73 @@ The AppView encrypts each mark and draft separately for the player DID,
 Space URI and generation. Migrations 0020 and 0021 keep them in PostgreSQL
 service state, outside the archive, public Inbox and post attempts. See the
 [request limits and restore boundaries](private-spaces-plan.md#returning-to-a-members-only-world).
+
+## Changing a public World to members-only
+
+[Proposed ADR 0038](../adr/0038-visibility-change.md) has a provisional,
+**default-off** implementation for hosted Worlds. It requires members-only
+play and a separate, shared `MOTET_WORLD_CONVERSION_KEY_FILE` on the AppView
+and tenor. The key authenticates the AppView, not the owner. The World keeps
+its DID. This change is permanent. Before confirmation, Manage warns:
+
+> Anyone can still download records you and your players have already made
+> public from ATProto endpoints, including those Motet operates. Copies
+> cannot be recalled. Public posts already sent may still appear.
+
+**Eligibility.** Only the current owner can confirm `convertWorld` against
+the reviewed settings revision. The tenor checks the owner's authority even
+on retries. It requires permission to manage both public and private settings.
+The World must be active, public and unarchived. In invited mode the owner
+and every member need active accounts on the configured PDS. Each ordinary
+member must opt in through `rosterConsent`: current and future members will
+see their DID. Members may withdraw before conversion starts. Any change to
+their membership clears that choice, even an identical rejoin. The owner
+cannot consent for them.
+
+Resolve pending applications and invitations first. Players must finish or
+discard any character drafts saved from applications. The tenor checks the
+standard three Spaces, grants and roster, with at most 100 ordinary members
+plus the owner. It accepts at most 2,048 public scene, admission and closing
+records in total, including queued decisions. Custom Spaces or an incomplete
+history can block conversion.
+
+**Closing public play.** `appview::writes::world::conversion` records the
+owner, operation and revision in `service.public_post_cutoff` before sending
+the start request. This stops new public outbox sends, including edits.
+Unsent jobs are cancelled. Uncertain writes can only be checked against
+the original PDS, never sent again. The tenor waits for earlier authorized
+requests before changing policy. `tenor::conversion` freezes public scene
+changes and lets earlier admissions and closings publish to their
+original destinations. The old scenes can still be public during this step.
+
+**Stopping public reads.** The AppView compares the final World record
+URIs and CIDs with the projection and checks the admitted author versions,
+withdrawals and closings. It saves the final head, record pins and revisions,
+restricts reads and advances `service.public_read_epoch` in one transaction.
+The AppView discards ordinary XRPC responses that span that change. Even an
+unrelated write may have committed; retry only the same operation and input.
+Migration 0025 keeps the restriction outside the projection. Rebuilding
+cannot reopen public pages, search, Inbox or exact scene and post lookups.
+
+**Finishing.** The tenor checks the final head and roster again before
+activating members-only play. It reissues current memberships without old
+join dates or roster history. This resets co-GM duties, reviewer appointments,
+Away status, character approvals and session RSVPs. Future members join by
+invitation. New settings use an encrypted copy on the shard, not the old
+public profile or configuration. New scenes use new private Spaces without
+carrying over public drafts, casts or posting permissions.
+
+Only `membersOnly` confirms that both hosts agree. If a reply is lost or
+the result is `closing` or `checking`, the owner checks status and resumes
+the same operation. The AppView never lifts the read restriction to recover.
+
+**Earlier scenes.** The AppView's `memberHistory` procedure returns read-only
+pages of up to 16 scenes or places, not raw records or images. It requires
+confirmed conversion, matching history and a fresh `play.memberOverview`
+check for membership and roster access before and after the query. It checks
+the session, projection and safety settings again before releasing text.
+Only visible admitted versions qualify. This does not grant access to new
+private scenes.
 
 ## Finding and filtering public content
 
@@ -589,17 +823,27 @@ service state, outside the archive, public Inbox and post attempts. See the
   account data.
 
 - **Inbox.** `appview::inbox` derives recent public posts and direct replies
-  from current admissions. Word mutes compare scene titles and full posts
-  after Unicode normalization (NFC) and lowercasing. Following is independent
-  of notification level and confers no read access. A scene override takes
-  precedence over a World override, then the player or watching default.
+  from current admissions. Word mutes compare scene titles, full posts and
+  image descriptions after Unicode normalization (NFC) and lowercasing.
+  Following is independent of notification level and grants no read access.
+  A scene override takes precedence over a World override, then the
+  player or watching default.
   PostgreSQL service tables retain these choices and per-account read marks
   across projection rebuilds. Settings shows the count of unavailable watches
   and overrides, not their names. Readers can clear them all. The AppView
   rechecks the count before clearing them and leaves visible choices alone.
   Player activity is separate from watches, notification levels, quiet hours
-  and read marks. Only unread public replies count towards the Inbox badge.
-  There is no members-only activity feed or push delivery.
+  and read marks. The badge counts unread public replies and, by separate
+  opt-in, mentions. There is no push delivery.
+
+  A public post can explicitly mention up to eight other cast members.
+  Migration 0023 adds `service.inbox_preferences.mentions`, off by default.
+  A mention highlights only a post already in the reader's feed. It cannot
+  override a mute or a replies-only choice. A reply takes precedence. Edits
+  keep the original admission's event ID and cannot add recipients. This
+  preference does not enable email. Migration 0024 uses the v12 projection
+  to reconcile read marks on edited places before the rebuild to v14.
+
 - **Daily email** ([ADR 0033](../adr/0033-inbox-reminders.md)). The AppView
   accepts same-origin browser requests at `POST /oauth/inbox-email` for
   the selected account. Migration `0018_inbox_email.sql` stores enrollment
@@ -614,8 +858,9 @@ service state, outside the archive, public Inbox and post attempts. See the
   from the archive restores the first batch number for each URI and CID,
   not consent. Verification records the current projection position, or `-1`
   for an initialized empty archive so batch zero counts. `inbox::daily_window`
-  uses the same 500 recent events as Inbox. Only an unread public admission
-  first seen after the saved position can trigger a reminder.
+  uses the same 500 recent events as Inbox. Only an unread public post whose
+  original admission first appeared after the saved position can trigger a
+  reminder.
 
   The worker in `auth::inbox_email` rechecks the enrollment, projection
   position, account status, notification choices, safety settings, read
@@ -632,21 +877,26 @@ service state, outside the archive, public Inbox and post attempts. See the
 - **Reports.** The web app asks the reporter to confirm delivery to Motet,
   including for reports against a World owner. `appview::moderation` stores
   reports in service tables, never on a World’s tenor. A post report pins
-  the admitted public post’s URI and CID, not a copy of the prose. Reviewers
-  come from `MOTET_APPVIEW_MODERATOR_DIDS`, not World roles or signup
-  permissions.
-  Neither the reporter nor the subject may review the case. Without an
-  eligible reviewer the AppView refuses a new report. Reader filters are
-  separate account choices, not World sanctions.
+  the admitted public post’s URI and CID, not a copy of the prose. From a
+  private scene, the reader can report only the author’s account. The report
+  names both accounts and includes a reason and optional note, not a post,
+  scene or World reference. The browser checks the reader’s filters before
+  sending and before showing a receipt.
+
+  Reviewers come from `MOTET_APPVIEW_MODERATOR_DIDS`, not World roles or
+  signup permissions. Neither the reporter nor the subject may review the case.
+  Without an eligible reviewer the AppView refuses a new report. Reader
+  filters are separate account choices, not World sanctions.
 
 ## Still to come
 
 - **Private Spaces in the AppView** (proposed [ADR 0022](../adr/0022-private-space-ingestion.md)):
   general ingestion, missed notification recovery and payload-key erasure
-  are not complete. A read cutoff can hide public scenes and exact versions
-  after a rebuild. No live switch sets it. Conversion still needs to drain
-  pending writes, preserve members' access to history and warn owners that
-  public records may remain downloadable outside the AppView.
+  are not complete. The [conversion path](#changing-a-public-world-to-members-only)
+  does not supply general ingestion or erase public records.
+- **Members-only post changes**: the public editor, version history and
+  image uploads do not extend to private posts. A public blob grant cannot
+  authorize a private upload. See [ADR 0040](../adr/0040-post-changes.md).
 - **Typst output formats** ([ADR 0027](../adr/0027-typst-rendering.md)):
   adding allowlist-filtered semantic HTML + inline SVG (`shiroa` / Typst 0.15
   `typst-html`) for immediate SSR prose and universal fallback alongside

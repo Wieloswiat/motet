@@ -3,13 +3,14 @@ use std::sync::atomic::Ordering;
 use atproto_record::tid::Tid;
 use atproto_space::space_repo::OpAction;
 use axum::http::StatusCode;
+use motet_lexicons::at_motet_pilot_play_gmroles::NSID as ROLES;
 use motet_lexicons::at_motet_pilot_play_memberlore::{MemberLoreInput, MemberLoreOutput, NSID};
 use motet_lexicons::at_motet_pilot_play_membership::NSID as MEMBERSHIP;
 use motet_tenor::store::keys;
 use serde_json::{Value, json};
 
 use super::{
-    Fixture, GM, MEMBER, OWNER, PLAYER, STRANGER, WORLD, invited, management, memberships,
+    Fixture, GM, MEMBER, OWNER, PLAYER, STRANGER, WORLD, gm_roles, invited, management, memberships,
     private_admission::members_play, write,
 };
 
@@ -64,7 +65,7 @@ async fn only_current_hosted_members_can_open_a_known_page() {
 /// A read token could double as an edit. A GM grant, archive or stale owner
 /// receipt must not override today's role and members Space checks.
 #[tokio::test]
-async fn only_the_current_owner_can_edit_and_even_retries_need_access() {
+async fn generic_roles_cannot_edit_and_even_owner_retries_need_access() {
     let f = members_play().await;
     let draft = create("first", "Clock tower", "");
     let list = json!({"world":WORLD,"action":"list"});
@@ -237,4 +238,145 @@ async fn only_the_requested_page_and_revision_can_cross_the_appview_boundary() {
     assert!(reply.matches(&list, OWNER));
     reply.pages[0].extra.insert("body".into(), "Old text".into());
     assert!(!reply.matches(&list, OWNER));
+}
+
+fn history(page: &Value) -> Value {
+    json!({"world":WORLD,"action":"history","page":page["page"],"revision":page["revision"]})
+}
+
+fn save(op: &str, page: &Value, body: &str) -> Value {
+    let mut request = change(op, page, "save");
+    let fields = request.as_object_mut().expect("Lore edit fields");
+    fields.insert(
+        "content".into(),
+        json!({"title":"Bridge","links":[],"body":body,"info":[]}),
+    );
+    request
+}
+
+fn restore(page: &Value, source: &Value, content: &Value) -> Value {
+    let mut request = change("restore", page, "restore");
+    let fields = request.as_object_mut().expect("Lore edit fields");
+    let revision = source.get("revision").expect("retained version has a revision");
+    fields.insert("source".into(), revision.clone());
+    fields.insert("content".into(), content.clone());
+    request
+}
+
+/// Opting in on one save must not backfill the outgoing text. A cached
+/// receipt, search or recreated page must not expose deleted versions.
+#[tokio::test]
+async fn only_retained_versions_of_a_live_page_are_readable_by_request() {
+    let mut f = members_play().await;
+    let original = create("first", "Bridge", "Old, unshared text");
+    let legacy = call(&f, original.clone(), OWNER).await;
+    let mut edit = save("second", &legacy["current"], "Lost passage");
+    edit["keepVersion"] = true.into();
+    let kept = call(&f, edit.clone(), OWNER).await;
+    let empty = call(&f, history(&kept["current"]), MEMBER).await;
+    assert!(empty.get("previous").is_none());
+    let hidden = restore(&kept["current"], &legacy["current"], &original["content"]);
+    assert_eq!(f.post(NSID, hidden, OWNER).await.0, StatusCode::CONFLICT);
+    let latest = call(&f, save("third", &kept["current"], "New bridge"), OWNER).await;
+    let page = &latest["current"];
+    let request = history(page);
+    assert_eq!(
+        f.post(NSID, history(&kept["current"]), PLAYER).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(f.post(NSID, request.clone(), STRANGER).await.0, StatusCode::FORBIDDEN);
+    for pair in f.handle().reader().scan(b"", None, usize::MAX).await.unwrap() {
+        for bytes in <[_; 2]>::from(pair) {
+            assert!(!bytes.windows(b"Lost passage".len()).any(|part| part == b"Lost passage"));
+        }
+    }
+    f.reopen().await;
+    let read = call(&f, request.clone(), PLAYER).await;
+    assert_eq!(read["previous"], kept["current"]);
+    assert_eq!(read["more"], false);
+    let get = json!({"world":WORLD,"action":"get","page":page["page"],"q":"Lost passage"});
+    let search = call(&f, get.clone(), PLAYER).await;
+    assert_eq!(search["current"]["matches"], false);
+    assert!(!search.to_string().contains("Lost passage"));
+    let reply: MemberLoreOutput = serde_json::from_value(read).unwrap();
+    assert!(!reply.matches(&serde_json::from_value(get).unwrap(), PLAYER));
+    call(&f, change("delete", page, "delete"), OWNER).await;
+    let new = call(&f, create("again", "Bridge", "New bridge"), OWNER).await;
+    assert!(
+        call(&f, history(&new["current"]), PLAYER)
+            .await
+            .get("previous")
+            .is_none()
+    );
+    for attempt in [request, restore(page, &kept["current"], &edit["content"])] {
+        let (status, reply) = f.post(NSID, attempt, OWNER).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!reply.to_string().contains("Lost passage"));
+    }
+    assert_eq!(f.post(NSID, edit, OWNER).await.0, StatusCode::CONFLICT);
+}
+
+/// Replaying a receipt must not grant a former editor power. A stale live
+/// revision or a substituted source must not silently become an ordinary save.
+#[tokio::test]
+async fn restore_needs_the_reviewed_content_live_revision_and_current_lore_duty() {
+    let f = members_play().await;
+    let roster = gm_roles::join(&f).await;
+    let mut draft = create("first", "Tower", "Spiral stairs");
+    draft["keepVersion"] = true.into();
+    let first = call(&f, draft.clone(), OWNER).await;
+    let second = call(&f, save("second", &first["current"], "Mill"), OWNER).await;
+    let request = restore(&second["current"], &first["current"], &draft["content"]);
+    assert_eq!(f.post(NSID, request.clone(), STRANGER).await.0, StatusCode::FORBIDDEN);
+    let grant = gm_roles::set(&roster, "grant", &["lore"]);
+    let (status, appointed) = f.post(ROLES, grant, OWNER).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut changed = request.clone();
+    changed["content"]["body"] = "Different".into();
+    assert_eq!(f.post(NSID, changed, STRANGER).await.0, StatusCode::CONFLICT);
+    let mut missing = request.clone();
+    missing["source"] = Value::Null;
+    assert_eq!(f.post(NSID, missing, STRANGER).await.0, StatusCode::BAD_REQUEST);
+    let archived = management::archive(&f).await;
+    let view = call(&f, history(&second["current"]), STRANGER).await;
+    assert_eq!(view["previous"], first["current"]);
+    assert_eq!(view["canEdit"], false);
+    assert_eq!(f.post(NSID, request.clone(), STRANGER).await.0, StatusCode::CONFLICT);
+    management::reopen(&f, &archived).await;
+    let restored = call(&f, request.clone(), STRANGER).await;
+    assert_eq!(restored["current"]["body"], "Spiral stairs");
+    assert_ne!(restored["current"]["revision"], first["current"]["revision"]);
+    assert_eq!(call(&f, request.clone(), STRANGER).await, restored);
+    assert_eq!(f.post(NSID, request.clone(), OWNER).await.0, StatusCode::CONFLICT);
+    let revoke = gm_roles::set(&appointed, "revoke", &[]);
+    assert_eq!(f.post(ROLES, revoke, OWNER).await.0, StatusCode::OK);
+    assert_eq!(f.post(NSID, request, STRANGER).await.0, StatusCode::FORBIDDEN);
+}
+
+/// Cursors must walk the distinct reviewed versions exactly once. Falling
+/// back to the newest entry on a missing cursor could restore the wrong page.
+#[tokio::test]
+async fn history_pages_only_through_the_last_eight_shared_versions() {
+    let f = members_play().await;
+    let mut first = create("start", "Bridge", "Evicted");
+    first["keepVersion"] = true.into();
+    let initial = call(&f, first.clone(), OWNER).await;
+    let mut latest = initial.clone();
+    for i in 1..=9 {
+        let mut next = save(&format!("edit-{i}"), &latest["current"], &format!("Version {i}"));
+        next["keepVersion"] = true.into();
+        latest = call(&f, next, OWNER).await;
+    }
+    let mut request = history(&latest["current"]);
+    for i in (1..=8).rev() {
+        let reply = call(&f, request.clone(), MEMBER).await;
+        assert_eq!(reply["previous"]["body"], format!("Version {i}"));
+        assert_eq!(reply["more"], i > 1);
+        request["before"] = reply["previous"]["revision"].clone();
+    }
+    request["before"] = initial["current"]["revision"].clone();
+    let evicted = restore(&latest["current"], &initial["current"], &first["content"]);
+    for invalid in [request, evicted] {
+        assert_eq!(f.post(NSID, invalid, OWNER).await.0, StatusCode::CONFLICT);
+    }
 }

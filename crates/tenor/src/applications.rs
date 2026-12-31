@@ -4,18 +4,15 @@
 mod draft;
 mod reviewers;
 
-use std::collections::BTreeSet;
-
 use atproto_lexicon::validation::syntax::validate_record_key;
 use atproto_record::{datetime::Datetime, tid::Tid};
-use atproto_space::{SpaceUri, space_repo::OpAction};
+use atproto_space::space_repo::OpAction;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use motet_lexicons::at_motet_pilot_play_applications::{ApplicationsInput, ApplicationsOutput, NSID, Reviewer};
 use motet_lexicons::at_motet_pilot_worlddefs::{Application, CharacterDraft, Config, Details, Recruiting, Settings};
-use motet_lexicons::group_opensocial_membership::Membership;
 use motet_rules::Did;
 use motet_xrpc::server::Service;
 use motet_xrpc::{Access, Kind, Method, XrpcError};
@@ -538,31 +535,12 @@ pub(crate) async fn supersede(
     Ok(())
 }
 
-// A role can be retired and restored without touching the membership record.
-// Check the bounded roster at retirement, not the history of applications.
-pub(crate) async fn reconcile_retired_roles(
-    txn: &mut Txn<'_>,
-    world: &Did,
-    members: &SpaceUri,
-    retired: &BTreeSet<String>,
-) -> Result<(), SpaceError> {
-    if crate::world::members_only_scenes(txn, world).await? || !crate::management::configured(txn, world).await? {
-        return Ok(());
-    }
-    for (_, raw) in crate::membership::roster_rows(txn, world, members).await? {
-        let record = spaces::decode(&raw)?;
-        let membership: Membership = spaces::record_value(&record)?;
-        if !membership.roles.iter().any(|role| retired.contains(role)) {
-            continue;
-        }
-        let member = &membership.member;
-        if spaces::access::roles_txn(txn, world, member).await?.is_empty()
-            && load(txn, world, member)
-                .await?
-                .is_some_and(|stored| stored.application.status == "accepted")
-        {
-            txn.delete(keys::application(world, member));
-        }
+pub(crate) async fn membership_lost(txn: &mut Txn<'_>, world: &Did, member: &str) -> Result<(), SpaceError> {
+    if load(txn, world, member)
+        .await?
+        .is_some_and(|stored| stored.application.status == "accepted")
+    {
+        txn.delete(keys::application(world, member));
     }
     Ok(())
 }
@@ -578,6 +556,12 @@ pub(crate) async fn own_status(
         .map(|stored| stored.application)
         .filter(|app| matches!(app.status.as_str(), "pending" | "revise" | "accepted" | "declined"))
         .map(|app| (app.status, app.updated_at)))
+}
+
+// Only current members can still hold an accepted draft. Conversion cannot
+// silently discard it or publish it in a different audience.
+pub(crate) async fn has_draft(txn: &Txn<'_>, world: &Did, member: &str) -> Result<bool, SpaceError> {
+    Ok(load(txn, world, member).await?.is_some_and(|row| row.draft.is_some()))
 }
 
 async fn load(txn: &Txn<'_>, world: &Did, target: &str) -> Result<Option<Stored>, SpaceError> {

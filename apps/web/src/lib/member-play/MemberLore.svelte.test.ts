@@ -425,3 +425,115 @@ it.each(['world', 'actor'])(
 		expect(document.body.textContent).not.toContain(second.title);
 	}
 );
+
+const live = { ...first, revision: '3mbw7n5hz2227' };
+const pages = { ...library, pages: [live] };
+const newest = { ...current, ...live, keepVersion: true };
+const openPage = { ...pages, current: newest };
+
+const previous = {
+	...newest,
+	revision: first.revision,
+	updatedAt: '2026-02-02T10:14:00Z',
+	body: 'Lost keys in the gatehouse.'
+};
+
+// A loose restore could send the wrong preview or overwrite a concurrent change after losing the receipt.
+it('requests one older version at a time and retries only the confirmed source against the live edit', async () => {
+	await page.viewport(375, 780);
+	const older = { ...previous, revision: first.page, body: 'The first iron key.' };
+	const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+	const restored = { ...live, revision: '3mbw7n5hz222a' };
+
+	const requests = replies(
+		Response.json(pages),
+		Response.json(openPage),
+		Response.json({ ...openPage, previous, more: true }),
+		Response.json({ ...openPage, previous: older, more: false }),
+		new Response(null, { status: 504 }),
+		Response.json({ ...pages, pages: [restored], current: { ...older, ...restored } })
+	);
+
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('tree').getByText(first.title).click();
+	await expect.element(screen.getByText(newest.body)).toBeVisible();
+	expect(requests).toHaveLength(2);
+	await screen.getByRole('button', { name: 'Version history' }).click();
+	await expect.element(screen.getByText(previous.body)).toBeVisible();
+	await screen.getByRole('button', { name: 'Older version' }).click();
+	await expect.element(screen.getByText(older.body)).toBeVisible();
+	await expect.element(screen.getByText(previous.body)).not.toBeInTheDocument();
+	await expect
+		.element(screen.getByRole('button', { name: 'Older version' }))
+		.not.toBeInTheDocument();
+	const restore = screen.getByRole('button', { name: 'Restore as new edit' });
+	await restore.click();
+	expect(confirm).toHaveBeenCalledWith(expect.stringContaining(older.revision));
+	expect(requests).toHaveLength(4);
+	const choice = screen.getByRole('checkbox', { name: /Keep this new version/ });
+	await expect.element(choice).not.toBeChecked();
+	await choice.click();
+	await restore.click();
+	await screen.getByRole('button', { name: 'Retry same change' }).click();
+	await expect.element(screen.getByRole('button', { name: 'Edit page' })).toBeVisible();
+	await expect.element(screen.getByText(older.body)).toBeVisible();
+	const target = { actor, world, page: live.page, revision: live.revision };
+	expect(requests.slice(2, 4)).toEqual([
+		{ ...target, action: 'history' },
+		{ ...target, action: 'history', before: previous.revision }
+	]);
+	expect(requests[4]).toEqual({
+		...target,
+		action: 'restore',
+		source: older.revision,
+		content: { title: older.title, body: older.body, info: [], links: [] },
+		keepVersion: true,
+		op: expect.any(String)
+	});
+	expect(requests[5]).toEqual(requests[4]);
+	const stored = JSON.stringify([location.href, history.state, localStorage, sessionStorage]);
+
+	for (const value of [previous.body, older.body, older.revision])
+		expect(stored).not.toContain(value);
+});
+
+// Returning from a hidden tab must not resurrect a shared version or fetch it again without consent.
+it('hides archived history immediately and reopens only the live page after a tab switch', async () => {
+	const archived = { ...openPage, canEdit: false, archived: true };
+
+	const requests = replies(
+		Response.json({ ...pages, canEdit: false, archived: true }),
+		Response.json(archived),
+		Response.json({ ...archived, previous, more: false }),
+		Response.json(archived)
+	);
+
+	const screen = await render(MemberLore, { ...props, archived: true });
+	await screen.getByRole('tree').getByText(first.title).click();
+	await screen.getByRole('button', { name: 'Version history' }).click();
+	await expect.element(screen.getByText(previous.body)).toBeVisible();
+	await expect.element(screen.getByRole('button', { name: /Restore/ })).not.toBeInTheDocument();
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	document.dispatchEvent(new Event('visibilitychange'));
+	expect(document.body.textContent).not.toContain(previous.body);
+	hidden.mockReturnValue(false);
+	document.dispatchEvent(new Event('visibilitychange'));
+	await expect.element(screen.getByText(current.body)).toBeVisible();
+	await expect.element(screen.getByText(previous.body)).not.toBeInTheDocument();
+	expect(requests.slice(3)).toEqual([{ actor, world, page: live.page, action: 'get' }]);
+});
+
+// A response for another tab or an unshared revision must not become a preview or a restore target.
+it.each([
+	{ ...openPage, previous: { ...previous, page: second.page } },
+	{ ...openPage, previous: { ...previous, keepVersion: undefined } },
+	{ ...library, current, previous }
+])('rejects history that does not match the reviewed page and choice (#%#)', async (wrong) => {
+	replies(Response.json(pages), Response.json(openPage), Response.json({ ...wrong, more: false }));
+	const screen = await render(MemberLore, props);
+	await screen.getByRole('tree').getByText(first.title).click();
+	await screen.getByRole('button', { name: 'Version history' }).click();
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await expect.element(screen.getByRole('article')).not.toBeInTheDocument();
+	await expect.element(screen.getByRole('tree')).not.toBeInTheDocument();
+});

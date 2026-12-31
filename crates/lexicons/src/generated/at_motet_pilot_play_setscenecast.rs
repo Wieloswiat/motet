@@ -14,6 +14,9 @@ pub struct SetSceneCastInput {
     /// Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. Omit to keep the roles of remaining players. An empty array removes all roles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub characters: Option<Vec<String>>,
+    /// Optionally move this scene at the same time. Omit to keep its location and arc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_to: Option<super::at_motet_pilot_setscenecast::Placement>,
     /// A caller-chosen operation ID, unique to this World and actor.
     pub op: String,
     pub scene: String,

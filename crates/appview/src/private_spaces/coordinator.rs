@@ -224,8 +224,8 @@ impl SceneRuntime {
             initial,
         } = self.world_page(&reader, after, turn).await?;
         let commit = world.commit().clone();
-        if let PageFormat::Play(rolls) = &mut format {
-            *rolls = plan.rolls(&world)?;
+        if let PageFormat::Play(proofs) = &mut format {
+            *proofs = plan.proofs(&world)?;
         }
         drop(world);
         let plan = Arc::new(plan);

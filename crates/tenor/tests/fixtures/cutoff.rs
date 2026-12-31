@@ -410,6 +410,7 @@ impl Records for PausedReadback {
         self.started.notify_one();
         self.resume.notified().await;
         Ok(Some(Fetched {
+            public: motet_tenor::admission::PublicFields::default(),
             register: "in-character".into(),
             character: None,
             member_character: None,

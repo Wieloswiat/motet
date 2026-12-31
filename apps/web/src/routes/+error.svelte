@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
+	import MemberAccess from './MemberAccess.svelte';
 </script>
 
 <svelte:head>
@@ -23,7 +24,7 @@
 			<div class="error-actions">
 				<a class="m-button m-button--variant_filled" href={resolve('/')}>Home</a>
 				{#if page.status === 404 && page.data.memberPlayEnabled && page.data.session}
-					<a class="m-button" href={resolve('/play/continue')}>Your Worlds and invitations</a>
+					<MemberAccess />
 				{/if}
 			</div>
 		</section>

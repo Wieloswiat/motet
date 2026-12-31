@@ -126,6 +126,17 @@
 				"roll": {
 					"type": "ref",
 					"ref": "at.motet.pilot.diceDefs#result"
+				},
+				"npcName": {
+					"type": "string",
+					"minGraphemes": 1,
+					"maxGraphemes": 64,
+					"maxLength": 640,
+					"description": "Name from the NPC assignment verified at admission. Never infer it from the post alone."
+				},
+				"answeredRoll": {
+					"type": "boolean",
+					"description": "Present only as true when the admitted roll answers a verified request."
 				}
 			}
 		}

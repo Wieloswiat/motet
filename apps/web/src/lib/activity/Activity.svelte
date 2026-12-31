@@ -1,10 +1,9 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { flushSync, onMount, tick } from 'svelte';
+	import { tick } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
-	import { subscribeAccounts } from '#lib/components/accounts.js';
 	import RenewSession from '#lib/components/RenewSession.svelte';
-	import { onAccountLeave } from '#lib/inbox/resource.svelte.js';
+	import { activeReader } from '#lib/inbox/resource.svelte.js';
 	import { readerFilters, visibility } from '#lib/moderation/reading.js';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import { listActivity } from './client.js';
@@ -18,12 +17,12 @@
 	const prefs = localPreferences();
 	const filters = readerFilters();
 	const home = $derived(surface === 'home');
-	let active = $state(false);
+	const active = activeReader(() => actor);
 
 	const reader = $derived.by(() => {
 		const settings = filters();
 
-		if (active && settings) return { actor, settings, needs };
+		if (active() && settings) return { actor, settings, needs };
 	});
 
 	let page = $state.raw<Awaited<ReturnType<typeof listActivity>>>();
@@ -31,21 +30,6 @@
 	let phase = $state<'initial' | 'loading' | 'ready' | 'renew' | 'failed'>('initial');
 	let pending: AbortController | undefined;
 	let heading = $state<HTMLHeadingElement>();
-
-	// Only AccountGuard can reopen a hidden tab. Its periodic checks must not restart paging.
-	onMount(() => {
-		active = !document.hidden;
-		const leave = onAccountLeave(() => (active = false));
-
-		const unsubscribe = subscribeAccounts(([current]) => {
-			active = !document.hidden && current?.did === actor;
-		});
-
-		return () => {
-			unsubscribe();
-			leave();
-		};
-	});
 
 	$effect(() => {
 		if (!reader) return;
@@ -63,7 +47,7 @@
 	async function load(next?: string, focus = false) {
 		const current = reader;
 
-		if (!current || pending) return;
+		if (!current || !active() || pending) return;
 		pending = new AbortController();
 		const { signal } = pending;
 		cursor = next;
@@ -77,7 +61,7 @@
 			for (let remaining = 3; remaining > 0; remaining--) {
 				const result = await listActivity(current.actor, signal, after);
 
-				if (signal.aborted || current !== reader) return;
+				if (signal.aborted || !active() || current !== reader) return;
 
 				const items = result.items.filter((item) => {
 					if (current.needs && !item.needs) return false;
@@ -95,9 +79,9 @@
 				break;
 			}
 		} catch (error) {
-			if (signal.aborted || current !== reader) return;
+			if (signal.aborted || !active() || current !== reader) return;
 
-			if (error instanceof XrpcError && error.status === 401) {
+			if (error instanceof XrpcError && (error.status === 401 || error.error === 'AuthRequired')) {
 				window.dispatchEvent(new Event('motet:stale-account'));
 
 				return;
@@ -118,12 +102,6 @@
 
 	const empty = $derived(phase === 'ready' && !page?.items.length && !cursor && !page?.cursor);
 </script>
-
-<svelte:document
-	onvisibilitychange={() => {
-		if (document.hidden) flushSync(() => (active = false));
-	}}
-/>
 
 {#if reader && phase !== 'initial' && !empty}
 	<section class:home class:m-page__panel={home} aria-labelledby="activity-heading">

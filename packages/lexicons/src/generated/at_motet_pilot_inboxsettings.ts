@@ -6,6 +6,8 @@ export const InboxSettingsNsid = 'at.motet.pilot.inboxSettings' as const;
 export interface InboxSettingsOutput {
   actor: string;
   email: string;
+  /** Show explicit public mentions under Needs you for posts already in Inbox. Off by default. Does not change replies-only subscriptions or email delivery. */
+  mentions?: boolean;
   player: string;
   push: boolean;
   quietEnd?: string;

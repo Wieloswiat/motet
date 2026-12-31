@@ -10,6 +10,9 @@ pub struct Entry {
     /// Plain text. An empty body marks a stub.
     pub body: String,
     pub info: Vec<super::at_motet_pilot_loredefs::Fact>,
+    /// Only true if the writer chose to include this version in history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_version: Option<bool>,
     pub links: Vec<String>,
     pub matches: bool,
     pub page: String,
@@ -24,15 +27,21 @@ pub struct Entry {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Read a members-only Lore tree. Get, create and save return one full page. Only list and get accept a search term. Mutations need an operation key. Save and delete require the current revision. Retry with unchanged input.
+/// Only list and get accept a search. History, save, restore and delete require the live revision. History returns the current page and at most one previous version, newest first. Restore makes a new edit from the exact source and content. Mutations need an operation key. Retry with unchanged input.
 pub const NSID: &str = "at.motet.pilot.play.memberLore";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemberLoreInput {
     pub action: String,
+    /// For history, continue before this previously returned revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<super::at_motet_pilot_loredefs::Content>,
+    /// Set true on create, save or restore to share the new version with current members after replacement. Keep at most eight previous versions until deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_version: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +50,9 @@ pub struct MemberLoreInput {
     pub q: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// For restore, the reviewed version of this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
@@ -58,7 +70,12 @@ pub struct Result {
     pub can_edit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<Entry>,
+    /// Present only for history. True if an older version follows previous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<bool>,
     pub pages: Vec<Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Entry>,
     pub world: String,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

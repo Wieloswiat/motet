@@ -2,6 +2,8 @@ use atproto_dasl::compute_cid_from_json;
 use object_store::memory::InMemory;
 use serde_json::json;
 
+use sqlx::PgPool;
+
 use super::*;
 use crate::archive::Archive;
 use crate::event::{Action, Event, RecordEvent, SpaceRecordEvent};
@@ -132,7 +134,7 @@ async fn setup() -> (PgPool, Indexer) {
 
 async fn visible(pool: &PgPool, items: &Value) -> Value {
     let mut reply = validated(page(items), ACTOR, None).unwrap();
-    filter(pool, &mut reply).await.unwrap();
+    filter(&mut pool.acquire().await.unwrap(), &mut reply).await.unwrap();
     assert_eq!(reply.cursor.as_deref(), Some(CURSOR));
     serde_json::to_value(reply.items).unwrap()
 }
@@ -230,6 +232,21 @@ async fn current_safety_and_cutoff_override_a_live_host_reply() {
         .unwrap();
         assert_eq!(visible(&pool, &items).await, expected);
     }
+    sqlx::query(
+        "INSERT INTO service.moderation_safety VALUES ($1, gen_random_uuid(), '{}', ARRAY[$2], '{}', 'warn', 'warn')",
+    )
+    .bind(WORLD)
+    .bind(ACTOR)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(visible(&pool, &items).await, json!([]));
+    sqlx::query("DELETE FROM service.moderation_safety WHERE actor = $1")
+        .bind(WORLD)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(visible(&pool, &items).await, items);
     sqlx::query("INSERT INTO service.public_post_cutoff(world,started) VALUES ($1,'{}')")
         .bind(WORLD)
         .execute(&pool)

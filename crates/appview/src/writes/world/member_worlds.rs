@@ -10,7 +10,7 @@ use motet_lexicons::at_motet_pilot_play_listmemberworlds as tenor;
 use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 
-use super::{creation::no_store, forbidden, invalid, service_token_error, upstream};
+use super::{creation::no_store, forbidden, invalid, management, service_token_error, upstream};
 use crate::api::State;
 use crate::auth::private_consent::ConsentError;
 use crate::writes::client::ClientError;
@@ -35,15 +35,21 @@ async fn list(state: &State, caller: &Caller, input: &Input) -> Result<Response,
     if !input.params.is_empty() || !request.extra.is_empty() || !valid_cursor(request.cursor.as_deref()) {
         return Err(invalid("invalid directory request"));
     }
-    let (_, session) = state.auth.delegated_session(caller, &input.headers).await?;
+    let session = management::session(state, caller, input, did).await?;
     let target = state.client.default_target();
     let token = state
         .auth
         .pds()
-        .scoped_service_token_by_ref(&session, target.audience(), tenor::NSID)
+        .scoped_service_token_by_ref(&session.reference, target.audience(), tenor::NSID)
         .await
         .map_err(service_token_error)?;
     let body = serde_json::to_value(request).map_err(|_| XrpcError::Internal)?;
+    let check = || {
+        state
+            .auth
+            .check_browser_rpc(&input.headers, did, target.audience(), tenor::NSID)
+    };
+    check().await?;
     let reply = state
         .client
         .post(target, &token, tenor::NSID, &body)
@@ -57,6 +63,7 @@ async fn list(state: &State, caller: &Caller, input: &Input) -> Result<Response,
     if page.worlds.iter().any(|world| world.members_only) {
         require_private_session(state, &input.headers, did).await?;
     }
+    check().await?;
     Ok(Json(page).into_response())
 }
 

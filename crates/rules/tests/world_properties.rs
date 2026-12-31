@@ -4,8 +4,8 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use motet_rules::world::{Command, CommandError, Outcome, Place, ReadBack, Refusal, World};
-use motet_rules::{Cid, Did, OperationId, RecordUri, SceneId};
+use motet_rules::world::{Command, CommandError, EditCheck, Outcome, Place, ReadBack, Refusal, World};
+use motet_rules::{Cid, Did, OperationId, RecordUri, SceneId, StrongRef};
 use proptest::prelude::*;
 use support::{admission_history, history, run};
 
@@ -227,6 +227,65 @@ proptest! {
     }
 }
 
+/// Knowing both pins is not permission. Catches relying on cast membership
+/// alone or letting an assignment change make an old speaker usable again.
+#[test]
+fn exact_edits_require_the_original_author_and_a_current_speaker() {
+    let mut world = World::new(1);
+    let alice = Did::new("did:web:alice.example");
+    let bob = Did::new("did:web:bob.example");
+    let scene = SceneId::new("dawn");
+    let open = Command::OpenScene {
+        scene: scene.clone(),
+        cast: BTreeSet::from([alice.clone(), bob.clone()]),
+    };
+    world.apply(OperationId::new("open"), open).unwrap();
+    let uri = RecordUri::new("at://did:web:alice.example/at.motet.pilot.post/a");
+    let original = ReadBack {
+        post: StrongRef::new(uri.clone(), Cid::new("original")),
+        scene: scene.clone(),
+        author: alice.clone(),
+    };
+    let admit = Command::Admit {
+        post: original.clone(),
+        replaces: None,
+    };
+    world.apply(OperationId::new("post"), admit).unwrap();
+    let edit = |author: &Did, check| Command::Edit {
+        post: ReadBack {
+            post: StrongRef::new(uri.clone(), Cid::new("edited")),
+            author: author.clone(),
+            scene: scene.clone(),
+        },
+        replaces: original.post.cid.clone(),
+        previous_admission: StrongRef::new(RecordUri::new("world/first"), Cid::new("first")),
+        check,
+    };
+    let forged = world
+        .apply(OperationId::new("forge"), edit(&bob, EditCheck::Current))
+        .unwrap();
+    assert!(matches!(forged, Outcome::Refused(_)));
+    let invalid = world
+        .apply(OperationId::new("recast"), edit(&alice, EditCheck::InvalidCharacter))
+        .unwrap();
+    assert_eq!(invalid, Outcome::Refused(Refusal::InvalidCharacter));
+    world
+        .apply(OperationId::new("pause"), Command::Suspend { member: alice.clone() })
+        .unwrap();
+    let suspended = world
+        .apply(OperationId::new("paused"), edit(&alice, EditCheck::Current))
+        .unwrap();
+    assert_eq!(suspended, Outcome::Refused(Refusal::Suspended));
+    world
+        .apply(OperationId::new("resume"), Command::Reinstate { member: alice.clone() })
+        .unwrap();
+    assert_eq!(world.admission(&uri).unwrap().post, original.post);
+    let accepted = world
+        .apply(OperationId::new("own"), edit(&alice, EditCheck::Current))
+        .unwrap();
+    assert!(matches!(accepted, Outcome::Admitted(_)));
+}
+
 /// The authority facts, tracked from commands alone.
 #[derive(Default)]
 struct Facts {
@@ -314,7 +373,10 @@ impl Facts {
             Command::Reinstate { member } => {
                 self.suspended.remove(member);
             }
-            Command::Admit { .. } | Command::RefuseCharacter { .. } | Command::ObserveDeletion { .. } => {}
+            Command::Admit { .. }
+            | Command::Edit { .. }
+            | Command::RefuseCharacter { .. }
+            | Command::ObserveDeletion { .. } => {}
         }
     }
 }

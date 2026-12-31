@@ -11,9 +11,16 @@
 		actor,
 		archived,
 		review,
+		desk,
 		invite
-	}: { world: string; actor: string; archived: boolean; review: () => void; invite: () => void } =
-		$props();
+	}: {
+		world: string;
+		actor: string;
+		archived: boolean;
+		review: () => void;
+		desk: () => void;
+		invite: () => void;
+	} = $props();
 
 	let reviews = $state('Checking applications…');
 	let invitations = $state('Checking invitations…');
@@ -25,11 +32,11 @@
 			const result = await procedure<
 				applications.ApplicationsInput,
 				applications.ApplicationsOutput
-			>(applications.ApplicationsNsid, { world, actor, action: 'list' }, signal);
+			>(applications.ApplicationsNsid, { world, actor, action: 'list' }, signal, actor);
 
 			if (signal.aborted) return;
 
-			if (result.world !== world) {
+			if (result.world !== world || result.reviewer) {
 				reviews = unavailable;
 
 				return;
@@ -52,7 +59,8 @@
 			const result = await procedure<membership.MembershipInput, membership.MembershipOutput>(
 				membership.MembershipNsid,
 				{ world, actor, action: 'status' },
-				signal
+				signal,
+				actor
 			);
 
 			if (signal.aborted) return;
@@ -92,6 +100,13 @@
 <div>
 	{@render task('Applications', 'how_to_reg', reviews, archived ? 'View' : 'Review', review)}
 	{@render task('Invitations', 'mail', invitations, 'Manage invites', invite)}
+	{@render task(
+		'GM desk',
+		'dashboard_customize',
+		'Scenes, characters and co-GMs',
+		'Open desk',
+		desk
+	)}
 </div>
 
 <style>

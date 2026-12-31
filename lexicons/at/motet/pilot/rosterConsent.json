@@ -1,0 +1,92 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.rosterConsent",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check or change your own permission to continue into members-only play and share your DID with current and future World members. Only available before conversion starts. For accept and revoke, send both revisions from status and a new operation ID. Retry with unchanged input.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "accept", "revoke"]
+						},
+						"op": {
+							"type": "string",
+							"format": "tid"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 4,
+							"maxLength": 13,
+							"description": "Your last choice revision (a TID), or none if no choice is recorded."
+						},
+						"rosterRevision": {
+							"type": "string",
+							"format": "tid"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "consented", "revision", "rosterRevision"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"consented": {
+							"type": "boolean"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 4,
+							"maxLength": 13,
+							"description": "Your last choice revision (a TID), or none if no choice is recorded."
+						},
+						"rosterRevision": {
+							"type": "string",
+							"format": "tid"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

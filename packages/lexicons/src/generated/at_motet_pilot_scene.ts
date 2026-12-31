@@ -11,8 +11,12 @@ export interface Scene {
   /** Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. */
   characters?: string[];
   createdAt: string;
+  /** Changes on each members-only edit so returning to an earlier cast cannot revive a stale form. */
+  editRevision?: string;
   location?: string;
-  /** Character names at opening. Only for a members-only scene. */
+  /** Former members-only assignments retained for historical bylines. Not a grant to post. */
+  memberHistory?: at_motet_pilot_worlddefs.MemberRole[];
+  /** Names of currently assigned characters. Only for a members-only scene. */
   memberRoles?: at_motet_pilot_worlddefs.MemberRole[];
   /** The member who opened the scene and must remain in its cast. */
   openedBy: string;

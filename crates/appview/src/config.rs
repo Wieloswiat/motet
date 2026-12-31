@@ -1,6 +1,5 @@
 //! Configuration, from flags or the environment (`MOTET_APPVIEW_*`).
 
-use std::fs::File;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use clap::Args;
 use futures::TryStreamExt as _;
+use motet_net::protected::{protected_file, read_key};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::{ObjectStore as _, path::Path as ObjectPath};
 use serde::Deserialize;
@@ -77,6 +77,10 @@ pub struct Serve {
     /// Enable controlled members play on a loopback listener only.
     #[arg(long, env = "MOTET_MEMBERS_PLAY")]
     pub members_play: bool,
+
+    /// Dedicated AppView-to-tenor handoff key. Leave unset to disable conversion.
+    #[arg(long, env = "MOTET_WORLD_CONVERSION_KEY_FILE")]
+    pub conversion_key_file: Option<PathBuf>,
 
     /// Run invited play with this HTTPS origin as both signup host and consent provider.
     #[arg(long, env = "MOTET_INVITED_PLAYER_PDS")]
@@ -182,6 +186,10 @@ impl Serve {
                 "members play requires a configured private consent provider"
             );
         } else {
+            ensure!(
+                self.conversion_key_file.is_none(),
+                "World conversion requires members play"
+            );
             return Ok(false);
         }
         ensure!(
@@ -306,44 +314,6 @@ pub(crate) fn read_protected_config(path: &Path) -> anyhow::Result<Zeroizing<Vec
     Ok(bytes)
 }
 
-#[cfg_attr(
-    unix,
-    expect(
-        clippy::verbose_bit_mask,
-        reason = "The octal mask names the Unix group and other permission bits."
-    )
-)]
-fn protected_file(path: &Path) -> anyhow::Result<File> {
-    ensure!(
-        std::fs::metadata(path).context("inspect protected input")?.is_file(),
-        "protected input must be a regular file"
-    );
-    let file = File::open(path).context("open protected input")?;
-    let metadata = file.metadata().context("inspect protected input")?;
-    ensure!(metadata.is_file(), "protected input must be a regular file");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        ensure!(
-            metadata.permissions().mode() & 0o077 == 0,
-            "protected input must not be accessible to group or others"
-        );
-    }
-    Ok(file)
-}
-
-fn read_key(path: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-    let mut file = protected_file(path)?;
-    let mut key = Zeroizing::new([0; 32]);
-    file.read_exact(key.as_mut())
-        .context("protected archive key must contain 32 raw bytes")?;
-    ensure!(
-        file.read(&mut [0]).context("read protected archive key")? == 0,
-        "protected archive key must contain 32 raw bytes"
-    );
-    Ok(key)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +367,7 @@ mod tests {
     #[test]
     fn members_play_rejects_an_incompatible_server_before_startup() {
         let mut args = Serve {
+            conversion_key_file: None,
             render_worker: "/unused".into(),
             max_in_flight: 8,
             request_timeout_secs: 30,

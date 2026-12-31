@@ -1,0 +1,91 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.sceneToolDefs",
+	"defs": {
+		"card": {
+			"type": "object",
+			"description": "An approved card by the World owner. Use its CID for a public card or its revision for a members-only sheet.",
+			"required": ["author", "card", "name"],
+			"properties": {
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"card": {
+					"type": "string",
+					"format": "tid"
+				},
+				"name": {
+					"type": "string",
+					"minGraphemes": 1,
+					"maxGraphemes": 64,
+					"maxLength": 640
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"revision": {
+					"type": "string",
+					"format": "tid"
+				}
+			}
+		},
+		"grant": {
+			"type": "object",
+			"description": "An NPC assigned to one player in one scene. The name and card version are fixed at assignment. The controller writes as themselves.",
+			"required": ["grant", "controller", "author", "card", "name"],
+			"properties": {
+				"grant": {
+					"type": "string",
+					"format": "tid"
+				},
+				"controller": {
+					"type": "string",
+					"format": "did"
+				},
+				"author": {
+					"type": "string",
+					"format": "did"
+				},
+				"card": {
+					"type": "string",
+					"format": "tid"
+				},
+				"name": {
+					"type": "string",
+					"minGraphemes": 1,
+					"maxGraphemes": 64,
+					"maxLength": 640
+				},
+				"cid": {
+					"type": "string",
+					"format": "cid"
+				},
+				"revision": {
+					"type": "string",
+					"format": "tid"
+				}
+			}
+		},
+		"prompt": {
+			"type": "object",
+			"description": "An optional roll request for one player in this scene. A matching roll alone does not answer it.",
+			"required": ["prompt", "target", "roll"],
+			"properties": {
+				"prompt": {
+					"type": "string",
+					"format": "tid"
+				},
+				"target": {
+					"type": "string",
+					"format": "did"
+				},
+				"roll": {
+					"type": "ref",
+					"ref": "at.motet.pilot.diceDefs#request"
+				}
+			}
+		}
+	}
+}

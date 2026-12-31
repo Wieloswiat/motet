@@ -43,11 +43,17 @@ impl Target {
     }
 }
 
+pub(super) enum Speaker {
+    Player,
+    NpcSubjectToCheck,
+}
+
 pub(super) enum PublicPosting {
     Open,
     Archived,
     SceneMissing,
     InvalidCharacter,
+    InvalidMention,
 }
 
 /// Failures that affect whether a write may be retried.
@@ -79,6 +85,7 @@ pub struct Client {
     resolver: Arc<dyn IdentityResolver>,
     dns: HickoryDnsResolver,
     default: Target,
+    conversion: Option<reqwest::header::HeaderValue>,
 }
 
 impl fmt::Debug for Client {
@@ -107,11 +114,40 @@ impl Client {
             fetcher,
             resolver,
             dns: HickoryDnsResolver::create_resolver(&[]),
+            conversion: None,
             default: Target {
                 endpoint,
                 audience: default_tenor_did.to_owned(),
             },
         })
+    }
+
+    /// Bind the owner handoff to this AppView and its configured host only.
+    pub fn with_conversion_key(mut self, key: [u8; 32]) -> anyhow::Result<Self> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut header = reqwest::header::HeaderValue::try_from(URL_SAFE_NO_PAD.encode(key))?;
+        header.set_sensitive(true);
+        self.conversion = Some(header);
+        Ok(self)
+    }
+
+    pub(crate) const fn conversion_configured(&self) -> bool {
+        self.conversion.is_some()
+    }
+
+    pub(super) async fn convert_world(&self, target: &Target, token: &str, body: &Value) -> Result<Value, ClientError> {
+        let method = motet_lexicons::at_motet_pilot_play_convertworld::NSID;
+        let credential = self.conversion.as_ref().ok_or(ClientError::NotFound)?;
+        if target.endpoint != self.default.endpoint {
+            return Err(ClientError::NotFound);
+        }
+        let response = self
+            .post_request(target, token, method, body)?
+            .header("x-motet-conversion", credential.clone())
+            .send()
+            .await
+            .map_err(|_| ClientError::Upstream)?;
+        self.response(method, response).await
     }
 
     /// The configured creation service, whose audience is the bare service DID.
@@ -189,9 +225,40 @@ impl Client {
         post: &Value,
     ) -> Result<PublicPosting, ClientError> {
         let target = self.world_target(world).await?;
-        let Some(scene) = self.public_record(&target, world, SCENE_COLLECTION, scene).await? else {
+        self.public_posting_at(&target, world, scene, author, post, Speaker::Player)
+            .await
+    }
+
+    pub(super) async fn public_posting_at(
+        &self,
+        target: &Target,
+        world: &str,
+        scene: &str,
+        author: &str,
+        post: &Value,
+        speaker: Speaker,
+    ) -> Result<PublicPosting, ClientError> {
+        let Some(scene) = self.public_record(target, world, SCENE_COLLECTION, scene).await? else {
             return Ok(PublicPosting::SceneMissing);
         };
+        let cast = scene
+            .get("cast")
+            .and_then(Value::as_array)
+            .ok_or(ClientError::Upstream)?;
+        if scene.get("state").and_then(Value::as_str) != Some("open")
+            || !cast.iter().any(|did| did.as_str() == Some(author))
+        {
+            return Ok(PublicPosting::SceneMissing);
+        }
+        // An edit preserves its recipients even if a player has since left.
+        if post.get("previousAdmission").is_none()
+            && let Some(mentions) = post.get("mentions")
+        {
+            let players = mentions.as_array().ok_or(ClientError::Upstream)?;
+            if players.iter().any(|did| did.as_str().is_none() || !cast.contains(did)) {
+                return Ok(PublicPosting::InvalidMention);
+            }
+        }
         let roles = scene
             .get("characters")
             .map(motet_lexicons::character_choices)
@@ -202,17 +269,38 @@ impl Client {
             .get("register")
             .and_then(Value::as_str)
             .ok_or(ClientError::Upstream)?;
-        if !motet_lexicons::valid_post_character(
-            author,
-            register,
-            post.get("character").and_then(Value::as_str),
-            roles.as_deref().unwrap_or_default(),
-        ) {
+        let valid = match speaker {
+            Speaker::Player => {
+                post.get("npc").is_none()
+                    && motet_lexicons::valid_post_character(
+                        author,
+                        register,
+                        post.get("character").and_then(Value::as_str),
+                        roles.as_deref().unwrap_or_default(),
+                    )
+            }
+            Speaker::NpcSubjectToCheck => crate::api::npc_grant(post, author, false).is_some(),
+        };
+        if !valid {
             return Ok(PublicPosting::InvalidCharacter);
         }
-        let Some(value) = self.public_record(&target, world, WorldConfig::NSID, "self").await? else {
+        if self.archived(target, world).await? {
+            return Ok(PublicPosting::Archived);
+        }
+        Ok(PublicPosting::Open)
+    }
+
+    /// Check public metadata only. The player's identity and text stay local.
+    pub(crate) async fn public_world_open(&self, world: &str) -> Result<bool, ClientError> {
+        let target = self.world_target(world).await?;
+        self.require_hosted_world(&target, world).await?;
+        Ok(!self.archived(&target, world).await?)
+    }
+
+    async fn archived(&self, target: &Target, world: &str) -> Result<bool, ClientError> {
+        let Some(value) = self.public_record(target, world, WorldConfig::NSID, "self").await? else {
             // Legacy Worlds have no settings record.
-            return Ok(PublicPosting::Open);
+            return Ok(false);
         };
         let catalog = motet_lexicons::catalog().map_err(|_| ClientError::Upstream)?;
         validate_record(WorldConfig::NSID, &value, catalog, ValidateFlags::empty())
@@ -226,8 +314,8 @@ impl Client {
             return Err(ClientError::Upstream);
         }
         match record.config.archived {
-            None => Ok(PublicPosting::Open),
-            Some(true) => Ok(PublicPosting::Archived),
+            None => Ok(false),
+            Some(true) => Ok(true),
             Some(false) => Err(ClientError::Upstream),
         }
     }
@@ -370,18 +458,24 @@ impl Client {
         method: &str,
         body: &Value,
     ) -> Result<reqwest::Response, ClientError> {
+        self.post_request(target, bearer, method, body)?
+            .send()
+            .await
+            .map_err(|_| ClientError::Upstream)
+    }
+
+    fn post_request(
+        &self,
+        target: &Target,
+        bearer: &str,
+        method: &str,
+        body: &Value,
+    ) -> Result<reqwest::RequestBuilder, ClientError> {
         let url = method_url(target, method)?;
         self.fetcher
             .check_destination(&url)
             .map_err(|_| ClientError::Upstream)?;
-        self.fetcher
-            .client()
-            .post(url)
-            .bearer_auth(bearer)
-            .json(body)
-            .send()
-            .await
-            .map_err(|_| ClientError::Upstream)
+        Ok(self.fetcher.client().post(url).bearer_auth(bearer).json(body))
     }
 
     /// Query a checked tenor target with method-bound member service auth.

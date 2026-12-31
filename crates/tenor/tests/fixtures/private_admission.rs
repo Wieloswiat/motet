@@ -12,7 +12,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use super::*;
 
@@ -31,9 +31,9 @@ pub(super) struct PersonalPds {
     revoked: Mutex<Vec<String>>,
     tamper: AtomicBool,
     omit_mac: AtomicBool,
-    block: AtomicBool,
-    started: Notify,
-    proceed: Notify,
+    pub(super) block: AtomicBool,
+    pub(super) started: Notify,
+    pub(super) proceed: Notify,
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
@@ -279,9 +279,9 @@ async fn reject_wrong_proofs(f: &Fixture, pds: &PersonalPds, input: &Value) {
     }
 }
 
-struct QueuePrivate {
-    op: &'static str,
-    post: Value,
+pub(super) struct QueuePrivate {
+    pub(super) op: &'static str,
+    pub(super) post: Value,
 }
 
 impl Op for QueuePrivate {
@@ -424,6 +424,106 @@ async fn signed_private_ack_follows_its_world_publication() {
     assert_eq!(recovered, acknowledged);
     assert_eq!(assert_private_place(&f, &space, &request, &recovered).await, record);
     assert_eq!(pds.requests.lock().expect("fixture lock").len(), 1);
+    task.abort();
+}
+
+struct HoldWriter(oneshot::Receiver<()>);
+
+impl Op for HoldWriter {
+    type Output = ();
+    type Error = oneshot::error::RecvError;
+
+    async fn run(self, _txn: &mut Txn<'_>) -> Result<(), Self::Error> {
+        self.0.await
+    }
+}
+
+/// The decision can commit before the release check times out or loses
+/// membership. Neither case may disclose the place or imply a refusal.
+#[tokio::test]
+async fn an_unconfirmed_private_release_preserves_the_original_decision() {
+    let f = members_play().await;
+    let space = open_space(&f).await;
+    let (pds, task) = personal_pds(&f, space.clone()).await;
+    let input = submit(&pds, "release");
+    let handle = f.handle();
+    handle
+        .run(QueuePrivate {
+            op: "release",
+            post: input["post"].clone(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    for remove in [false, true] {
+        let payload = bytes::Bytes::from(serde_json::to_vec(&input).unwrap());
+        let (entered, authenticated) = oneshot::channel();
+        let body = Body::from_stream(futures::stream::once(async move {
+            entered.send(()).unwrap();
+            Ok::<_, std::convert::Infallible>(payload)
+        }));
+        let request = Request::post(format!("/xrpc/{ADMIT}"))
+            .header("authorization", format!("Bearer {}", f.token(PLAYER, WORLD, ADMIT)))
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let mut retry = std::pin::pin!(f.router().oneshot(request));
+        // Poll through dispatch to the receipt lookup. Stop polling while
+        // the next writer operation runs, before the completion can queue.
+        tokio::select! {
+            biased;
+            early = &mut retry => panic!("early reply: {:?}", early.unwrap().status()),
+            result = authenticated => result.unwrap(),
+        }
+        let reply = if remove {
+            crate::turns::remove_player(&f).await;
+            retry.await.unwrap()
+        } else {
+            // Fence the lookup before blocking the next batch.
+            handle
+                .run(CheckCast {
+                    scene: space.space_key.to_string(),
+                    author: PLAYER,
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let (release, wait) = oneshot::channel();
+            let mut hold = std::pin::pin!(handle.run(HoldWriter(wait)));
+            assert!(futures::poll!(&mut hold).is_pending());
+            tokio::time::pause();
+            assert!(futures::poll!(&mut retry).is_pending());
+            tokio::time::advance(Duration::from_secs(6)).await;
+            let reply = tokio::time::timeout(Duration::from_secs(1), retry)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::resume();
+            release.send(()).unwrap();
+            hold.await.unwrap().unwrap();
+            reply
+        };
+        assert_eq!(reply.headers()["cache-control"], "private, no-store");
+        let (status, error) = response(reply).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(error["error"], "UpstreamFailure");
+        for field in ["status", "epoch", "seq", "published"] {
+            assert!(error.get(field).is_none());
+        }
+    }
+    assert_eq!(f.post(ADMIT, input.clone(), PLAYER).await.0, StatusCode::FORBIDDEN);
+    f.admin(vec![write(
+        "group.opensocial.membership",
+        PLAYER,
+        &membership(PLAYER, &["player", spaces::WORLD_MEMBER_ROLE]),
+    )])
+    .await;
+    let (status, recovered) = f.post(ADMIT, input.clone(), PLAYER).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["published"], true);
+    assert_private_place(&f, &space, &input, &recovered).await;
+    assert!(pds.requests.lock().unwrap().is_empty());
     task.abort();
 }
 

@@ -25,6 +25,8 @@ export interface ModerationOutput {
   available: boolean;
   cursor?: string;
   moderator: boolean;
+  /** Only on a successful report submission or its exact retry. Confirms the operation even when the World now hides the post reference. */
+  op?: string;
   reports: Report[];
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;

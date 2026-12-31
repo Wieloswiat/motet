@@ -17,7 +17,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::management::BrowserSession;
-use super::{Visibility, invalid, management, member_worlds, members_scene, turns, upstream};
+use super::{invalid, management, member_worlds, members_scene, turns, upstream};
 use crate::api::State;
 use crate::auth::scene_continuation::SceneUse;
 use crate::private_spaces::{continuation_wire, credential::SceneSelection};
@@ -61,6 +61,28 @@ impl Choice {
         Ok(Self { id: parsed, selection })
     }
 
+    pub(super) const fn selection(&self) -> &SceneSelection {
+        &self.selection
+    }
+
+    pub(super) async fn recheck(
+        &self,
+        state: &State,
+        session: &BrowserSession<'_>,
+        world: &str,
+    ) -> Result<(), XrpcError> {
+        let current = state
+            .auth
+            .resolve_scene_continuation(session.headers, self.id, SceneUse::Read)
+            .await
+            .map_err(|error| continuation_wire::error(&error))?;
+        let pinned = self.selection.consent_target().ok_or(XrpcError::NotFound)?;
+        if pinned.1.space_did != world || current.consent_target() != Some(pinned) {
+            return Err(XrpcError::NotFound);
+        }
+        Ok(())
+    }
+
     pub(super) fn space(&self) -> Result<&atproto_space::SpaceUri, XrpcError> {
         self.selection
             .consent_target()
@@ -87,19 +109,20 @@ pub(super) async fn send(
     let recheck = || async {
         require_member().await?;
         if let Some(choice) = choice {
-            let current = state
-                .auth
-                .resolve_scene_continuation(session.headers, choice.id, SceneUse::Read)
-                .await
-                .map_err(|error| continuation_wire::error(&error))?;
-            let pinned = choice.selection.consent_target().ok_or(XrpcError::NotFound)?;
-            if pinned.1.space_did != world || current.consent_target() != Some(pinned) {
-                return Err(XrpcError::NotFound);
-            }
+            choice.recheck(state, session, world).await?;
         }
         Ok(())
     };
-    management::send_to_checked(state, session, &target, method, request, &Visibility::Private, recheck).await
+    management::send_to_checked(
+        state,
+        session,
+        &target,
+        method,
+        request,
+        super::release::Access::Members,
+        recheck,
+    )
+    .await
 }
 
 async fn overview(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
@@ -116,20 +139,78 @@ async fn overview(state: Arc<State>, caller: Caller, input: Input) -> Result<Res
         }
         _ => return Err(invalid("select one World")),
     };
+    let reply = current_overview(&state, &session, world, choice.as_ref()).await?;
+    Ok(Json(reply).into_response())
+}
+
+pub(crate) async fn open_for_notes(
+    state: &State,
+    session: &BrowserSession<'_>,
+    world: &str,
+) -> Result<bool, XrpcError> {
+    Ok(!current_overview(state, session, world.to_owned(), None).await?.archived)
+}
+
+pub(super) async fn require_scene_delegate(
+    state: &State,
+    session: &BrowserSession<'_>,
+    world: &str,
+) -> Result<(), XrpcError> {
+    let overview = current_overview(state, session, world.to_owned(), None).await?;
+    if overview.archived || !scene_delegate(&overview) {
+        return Err(XrpcError::NotFound);
+    }
+    Ok(())
+}
+
+fn scene_delegate(overview: &overview::MemberOverviewOutput) -> bool {
+    // A public-born World has no private creation receipt. Its owner
+    // must use the same narrow consent and live checks as an appointee.
+    if overview.owner {
+        return overview.converted == Some(true);
+    }
+    overview
+        .duties
+        .as_ref()
+        .is_some_and(|duties| duties.iter().any(|duty| duty == "scenes"))
+}
+
+pub(super) fn check_opening_duty(value: Value, world: &str, actor: &str, staging: bool) -> Result<(), XrpcError> {
+    let overview = checked_overview(value, world, actor)?;
+    // Archiving stops new openings, not receipt recovery. Only the tenor
+    // knows whether it already committed this operation before archiving.
+    if !scene_delegate(&overview) || staging && overview.archived {
+        return Err(XrpcError::NotFound);
+    }
+    Ok(())
+}
+
+pub(super) async fn current_overview(
+    state: &State,
+    session: &BrowserSession<'_>,
+    world: String,
+    choice: Option<&Choice>,
+) -> Result<overview::MemberOverviewOutput, XrpcError> {
     let request = table::MemberOverviewInput {
         world,
-        extra: form.extra,
+        extra: serde_json::Map::new(),
     };
-    let response = send(&state, &session, &request.world, table::NSID, &request, choice.as_ref()).await?;
-    let reply = checked_overview(response, &request.world, &form.actor)?;
-    Ok(Json(reply).into_response())
+    let response = send(state, session, &request.world, table::NSID, &request, choice).await?;
+    checked_overview(response, &request.world, session.actor)
 }
 
 fn checked_overview(value: Value, world: &str, actor: &str) -> Result<overview::MemberOverviewOutput, XrpcError> {
     let reply: overview::MemberOverviewOutput = turns::response_body(value)?;
     if reply.actor != actor
+        || reply.converted == Some(false)
         || reply.world != world
         || !reply.extra.is_empty()
+        || reply.duties.as_ref().is_some_and(|duties| {
+            duties.len() > 4
+                || duties
+                    .iter()
+                    .any(|duty| !matches!(duty.as_str(), "scenes" | "characters" | "lore" | "moderation"))
+        })
         || !reply.details.readable()
         || reply.details.join_policy != "invite"
         || reply.details.config.as_ref().is_some_and(|c| {
@@ -156,6 +237,9 @@ async fn lore(state: Arc<State>, caller: Caller, input: Input) -> Result<Respons
         op: form.op,
         page: form.page,
         revision: form.revision,
+        before: form.before,
+        source: form.source,
+        keep_version: form.keep_version,
         content: form.content,
         q: form.q,
         extra: form.extra,

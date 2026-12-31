@@ -2,7 +2,8 @@
 	import { dieGlyph } from '@motet/design/engine';
 	import { notation, type RollResult } from './dice.js';
 
-	let { roll }: { roll: RollResult } = $props();
+	let { roll, requested }: { roll: RollResult; requested?: boolean } = $props();
+	const label = $derived(requested ? 'Requested roll' : 'World roll');
 	const polyhedral = $derived(!!dieGlyph(roll.sides, 1));
 	let loaded = $state(false);
 
@@ -17,9 +18,9 @@
 	});
 </script>
 
-<figure class="m-roll__root" aria-label="World roll">
+<figure class="m-roll__root" aria-label={label}>
 	<figcaption class="m-roll__label">
-		<span class="m-roll__what">World roll</span>
+		<span class="m-roll__what">{label}</span>
 		<code class="m-roll__expr">{notation(roll)}</code>
 	</figcaption>
 	<ol class="m-roll__dice" class:polyhedral aria-label="Dice faces">

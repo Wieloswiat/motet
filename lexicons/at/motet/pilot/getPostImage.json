@@ -1,0 +1,65 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.getPostImage",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read one re-encoded image of the current visible public post. A browser session and account header matching actor are required.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "scene", "admission", "post", "index"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"admission": {
+							"type": "ref",
+							"ref": "com.atproto.repo.strongRef"
+						},
+						"post": {
+							"type": "ref",
+							"ref": "com.atproto.repo.strongRef"
+						},
+						"index": {
+							"type": "integer",
+							"minimum": 0,
+							"maximum": 3,
+							"description": "Zero-based index in the post’s images."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["jpeg"],
+					"properties": {
+						"jpeg": {
+							"type": "string",
+							"maxLength": 320000,
+							"description": "Standard padded base64 JPEG, up to 240000 bytes and 1024 pixels on each side."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound",
+					"description": "This post or image is unavailable."
+				}
+			]
+		}
+	}
+}

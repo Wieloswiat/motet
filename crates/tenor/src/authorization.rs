@@ -181,11 +181,7 @@ impl Actor {
         if !roles.iter().any(|id| id == role) {
             return Ok(false);
         }
-        match group_policy(txn, &self.world, &roles).await?.rpc(method) {
-            Ok(()) => Ok(true),
-            Err(SpaceError::NotAuthorized) => Ok(false),
-            Err(error) => Err(error),
-        }
+        group_policy(txn, &self.world, &roles).await?.allows_rpc(method)
     }
 
     /// A private record read needs a live World and an explicit current grant
@@ -423,6 +419,14 @@ impl Policy {
             Ok(())
         } else {
             Err(SpaceError::NotAuthorized)
+        }
+    }
+
+    pub(crate) fn allows_rpc(&self, method: &str) -> Result<bool, SpaceError> {
+        match self.rpc(method) {
+            Ok(()) => Ok(true),
+            Err(SpaceError::NotAuthorized) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 

@@ -20,6 +20,13 @@ pub(super) fn invite(op: &str) -> Value {
     json!({"world":WORLD,"action":"invite","member":STRANGER,"op":op})
 }
 
+pub(super) fn private(mut body: Value) -> Value {
+    body.as_object_mut()
+        .expect("membership request")
+        .insert("membersOnly".into(), true.into());
+    body
+}
+
 pub(super) fn respond(revision: &Value, action: &str) -> Value {
     json!({"world":WORLD,"action":action,"revision":revision,"op":action})
 }
@@ -127,6 +134,39 @@ async fn stale_actions_and_retries_cannot_change_a_newer_invitation() {
     assert_eq!(f.audit().await.len(), 4, "only committed changes are audited");
 }
 
+/// A stale picker can name an invitee or a former player without a character.
+/// Neither can join a new cast, but their departure must not strand an opening receipt.
+#[tokio::test]
+async fn only_current_players_can_join_a_new_private_cast() {
+    let f = super::private_admission::members_play().await;
+    let offer = succeed(&f, invite("invite"), OWNER).await;
+    let mut open = private_input("start");
+    open["cast"] = json!([STRANGER]);
+    let world = Did::new(WORLD);
+    let reader = f.handle().reader();
+    let before = spaces::list_spaces(reader, &world).await.unwrap().len();
+    let (status, refused) = f.post(OPEN_MEMBERS, open.clone(), OWNER).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(spaces::list_spaces(reader, &world).await.unwrap().len(), before);
+
+    let accept = respond(&offer["invitations"][0]["revision"], "accept");
+    let joined = succeed(&f, accept, STRANGER).await;
+    let scene = super::turns::succeed(&f, OPEN_MEMBERS, open.clone(), OWNER).await;
+    let space = scene["space"].as_str().unwrap();
+    assert_eq!(f.reader_access(space, STRANGER).await.0, StatusCode::OK);
+    succeed(&f, respond(&joined["revision"], "leave"), STRANGER).await;
+    assert_eq!(
+        super::turns::succeed(&f, OPEN_MEMBERS, open.clone(), OWNER).await,
+        scene
+    );
+    assert_eq!(f.reader_access(space, STRANGER).await.0, StatusCode::NOT_FOUND);
+
+    open["op"] = "next".into();
+    open["turnDays"] = 3.into();
+    assert_eq!(f.post(OPEN_MEMBERS, open, OWNER).await, (status, refused));
+    assert_eq!(spaces::list_spaces(reader, &world).await.unwrap().len(), before + 1);
+}
+
 /// Private access must follow current membership rather than a pending invite
 /// or a replayed receipt. None of these mutations belongs on the firehose.
 #[tokio::test]
@@ -171,6 +211,68 @@ async fn guarded_membership_changes_private_reads_and_retries_do_not_restore_acc
             .expect("event scan"),
         before
     );
+}
+
+/// A delayed request from a public tab must not become a private invitation.
+/// Neither an old receipt nor changing its audience can reveal a new roster.
+#[tokio::test]
+async fn conversion_rejects_stale_invites_and_new_audiences_for_old_receipts() {
+    let mut f = Fixture::public().await;
+    let read = json!({"world":WORLD,"action":"status"});
+    assert_eq!(succeed(&f, private(read.clone()), OWNER).await["membersOnly"], false);
+    assert_eq!(
+        f.post(METHOD, private(invite("premature")), OWNER).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let old = invite("old");
+    let offer = succeed(&f, old.clone(), OWNER).await;
+    let decline = respond(&offer["invitations"][0]["revision"], "decline");
+    succeed(&f, decline, STRANGER).await;
+    super::conversion::convert(&mut f).await;
+    let mut stale = invite("not-sent");
+    stale["membersOnly"] = false.into();
+    for input in [stale, invite("legacy"), old.clone(), read.clone()] {
+        let (code, response) = f.post(METHOD, input, OWNER).await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(response.get("members").is_none());
+    }
+    let pending = succeed(&f, private(invite("current")), OWNER).await;
+    f.reopen().await;
+    assert_eq!(f.post(METHOD, private(old), OWNER).await.0, StatusCode::CONFLICT);
+    assert_eq!(succeed(&f, private(read), OWNER).await, pending);
+}
+
+/// Even the recipient of a private invitation needs an explicit private
+/// choice. Replaying a join or leave must not undo the later membership.
+#[tokio::test]
+async fn converted_membership_replays_return_only_the_current_private_relationship() {
+    let mut f = Fixture::public().await;
+    super::conversion::convert(&mut f).await;
+    let read = json!({"world":WORLD,"action":"status"});
+    let offer = succeed(&f, private(invite("first")), OWNER).await;
+    let accept = respond(&offer["invitations"][0]["revision"], "accept");
+    for input in [read.clone(), accept.clone()] {
+        let (code, response) = f.post(METHOD, input, STRANGER).await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(response.get("revision").is_none());
+    }
+    assert_eq!(succeed(&f, private(read), STRANGER).await["status"], "invited");
+    let joined = succeed(&f, private(accept.clone()), STRANGER).await;
+    let leave = respond(&joined["revision"], "leave");
+    assert_eq!(f.post(METHOD, leave.clone(), STRANGER).await.0, StatusCode::FORBIDDEN);
+    let outside = succeed(&f, private(leave.clone()), STRANGER).await;
+    assert_eq!(outside, json!({"status":"outside"}));
+    assert_eq!(succeed(&f, private(accept.clone()), STRANGER).await, outside);
+    let second = succeed(&f, private(invite("again")), OWNER).await;
+    let mut rejoin = respond(&second["invitations"][0]["revision"], "accept");
+    rejoin["op"] = "rejoin".into();
+    let current = succeed(&f, private(rejoin), STRANGER).await;
+    assert_eq!(current["status"], "member");
+    assert_ne!(joined["revision"], current["revision"]);
+    for input in [leave, accept] {
+        assert_eq!(f.post(METHOD, input.clone(), STRANGER).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(succeed(&f, private(input), STRANGER).await, current);
+    }
 }
 
 async fn mint_reader(f: &Fixture, space: &SpaceUri) -> String {

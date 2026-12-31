@@ -35,7 +35,8 @@ pub const SUBMIT_ADMISSION: Method = Method {
     nsid: "at.motet.pilot.play.submitAdmission",
     kind: Kind::Procedure,
     access: Access::Service,
-    max_body: 4096,
+    // Edit requests include the exact previous post, including escaped prose.
+    max_body: 512 * 1024,
 };
 
 pub const RESERVE_WORLD: Method = Method {
@@ -158,9 +159,19 @@ pub fn router_with_members_scene_reader<R: Records + 'static>(
 async fn response_headers(path: Result<Path<String>, PathRejection>, request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     if let Ok(Path(nsid)) = path {
-        let private = nsid == receipt::METHOD.nsid
+        let private = nsid == SUBMIT_ADMISSION.nsid
+            || nsid == receipt::METHOD.nsid
+            || nsid == crate::conversion::METHOD.nsid
+            || nsid == crate::roster_consent::METHOD.nsid
             || nsid == crate::membership::METHOD.nsid
+            || nsid == crate::world_moderation::METHOD.nsid
+            || nsid == crate::campaign::METHOD.nsid
+            || nsid == crate::scene_tools::METHOD.nsid
+            || nsid == crate::character_review::METHOD.nsid
+            || nsid == crate::gm_roles::METHOD.nsid
+            || nsid == crate::member_activity::METHOD.nsid
             || nsid == crate::member_characters::METHOD.nsid
+            || nsid == crate::scenes::member_edit::METHOD.nsid
             || nsid == crate::member_lore::METHOD.nsid
             || nsid == crate::member_overview::METHOD.nsid
             || nsid == crate::away::MEMBER_METHOD.nsid
@@ -177,6 +188,21 @@ async fn response_headers(path: Result<Path<String>, PathRejection>, request: Re
         crate::spaces::http::apply_read_headers(&nsid, private, response.headers_mut());
     }
     response
+}
+
+fn member_routes<S: Clone + Send + Sync + 'static>(
+    service: Service<S>,
+    shard: &Handle,
+    players: Option<Arc<Players>>,
+) -> Service<S> {
+    let service = crate::member_activity::register(service, shard);
+    let service = crate::member_characters::register(service, shard);
+    let service = crate::scenes::member_edit::register(service, shard);
+    let service = crate::member_lore::register(service, shard);
+    let service = crate::member_overview::register(service, shard);
+    let service = crate::away::register_member(service, shard);
+    let service = crate::turns::register_member(service, shard);
+    crate::reader_access::register_credential(service, shard, players)
 }
 
 fn routes<R: Records + 'static>(
@@ -231,23 +257,27 @@ fn routes<R: Records + 'static>(
     };
     let service = crate::repo_writes::register(service, &state.shard);
     let service = crate::lore::register(service, &state.shard);
+    let character_pds = Arc::new(crate::pds::Pds::new(
+        spaces.fetcher.clone(),
+        Arc::clone(&spaces.resolver),
+    ));
+    let service = crate::world_moderation::register(service, &state.shard, members_play);
+    let service = crate::campaign::register(service, &state.shard, members_play);
     let service = crate::character_listings::register(service, &state.shard);
+    let service = crate::character_review::register(service, &state.shard, members_play, Arc::clone(&character_pds));
+    let service = crate::scene_tools::register(service, &state.shard, members_play, Arc::clone(&character_pds));
+    let service = crate::gm_roles::register(service, &state.shard, members_play);
     let service = crate::management::register(service, &state.shard, members_play);
     let service = crate::deletion::register(service, &state.shard, &state.hosting);
     let service = crate::applications::register(service, &state.shard);
     let service = crate::away::register(service, &state.shard);
     let service = crate::turns::register(service, &state.shard);
     let open_members = invited || state.hosting.members_world_writes();
-    let service = crate::scenes::register(service, &state.shard, members_play && open_members);
+    let service = crate::scenes::register(service, &state.shard, members_play && open_members, &character_pds);
     let service = crate::membership::register(service, &state.shard, members_play, players.cloned());
     let service = crate::reader_access::register(service, &state.shard);
     let service = if members_play {
-        let service = crate::member_characters::register(service, &state.shard);
-        let service = crate::member_lore::register(service, &state.shard);
-        let service = crate::member_overview::register(service, &state.shard);
-        let service = crate::away::register_member(service, &state.shard);
-        let service = crate::turns::register_member(service, &state.shard);
-        crate::reader_access::register_credential(service, &state.shard, players.cloned())
+        member_routes(service, &state.shard, players.cloned())
     } else {
         service
     };
@@ -264,7 +294,18 @@ fn routes<R: Records + 'static>(
     } else {
         service
     };
-    Ok(service.into_router(state)?.merge(well_known))
+    let routes = match &state.hosting.conversion {
+        Some(key) if members_play && open_members => {
+            let key = Arc::clone(key);
+            let service = crate::roster_consent::register(service, &state.shard);
+            let service = crate::conversion::register(service, &state.shard, players.cloned(), Arc::clone(&key));
+            service
+                .into_router(state)?
+                .layer(axum::middleware::from_fn_with_state(key, crate::conversion_key::guard))
+        }
+        _ => service.into_router(state)?,
+    };
+    Ok(routes.merge(well_known))
 }
 
 /// Admits candidate World and Space-notification audiences for signature checks.
@@ -287,6 +328,8 @@ struct SubmitAdmission {
     world: String,
     post: StrongRef,
     replaces: Option<String>,
+    previous_admission: Option<StrongRef>,
+    previous_post: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -314,6 +357,45 @@ fn admission_forbidden() -> XrpcError {
     }
 }
 
+fn admission_error(error: &admission::AdmitError, private: bool) -> XrpcError {
+    match error {
+        admission::AdmitError::ActorMismatch => XrpcError::AuthRequired,
+        admission::AdmitError::InvalidPost => XrpcError::InvalidRequest("invalid post or edit proof".into()),
+        admission::AdmitError::InvalidPrivatePost => XrpcError::InvalidRequest("invalid private post reference".into()),
+        admission::AdmitError::Queue(crate::publication::QueueError::InvalidRoll) => {
+            XrpcError::InvalidRequest("rolls require a new post in the same audience".into())
+        }
+        admission::AdmitError::Rejected(Rejected::UnknownWorld(_)) => XrpcError::NotFound,
+        admission::AdmitError::Rejected(Rejected::OperationReused(_)) => {
+            XrpcError::InvalidRequest("operation ID reused for a different request".into())
+        }
+        admission::AdmitError::SceneWritesClosing
+        | admission::AdmitError::Rejected(Rejected::SceneWritesClosing(_)) => admission_forbidden(),
+        admission::AdmitError::Space(crate::spaces::SpaceError::NotAuthorized) => XrpcError::Protocol {
+            status: StatusCode::FORBIDDEN,
+            name: "Forbidden",
+            message: "current World membership is required".into(),
+        },
+        admission::AdmitError::PrivateUnconfirmed => XrpcError::Protocol {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            name: "UpstreamFailure",
+            message: "could not confirm publication; retry the same operation".into(),
+        },
+        admission::AdmitError::PrivatePublication(error) => {
+            tracing::error!(kind = error.diagnostic(), "private admission publication failed");
+            XrpcError::Internal
+        }
+        _ if private => {
+            tracing::error!("private admission failed");
+            XrpcError::Internal
+        }
+        error => {
+            tracing::error!(%error, "admission failed");
+            XrpcError::Internal
+        }
+    }
+}
+
 async fn submit_admission<R: Records>(
     state: Arc<State<R>>,
     caller: Caller,
@@ -323,11 +405,14 @@ async fn submit_admission<R: Records>(
     let Caller::Service { did, .. } = &caller else {
         return Err(XrpcError::AuthRequired);
     };
-    let body: SubmitAdmission =
-        serde_json::from_slice(&input.body).map_err(|e| XrpcError::InvalidRequest(e.to_string()))?;
+    let body: SubmitAdmission = serde_json::from_slice(&input.body)
+        .map_err(|_| XrpcError::InvalidRequest("invalid admission request".into()))?;
     // The private ref's authority is the World, not the submitting author.
     // Its separate parser binds both DIDs before any private network read.
     let private = body.post.uri.as_str().starts_with("at:space/");
+    if private && (body.previous_admission.is_some() || body.previous_post.is_some()) {
+        return Err(XrpcError::InvalidRequest("unexpected private edit proof".into()));
+    }
     if !private && !body.post.uri.as_str().starts_with(&format!("at://{did}/")) {
         return Err(XrpcError::AuthRequired);
     }
@@ -349,40 +434,18 @@ async fn submit_admission<R: Records>(
         })?;
         admission::admit_private(&state.shard, pds, request, actor).await
     } else {
-        admission::admit_as(&state.shard, &state.records, request, actor)
-            .await
-            .map(|decision| (decision, false))
+        admission::admit_as(
+            &state.shard,
+            &state.records,
+            request,
+            actor,
+            body.previous_admission,
+            body.previous_post,
+        )
+        .await
+        .map(|decision| (decision, false))
     }
-    .map_err(|error| match error {
-        admission::AdmitError::ActorMismatch => XrpcError::AuthRequired,
-        admission::AdmitError::InvalidPrivatePost => XrpcError::InvalidRequest("invalid private post reference".into()),
-        admission::AdmitError::Queue(crate::publication::QueueError::InvalidRoll) => {
-            XrpcError::InvalidRequest("rolls require a new post in the same audience".into())
-        }
-        admission::AdmitError::Rejected(Rejected::UnknownWorld(_)) => XrpcError::NotFound,
-        admission::AdmitError::Rejected(Rejected::OperationReused(_)) => {
-            XrpcError::InvalidRequest("operation ID reused for a different request".into())
-        }
-        admission::AdmitError::SceneWritesClosing
-        | admission::AdmitError::Rejected(Rejected::SceneWritesClosing(_)) => admission_forbidden(),
-        admission::AdmitError::Space(crate::spaces::SpaceError::NotAuthorized) => XrpcError::Protocol {
-            status: StatusCode::FORBIDDEN,
-            name: "Forbidden",
-            message: "current World membership is required".into(),
-        },
-        admission::AdmitError::PrivatePublication(error) => {
-            tracing::error!(kind = error.diagnostic(), "private admission publication failed");
-            XrpcError::Internal
-        }
-        _ if private => {
-            tracing::error!("private admission failed");
-            XrpcError::Internal
-        }
-        error => {
-            tracing::error!(%error, "admission failed");
-            XrpcError::Internal
-        }
-    })?;
+    .map_err(|error| admission_error(&error, private))?;
     let submitted = match decision {
         Decision::Decided(Ok(Outcome::Admitted(a))) => Submitted::Admitted {
             epoch: a.place.epoch,

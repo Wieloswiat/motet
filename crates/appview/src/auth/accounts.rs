@@ -38,6 +38,39 @@ fn binding(cookie: &str) -> Option<[u8; 32]> {
     cookie.contains('.').then(|| fingerprint(cookie))
 }
 
+// The handler has already authenticated the cookie. Keep only the values
+// needed to check the original selection after a public visibility wait.
+pub(crate) struct BrowserBinding {
+    id: SessionRef,
+    binding: Option<[u8; 32]>,
+}
+
+pub(crate) fn browser_binding(headers: &HeaderMap) -> Option<BrowserBinding> {
+    let cookie = unique_cookie(headers, SESSION_COOKIE).ok()??;
+    Some(BrowserBinding {
+        id: SessionRef::from_cookie(active(cookie))?,
+        binding: binding(cookie),
+    })
+}
+
+impl BrowserBinding {
+    pub(crate) async fn check(self, tx: &mut Transaction<'_, Postgres>) -> Result<(), XrpcError> {
+        sqlx::query(
+            "WITH locked AS MATERIALIZED ( \
+                 SELECT expires_at FROM service.oauth_sessions \
+                 WHERE id = $1 AND browser_binding IS NOT DISTINCT FROM $2 AND NOT revoked FOR SHARE \
+             ) SELECT FROM locked WHERE expires_at > clock_timestamp()",
+        )
+        .bind(self.id.as_bytes())
+        .bind(self.binding.as_ref().map(<[u8; 32]>::as_slice))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| XrpcError::Internal)?
+        .ok_or(XrpcError::AuthRequired)?;
+        Ok(())
+    }
+}
+
 // The header asserts the identity the page displayed. It never selects one.
 pub(crate) fn matches_account(headers: &HeaderMap, did: &str, required: bool) -> bool {
     let mut values = headers.get_all(ACCOUNT).iter();
@@ -84,64 +117,82 @@ impl Server {
         headers: &HeaderMap,
         reference: SessionRef,
     ) -> Result<Transaction<'static, Postgres>, XrpcError> {
+        let mut tx = self.pool.begin().await.map_err(|_| XrpcError::Internal)?;
+        self.lock_write_session_in(&mut tx, caller, headers, reference).await?;
+        Ok(tx)
+    }
+
+    /// Check the original delegation after any wait for a local write lock.
+    /// A failed check must roll back the caller's transaction.
+    pub(crate) async fn lock_write_session_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        caller: &Caller,
+        headers: &HeaderMap,
+        reference: SessionRef,
+    ) -> Result<(), XrpcError> {
         let did = super::account_did(caller)?;
         let cookie = if matches!(caller, Caller::AppviewSession { .. }) {
-            let cookie = browser_cookie(headers)
-                .map_err(|_| XrpcError::AuthRequired)?
-                .ok_or(XrpcError::AuthRequired)?;
-            if SessionRef::from_cookie(active(cookie)) != Some(reference)
-                || !matches_account(headers, did, cookie.contains('.'))
-            {
-                return Err(XrpcError::AuthRequired);
-            }
-            Some(cookie)
+            Some(selected_cookie(headers, reference, did)?)
         } else {
             // delegated_session already spent the service token. Do not select a new grant.
             None
         };
-        self.lock_session(did, reference, cookie).await
+        self.lock_session(tx, did, reference, cookie).await
     }
 
-    pub(super) async fn lock_browser_account(
+    /// Lock the public cutoff before the account. Sign-out must be able to
+    /// overtake a read waiting on a conversion, even if it rolls back.
+    pub(crate) async fn lock_public_reader(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(String, i64, Transaction<'static, Postgres>), XrpcError> {
+        let did = self.browser_account(headers).await?;
+        let mut tx = self.pool.begin().await.map_err(|_| XrpcError::Internal)?;
+        let epoch = crate::api::lock_public_reads(&mut tx)
+            .await
+            .map_err(|_| XrpcError::Internal)?;
+        self.lock_cookie_in(&mut tx, &did, headers).await?;
+        Ok((did, epoch, tx))
+    }
+
+    pub(crate) async fn lock_browser_account(
         &self,
         headers: &HeaderMap,
     ) -> Result<(String, Transaction<'static, Postgres>), XrpcError> {
         let did = self.browser_account(headers).await?;
+        let mut tx = self.pool.begin().await.map_err(|_| XrpcError::Internal)?;
+        self.lock_cookie_in(&mut tx, &did, headers).await?;
+        Ok((did, tx))
+    }
+
+    async fn lock_cookie_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        did: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), XrpcError> {
         let cookie = browser_cookie(headers)
             .map_err(|_| XrpcError::AuthRequired)?
             .ok_or(XrpcError::AuthRequired)?;
         let reference = SessionRef::from_cookie(active(cookie)).ok_or(XrpcError::AuthRequired)?;
-        let tx = self.lock_session(&did, reference, Some(cookie)).await?;
-        Ok((did, tx))
+        self.lock_session(tx, did, reference, Some(cookie)).await
     }
 
     async fn lock_session(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         did: &str,
         reference: SessionRef,
         cookie: Option<&str>,
-    ) -> Result<Transaction<'static, Postgres>, XrpcError> {
-        let mut tx = self.pool.begin().await.map_err(|_| XrpcError::Internal)?;
-        // Check expiry after any lock wait. A token refresh keeps the same DID;
-        // the worker waits for it before dispatch. Renewal rotates the binding.
-        let sealed: Option<Vec<u8>> = sqlx::query_scalar(
-            "WITH locked AS MATERIALIZED ( \
-                 SELECT sealed, expires_at FROM service.oauth_sessions \
-                 WHERE id = $1 AND NOT revoked AND ($2 OR browser_binding IS NOT DISTINCT FROM $3) FOR SHARE \
-             ) SELECT sealed FROM locked WHERE expires_at > clock_timestamp()",
-        )
-        .bind(reference.as_bytes())
-        .bind(cookie.is_none())
-        .bind(cookie.and_then(binding).as_ref().map(<[u8; 32]>::as_slice))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| XrpcError::Internal)?;
-        let identity = sealed
-            .map(|value| self.store.session_identity::<Identity>(reference, value))
-            .transpose()
+    ) -> Result<(), XrpcError> {
+        let (sealed, _) = locked_grant(tx, reference, cookie).await?;
+        let identity: Identity = self
+            .store
+            .session_identity(reference, sealed)
             .map_err(|_| XrpcError::Internal)?;
-        if identity.is_some_and(|identity| identity.did == did) {
-            Ok(tx)
+        if identity.did == did {
+            Ok(())
         } else if cookie.is_some() {
             Err(XrpcError::AuthRequired)
         } else {
@@ -149,18 +200,88 @@ impl Server {
         }
     }
 
+    /// Check the exact delegation after the last visibility wait. Never
+    /// refresh here, spend a second token or look up a newer login by DID.
+    pub(crate) async fn lock_rpc(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        reference: SessionRef,
+        did: &str,
+        browser: Option<&HeaderMap>,
+        audience: &str,
+        method: &str,
+    ) -> Result<(), XrpcError> {
+        let cookie = browser
+            .map(|headers| selected_cookie(headers, reference, did))
+            .transpose()?;
+        let (sealed, refreshing) = locked_grant(tx, reference, cookie).await?;
+        if refreshing {
+            return Err(super::oauth_session_required());
+        }
+        let grant = self
+            .store
+            .session_identity(reference, sealed)
+            .map_err(|_| XrpcError::Internal)?;
+        super::require_rpc(&grant, did, audience, method)
+    }
+
+    pub(super) async fn current_grant(&self, headers: &HeaderMap) -> Result<Grant, XrpcError> {
+        let (_, session) = self.browser_session(headers).await.map_err(|error| match error {
+            Error::Internal => XrpcError::Internal,
+            _ => XrpcError::AuthRequired,
+        })?;
+        Ok(session.grant)
+    }
+
     pub(super) async fn browser_account(&self, headers: &HeaderMap) -> Result<String, XrpcError> {
         if !trusted_origin(headers, &self.origin) {
             return Err(XrpcError::AuthRequired);
         }
-        let (_, session) = self
-            .browser_session(headers)
-            .await
-            .map_err(|_| XrpcError::AuthRequired)?;
-        matches_account(headers, &session.grant.did, true)
-            .then_some(session.grant.did)
+        let grant = self.current_grant(headers).await?;
+        matches_account(headers, &grant.did, true)
+            .then_some(grant.did)
             .ok_or(XrpcError::AuthRequired)
     }
+}
+
+fn selected_cookie<'a>(headers: &'a HeaderMap, reference: SessionRef, did: &str) -> Result<&'a str, XrpcError> {
+    let cookie = browser_cookie(headers)
+        .map_err(|_| XrpcError::AuthRequired)?
+        .ok_or(XrpcError::AuthRequired)?;
+    if SessionRef::from_cookie(active(cookie)) != Some(reference)
+        || !matches_account(headers, did, cookie.contains('.'))
+    {
+        return Err(XrpcError::AuthRequired);
+    }
+    Ok(cookie)
+}
+
+// Check expiry after any lock wait. Renewal keeps the session id but
+// rotates the cookie binding. A service caller has no browser cookie.
+async fn locked_grant(
+    tx: &mut Transaction<'_, Postgres>,
+    reference: SessionRef,
+    cookie: Option<&str>,
+) -> Result<(Vec<u8>, bool), XrpcError> {
+    sqlx::query_as(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT sealed, refreshing, expires_at FROM service.oauth_sessions \
+             WHERE id = $1 AND NOT revoked AND ($2 OR browser_binding IS NOT DISTINCT FROM $3) FOR SHARE \
+         ) SELECT sealed, refreshing FROM locked WHERE expires_at > clock_timestamp()",
+    )
+    .bind(reference.as_bytes())
+    .bind(cookie.is_none())
+    .bind(cookie.and_then(binding).as_ref().map(<[u8; 32]>::as_slice))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| XrpcError::Internal)?
+    .ok_or_else(|| {
+        if cookie.is_some() {
+            XrpcError::AuthRequired
+        } else {
+            super::oauth_session_required()
+        }
+    })
 }
 
 pub(super) fn browser_cookie(headers: &HeaderMap) -> Result<Option<&str>, Error> {

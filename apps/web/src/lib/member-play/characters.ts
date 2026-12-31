@@ -5,13 +5,42 @@ import {
 } from '@motet/lexicons';
 import { procedure } from '#lib/api.js';
 import { playerDid } from '#lib/components/players.js';
-import { isString, nameTooLong } from '#lib/text.js';
+import { byteLength, isString, nameTooLong } from '#lib/text.js';
+import { validPortrait } from '../../routes/characters/portrait.js';
 
 export type MemberRole = defs.MemberRole;
 
 export type Character = characters.Entry;
 
 export type CharacterRequest = api.MemberCharactersInput;
+
+export type Portrait = characters.Portrait;
+
+export function portraitIssue(alt: string) {
+	if (!alt.trim()) return 'Describe this portrait before saving.';
+
+	if (byteLength(alt) > 480) return 'Shorten the description to 480 bytes or less.';
+
+	if (!alt.isWellFormed()) return 'Remove unsupported characters.';
+
+	return '';
+}
+
+function validEntry(entry: Character, list: boolean) {
+	if (!validRole(entry) || !tid(entry.revision)) return false;
+	const { portrait } = entry;
+
+	return (
+		portrait === undefined ||
+		(!list &&
+			!!portrait &&
+			isString(portrait.alt) &&
+			!portraitIssue(portrait.alt) &&
+			isString(portrait.jpeg) &&
+			portrait.jpeg.length <= 128_000 &&
+			validPortrait(portrait.jpeg))
+	);
+}
 
 export type CastChoice = Pick<Character, 'id' | 'revision' | 'author' | 'name'> & {
 	cursor?: string;
@@ -55,7 +84,7 @@ export async function memberCharacters(input: CharacterRequest, signal: AbortSig
 		result.actor !== input.actor ||
 		!Array.isArray(entries) ||
 		entries.length > 100 ||
-		!entries.every((entry) => validRole(entry) && tid(entry.revision)) ||
+		!entries.every((entry) => validEntry(entry, input.action === 'list')) ||
 		new Set(entries.map(({ id }) => id)).size !== entries.length ||
 		(cursor !== undefined && (!tid(cursor) || cursor <= (input.cursor ?? ''))) ||
 		(input.action === 'list' &&
@@ -75,15 +104,23 @@ export async function changedChoices(
 	world: string,
 	actor: string,
 	choices: CastChoice[],
-	signal: AbortSignal
+	signal: AbortSignal,
+	purpose: 'owner' | 'delegate' | 'edit'
 ) {
 	const stale: string[] = [];
 	const deadline = AbortSignal.any([signal, AbortSignal.timeout(50_000)]);
 
-	for (const [cursor, group] of Map.groupBy(choices, (choice) => choice.cursor)) {
+	const pages = Map.groupBy(choices, (choice) => choice.cursor);
+
+	// Older hosts confirm ownership on the character list, even for an empty cast.
+	if (purpose === 'owner' && !pages.size) pages.set(undefined, []);
+
+	for (const [cursor, group] of pages) {
 		const page = await memberCharacters({ action: 'list', world, actor, cursor }, deadline);
 
-		if (!page.owner || page.archived) throw new Error('Cannot open a scene');
+		// Delegates check the World duty after this lookup. Edits check the scene itself.
+		if ((purpose === 'owner' && page.owner !== true) || page.archived)
+			throw new Error('Cannot assign characters');
 
 		for (const choice of group) {
 			const entry = page.entries.find(({ id }) => id === choice.id);

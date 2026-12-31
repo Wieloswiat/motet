@@ -7,6 +7,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
+use motet_lexicons::at_motet_pilot_setscenecast::Placement;
 use motet_xrpc::server::{Input, Service};
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde::{Deserialize, Serialize};
@@ -14,18 +15,29 @@ use serde_json::{Value, json};
 
 use crate::api::State;
 use crate::auth::{pds::PdsError, store::SessionRef};
-use crate::writes::client::{ClientError, Target};
+use crate::writes::client::{Client, ClientError, Target};
 
 mod activity;
+pub(crate) mod campaign;
+pub(crate) mod character_review;
+pub(crate) mod conversion;
 mod creation;
 mod creation_capability;
+pub(crate) mod gm_roles;
+pub(crate) mod legacy_history;
 pub(crate) mod management;
+pub(crate) mod member_activity;
 pub(crate) mod member_characters;
+pub(crate) mod member_edit;
 pub(crate) mod member_table;
 mod member_worlds;
 pub(crate) mod members_scene;
-mod membership;
+pub(crate) mod membership;
+pub(crate) mod release;
+pub(crate) mod roster_consent;
+pub(crate) mod scene_tools;
 pub(crate) mod turns;
+pub(crate) mod world_moderation;
 
 const RESERVE_WORLD: &str = "at.motet.pilot.tenor.reserveWorld";
 const CREATE_WORLD: &str = "at.motet.pilot.tenor.createWorld";
@@ -85,7 +97,6 @@ pub fn register(service: Service<Arc<State>>, members_creation: bool) -> Service
     creation_capability::register(service)
         .method(activity::METHOD, activity::handle)
         .method(member_worlds::METHOD, member_worlds::handle)
-        .method(membership::METHOD, membership::handle)
         .method(BEGIN, begin_world)
         .method(FINISH, finish_world)
         .method(OPEN, open_scene)
@@ -130,19 +141,13 @@ struct Begun<'a> {
 }
 
 async fn begin_world(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
+    let session = delegated(&state, &caller, &input).await?;
     let request: BeginInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     atproto_record::record_key::check_record_key(&request.op).map_err(invalid)?;
     if request.name.len() > 640 {
         return Err(invalid("World name exceeds 640 bytes"));
     }
     let target = state.client.default_target();
-    let token = state
-        .auth
-        .pds()
-        .service_token_by_ref(&session, target.audience(), RESERVE_WORLD)
-        .await
-        .map_err(pds_error)?;
     // The browser offers no recovery-delegation choice. Do not silently give
     // the tenor a rotation key that could recover the owner's identity.
     let request = json!({
@@ -153,11 +158,7 @@ async fn begin_world(state: Arc<State>, caller: Caller, input: Input) -> Result<
         "rotationKey": request.rotation_key,
         "tenorRotationKey": false,
     });
-    let response = state
-        .client
-        .post(target, &token, RESERVE_WORLD, &request)
-        .await
-        .map_err(client_error)?;
+    let response = send_delegated(&state, &session, target, release::Access::Host, RESERVE_WORLD, &request).await?;
     let reserved: Reserved = serde_json::from_value(response).map_err(|_| upstream())?;
     if reserved.reservation.is_empty() || reserved.signing_bytes.is_empty() || !reserved.operation.is_object() {
         return Err(upstream());
@@ -184,26 +185,16 @@ struct Created {
 }
 
 async fn finish_world(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
+    let session = delegated(&state, &caller, &input).await?;
     let request: FinishInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     let target = state.client.default_target();
-    let token = state
-        .auth
-        .pds()
-        .service_token_by_ref(&session, target.audience(), CREATE_WORLD)
-        .await
-        .map_err(pds_error)?;
     // The tenor remembers the reservation and signed genesis. Sending them
     // unchanged makes a caller's retry safe after an uncertain response.
     let request = json!({
         "reservation": request.reservation,
         "signedOperation": request.signed_operation,
     });
-    let response = state
-        .client
-        .post(target, &token, CREATE_WORLD, &request)
-        .await
-        .map_err(client_error)?;
+    let response = send_delegated(&state, &session, target, release::Access::Host, CREATE_WORLD, &request).await?;
     let created: Created = serde_json::from_value(response).map_err(|_| upstream())?;
     if created.did.is_empty() || created.handle.is_empty() {
         return Err(upstream());
@@ -253,14 +244,17 @@ async fn open_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<R
     let request = crate::writes::post::decode_input::<OpenInput>(&input, "invalid scene request");
     // Free scenes also support delegated clients. Authenticate them before
     // returning a decoding error, without ever delegating an ordered open.
-    let (session, ordered) = if request.as_ref().is_ok_and(|r| r.turn_days.is_some()) {
+    let ordered = if request.as_ref().is_ok_and(|r| r.turn_days.is_some()) {
         let Caller::AppviewSession { did, .. } = &caller else {
             return Err(XrpcError::AuthRequired);
         };
-        let browser = management::session(&state, &caller, &input, did).await?;
-        (browser.reference, Some(browser))
+        Some(management::session(&state, &caller, &input, did).await?)
     } else {
-        (state.auth.delegated_session(&caller, &input.headers).await?.1, None)
+        None
+    };
+    let session = match &ordered {
+        Some(browser) => browser.delegation(),
+        None => delegated(&state, &caller, &input).await?,
     };
     let mut request = request?;
     for key in std::iter::once(&request.op)
@@ -283,15 +277,33 @@ async fn open_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<R
         &request.world,
         request.turn_days,
         request.characters.as_deref(),
+        None,
     )
     .await?;
-    let response = if let Some(browser) = ordered {
+    let response = if let Some(browser) = &ordered {
         request.cast = resolve_cast(&state.client, request.cast, CastOrder::AsGiven).await?;
-        management::send_to(&state, &browser, &target, OPEN_SCENE, &request).await?
+        management::send_to_checked(
+            &state,
+            browser,
+            &target,
+            OPEN_SCENE,
+            &request,
+            release::Access::History(&request.world),
+            || public_scene(&state, &request.world),
+        )
+        .await?
     } else {
         request.cast = resolve_cast(&state.client, request.cast, CastOrder::Canonical).await?;
         let body = serde_json::to_value(&request).map_err(|_| XrpcError::Internal)?;
-        send_scene(&state, &caller, &input, &session, &target, OPEN_SCENE, &body).await?
+        send_delegated(
+            &state,
+            &session,
+            &target,
+            release::Access::History(&request.world),
+            OPEN_SCENE,
+            &body,
+        )
+        .await?
     };
     let opened: Opened = serde_json::from_value(response).map_err(|_| upstream())?;
     if atproto_record::record_key::check_record_key(&opened.scene).is_err()
@@ -365,6 +377,7 @@ impl SceneInput {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CastInput {
     #[serde(flatten)]
     scene: SceneInput,
@@ -375,11 +388,17 @@ struct CastInput {
         skip_serializing_if = "Option::is_none"
     )]
     characters: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "motet_lexicons::scene_placement",
+        skip_serializing_if = "Option::is_none"
+    )]
+    move_to: Option<Placement>,
 }
 
 async fn set_scene_cast(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
-    let mut request: CastInput = serde_json::from_slice(&input.body).map_err(invalid)?;
+    let session = delegated(&state, &caller, &input).await?;
+    let mut request: CastInput = crate::writes::post::decode_input(&input, "invalid cast change")?;
     request.scene.validate()?;
     if request.cast.len() > 100 {
         return Err(invalid("cast exceeds 100 members"));
@@ -396,30 +415,82 @@ async fn set_scene_cast(state: Arc<State>, caller: Caller, input: Input) -> Resu
         &request.scene.world,
         None,
         request.characters.as_deref(),
+        request.move_to.as_ref(),
     )
     .await?;
     request.cast = resolve_cast(&state.client, request.cast, CastOrder::Canonical).await?;
     let body = serde_json::to_value(&request).map_err(invalid)?;
-    let reply = send_scene(&state, &caller, &input, &session, &target, SET_CAST, &body).await?;
+    let reply = send_delegated(
+        &state,
+        &session,
+        &target,
+        release::Access::History(&request.scene.world),
+        SET_CAST,
+        &body,
+    )
+    .await?;
     changed_scene(&request.scene, reply)
 }
 
 async fn close_scene(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
+    let session = delegated(&state, &caller, &input).await?;
     let request: SceneInput = serde_json::from_slice(&input.body).map_err(invalid)?;
     request.validate()?;
     let target = state.client.world_target(&request.world).await.map_err(client_error)?;
     let body = serde_json::to_value(&request).map_err(invalid)?;
-    let reply = send_scene(&state, &caller, &input, &session, &target, CLOSE_SCENE, &body).await?;
+    let reply = send_delegated(
+        &state,
+        &session,
+        &target,
+        release::Access::History(&request.world),
+        CLOSE_SCENE,
+        &body,
+    )
+    .await?;
     changed_scene(&request, reply)
 }
 
-async fn send_scene(
+// Spend a service token once. Neither a newer login for the same DID nor
+// another account saved in this browser may authorize the reply.
+async fn delegated<'a>(
     state: &State,
-    caller: &Caller,
-    input: &Input,
-    session: &SessionRef,
+    caller: &'a Caller,
+    input: &'a Input,
+) -> Result<release::Delegation<'a>, XrpcError> {
+    let (_, reference) = state.auth.delegated_session(caller, &input.headers).await?;
+    Ok(release::Delegation {
+        reference,
+        actor: crate::auth::account_did(caller)?,
+        browser: matches!(caller, Caller::AppviewSession { .. }).then_some(&input.headers),
+    })
+}
+
+async fn checked_controls(
+    state: &State,
+    session: &release::Delegation<'_>,
     target: &Target,
+    token: &str,
+    world: &str,
+) -> Result<Controls, XrpcError> {
+    let check = || session.check(state, target, GET_CONTROLS, release::Access::History(world));
+    check().await?;
+    let controls = scene_controls(&state.client, target, token, world).await;
+    check().await?;
+    controls
+}
+
+async fn public_scene(state: &State, world: &str) -> Result<(), XrpcError> {
+    if management::restricted(state, world).await? {
+        return Err(XrpcError::NotFound);
+    }
+    Ok(())
+}
+
+async fn send_delegated(
+    state: &State,
+    session: &release::Delegation<'_>,
+    target: &Target,
+    access: release::Access<'_>,
     method: &str,
     body: &Value,
 ) -> Result<Value, XrpcError> {
@@ -427,30 +498,18 @@ async fn send_scene(
     let token = state
         .auth
         .pds()
-        .service_token_by_ref(session, target.audience(), method)
+        .scoped_service_token_by_ref(&session.reference, target.audience(), method)
         .await
-        .map_err(pds_error)?;
-    // Resolution, controls and token issuance can all outlast a switch.
-    // Never consume a service caller's single-use authorization twice.
-    if let Caller::AppviewSession { did, .. } = caller {
-        if crate::auth::matches_account(&input.headers, did, true) {
-            state
-                .auth
-                .check_browser_rpc(&input.headers, did, target.audience(), method)
-                .await?;
-        } else if crate::auth::matches_account(&input.headers, did, false) {
-            // Only legacy single-account cookies can reach here without an
-            // account header. These three methods are required login scopes.
-            state.auth.delegated_session(caller, &input.headers).await?;
-        } else {
-            return Err(XrpcError::AuthRequired);
-        }
-    }
-    state
-        .client
-        .post(target, &token, method, body)
+        .map_err(service_token_error)?;
+    session.check(state, target, method, access).await?;
+    let reply = state.client.post(target, &token, method, body).await;
+    // A changed audience or grant cannot receive the earlier session's
+    // receipt or a remote error. The World may have committed; keep the exact retry.
+    session
+        .check(state, target, method, access)
         .await
-        .map_err(client_error)
+        .map_err(|_| upstream())?;
+    reply.map_err(client_error)
 }
 
 fn changed_scene(request: &SceneInput, response: Value) -> Result<Response, XrpcError> {
@@ -471,7 +530,13 @@ struct Controls {
     close: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     character_cast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exact_public_edits: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    move_scene: Option<bool>,
     // These capabilities are for AppView dispatch, not the public controls.
+    #[serde(default, skip_serializing)]
+    scene_tools: Option<bool>,
     #[serde(default, skip_serializing)]
     member_character_cast: Option<bool>,
     #[serde(default, skip_serializing)]
@@ -480,9 +545,8 @@ struct Controls {
     ordered_turns: bool,
 }
 
-async fn scene_controls(state: &State, target: &Target, token: &str, world: &str) -> Result<Controls, XrpcError> {
-    let response = state
-        .client
+async fn scene_controls(client: &Client, target: &Target, token: &str, world: &str) -> Result<Controls, XrpcError> {
+    let response = client
         .query(target, token, GET_CONTROLS, &[("world", world)])
         .await
         .map_err(client_error)?;
@@ -498,33 +562,71 @@ async fn scoped_scene_controls(
     target: &Target,
     world: &str,
 ) -> Result<Controls, XrpcError> {
-    let token = state
+    let token = scoped_controls_token(state, session, target).await?;
+    scene_controls(&state.client, target, &token, world).await
+}
+
+async fn scoped_controls_token(state: &State, session: &SessionRef, target: &Target) -> Result<String, XrpcError> {
+    state
         .auth
         .pds()
         .scoped_service_token_by_ref(session, target.audience(), GET_CONTROLS)
         .await
+        .map_err(service_token_error)
+}
+
+// A resumed outbox item must check the host that will receive this attempt.
+pub(super) async fn require_edits(
+    auth: &crate::auth::Server,
+    client: &Client,
+    session: &SessionRef,
+    target: &Target,
+    world: &str,
+) -> Result<(), XrpcError> {
+    let token = auth
+        .pds()
+        .scoped_service_token_by_ref(session, target.audience(), GET_CONTROLS)
+        .await
         .map_err(service_token_error)?;
-    scene_controls(state, target, &token, world).await
+    if scene_controls(client, target, &token, world).await?.exact_public_edits != Some(true) {
+        return Err(XrpcError::Protocol {
+            status: StatusCode::CONFLICT,
+            name: "EditUnavailable",
+            message: "This World does not support these post changes.".into(),
+        });
+    }
+    Ok(())
 }
 
 // Older tenors silently ignore new fields. Check this target before every attempt.
 async fn require_scene_support(
     state: &State,
-    session: &SessionRef,
+    session: &release::Delegation<'_>,
     target: &Target,
     world: &str,
     turn_days: Option<i64>,
     characters: Option<&[String]>,
+    move_to: Option<&Placement>,
 ) -> Result<(), XrpcError> {
-    if turn_days.is_none() && characters.is_none() {
+    if turn_days.is_none() && characters.is_none() && move_to.is_none() {
         return Ok(());
     }
-    let controls = scoped_scene_controls(state, session, target, world).await?;
+    let token = scoped_controls_token(state, &session.reference, target).await?;
+    let controls = checked_controls(state, session, target, &token, world).await?;
     if turn_days.is_some() && !controls.ordered_turns {
         return Err(XrpcError::Protocol {
             status: StatusCode::CONFLICT,
             name: "OrderedTurnsUnavailable",
             message: "This World does not support ordered turns.".into(),
+        });
+    }
+    // Only the tenor can distinguish a new edit from an authorized retry
+    // on an archived World. Check capability here, not the setCast hint.
+    if move_to.is_some() && controls.move_scene != Some(true) {
+        return Err(XrpcError::Protocol {
+            status: StatusCode::CONFLICT,
+            name: "SceneMoveUnavailable",
+            message: "This World does not support moving scenes.".into(),
         });
     }
     if characters.is_some() && controls.character_cast != Some(true) {
@@ -538,7 +640,7 @@ async fn require_scene_support(
 }
 
 async fn get_scene_controls(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
-    let (_, session) = state.auth.delegated_session(&caller, &input.headers).await?;
+    let session = delegated(&state, &caller, &input).await?;
     let [(name, world)] = input.params.as_slice() else {
         return Err(invalid("world is required and must be the only parameter"));
     };
@@ -549,10 +651,10 @@ async fn get_scene_controls(state: Arc<State>, caller: Caller, input: Input) -> 
     let token = state
         .auth
         .pds()
-        .service_token_by_ref(&session, target.audience(), GET_CONTROLS)
+        .service_token_by_ref(&session.reference, target.audience(), GET_CONTROLS)
         .await
         .map_err(pds_error)?;
-    let controls = scene_controls(&state, &target, &token, world).await?;
+    let controls = checked_controls(&state, &session, &target, &token, world).await?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
         Json(controls),
@@ -659,6 +761,43 @@ mod tests {
             }
             CastOrder::Canonical.normalize(&mut cast).unwrap();
             prop_assert!(cast.iter().eq(legacy));
+        }
+    }
+
+    /// Silently dropping a malformed move could commit just the cast edit.
+    /// Injecting an omitted axis could also change a retried operation.
+    #[test]
+    fn cast_edits_preserve_exact_placement_choices_or_reject_the_whole_change() {
+        let mut wire = json!({
+            "world":"did:web:world.test", "scene":"watch", "op":"move", "cast":[],
+            "swapRecord":atproto_dasl::cid::compute_cid(b"scene").to_string()
+        });
+        let round_trip = |body: &Value| {
+            let request = CastInput::deserialize(body).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), *body);
+        };
+        round_trip(&wire);
+        for placement in [
+            json!({"location":""}),
+            json!({"arc":"story"}),
+            json!({"location":"gate","arc":""}),
+        ] {
+            wire["moveTo"] = placement;
+            round_trip(&wire);
+        }
+        wire["moveToo"] = json!({"location":"gate"});
+        assert!(CastInput::deserialize(&wire).is_err());
+        wire.as_object_mut().unwrap().remove("moveToo");
+        for malformed in [
+            Value::Null,
+            json!({}),
+            json!(["gate", "story"]),
+            json!({"location":null, "arc":"story"}),
+            json!({"arc":"", "place":"gate"}),
+            json!({"location":"bad/key"}),
+        ] {
+            wire["moveTo"] = malformed;
+            assert!(CastInput::deserialize(&wire).is_err());
         }
     }
 

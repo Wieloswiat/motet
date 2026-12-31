@@ -1,0 +1,166 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.sceneTools",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Manage NPCs and roll requests in one open scene. The actor must match the authenticated caller. Changes require op, revision and sceneCid. Retry unchanged for current status. Neither a grant nor a prompt permits posting.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "scene", "membersOnly", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "assign", "revoke", "ask", "cancel", "decline", "check"],
+							"description": "Use target and card to assign, target and roll to ask, target to revoke or cancel, or prompt to decline. Check your grant or prompt or both. Any roll must match the checked prompt. Status takes no other fields."
+						},
+						"op": {
+							"type": "string",
+							"format": "tid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						},
+						"sceneCid": {
+							"type": "string",
+							"format": "cid"
+						},
+						"target": {
+							"type": "string",
+							"format": "did"
+						},
+						"card": {
+							"type": "string",
+							"format": "tid"
+						},
+						"roll": {
+							"type": "ref",
+							"ref": "at.motet.pilot.diceDefs#request"
+						},
+						"grant": {
+							"type": "string",
+							"format": "tid"
+						},
+						"prompt": {
+							"type": "string",
+							"format": "tid"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": [
+						"actor",
+						"world",
+						"scene",
+						"membersOnly",
+						"sceneCid",
+						"revision",
+						"canAssign",
+						"canAsk",
+						"grants",
+						"prompts"
+					],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"sceneCid": {
+							"type": "string",
+							"format": "cid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						},
+						"canAssign": {
+							"type": "boolean"
+						},
+						"canAsk": {
+							"type": "boolean"
+						},
+						"players": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "string",
+								"format": "did"
+							}
+						},
+						"cards": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.sceneToolDefs#card"
+							}
+						},
+						"grants": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.sceneToolDefs#grant"
+							}
+						},
+						"prompts": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.sceneToolDefs#prompt"
+							}
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "NotSupported"
+				}
+			]
+		}
+	}
+}

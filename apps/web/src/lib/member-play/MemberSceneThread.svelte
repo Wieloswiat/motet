@@ -4,11 +4,13 @@
 	import { playerDid, playerLabels } from '#lib/components/players.js';
 	import type { Filters } from '#lib/moderation/api.js';
 	import { visibility } from '#lib/moderation/reading.js';
+	import ReportDialog from '#lib/moderation/ReportDialog.svelte';
 	import SafePost from '#lib/moderation/SafePost.svelte';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import LaneFilter from './LaneFilter.svelte';
-	import { laterThan, type MemberScenePage, type Place } from './page.js';
+	import { laterThan, type MemberPlace, type MemberScenePage, type Place } from './page.js';
+	import PrivateFind from './PrivateFind.svelte';
 	import { privatePostText } from './prose/format.js';
 	import ThreadPost from './thread/ThreadPost.svelte';
 
@@ -41,6 +43,7 @@
 	} = $props();
 
 	const prefs = localPreferences();
+	const speakers = $derived([...(scene.memberRoles ?? []), ...(scene.memberHistory ?? [])]);
 
 	// Never use a new account to look up authors or display an already-open page.
 	const viewer = untrack(() => actor);
@@ -62,10 +65,45 @@
 	const unread = $derived(visible.findIndex(({ place }) => bookmark && laterThan(place, bookmark)));
 	const last = $derived(scene.places.at(-1)?.place);
 
+	const quote = $derived(
+		selection && !busy && !scene.archived && !scene.closed ? onquote : undefined
+	);
+
 	// A page or account change invalidates both the safety check and bylines immediately.
 	const scope = $derived({ actor, scene, selection });
 	let resolved = $state.raw<{ scope: typeof scope; labels: Map<string, string> }>();
 	const handles = $derived(resolved?.scope === scope ? resolved.labels : undefined);
+
+	function present(entry: MemberPlace, filters: Filters) {
+		if (entry.kind !== 'post') return;
+		const handle = handles?.get(entry.author);
+		const player = handle ? `@${handle}` : `Player …${entry.author.slice(-6)}`;
+
+		const role = speakers.find(
+			(speaker) => speaker.id === entry.memberCharacter && speaker.author === entry.author
+		)?.name;
+
+		const character =
+			entry.npcName &&
+			entry.npcAuthor &&
+			visibility(filters, { author: entry.npcAuthor, text: entry.npcName }) === 'show'
+				? entry.npcName
+				: role;
+
+		const item = {
+			author: entry.author,
+			text: filters.words.length
+				? `${character ?? ''} ${player} ${entry.author} ${privatePostText(entry.body)}`
+				: ''
+		};
+
+		// A one-time reveal grants neither quoting nor finding. Keep DIDs and raw
+		// formatting in the safety check, not in the searchable byline and prose.
+		const unmuted = visibility(filters, item) === 'show';
+		const find = unmuted ? { character, handle: handle && player, body: entry.body } : undefined;
+
+		return { entry, player, character: unmuted ? character : role, item, unmuted, find };
+	}
 
 	$effect(() => {
 		resolved = undefined;
@@ -87,48 +125,50 @@
 </script>
 
 {#snippet posts(filters: Filters)}
-	{#each visible as entry, index (`${entry.place.epoch}:${entry.place.seq}`)}
-		{#if index === unread}
-			<p class="unread" tabindex="-1" bind:this={marker}>Unread</p>
-		{:else if index}
-			<div class="m-divider__root" role="separator">
-				<span class="m-divider__line"></span><span class="m-divider__motif"></span><span
-					class="m-divider__line"
-				></span>
-			</div>
-		{/if}
-		{#if entry.kind === 'post'}
-			{@const handle = handles?.get(entry.author)}
-			{@const player = handle ? `@${handle}` : `Player …${entry.author.slice(-6)}`}
-			{@const character = scene.memberRoles?.find(
-				(role) => role.id === entry.memberCharacter && role.author === entry.author
-			)?.name}
-			{@const item = {
-				author: entry.author,
-				text: filters.words.length
-					? `${character ?? ''} ${player} ${entry.author} ${privatePostText(entry.body)}`
-					: ''
-			}}
-			<SafePost {...item}>
-				<!-- Revealing a muted post for reading doesn't make it quotable. -->
-				{@const unmuted = visibility(filters, item) === 'show'}
-				<ThreadPost
-					{entry}
-					{character}
-					{player}
-					{focus}
-					onquote={onquote && selection && !busy && !scene.archived && unmuted
-						? onquote
-						: undefined}
-					date={entry.createdAt && prefs.dateLabel(entry.createdAt)}
-				/>
-			</SafePost>
-		{:else}
-			<p class="m-field__help">Post unavailable.</p>
-		{/if}
-	{:else}
-		<p class="m-field__help">No posts in this lane on this page.</p>
-	{/each}
+	{@const rows = visible.map((entry) => ({ place: entry.place, row: present(entry, filters) }))}
+	{#key lane}
+		<PrivateFind
+			posts={rows.map(({ row }) => row?.find)}
+			enabled={!!selection && !!handles && !busy}
+		>
+			{#snippet children(match)}
+				{#each rows as { place, row }, index (`${place.epoch}:${place.seq}`)}
+					{#if index === unread}
+						<p class="unread" tabindex="-1" bind:this={marker}>Unread</p>
+					{:else if index}
+						<div class="m-divider__root" role="separator">
+							<span class="m-divider__line"></span><span class="m-divider__motif"></span><span
+								class="m-divider__line"
+							></span>
+						</div>
+					{/if}
+					{#if row}
+						{@const { entry, player, character, item, unmuted } = row}
+						<SafePost {...item}>
+							{@render match(index)}
+							<ThreadPost
+								{entry}
+								{character}
+								{player}
+								{focus}
+								{unmuted}
+								onquote={unmuted ? quote : undefined}
+								date={entry.createdAt && prefs.dateLabel(entry.createdAt)}
+							>
+								{#if unmuted && selection && !busy}
+									<ReportDialog {actor} subject={entry.author} privateRevision={filters.revision} />
+								{/if}
+							</ThreadPost>
+						</SafePost>
+					{:else}
+						<p class="m-field__help">Post unavailable.</p>
+					{/if}
+				{:else}
+					<p class="m-field__help">No posts in this lane on this page.</p>
+				{/each}
+			{/snippet}
+		</PrivateFind>
+	{/key}
 	{#if onmark && last && lane === 'both' && (!bookmark || unread >= 0)}
 		{@const through = last}
 		<button
@@ -159,7 +199,9 @@
 			<span class="m-meta"
 				><span class="m-icon m-icon--sm" aria-hidden="true">lock</span>Members only{scene.archived
 					? ' · World archived · read only'
-					: ''}</span
+					: scene.closed
+						? ' · Scene closed'
+						: ''}</span
 			>
 			{#if scene.places.length}
 				<button

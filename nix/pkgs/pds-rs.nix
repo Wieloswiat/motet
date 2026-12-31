@@ -36,10 +36,11 @@ craneLib.buildPackage (
   common
   // {
     inherit cargoArtifacts;
-    # See ADRs 0029 and 0030 for the two local patches.
+    # See ADRs 0029, 0030 and 0041 for the local patches.
     patches = [
       ../patches/player-portal.patch
       ../patches/player-reserved-handles.patch
+      ../patches/player-scene-consent.patch
     ];
     postPatch = ''
       substituteInPlace crates/atproto-pds/src/http/portal.rs \

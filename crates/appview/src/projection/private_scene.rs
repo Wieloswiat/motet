@@ -108,10 +108,17 @@ pub(crate) struct RefreshPlan {
     visible: usize,
 }
 
+// Read these fields from the authenticated World snapshot. Do not retain
+// private grant or request IDs in the projection or replay evidence.
+#[derive(Default)]
+pub(crate) struct Proof {
+    pub(crate) roll: Option<Roll>,
+    pub(crate) npc_grant: Option<String>,
+    pub(crate) roll_prompt: Option<String>,
+}
+
 impl RefreshPlan {
-    // Use this read's verified World bytes, not a second archive fetch or
-    // additional permanent facts about the roll. Never hydrate the lookahead.
-    pub(crate) fn rolls(&self, world: &VerifiedSceneRepo) -> Result<BTreeMap<Place, Roll>, RefreshError> {
+    pub(crate) fn proofs(&self, world: &VerifiedSceneRepo) -> Result<BTreeMap<Place, Proof>, RefreshError> {
         RepoScope::for_job(&self.audience, &self.audience.space.authority)
             .check(world)
             .map_err(|_| RefreshError::Unavailable)?;
@@ -123,7 +130,7 @@ impl RefreshPlan {
             .iter()
             .take(self.visible)
             .filter(|candidate| !candidate.closed)
-            .filter_map(|candidate| candidate.roll(world).map(|roll| (candidate.admission.place, roll)))
+            .filter_map(|candidate| candidate.proof(world).map(|proof| (candidate.admission.place, proof)))
             .collect())
     }
 }
@@ -642,7 +649,7 @@ impl PostObservation {
 }
 
 impl Candidate {
-    fn roll(&self, world: &VerifiedSceneRepo) -> Option<Roll> {
+    fn proof(&self, world: &VerifiedSceneRepo) -> Option<Proof> {
         let (_, key) = self.admission.uri.rsplit_once('/')?;
         let records = world.records();
         let index = records
@@ -653,14 +660,20 @@ impl Candidate {
             return None;
         }
         let decision: Admission = atproto_dasl::from_slice(&record.value).ok()?;
-        let roll = decision.roll?;
-        (roll.is_simple()
+        (decision.replaces.is_none()
+            && decision.previous_admission.is_none()
+            && !decision.extra.contains_key("labels")
+            && decision.scene == self.post.space.space_key.as_str()
             && decision.post.cid == self.cid
             && decision.post.uri == self.post.to_string()
             && decision.author == self.post.author_did
             && decision.place.epoch == i64::from(self.admission.place.epoch)
             && u64::try_from(decision.place.seq) == Ok(self.admission.place.seq))
-        .then_some(roll)
+        .then_some(Proof {
+            roll: decision.roll.filter(Roll::is_simple),
+            npc_grant: decision.npc_grant,
+            roll_prompt: decision.roll_prompt,
+        })
     }
 
     fn exact_post(&self) -> ExactPost {

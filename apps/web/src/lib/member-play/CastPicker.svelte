@@ -1,11 +1,14 @@
 <script lang="ts">
 	import { tick } from 'svelte';
+	import type { XrpcError } from '#lib/api.js';
+	import { playerDid } from '#lib/components/players.js';
 	import AccountPicker from '#lib/components/AccountPicker.svelte';
 	import CastMembers from './CastMembers.svelte';
 
 	let {
 		actor,
 		publicWorld,
+		privateScene,
 		opener,
 		reorderable = false,
 		fixedOpener = false,
@@ -17,6 +20,7 @@
 	}: {
 		actor: string;
 		publicWorld?: string;
+		privateScene?: { world: string; onfailure: (error?: XrpcError) => void; onArchive: () => void };
 		opener?: string;
 		reorderable?: boolean;
 		fixedOpener?: boolean;
@@ -28,6 +32,7 @@
 	} = $props();
 
 	let handles = $state<Record<string, string>>({});
+	const fieldId = $props.id();
 	let input = $state('');
 	let did = $state('');
 	let handle = $state('');
@@ -35,6 +40,13 @@
 
 	let announcement = $state('');
 	const firstMovable = $derived(fixedOpener ? 1 : 0);
+
+	$effect(() => {
+		if (privateScene && concealed) {
+			handles = {};
+			announcement = '';
+		}
+	});
 
 	async function move(button: HTMLButtonElement, index: number, to: number, player: string) {
 		if (disabled || !reorderable || index < firstMovable || to < firstMovable || to >= cast.length)
@@ -67,11 +79,25 @@
 		return true;
 	}
 
+	export function hasEntry() {
+		return !!input.trim();
+	}
+
 	// A form submission with a player still in the picker must not silently omit them.
 	export function includePlayer(): boolean {
 		issue = '';
 
 		if (!input.trim()) return true;
+
+		if (privateScene) {
+			if (!playerDid(input.trim())) {
+				issue = 'Enter a player DID or clear the field.';
+
+				return false;
+			}
+
+			did = input.trim();
+		}
 
 		if (!did) {
 			issue = 'Choose a player first, or clear the field.';
@@ -140,7 +166,27 @@
 		{/each}
 	</ul>
 	{#if reorderable}<span aria-live="polite" class="m-visually-hidden">{announcement}</span>{/if}
-	<AccountPicker {actor} {label} bind:input bind:did bind:handle {disabled} />
+	{#if privateScene}
+		<!-- A private cast entry never becomes a search query. -->
+		<div class="m-field__root">
+			<label class="m-field__label" for={fieldId}>{label}</label>
+			<div class="m-input__root">
+				<input
+					id={fieldId}
+					class="m-input__control"
+					bind:value={input}
+					autocomplete="off"
+					autocapitalize="none"
+					spellcheck="false"
+					maxlength="512"
+					placeholder="did:plc:…"
+					{disabled}
+				/>
+			</div>
+		</div>
+	{:else}
+		<AccountPicker {actor} {label} bind:input bind:did bind:handle {disabled} />
+	{/if}
 	{#if issue}<p role="alert">{issue}</p>{/if}
 	<button
 		type="button"
@@ -149,14 +195,18 @@
 		onclick={includePlayer}>Add to cast</button
 	>
 
-	{#if publicWorld && !disabled && cast.length < 100}
-		{#key `${actor}/${publicWorld}`}
-			<CastMembers {actor} world={publicWorld} {cast} {add} />
+	{@const world = privateScene?.world ?? publicWorld}
+	{#if world && !disabled && cast.length < 100}
+		{#key `${actor}/${world}`}
+			<CastMembers {actor} {world} {cast} {add} {privateScene} />
 		{/key}
 	{/if}
 {/if}
 
 <style>
+	input {
+		font-size: 16px;
+	}
 	ul {
 		display: grid;
 		gap: 4px;

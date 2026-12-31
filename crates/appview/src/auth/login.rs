@@ -42,7 +42,14 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.closeScene?aud=* ",
     "rpc:at.motet.pilot.play.getSceneControls?aud=* ",
     "rpc:at.motet.pilot.play.membership?aud=* ",
+    "rpc:at.motet.pilot.play.worldModeration?aud=* ",
+    "rpc:at.motet.pilot.play.campaign?aud=* ",
+    "rpc:at.motet.pilot.play.sceneTools?aud=* ",
+    "rpc:at.motet.pilot.play.gmRoles?aud=* ",
     "rpc:at.motet.pilot.play.manageCharacter?aud=* ",
+    "rpc:at.motet.pilot.play.characterReview?aud=* ",
+    "rpc:at.motet.pilot.play.memberActivity?aud=* ",
+    "rpc:at.motet.pilot.play.memberSceneEdit?aud=* ",
     "rpc:at.motet.pilot.play.memberCharacters?aud=* ",
     "rpc:at.motet.pilot.play.memberAway?aud=* ",
     "rpc:at.motet.pilot.play.memberLore?aud=* ",
@@ -51,6 +58,8 @@ pub const SCOPE: &str = concat!(
     "rpc:at.motet.pilot.play.away?aud=* ",
     "rpc:at.motet.pilot.play.sceneTurn?aud=* ",
     "rpc:at.motet.pilot.play.manageWorld?aud=* ",
+    "rpc:at.motet.pilot.play.convertWorld?aud=* ",
+    "rpc:at.motet.pilot.play.rosterConsent?aud=* ",
     "rpc:at.motet.pilot.play.deleteWorld?aud=* ",
     "rpc:at.motet.pilot.play.editLore?aud=* ",
     "rpc:at.motet.pilot.play.applications?aud=* ",
@@ -420,9 +429,12 @@ impl Client {
 
     pub(super) async fn reconsent_signing_key(&self, did: &str, pds: &str) -> Result<KeyData, Error> {
         let document = self.document(did).await?;
-        if pds_endpoint(&self.fetcher, &document)? != pds {
+        // This verifies a direct Space delegation from the pinned PDS, not an OAuth endpoint.
+        if named_pds(&document) != Some(pds) {
             return Err(Error::Invalid("the account's PDS has changed"));
         }
+        super::pds::validate_endpoint(&self.fetcher, pds)
+            .map_err(|_| Error::Invalid("the PDS endpoint is not permitted"))?;
         document
             .verification_method_multibase("atproto")
             .and_then(|key| atproto_identity::key::identify_key(key).ok())

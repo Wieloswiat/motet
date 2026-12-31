@@ -19,12 +19,18 @@ pub struct SubmitMembersPostInput {
     /// The author’s assigned role in a members-only scene. Only for in-character posts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_character: Option<String>,
+    /// On send only. The author’s exact NPC assignment instead of a character. In-character only. The post alone does not verify the assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc: Option<super::at_motet_pilot_scenetooldefs::Grant>,
     /// Required only for send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register: Option<String>,
     /// Optional only on send. Retry and status never accept fresh dice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<super::at_motet_pilot_dicedefs::Request>,
+    /// On send only. Explicitly answer this request with its exact roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_prompt: Option<String>,
     /// Required only for send: the same session’s ready post continuation. Neither retry nor status accepts a selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,

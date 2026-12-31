@@ -1,0 +1,71 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.worldModeration",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "List the players you can moderate here. Only the owner or a co-GM with moderation duties may suspend or reinstate play. Changes need the member, current revision and operation key. This does not change membership or access to existing posts.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "membersOnly", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "suspend", "reinstate"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"member": {
+							"type": "string",
+							"format": "did"
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.play.worldModeration#status"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

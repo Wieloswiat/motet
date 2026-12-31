@@ -4,13 +4,13 @@
 	"defs": {
 		"main": {
 			"type": "query",
-			"description": "The latest 500 eligible public admissions in Worlds you follow or have posted in, including followed scenes. A reply is to your exact admitted post in that scene. Player means visible posting history, not membership. Counts are unread across filters. Requires X-Motet-Account.",
+			"description": "The latest 500 eligible public admissions in Worlds you follow or have posted in, including followed scenes. A reply is to your exact admitted post in that scene. Optional public mentions only highlight existing items. Replies take precedence. Both count under needs; needsUnread omits read items. Player means visible posting history, not membership. Counts are unread across filters. Requires X-Motet-Account.",
 			"parameters": {
 				"type": "params",
 				"properties": {
 					"filter": {
 						"type": "string",
-						"enum": ["all", "needs", "player", "watching", "unread"]
+						"enum": ["all", "needs", "needsUnread", "player", "watching", "unread"]
 					},
 					"limit": {
 						"type": "integer",
@@ -84,7 +84,7 @@
 				},
 				"kind": {
 					"type": "string",
-					"enum": ["post", "reply"]
+					"enum": ["post", "reply", "mention"]
 				},
 				"role": {
 					"type": "string",

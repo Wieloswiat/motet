@@ -1,18 +1,21 @@
-//! Public character portraits. Only uploads use a player grant.
+//! Public portraits and post images. Only uploads use a player grant.
+
+use std::time::Duration;
 
 use atproto_client::client::DpopBody;
 use atproto_dasl::cid::{DaslCid, RAW_CODEC, compute_raw_cid};
 use atproto_oauth::scopes::ScopesSet;
-use motet_lexicons::{Blob, CidLink};
+use motet_lexicons::Blob;
 use motet_net::Fetcher;
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 
-use super::{Grant, PdsClient, PdsError, limits, method_url, resource_body, successful_body};
+use super::{Grant, PdsClient, PdsError, PreparedPublicPost, limits, method_url, resource_body, successful_body};
 use crate::auth::Server;
+use crate::post_images::Pending;
+use crate::post_images::jpeg::{MIME, blob as jpeg_blob};
 
 pub(crate) const MAX_PORTRAIT_BYTES: usize = 240_000;
-const MIME: &str = "image/jpeg";
 
 pub(crate) fn supports_portrait(blob: &Blob) -> bool {
     blob.kind == "blob"
@@ -25,17 +28,6 @@ pub(crate) fn supports_portrait(blob: &Blob) -> bool {
             .is_ok_and(|cid| cid.codec() == RAW_CODEC)
 }
 
-fn portrait(data: &[u8]) -> Blob {
-    Blob {
-        kind: "blob".into(),
-        reference: CidLink {
-            link: compute_raw_cid(data).to_string(),
-        },
-        mime_type: MIME.into(),
-        size: data.len() as u64,
-    }
-}
-
 fn confirmed(reply: &Value, expected: Blob) -> Result<Blob, PdsError> {
     // Never let the host substitute a different link or add fields to the player's record.
     if reply.get("blob") != Some(&json!(expected)) {
@@ -45,6 +37,21 @@ fn confirmed(reply: &Value, expected: Blob) -> Result<Blob, PdsError> {
 }
 
 impl PdsClient {
+    /// Use the same host and authorization as the post. Never refresh under the World fence.
+    pub(crate) async fn upload_post_image(
+        &self,
+        prepared: &PreparedPublicPost,
+        image: Pending,
+    ) -> Result<(), PdsError> {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            self.upload_portrait(&prepared.grant, image.into_bytes()),
+        )
+        .await
+        .map_err(|_| PdsError::Transport)??;
+        Ok(())
+    }
+
     pub(super) async fn upload_portrait(&self, grant: &Grant, data: Vec<u8>) -> Result<Blob, PdsError> {
         if data.is_empty() || data.len() > MAX_PORTRAIT_BYTES {
             return Err(PdsError::InvalidRequest);
@@ -53,7 +60,7 @@ impl PdsClient {
             return Err(PdsError::Status(StatusCode::FORBIDDEN));
         }
         let url = method_url(&self.fetcher, &grant.pds, "com.atproto.repo.uploadBlob")?;
-        let expected = portrait(&data);
+        let expected = jpeg_blob(&data);
         let body = DpopBody::Bytes {
             content_type: MIME,
             data,
@@ -67,7 +74,7 @@ impl PdsClient {
 
 impl Server {
     /// Resolve the author, not the viewer. Neither a session nor a browser header goes to the host.
-    pub(crate) async fn public_portrait(&self, author: &str, blob: &Blob) -> Result<Vec<u8>, PdsError> {
+    pub(crate) async fn public_jpeg(&self, author: &str, blob: &Blob) -> Result<Vec<u8>, PdsError> {
         if !supports_portrait(blob) {
             return Err(PdsError::InvalidRequest);
         }
@@ -123,13 +130,13 @@ mod tests {
     /// Trusting `uploadBlob` without checking the reply could publish an unrelated image.
     #[test]
     fn the_host_must_confirm_the_exact_uploaded_bytes_and_metadata() {
-        let expected = || portrait(b"portrait");
+        let expected = || jpeg_blob(b"portrait");
         let reply = json!({"blob":expected()});
         assert_eq!(confirmed(&reply, expected()).unwrap(), expected());
         for (field, value) in [
             ("size", json!(123)),
             ("mimeType", json!("text/html")),
-            ("ref", json!(portrait(b"switched").reference)),
+            ("ref", json!(jpeg_blob(b"switched").reference)),
             ("url", json!("https://example.invalid/image.jpg")),
         ] {
             let mut changed = reply.clone();
@@ -160,7 +167,7 @@ mod tests {
             );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = Fetcher::new(Policy::default().allow_private()).unwrap();
-        let mut blob = portrait(b"original");
+        let mut blob = jpeg_blob(b"original");
         assert_eq!(
             fetch_portrait(&client, &origin, AUTHOR, &blob).await.unwrap(),
             b"original"
@@ -171,7 +178,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            fetch_portrait(&client, &origin, AUTHOR, &portrait(b"switched"))
+            fetch_portrait(&client, &origin, AUTHOR, &jpeg_blob(b"switched"))
                 .await
                 .is_err()
         );

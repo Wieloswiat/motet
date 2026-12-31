@@ -5,8 +5,8 @@ import {
 } from '@motet/lexicons';
 import { decodeRoll, type RollResult } from '#lib/components/dice.js';
 import type { Filters } from '#lib/moderation/api.js';
-import { visibility } from '#lib/moderation/reading.js';
-import { isString } from '#lib/text.js';
+import { recordObject, visibility } from '#lib/moderation/reading.js';
+import { isString, nameTooLong } from '#lib/text.js';
 import { ownCharacter } from './[scene]/public-draft.js';
 
 export interface CastCharacter {
@@ -50,6 +50,8 @@ export interface PostView {
 	register: string;
 	createdAt: string;
 	characterKey?: string;
+	npc?: { author: string; name: string };
+	answeredRoll?: true;
 	roll?: RollResult;
 }
 
@@ -162,6 +164,28 @@ export function decodePost(post: at_motet_pilot_querydefs.AdmittedPost): PostVie
 
 	// Only the admission can supply a result. Ignore any claim inside value.
 	if (post.roll) content.roll = decodeRoll(post.roll) ?? undefined;
+
+	if (content.roll && post.answeredRoll === true) content.answeredRoll = true;
+
+	// The card owner is needed for blocks, never as the author of the post.
+	if (
+		value.register === 'in-character' &&
+		!('character' in value || 'memberCharacter' in value) &&
+		isString(post.npcName) &&
+		post.npcName.trim() &&
+		!nameTooLong(post.npcName) &&
+		!/\p{Cc}/u.test(post.npcName) &&
+		'npc' in value &&
+		recordObject(value.npc) &&
+		'author' in value.npc &&
+		isString(value.npc.author) &&
+		'controller' in value.npc &&
+		value.npc.controller === post.author &&
+		'name' in value.npc &&
+		value.npc.name === post.npcName
+	) {
+		content.npc = { author: value.npc.author, name: post.npcName };
+	}
 
 	if (
 		value.register === 'in-character' &&

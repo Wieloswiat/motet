@@ -92,6 +92,7 @@ async fn delete(state: Arc<State>, caller: Caller, input: Input) -> Result<Respo
         return Err(XrpcError::NotFound);
     }
 
+    super::records::check_publication(&state, &author, key).await?;
     let pds = state.auth.pds();
     let read = || pds.get_current_record_by_ref(&session, &author, POST, key);
     if let Some(current) = read().await.map_err(|_| uncertain())? {

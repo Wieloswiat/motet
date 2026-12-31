@@ -3,12 +3,12 @@
 use std::time::Duration;
 
 use atproto_dasl::{Cid, compute_cid_from_json};
-use atproto_lexicon::validation::syntax::validate_tid;
 use atproto_record::tid::Tid;
 use atproto_space::{RecordUri, SpaceUri};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{SecondsFormat, Utc};
 use motet_lexicons::at_motet_pilot_dicedefs::Request as RollRequest;
+use motet_lexicons::at_motet_pilot_scenetooldefs::Grant;
 use motet_xrpc::{Caller, XrpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,7 +22,9 @@ use crate::auth::{
 };
 use crate::private_spaces::credential::{ReaderError, SceneSelection};
 use crate::writes::client::{ClientError, Target};
+use crate::writes::post::choices::{self, decode_npc, decode_tid};
 use crate::writes::post::{Register, content, decode_roll};
+use crate::writes::world::scene_tools;
 
 use self::store::{Attempt, Claim, Journal};
 
@@ -44,10 +46,14 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(60);
 pub struct Draft {
     body: String,
     register: Register,
-    #[serde(default, rename = "memberCharacter", deserialize_with = "decode_character")]
+    #[serde(default, rename = "memberCharacter", deserialize_with = "decode_tid")]
     member_character: Option<String>,
     #[serde(default, deserialize_with = "decode_roll")]
     roll: Option<RollRequest>,
+    #[serde(default, deserialize_with = "decode_npc")]
+    npc: Option<Box<Grant>>,
+    #[serde(default, rename = "rollPrompt", deserialize_with = "decode_tid")]
+    roll_prompt: Option<String>,
 }
 
 impl std::fmt::Debug for Draft {
@@ -65,6 +71,9 @@ struct Pin {
     cid: String,
     created_at: String,
     register: Register,
+    // Body-free retries still need a host that understands both choices.
+    #[serde(default)]
+    tools: bool,
     op: Uuid,
 }
 
@@ -80,6 +89,7 @@ impl Pin {
             cid: record_cid(&record)?.to_string(),
             created_at,
             register: draft.register,
+            tools: choices::present(&record),
             // Client UUIDs are only session-local journal keys. The tenor's
             // operation namespace is shared by all sessions of that author.
             op: Uuid::now_v7(),
@@ -95,13 +105,15 @@ impl Pin {
     }
 }
 
-fn decode_character<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
-    let id = String::deserialize(input)?;
-    validate_tid(&id).map_err(|_| serde::de::Error::custom("invalid character ID"))?;
-    Ok(Some(id))
-}
-
-fn validate_send(body: &str, register: Register, character: Option<&str>) -> Result<(), XrpcError> {
+fn validate_send(
+    body: &str,
+    register: Register,
+    character: Option<&str>,
+    npc: Option<&Grant>,
+    roll: Option<&RollRequest>,
+    prompt: Option<&str>,
+) -> Result<(), XrpcError> {
+    choices::validate(register, character, npc, roll, prompt, true)?;
     if character.is_some() && register == Register::OutOfCharacter {
         return Err(XrpcError::InvalidRequest(
             "only in-character posts may use a role".into(),
@@ -121,6 +133,8 @@ impl Draft {
             &self.body,
             self.register,
             self.roll.as_ref(),
+            self.npc.as_deref(),
+            self.roll_prompt.as_deref(),
         );
         if let Some(id) = &self.member_character {
             record.insert("memberCharacter".into(), json!(id));
@@ -203,6 +217,7 @@ struct Binding<'a> {
 
 struct Request<'a> {
     state: &'a State,
+    headers: &'a HeaderMap,
     binding: Binding<'a>,
     journal: Journal<'a>,
     id: Uuid,
@@ -220,7 +235,8 @@ pub async fn send(
 ) -> Result<Progress, XrpcError> {
     bounded(Box::pin(async {
         let request = Request::new(state, caller, headers, id).await?;
-        request.send(selection, &draft).await
+        let progress = request.send(selection, &draft).await?;
+        request.release(progress).await
     }))
     .await
 }
@@ -231,10 +247,12 @@ pub async fn retry(state: &State, caller: &Caller, headers: &HeaderMap, id: Uuid
     bounded(Box::pin(async {
         let request = Request::new(state, caller, headers, id).await?;
         let previous = request.load().await?;
-        if previous.progress.final_result() || matches!(previous.progress, Progress::Prepared) {
-            return Ok(previous.progress);
-        }
-        request.run(None).await
+        let progress = if previous.progress.final_result() || matches!(previous.progress, Progress::Prepared) {
+            previous.progress
+        } else {
+            request.run(None).await?
+        };
+        request.release(progress).await
     }))
     .await
 }
@@ -243,7 +261,7 @@ pub async fn retry(state: &State, caller: &Caller, headers: &HeaderMap, id: Uuid
 pub async fn status(state: &State, caller: &Caller, headers: &HeaderMap, id: Uuid) -> Result<Progress, XrpcError> {
     bounded(Box::pin(async {
         let request = Request::new(state, caller, headers, id).await?;
-        request.load().await.map(|row| row.progress)
+        request.release(request.load().await?.progress).await
     }))
     .await
 }
@@ -255,7 +273,7 @@ async fn bounded<F: Future<Output = Result<Progress, XrpcError>>>(action: F) -> 
 }
 
 impl<'a> Request<'a> {
-    async fn new(state: &'a State, caller: &'a Caller, headers: &HeaderMap, id: Uuid) -> Result<Self, XrpcError> {
+    async fn new(state: &'a State, caller: &'a Caller, headers: &'a HeaderMap, id: Uuid) -> Result<Self, XrpcError> {
         let Caller::AppviewSession { did: author, .. } = caller else {
             return Err(XrpcError::AuthRequired);
         };
@@ -266,6 +284,7 @@ impl<'a> Request<'a> {
             .map_err(|error| consent_error(&error))?;
         Ok(Self {
             state,
+            headers,
             binding: Binding {
                 author,
                 provider,
@@ -279,16 +298,64 @@ impl<'a> Request<'a> {
         })
     }
 
+    // A grant can stay live as a saved account after another tab switches away.
+    async fn check_browser(&self) -> Result<(), XrpcError> {
+        let current = self
+            .state
+            .auth
+            .private_post_binding(self.headers, self.binding.author)
+            .await
+            .map_err(|error| consent_error(&error))?;
+        if current != (self.binding.session, self.binding.provider) {
+            return Err(XrpcError::AuthRequired);
+        }
+        Ok(())
+    }
+
+    async fn release(&self, progress: Progress) -> Result<Progress, XrpcError> {
+        self.check_browser().await?;
+        Ok(progress)
+    }
+
     async fn load(&self) -> Result<Attempt, XrpcError> {
-        self.journal
+        let attempt = self
+            .journal
             .load(&self.binding, self.id)
             .await
             .map_err(|error| journal_error(&error))?
-            .ok_or(XrpcError::NotFound)
+            .ok_or(XrpcError::NotFound)?;
+        if attempt.pin.tools {
+            self.pinned_author()?;
+        }
+        Ok(attempt)
+    }
+
+    fn pinned_author(&self) -> Result<(), XrpcError> {
+        if !crate::auth::matches_account(self.headers, self.binding.author, true) {
+            return Err(XrpcError::AuthRequired);
+        }
+        Ok(())
     }
 
     async fn send(&self, selection: &SceneSelection, draft: &Draft) -> Result<Progress, XrpcError> {
-        validate_send(&draft.body, draft.register, draft.member_character.as_deref())?;
+        validate_send(
+            &draft.body,
+            draft.register,
+            draft.member_character.as_deref(),
+            draft.npc.as_deref(),
+            draft.roll.as_ref(),
+            draft.roll_prompt.as_deref(),
+        )?;
+        if draft.npc.is_some() || draft.roll_prompt.is_some() {
+            self.pinned_author()?;
+        }
+        if draft
+            .npc
+            .as_ref()
+            .is_some_and(|grant| grant.controller != self.binding.author)
+        {
+            return Err(XrpcError::NotFound);
+        }
         let (session, space, generation) = selection.consent_target().ok_or(XrpcError::NotFound)?;
         if session != self.binding.session {
             return Err(XrpcError::NotFound);
@@ -298,6 +365,7 @@ impl<'a> Request<'a> {
             .load(&self.binding, self.id)
             .await
             .map_err(|error| journal_error(&error))?;
+        self.check_browser().await?;
         let accepted = if let Some(existing) = existing {
             existing
         } else {
@@ -351,6 +419,7 @@ impl<'a> Request<'a> {
         {
             return Ok(progress.clone());
         }
+        self.check_browser().await?;
         let space: SpaceUri = pin.space.parse().map_err(|_| unavailable())?;
         let target = self.tenor(&space).await?;
         if target.endpoint() != pin.tenor {
@@ -374,9 +443,10 @@ impl<'a> Request<'a> {
             .member_post_grant(self.binding.session, self.binding.author, self.binding.provider, &space)
             .await
             .map_err(|error| pds_error(&error))?;
+        self.check_browser().await?;
         let cid: Cid = pin.cid.parse().map_err(|_| unavailable())?;
         if matches!(progress, Progress::Prepared | Progress::WriteUnconfirmed)
-            && !self.confirm_write(claim, &grant, &space, &cid, record).await?
+            && !self.confirm_write(claim, &grant, &space, &target, &cid, record).await?
         {
             return Ok(Progress::WriteUnconfirmed);
         }
@@ -388,6 +458,7 @@ impl<'a> Request<'a> {
         claim: &Claim,
         grant: &MemberPostGrant<'_>,
         space: &SpaceUri,
+        target: &Target,
         cid: &Cid,
         record: Option<&Value>,
     ) -> Result<bool, XrpcError> {
@@ -402,13 +473,18 @@ impl<'a> Request<'a> {
             self.progress(claim, Progress::AwaitingAdmission).await?;
             return Ok(true);
         }
+        // Even a duplicate Send must only reconcile an uncertain NPC or
+        // prompted post. A missed read-back does not rule out a late write.
+        if prior && pin.tools {
+            return Ok(false);
+        }
         let Some(record) = record else { return Ok(false) };
         let reader = self
             .state
             .client
             .roster_client(self.state.auth.pds())
             .map_err(|_| unavailable())?;
-        reader
+        let author = reader
             .check_post_author(
                 &self.binding.session,
                 space,
@@ -418,15 +494,51 @@ impl<'a> Request<'a> {
             )
             .await
             .map_err(|error| reader_error(&error))?;
-        // If this marks an earlier miss, that request could still land. This
-        // call can only create the identical value at the identical key.
-        self.progress(claim, Progress::WriteUnconfirmed).await?;
+        self.before_create(
+            claim,
+            Box::pin(async {
+                if pin.tools {
+                    scene_tools::check(
+                        &self.state.pool,
+                        &self.state.auth,
+                        &self.state.client,
+                        &self.binding.session,
+                        target,
+                        self.binding.author,
+                        record,
+                        true,
+                    )
+                    .await?;
+                }
+                author.recheck().await.map_err(|error| reader_error(&error))
+            }),
+        )
+        .await?;
         grant
             .publish(&pin.rkey, *cid, record)
             .await
             .map_err(|error| pds_error(&error))?;
         self.progress(claim, Progress::AwaitingAdmission).await?;
         Ok(true)
+    }
+
+    async fn before_create(
+        &self,
+        claim: &Claim,
+        recheck: impl Future<Output = Result<(), XrpcError>>,
+    ) -> Result<(), XrpcError> {
+        self.check_browser().await?;
+        self.progress(claim, Progress::WriteUnconfirmed).await?;
+        let ready = match recheck.await {
+            Ok(()) => self.check_browser().await,
+            Err(error) => Err(error),
+        };
+        // We have not dispatched. Never clear a previous uncertainty: an
+        // earlier create can still arrive even after a read-back miss.
+        if ready.is_err() && matches!(claim.attempt.progress, Progress::Prepared) {
+            self.progress(claim, Progress::Prepared).await?;
+        }
+        ready
     }
 
     async fn admit(
@@ -437,10 +549,29 @@ impl<'a> Request<'a> {
         target: &Target,
     ) -> Result<Progress, XrpcError> {
         let pin = &claim.attempt.pin;
+        self.check_browser().await?;
+        if pin.tools {
+            scene_tools::require_support(
+                &self.state.auth,
+                &self.state.client,
+                &self.binding.session,
+                target,
+                self.binding.author,
+                true,
+            )
+            .await?;
+        }
         let token = grant.admission_token().await.map_err(|error| pds_error(&error))?;
         // The known decision remains visible even if confirmation fails after dispatch.
-        if !matches!(claim.attempt.progress, Progress::Admitted { .. }) {
+        let decided = matches!(claim.attempt.progress, Progress::Admitted { .. });
+        if !decided {
             self.progress(claim, Progress::AdmissionUnconfirmed).await?;
+        }
+        if let Err(error) = self.check_browser().await {
+            if !decided && !matches!(claim.attempt.progress, Progress::AdmissionUnconfirmed) {
+                self.progress(claim, Progress::AwaitingAdmission).await?;
+            }
+            return Err(error);
         }
         let uri = RecordUri::new(space.clone(), self.binding.author.into(), POST.into(), pin.rkey.clone());
         let request = json!({"op":pin.op,"world":space.space_did,"post":{"uri":uri.to_string(),"cid":pin.cid}});
@@ -523,7 +654,7 @@ fn reader_error(error: &ReaderError) -> XrpcError {
     match error {
         ReaderError::Session => XrpcError::AuthRequired,
         ReaderError::NotFound | ReaderError::Audience => XrpcError::NotFound,
-        ReaderError::ConsentRequired => consent_required(),
+        ReaderError::ConsentRequired | ReaderError::GrantChanged => consent_required(),
         _ => unavailable(),
     }
 }

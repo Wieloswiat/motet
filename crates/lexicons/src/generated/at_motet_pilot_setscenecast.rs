@@ -14,6 +14,9 @@ pub struct SetSceneCastInput {
     /// Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. Omit to keep the roles of remaining players. An empty array removes all roles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub characters: Option<Vec<String>>,
+    /// Optionally move this scene at the same time. Omit to keep its location and arc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_to: Option<Placement>,
     /// A caller-chosen operation ID, unique to this World and actor.
     pub op: String,
     pub scene: String,
@@ -31,6 +34,19 @@ pub struct SetSceneCastOutput {
     pub cid: String,
     pub scene: String,
     pub uri: String,
+    /// Fields this version of Motet doesn't know. Kept and written back unchanged.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Specify a location, arc or both. Use an active World catalogue ID to set a value or an empty string to clear it. An omitted field stays unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Placement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

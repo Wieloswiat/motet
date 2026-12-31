@@ -1,10 +1,8 @@
 <script lang="ts">
-	import { goto, onNavigate } from '$app/navigation';
-	import { resolve } from '$app/paths';
-	import { onDestroy, type Snippet } from 'svelte';
+	import type { Snippet } from 'svelte';
+	import { memberNavigation } from '#lib/activity/member-navigation.svelte.js';
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import type { HostedWorld } from '#lib/member-play/api.js';
-	import { prepareWorld } from '#lib/member-play/handoff.js';
 	import { membershipDirectory } from '#lib/member-play/MemberWorlds.svelte';
 
 	let {
@@ -17,57 +15,20 @@
 
 	const directory = membershipDirectory(() => account);
 	const page = $derived(directory.page);
-	let opening: ReturnType<typeof prepareWorld>;
-	let failed = $state(false);
+	const navigation = memberNavigation(() => account);
 
-	function cancel() {
-		opening?.cancel();
-		opening = undefined;
-		failed = false;
-	}
-
-	onDestroy(cancel);
-
-	// Home unmounts before the next page mounts. Release the choice only when
-	// SvelteKit commits this navigation, not while it loads or preloads a page.
-	onNavigate(({ type, to, shallow }) => {
-		if (
-			type === 'goto' &&
-			!shallow &&
-			to?.route.id === '/play/continue' &&
-			!to.url.search &&
-			!to.url.hash
-		) {
-			opening?.arrive();
-			opening = undefined;
-		} else cancel();
-	});
-
-	async function open(world: string) {
-		cancel();
-
-		if (!page?.worlds.some((entry) => entry.membersOnly && entry.did === world)) return;
-		const choice = prepareWorld(account, world);
-		opening = choice;
-
-		try {
-			await goto(resolve('/play/continue'), { refreshAll: true });
-		} catch {
-			if (opening === choice) failed = true;
-		} finally {
-			choice?.cancel();
-
-			if (opening === choice) opening = undefined;
-		}
+	function open(world: string) {
+		if (page?.worlds.some((entry) => entry.membersOnly && entry.did === world))
+			void navigation.open(world);
 	}
 
 	function load(next?: string) {
-		cancel();
+		navigation.cancel();
 		void directory.load(next);
 	}
 
 	function hide() {
-		cancel();
+		navigation.cancel();
 		directory.hide();
 	}
 </script>
@@ -115,7 +76,7 @@
 			>{directory.busy ? 'Cancel' : 'Hide memberships'}</button
 		>
 	{/if}
-	{#if page && failed}<span role="alert">Couldn’t open that World. Try again.</span>{/if}
+	{#if page && navigation.failed}<span role="alert">Couldn’t open that World. Try again.</span>{/if}
 </div>
 
 {@render children(page?.worlds, open)}

@@ -95,6 +95,7 @@ pub struct Hosting {
     hostname: String,
     members_world_writes: bool,
     operators: Vec<Did>,
+    pub(crate) conversion: Option<Arc<crate::conversion_key::Credential>>,
 }
 
 impl Hosting {
@@ -137,6 +138,7 @@ impl Hosting {
             hostname,
             members_world_writes: false,
             operators: Vec::new(),
+            conversion: None,
         })
     }
 
@@ -144,6 +146,13 @@ impl Hosting {
     #[must_use]
     pub fn with_members_world_writes(mut self, enabled: bool) -> Self {
         self.members_world_writes = enabled;
+        self
+    }
+
+    /// Enable owner conversion only with the key shared with the serving AppView.
+    #[must_use]
+    pub fn with_conversion_key(mut self, key: [u8; 32]) -> Self {
+        self.conversion = Some(Arc::new(crate::conversion_key::Credential::new(key)));
         self
     }
 

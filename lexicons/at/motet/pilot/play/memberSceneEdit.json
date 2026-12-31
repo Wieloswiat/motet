@@ -1,0 +1,164 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.play.memberSceneEdit",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "A current scene manager can inspect or edit one members-only scene. Only status omits op and swapRecord. Edits use the current scene CID. A retry requires identical input and returns current data.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["world", "scene", "generation", "action"],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "tid"
+						},
+						"generation": {
+							"type": "string",
+							"format": "tid",
+							"description": "The generation of the selected scene Space."
+						},
+						"action": {
+							"type": "string",
+							"enum": ["status", "set", "close", "reopen"]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"swapRecord": {
+							"type": "string",
+							"format": "cid"
+						},
+						"cast": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "string",
+								"format": "did"
+							},
+							"description": "All players in cast order, including the opener. Required only for set."
+						},
+						"retainedRoles": {
+							"type": "array",
+							"items": {
+								"type": "string",
+								"format": "tid"
+							},
+							"maxLength": 100,
+							"description": "Current assignments to keep unchanged. Required only for set. Pass an empty array to drop all current assignments."
+						},
+						"memberCharacters": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.worldDefs#memberSelection"
+							},
+							"maxLength": 100,
+							"description": "New assignments by exact character revision. Required only for set. Pass an empty array for no new assignments."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": [
+						"world",
+						"scene",
+						"generation",
+						"actor",
+						"sceneCid",
+						"cast",
+						"memberRoles",
+						"opener",
+						"closed",
+						"archived"
+					],
+					"properties": {
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "tid"
+						},
+						"generation": {
+							"type": "string",
+							"format": "tid",
+							"description": "The generation of the selected scene Space."
+						},
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"sceneCid": {
+							"type": "string",
+							"format": "cid"
+						},
+						"cast": {
+							"type": "array",
+							"maxLength": 100,
+							"items": {
+								"type": "string",
+								"format": "did"
+							},
+							"description": "All players in cast order, including the opener."
+						},
+						"memberRoles": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.worldDefs#memberRole"
+							},
+							"maxLength": 100,
+							"description": "Current character assignments. Each name is fixed at assignment."
+						},
+						"opener": {
+							"type": "string",
+							"format": "did"
+						},
+						"closed": {
+							"type": "boolean"
+						},
+						"archived": {
+							"type": "boolean"
+						},
+						"turnDays": {
+							"type": "integer",
+							"minimum": 3,
+							"maximum": 14,
+							"description": "Suggest turns in cast order with 3, 7 or 14 days per turn. Omit for free posting. A suggestion never prevents a post."
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key",
+							"description": "The acknowledged operation. Omitted for status."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Conflict",
+					"description": "The requested change no longer matches current state."
+				},
+				{
+					"name": "Forbidden",
+					"description": "The current account cannot perform this action."
+				},
+				{
+					"name": "NotSupported"
+				}
+			]
+		}
+	}
+}

@@ -21,6 +21,11 @@ pub struct MemberCharactersInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<super::at_motet_pilot_play_membercharacters::Portrait>,
+    /// On update, set true instead of sending a portrait to remove it. Omit both to keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_portrait: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<super::at_motet_pilot_character::Sheet>,

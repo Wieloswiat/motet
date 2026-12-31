@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { notation, rollRequest, type RollRequest } from './dice.js';
+	import DiceNotation from './DiceNotation.svelte';
+	import { notation, rollHelp, rollRequest, type RollRequest } from './dice.js';
 
 	let { roll = $bindable(), disabled }: { roll?: RollRequest; disabled: boolean } = $props();
 	const sizes = [2, 4, 6, 8, 10, 12, 20, 100];
@@ -37,8 +38,17 @@
 	{#if roll}
 		<span class="m-field__help" aria-live="polite">
 			{#if valid}Roll <strong>{notation(valid)}</strong> on admission
-			{:else}Use whole numbers: 1–20 dice, 2–1000 sides, modifier −1000 to +1000.{/if}
+			{:else}{rollHelp}{/if}
 		</span>
+		<DiceNotation
+			label="Type dice"
+			current={valid}
+			{disabled}
+			apply={(next) => {
+				custom = false;
+				roll = next;
+			}}
+		/>
 		<fieldset {disabled}>
 			<legend class="m-visually-hidden">Roll with this post</legend>
 			<label class="m-field__label"

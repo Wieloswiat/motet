@@ -93,7 +93,7 @@ async fn read_cutoff_hides_only_the_restricted_world_even_after_rebuild() {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store", "{path}");
     }
 
-    // Only the fixture advances past Closing. No owner operation enables this yet.
+    // Simulate the read barrier independently of the tenor handoff.
     sqlx::query("UPDATE service.public_post_cutoff SET reads_restricted = true WHERE world = $1")
         .bind(WORLD)
         .execute(&pool)
@@ -116,5 +116,56 @@ async fn read_cutoff_hides_only_the_restricted_world_even_after_rebuild() {
     };
     check().await;
     projection::rebuild(&pool, &archive).await.expect("offline rebuild");
+    check().await;
+}
+
+/// Editing a post into another World must not make a reply to the old pin
+/// public. Filtering by URI alone would hide the new conversation too.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn a_reply_cannot_carry_a_restricted_pin_through_another_public_world() {
+    let archive =
+        motet_appview::archive::Archive::new(std::sync::Arc::new(object_store::memory::InMemory::new()), "archive");
+    let (pool, archive, mut indexer, router) = super::setup_with(archive).await;
+    let answer = |cid: &str| {
+        let mut value = post_value(WORLD, SCENE, "Answer");
+        value["reply"] = json!({"uri": uri(AUTHOR, POST, "p"), "cid": cid});
+        value
+    };
+    indexer
+        .ingest(&[
+            scene(SCENE),
+            post("p", 1, "old", post_value(OTHER, SCENE, "Old")),
+            post_edit("p", 2, "current", post_value(WORLD, SCENE, "Question")),
+            admission("a", "p", "current", AUTHOR, SCENE, 0, 1),
+            post("q", 3, "copied", answer("old")),
+            admission("b", "q", "copied", AUTHOR, SCENE, 0, 2),
+            post("r", 4, "allowed", answer("current")),
+            admission("c", "r", "allowed", AUTHOR, SCENE, 0, 3),
+        ])
+        .await
+        .unwrap();
+    let copied = version(AUTHOR, POST, "q", "copied");
+    let visible = version(AUTHOR, POST, "r", "allowed");
+    let search = "/xrpc/at.motet.pilot.search?kind=posts&q=Answer";
+    assert_eq!(ok(&router, &copied).await["value"], answer("old"));
+    assert_eq!(ok(&router, search).await["hits"].as_array().unwrap().len(), 2);
+    sqlx::query("INSERT INTO service.public_post_cutoff(world,started,reads_restricted) VALUES ($1,'{}',true)")
+        .bind(OTHER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let check = async || {
+        assert_eq!(query(&router, &copied).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(ok(&router, &visible).await["value"], answer("current"));
+        let page = ok(&router, &scene_path("&cursor=0:1&limit=1")).await;
+        assert_eq!(page["posts"][0]["cid"], "allowed");
+        assert!(page.get("cursor").is_none());
+        let hits = ok(&router, search).await;
+        assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(hits["hits"][0]["uri"], uri(AUTHOR, POST, "r"));
+    };
+    check().await;
+    projection::rebuild(&pool, &archive).await.unwrap();
     check().await;
 }

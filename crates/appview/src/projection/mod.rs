@@ -34,7 +34,7 @@ pub(crate) mod private_scene;
 pub(crate) use private::selective::{RetentionPermit, RetentionPlan};
 
 /// Bump with any change to `schema.sql` or to what [`apply`] writes.
-pub const PROJECTION_VERSION: i32 = 12;
+pub const PROJECTION_VERSION: i32 = 14;
 
 /// The schema the API reads.
 pub const LIVE: &str = "projection";
@@ -325,14 +325,11 @@ async fn apply_record(
         Action::Delete => {
             // A deletion can arrive after a newer version has replaced it.
             if matches!(e.collection.as_str(), Post::NSID | Page::NSID | WorldConfig::NSID) {
-                sqlx::query(
-                    "INSERT INTO version_deletions AS d (uri, rev) VALUES ($1, $2) \
-                     ON CONFLICT (uri) DO UPDATE SET rev = excluded.rev WHERE d.rev < excluded.rev",
-                )
-                .bind(&uri)
-                .bind(&e.rev)
-                .execute(&mut *conn)
-                .await?;
+                sqlx::query("INSERT INTO version_deletions (uri, rev) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                    .bind(&uri)
+                    .bind(&e.rev)
+                    .execute(&mut *conn)
+                    .await?;
             }
             (None, None)
         }
@@ -345,9 +342,11 @@ async fn apply_record(
             let cid = e.cid.as_deref().ok_or_else(|| malformed("a CID"))?;
             let record = e.record.as_ref().ok_or_else(|| malformed("a record"))?;
             sqlx::query(
-                "INSERT INTO observed_versions AS v (uri, cid, rev, record, first_seq) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (uri, cid) DO UPDATE SET rev = excluded.rev WHERE v.rev < excluded.rev",
+                "INSERT INTO observed_versions AS v (uri, cid, rev, record, first_seq, first_rev) \
+                 VALUES ($1, $2, $3, $4, $5, $3) \
+                 ON CONFLICT (uri, cid) DO UPDATE SET rev = greatest(v.rev, excluded.rev), \
+                     first_rev = least(v.first_rev, excluded.rev) \
+                 WHERE excluded.rev NOT BETWEEN v.first_rev AND v.rev",
             )
             .bind(&uri)
             .bind(cid)

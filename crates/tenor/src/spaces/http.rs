@@ -664,6 +664,20 @@ impl Op for ReadRepo {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<Response, XrpcError> {
         check_repo(txn, &self.credential).await?;
+        // A new reader of the roster can download the live snapshot. Older
+        // operations, even without values, include DIDs of former players.
+        if let ReadKind::Ops { cursor, .. } = &self.kind
+            && self.space.space_type.as_str() == super::MEMBERS
+            && let Some(active) = crate::world::conversion(txn, &self.repo)
+                .await
+                .map_err(space_error)?
+                .and_then(|receipt| receipt.activation)
+            && cursor
+                .as_ref()
+                .is_none_or(|c| c.rev < active.roster_since || (c.rev == active.roster_since && c.idx != u32::MAX))
+        {
+            return Err(invalid_cursor());
+        }
         let mac = match &self.kind {
             ReadKind::Repo | ReadKind::Commit | ReadKind::Ops { .. } => Some(
                 credentials::response_secret(txn, &self.headers, &self.credential, MacProfile::Commit)
@@ -1027,7 +1041,12 @@ impl Authority {
 
     async fn check(&self, txn: &Txn<'_>) -> Result<Policy, XrpcError> {
         // Private roster and cast changes must use Motet's invitation-aware methods.
-        if self.invited {
+        if self.invited
+            || crate::world::conversion(txn, &self.world)
+                .await
+                .map_err(space_error)?
+                .is_some()
+        {
             super::require_public_scenes(txn, &self.world)
                 .await
                 .map_err(space_error)?;

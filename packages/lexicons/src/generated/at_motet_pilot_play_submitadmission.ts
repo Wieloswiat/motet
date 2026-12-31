@@ -8,6 +8,10 @@ export interface SubmitAdmissionInput {
   /** Caller-chosen operation ID, unique for this author; a retry must use the same ID and input. */
   op: string;
   post: com_atproto_repo_strongref.StrongRef;
+  /** On a public edit, the exact World admission this edit supersedes. */
+  previousAdmission?: com_atproto_repo_strongref.StrongRef;
+  /** For a public edit, supply this, previousAdmission and replaces together. This is the complete previous post, including $type and any unknown fields. Its CID must match replaces. Only the body can change. Omit any roll from the new post. */
+  previousPost?: unknown;
   /** For an edit, the previously admitted version this replaces. */
   replaces?: string;
   world: string;

@@ -409,7 +409,12 @@ it('opens with just the selected members and the manual player in the chosen ord
 		expect(request.headers.get('X-Motet-Account')).toBe(owner.did);
 	}
 
-	expect(await requests[0].json()).toEqual({ actor: owner.did, world, action: 'status' });
+	expect(await requests[0].json()).toEqual({
+		actor: owner.did,
+		world,
+		action: 'status',
+		membersOnly: false
+	});
 	expect(await requests[1].json()).toEqual({ action: 'labels', dids: [guest.did, unpicked] });
 	expect(await requests[2].json()).toEqual({
 		world,

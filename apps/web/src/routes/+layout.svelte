@@ -29,6 +29,7 @@
 			{#key page.url.pathname}
 				<WorldSwitcher
 					actor={data.session?.did}
+					memberPlayEnabled={data.memberPlayEnabled && page.route.id !== '/play/continue'}
 					current={page.route.id?.startsWith('/w/') ? page.data.world : undefined}
 				/>
 			{/key}

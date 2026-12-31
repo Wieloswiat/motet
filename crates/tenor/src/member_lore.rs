@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::authorization::Actor;
+use crate::gm_roles::{self, Duty};
 use crate::member_overview::table;
 use crate::shard::{Handle, Op, Txn};
 use crate::spaces::{self, SpaceError};
@@ -82,17 +83,23 @@ impl Op for Lore {
         // A read token could otherwise be used again for an edit.
         actor.consume(txn).await?;
         let settings = table(txn, &actor).await?;
-        let may_edit = settings.owner && actor.member_can_rpc(txn, spaces::OWNER_ROLE, NSID).await?;
+        let may_edit = gm_roles::can_rpc(txn, &actor, Duty::Lore, NSID).await?;
         if request.op.is_some() && !may_edit {
             return Err(SpaceError::NotAuthorized);
         }
         let archived = settings.details.config.and_then(|config| config.archived);
         let mut tree = Tree::load(txn, world).await?;
-        let current = if request.op.is_some() {
+        let (current, previous, more) = if request.op.is_some() {
             world::require_writable(txn, world).await?;
-            tree.change(txn, &actor, request).await?
+            (tree.change(txn, &actor, request).await?, None, None)
+        } else if request.action == "history" {
+            let current = tree.reviewed(txn, world, &request).await?;
+            let key = keys::member_lore_history(world, &current.page);
+            let history = History::load(txn, &key, &current).await?;
+            let (previous, more) = history.before(request.before.as_deref())?;
+            (Some(current), previous, Some(more))
         } else {
-            tree.read(txn, world, &request).await?
+            (tree.read(txn, world, &request).await?, None, None)
         };
         Ok(MemberLoreOutput {
             world: world.to_string(),
@@ -101,6 +108,8 @@ impl Op for Lore {
             archived,
             pages: tree.pages,
             current,
+            previous,
+            more,
             extra: serde_json::Map::new(),
         })
     }
@@ -136,6 +145,78 @@ fn open_page(txn: &Txn<'_>, key: &[u8], value: &[u8], summary: &Summary) -> Resu
     Ok(entry)
 }
 
+// One sealed row per live page. No version lookup can bypass the live
+// page check or bring back a deleted page from the log.
+#[derive(Default, Deserialize, Serialize)]
+struct History(Vec<Entry>);
+
+impl History {
+    const LIMIT: usize = 8;
+
+    async fn load(txn: &Txn<'_>, key: &[u8], current: &Entry) -> Result<Self, SpaceError> {
+        let Some(value) = txn.get(key).await? else {
+            return Ok(Self::default());
+        };
+        let history: Self = spaces::decode(&txn.open_application(key, &value)?)?;
+        if history.0.len() > Self::LIMIT
+            || !history.0.is_sorted_by(|a, b| a.revision < b.revision)
+            || history.0.iter().any(|entry| !entry.historical_version_of(current))
+        {
+            return Err(SpaceError::Conflict);
+        }
+        Ok(history)
+    }
+
+    fn before(mut self, cursor: Option<&str>) -> Result<(Option<Entry>, bool), SpaceError> {
+        if let Some(id) = cursor {
+            let position = self
+                .0
+                .iter()
+                .position(|v| v.revision == id)
+                .ok_or(SpaceError::Conflict)?;
+            if position == 0 {
+                return Err(SpaceError::Conflict);
+            }
+            self.0.truncate(position);
+        }
+        Ok((self.0.pop(), !self.0.is_empty()))
+    }
+
+    async fn prepare(
+        txn: &Txn<'_>,
+        world: &Did,
+        current: Entry,
+        request: &MemberLoreInput,
+    ) -> Result<Option<(Vec<u8>, Self)>, SpaceError> {
+        // Only the writer of the outgoing version could choose to keep it.
+        // Never backfill earlier pages based on the incoming edit's choice.
+        let keep = current.keep_version == Some(true);
+        if request.action == "delete" || (!keep && request.source.is_none()) {
+            return Ok(None);
+        }
+        let key = keys::member_lore_history(world, &current.page);
+        let mut history = Self::load(txn, &key, &current).await?;
+        if let Some(source) = &request.source {
+            let content = request.content.as_ref().ok_or(SpaceError::Conflict)?;
+            if !history
+                .0
+                .iter()
+                .any(|v| &v.revision == source && v.has_content(content))
+            {
+                return Err(SpaceError::Conflict);
+            }
+        }
+        if !keep {
+            return Ok(None);
+        }
+        if history.0.len() == Self::LIMIT {
+            history.0.remove(0);
+        }
+        history.0.push(current);
+        Ok(Some((key, history)))
+    }
+}
+
 impl Tree {
     async fn load(txn: &Txn<'_>, world: &Did) -> Result<Self, SpaceError> {
         let key = keys::member_lore_index(world);
@@ -161,6 +242,15 @@ impl Tree {
         let key = keys::member_lore_page(world, page);
         let value = txn.get(&key).await?.ok_or(SpaceError::Conflict)?;
         open_page(txn, &key, &value, summary)
+    }
+
+    async fn reviewed(&self, txn: &Txn<'_>, world: &Did, request: &MemberLoreInput) -> Result<Entry, SpaceError> {
+        let page = request.page.as_deref().ok_or(SpaceError::Conflict)?;
+        let current = self.get(txn, world, page).await?;
+        if Some(&current.revision) != request.revision.as_ref() {
+            return Err(SpaceError::Conflict);
+        }
+        Ok(current)
     }
 
     async fn read(
@@ -226,26 +316,32 @@ impl Tree {
                 _ => Err(SpaceError::Conflict),
             };
         }
-        if let Some(id) = &request.page {
-            let previous = self.get(txn, world, id).await?;
-            if Some(&previous.revision) != request.revision.as_ref() {
-                return Err(SpaceError::Conflict);
-            }
-        }
         let create = request.action == "create";
+        let history = if create {
+            None
+        } else {
+            let current = self.reviewed(txn, world, &request).await?;
+            History::prepare(txn, world, current, &request).await?
+        };
         let (page, entry) = self.apply(request)?;
         // Validate the prospective tree before writing any part of the edit.
         if !Summary::valid_tree(&self.pages) {
             return Err(SpaceError::Conflict);
         }
         let target = keys::member_lore_page(world, &page);
-        if create && txn.get(&target).await?.is_some() {
+        if create
+            && (txn.get(&target).await?.is_some() || txn.get(&keys::member_lore_history(world, &page)).await?.is_some())
+        {
             return Err(SpaceError::Conflict);
         }
         if let Some(current) = &entry {
             put(txn, target, current)?;
+            if let Some((history_key, versions)) = history {
+                put(txn, history_key, &versions)?;
+            }
         } else {
             txn.delete(target);
+            txn.delete(keys::member_lore_history(world, &page));
         }
         put(txn, keys::member_lore_index(world), self)?;
         let revision = entry.as_ref().map(|e| e.revision.clone());
@@ -273,6 +369,7 @@ impl Tree {
             links: content.links,
             stub: content.body.trim().is_empty(),
             matches: true,
+            keep_version: request.keep_version,
             body: content.body,
             info: content.info,
             extra: content.extra,

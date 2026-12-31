@@ -13,9 +13,12 @@ fn owner_reentry_returns_to_the_requesting_screen_without_leaking_a_receipt_to_p
     let setup = Intent::from_created_world(owner, attempt, world, None).unwrap();
     let restored: Target = serde_json::from_value(serde_json::to_value(play.target).unwrap()).unwrap();
     assert_eq!(restored.space(), setup.target.space());
+    let delegate = Target::DelegateOpen(members(world).unwrap());
     for status in ["granted", "denied", "retry"] {
-        let url = restored.resume(origin, attempt, status).unwrap();
-        assert_eq!(url.as_str(), format!("{origin}/play/continue?consent={status}"));
+        for target in [&restored, &delegate] {
+            let url = target.resume(origin, attempt, status).unwrap();
+            assert_eq!(url.as_str(), format!("{origin}/play/continue?consent={status}"));
+        }
         let setup_url = setup.target.resume(origin, attempt, status).unwrap();
         assert_eq!(setup_url.path(), "/new-world");
         assert!(

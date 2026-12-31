@@ -95,7 +95,7 @@ impl PrivateRequest {
 
     async fn prior(&self, txn: &mut Txn<'_>) -> Result<Option<Outcome>, AdmitError> {
         self.actor.check_unused(txn).await?;
-        let known = receipt(txn, &self.actor, &self.request.op, &self.request.post, None)?;
+        let known = receipt(txn, &self.actor, &self.request, None)?;
         if known.is_some() {
             self.actor.consume(txn).await?;
         } else {
@@ -128,10 +128,11 @@ pub(crate) async fn admit_private(
     // The decision already committed. A timeout neither cancels a queued
     // operation nor proves it did not publish. The background publisher can
     // recover it even if this caller leaves before enqueuing the completion.
-    let published = match tokio::time::timeout(PUBLICATION_WAIT, shard.run(publication)).await {
-        Ok(result) => result.map_err(PublicationError::from)??,
-        Err(_) => false,
-    };
+    // A timeout can also mean the writer never checked release authority.
+    let published = tokio::time::timeout(PUBLICATION_WAIT, shard.run(publication))
+        .await
+        .map_err(|_| AdmitError::PrivateUnconfirmed)?
+        .map_err(PublicationError::from)??;
     Ok((decision, published))
 }
 
@@ -146,17 +147,24 @@ impl Op for CompletePublication {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<bool, AdmitError> {
         let private = self.private;
-        let (state, _) = private.authorized(txn).await?;
-        private.actor.check_fresh(txn).await?;
+        let (state, _) = private
+            .authorized(txn)
+            .await
+            .map_err(|_| AdmitError::PrivateUnconfirmed)?;
+        private
+            .actor
+            .check_fresh(txn)
+            .await
+            .map_err(|_| AdmitError::PrivateUnconfirmed)?;
         let inconsistent = || PublicationError::Invariant("matching private admission decision missing");
-        let decided = receipt(txn, &private.actor, &private.request.op, &private.request.post, None)
-            .map_err(|_| inconsistent())?;
+        let decided = receipt(txn, &private.actor, &private.request, None).map_err(|_| inconsistent())?;
         if !matches!(decided, Some(Outcome::Admitted(admitted)) if admitted == self.admission) {
             return Err(inconsistent().into());
         }
         match publication::complete_private(txn, &private.request.op, &self.admission, &state).await {
             Ok(()) => Ok(true),
-            Err(PublicationError::PredecessorUnpublished | PublicationError::StaleAudience) => Ok(false),
+            Err(PublicationError::PredecessorUnpublished) => Ok(false),
+            Err(PublicationError::StaleAudience) => Err(AdmitError::PrivateUnconfirmed),
             Err(error) => Err(error.into()),
         }
     }
@@ -332,20 +340,22 @@ impl Op for Decide {
         if scene.characters.is_some() || !motet_lexicons::valid_member_roles(roles, &scene.cast) {
             return Err(AdmitError::PrivateReadInvariant);
         }
-        let valid_character = self.fetched.character.is_none()
+        let mut fetched = self.fetched;
+        let own_role = fetched.character.is_none()
             && motet_lexicons::valid_member_character(
                 post.author.as_str(),
-                &self.fetched.register,
-                self.fetched.member_character.as_deref(),
+                &fetched.register,
+                fetched.member_character.as_deref(),
                 roles,
             );
+        let valid_character =
+            (own_role || fetched.public.npc.is_some()) && fetched.valid_choices(txn, &post.post, true).await?;
         let outcome = txn
             .command_with_post(
                 private.actor.world.clone(),
                 private.request.op,
-                command(post, None, valid_character),
-                self.fetched.roll.as_ref(),
-                Some(&self.fetched.register),
+                command(post, valid_character),
+                fetched.take_effects(),
             )
             .await?
             .map_err(AdmitError::Rejected)?;

@@ -16,12 +16,16 @@ export default defineConfig({
 	globalSetup: './e2e/preview-ready.ts',
 	testDir: 'e2e',
 	testMatch: '**/*.e2e.ts',
-	reporter: [['list'], ['html', { open: 'never' }]],
+	// The HTML report includes filled values even on success. A failure's
+	// error-context.md can contain a snapshot even when tracing is off.
+	reporter: [['./e2e/journey-reporter.ts']],
+	preserveOutput: 'never',
 	use: {
 		baseURL,
 		colorScheme: 'light',
-		trace: 'retain-on-failure',
-		screenshot: 'only-on-failure',
+		trace: 'off',
+		screenshot: 'off',
+		video: 'off',
 		launchOptions: { executablePath }
 	}
 });

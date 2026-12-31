@@ -1,5 +1,9 @@
 <script lang="ts">
 	import { byteLength } from '#lib/text.js';
+	import SceneTools from '#lib/scene-tools/SceneTools.svelte';
+	import { sceneChoices } from '#lib/scene-tools/choices.svelte.js';
+	import PlayerNotes from '#lib/notes/PlayerNotes.svelte';
+	import ReferenceDrawer from '#lib/writing-reference/ReferenceDrawer.svelte';
 	import DraftControls from './DraftControls.svelte';
 	import PrivateEditor from './prose/PrivateEditor.svelte';
 	import type { Place } from './api.js';
@@ -21,25 +25,33 @@
 
 	let {
 		actor,
+		world,
 		selection,
+		readSelection,
 		memberRoles,
 		archived = false,
+		closed = false,
 		readerBusy = false,
 		concealed: hidden = false,
 		protectedDraft = false,
 		pausedSelection,
 		onsenderror,
+		onNotesDenied,
 		onrefresh
 	}: {
 		actor: string;
+		world?: string;
 		selection: string | null;
+		readSelection?: string;
 		memberRoles?: MemberRole[];
 		archived?: boolean;
+		closed?: boolean;
 		readerBusy?: boolean;
 		concealed?: boolean;
 		protectedDraft?: boolean;
 		pausedSelection?: string;
 		onsenderror?: (selection: string, code: string, status: number) => void;
+		onNotesDenied?: () => void;
 		onrefresh?: (place?: Place) => Promise<void>;
 	} = $props();
 
@@ -49,7 +61,23 @@
 	let roll = $state<RollRequest>();
 	let register = $state<Register>('in-character');
 	let character = $state('');
+	let sceneTools = $state<SceneTools>();
+
+	const choices = sceneChoices(
+		() => register === 'in-character',
+		() => (character = ''),
+		() => (roll = undefined)
+	);
+
 	const roles = $derived(memberRoles?.filter((role) => role.author === actor) ?? []);
+
+	const speaker = $derived(
+		roles.length === 1 ? roles[0].id : roles.find(({ id }) => id === character)?.id
+	);
+
+	let previousSpeaker: string | undefined;
+	let recast = $state(false);
+	const reviewChoices = $derived(recast || choices.removed);
 	let sent = $state.raw<PostDraft | null>(null);
 	let sentSelection = $state<string | null>(null);
 	let progress = $state.raw<AuthorProgress | null>(null);
@@ -58,13 +86,16 @@
 	let abandon = $state(false);
 	let editor = $state<PrivateEditor>();
 	let drafts = $state<DraftControls>();
+	let notes = $state<PlayerNotes>();
+	let noteScope = $state.raw<{ id: string; world: string }>();
 	let active = true;
 	let previousSelection = $state<string | null>(null);
 
 	const viewer = untrack(() => actor);
 	const concealed = $derived(hidden || actor !== viewer);
-	const canWrite = $derived(!!selection && !archived && !concealed);
-	const draftText = $derived(recovery || (selection && archived ? body : ''));
+	const readOnly = $derived(archived || closed);
+	const canWrite = $derived(!!selection && !readOnly && !concealed);
+	const draftText = $derived(recovery || (selection && readOnly ? body : ''));
 	const confirmLeave = guardProse(() => !!recovery || (!!body.trim() && !drafts?.matches(body)));
 
 	// Keep only the writer's text. A new selection cannot inherit a sendable draft.
@@ -76,8 +107,12 @@
 		return !!recovery;
 	}
 
+	export function canLeaveNotes(): boolean {
+		return !notes || notes.canLeave();
+	}
+
 	export function canLeave(): boolean {
-		if (!confirmLeave()) return false;
+		if (!confirmLeave() || !canLeaveNotes()) return false;
 		// Cancelling a scene choice can await a reply before the editor unmounts.
 		drafts?.clear();
 
@@ -85,7 +120,7 @@
 	}
 
 	export function isBusy(): boolean {
-		return busy || !!drafts?.isBusy();
+		return busy || !!drafts?.isBusy() || !!sceneTools?.isBusy() || !!notes?.isBusy();
 	}
 
 	function ready(): boolean {
@@ -114,7 +149,7 @@
 	const refusal: Record<Refusal, string> = {
 		UnknownScene: 'This scene is no longer available.',
 		SceneClosed: 'This scene is closed.',
-		InvalidCharacter: 'Choose a character assigned to you in this scene.',
+		InvalidCharacter: 'Check the speaker and any requested roll before trying again.',
 		NotInCast: 'Only cast members can post in this scene.',
 		Suspended: 'This account cannot post in this World right now.',
 		AlreadyAdmitted: 'This version can’t be submitted again.',
@@ -150,7 +185,8 @@
 			!issue &&
 			sent !== null &&
 			sent.selection === selection &&
-			(progress?.status === 'prepared' || progress?.status === 'writeUnconfirmed')
+			(progress?.status === 'prepared' ||
+				(progress?.status === 'writeUnconfirmed' && !sent.npc && !sent.rollPrompt))
 	);
 
 	onMount(() => {
@@ -161,12 +197,39 @@
 		active = false;
 	});
 
+	$effect.pre(() => {
+		if (!canWrite) choices.clear(true);
+	});
+
+	// A recast can replace an explicit choice with a single character or narration.
+	// Remember the speaker across a pause, but never change a frozen send.
+	$effect.pre(() => {
+		if (!selection || concealed) return;
+
+		const changed = previousSpeaker !== speaker;
+		previousSpeaker = speaker;
+
+		if (roles.length > 1) return;
+		character = '';
+
+		if (
+			changed &&
+			selection === previousSelection &&
+			register === 'in-character' &&
+			!choices.npc &&
+			body.trim()
+		)
+			recast = true;
+	});
+
 	$effect(() => {
 		// A failed page read hides the editor without authorizing another send.
 		const target = selection ?? pausedSelection ?? null;
 
 		if (target === untrack(() => previousSelection)) return;
 		previousSelection = target;
+		recast = false;
+		choices.clear();
 		body = '';
 		register = 'in-character';
 		character = '';
@@ -175,6 +238,18 @@
 		sentSelection = null;
 
 		if (!attempt) issue = '';
+	});
+
+	// The portal briefly removes the World while confirming access again. Keep the
+	// editor mounted for that choice only, and never show it without a fresh match.
+	$effect(() => {
+		const target = selection ?? pausedSelection;
+
+		if (concealed || !target) noteScope = undefined;
+		else if (world && selection) {
+			if (noteScope?.id !== selection || noteScope.world !== world)
+				noteScope = { id: selection, world };
+		} else if (noteScope?.id !== target) noteScope = undefined;
 	});
 
 	function validProgress(reply: AuthorProgress): boolean {
@@ -201,19 +276,22 @@
 		try {
 			const reply = await request();
 
-			if (!active) return;
+			if (!active || concealed || document.hidden) return;
 
 			if (!validProgress(reply)) throw new Error('Unconfirmed post result');
 			progress = reply;
 
+			if (reply.status === 'refused') sent = null;
+
 			if (reply.status === 'admitted') {
 				recovery = '';
+				recast = false;
 				body = '';
 				roll = undefined;
 				sent = null;
 			}
 		} catch (error) {
-			if (!active) return;
+			if (!active || concealed || document.hidden) return;
 
 			const fault = error instanceof XrpcError ? error : null;
 			const code = fault?.error;
@@ -243,7 +321,7 @@
 	async function post(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 
-		if (!selection || !ready()) return;
+		if (!selection || reviewChoices || !ready()) return;
 
 		if (!body.trim()) {
 			issue = 'Write something before posting.';
@@ -267,9 +345,8 @@
 
 		let memberCharacter: string | undefined;
 
-		if (register === 'in-character' && roles.length) {
-			memberCharacter =
-				roles.length === 1 ? roles[0].id : roles.find(({ id }) => id === character)?.id;
+		if (register === 'in-character' && roles.length && !choices.npc) {
+			memberCharacter = speaker;
 
 			if (!memberCharacter) {
 				issue = refusal.InvalidCharacter;
@@ -279,7 +356,18 @@
 		}
 
 		const id = crypto.randomUUID();
-		const draft = { attempt: id, selection, body, register, memberCharacter, roll: request };
+
+		const draft = {
+			attempt: id,
+			selection,
+			body,
+			register,
+			memberCharacter,
+			roll: request,
+			...choices.forPost()
+		};
+
+		choices.clear();
 		attempt = id;
 		sent = draft;
 		sentSelection = selection;
@@ -352,6 +440,66 @@
 	}
 </script>
 
+{#snippet sceneActions(id: string, managementOnly: boolean)}
+	{#key id}
+		<SceneTools
+			bind:this={sceneTools}
+			{actor}
+			{id}
+			{managementOnly}
+			ic={register === 'in-character'}
+			npc={choices.npc}
+			prompt={choices.prompt}
+			onnpc={choices.onnpc}
+			onprompt={choices.onprompt}
+			disabled={busy || readerBusy || !!drafts?.isBusy()}
+			ondenied={(fault) => onsenderror?.(id, fault.error, fault.status)}
+		/>
+	{/key}
+{/snippet}
+
+{#snippet writingTools()}
+	{#if selection}{@render sceneActions(selection, false)}{/if}
+	{#if reviewChoices}
+		<div class="post-actions" role="alert">
+			{#if recast}The cast changed. Check who’s speaking.{/if}
+			{#if choices.removed}An NPC or requested roll was cleared. Check your choices.{/if}
+			<button
+				type="button"
+				class="m-button m-button--variant_outline m-button--size_sm"
+				disabled={readerBusy || isBusy()}
+				onclick={() => {
+					recast = false;
+					choices.accept();
+				}}>Use current selection</button
+			>
+		</div>
+	{/if}
+	{#if world && selection}
+		{@const id = selection}
+		{#key world}
+			<ReferenceDrawer
+				{actor}
+				{world}
+				audience="members"
+				speaker={register === 'in-character' && !choices.npc ? speaker : undefined}
+				disabled={!canWrite || readerBusy || isBusy()}
+				onreturn={() => editor?.focus()}
+				oninsert={({ row }) => {
+					if (ready()) editor?.insertName(row.title);
+				}}
+				onquote={quote}
+				ondenied={(error) => onsenderror?.(id, error.error, error.status)}
+			/>
+		{/key}
+	{/if}
+	{#if protectedDraft}
+		{@render draftActions()}
+	{:else}
+		<span class="m-field__help" id="private-draft-note">Draft not saved</span>
+	{/if}
+{/snippet}
+
 {#snippet draftActions()}
 	{#if selection}
 		{#key selection}
@@ -360,6 +508,7 @@
 				{actor}
 				id={selection}
 				{archived}
+				{closed}
 				readerBusy={readerBusy || busy}
 				{body}
 				onrestore={(text) => {
@@ -401,8 +550,11 @@
 		{/if}
 	</section>
 {/if}
-{#if !concealed && archived && protectedDraft}
+{#if !concealed && readOnly && protectedDraft}
 	{@render draftActions()}
+{/if}
+{#if !concealed && !readOnly && readSelection && !selection}
+	{@render sceneActions(readSelection, true)}
 {/if}
 {#if !concealed && (canWrite || attempt)}
 	<section aria-labelledby="private-composer" class="compose-section" aria-busy={busy}>
@@ -420,8 +572,10 @@
 					bind:roll
 					bind:issue
 					{roles}
-					draft={protectedDraft ? draftActions : undefined}
-					draftBusy={readerBusy || drafts?.isBusy()}
+					npc={choices.npc?.name}
+					requestedRoll={choices.prompt?.roll}
+					{writingTools}
+					postBlocked={readerBusy || reviewChoices || isBusy()}
 					onsubmit={post}
 				/>
 			{/key}
@@ -511,6 +665,22 @@
 			</div>
 		{/if}
 	</section>
+{/if}
+
+{#if noteScope && !concealed && noteScope.id === (selection ?? pausedSelection)}
+	{#key noteScope.world}
+		<div hidden={!selection || noteScope.world !== world}>
+			<PlayerNotes
+				bind:this={notes}
+				{actor}
+				world={noteScope.world}
+				membersOnly
+				{archived}
+				concealed={!selection || noteScope.world !== world}
+				onDenied={onNotesDenied}
+			/>
+		</div>
+	{/key}
 {/if}
 
 <style>

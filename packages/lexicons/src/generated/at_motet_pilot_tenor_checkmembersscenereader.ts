@@ -17,6 +17,8 @@ export interface CheckMembersSceneReaderOutput {
   archived?: boolean;
   /** Current incarnation of the requested Space. */
   generation: string;
+  /** True while this reader cannot post because the World suspended them. Reading remains available. */
+  suspended?: boolean;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */
   [extra: string]: unknown;
 }

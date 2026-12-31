@@ -140,6 +140,9 @@ impl Op for Manage {
                     }
                 };
                 let committed = repo::commit(txn, world, vec![write], None).await?;
+                if !add {
+                    crate::character_review::card_changed(txn, world, &request.author, &request.rkey).await?;
+                }
                 let (uri, cid) = committed.results.into_iter().next().ok_or(SpaceError::Conflict)?;
                 actor.audit(txn, &format!("{NSID}.{}", request.action), &uri).await?;
                 listing_cid = cid.map(|value| value.to_string());

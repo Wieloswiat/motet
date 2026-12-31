@@ -17,6 +17,10 @@ const details = {
 
 const settings = { world, revision: 'first', public: true, membersOnly: false, details };
 
+// Converted Worlds require the private audience on every operation, including owner rechecks.
+const privateOwner = { world, actor, membersOnly: true };
+const privateGet = { ...privateOwner, action: 'get' };
+
 afterEach(() => {
 	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
@@ -225,10 +229,16 @@ it('retries only the owner’s original save with the same operation and revisio
 	await expect.element(screen.getByText('World saved.')).toBeVisible();
 	await expect.element(save).toBeDisabled();
 	expect(requests).toEqual([
-		{ world, actor, action: 'get' },
-		{ world, actor, action: 'save', revision: 'first', op: expect.any(String), details: changed },
+		privateGet,
+		{
+			...privateOwner,
+			action: 'save',
+			revision: 'first',
+			op: expect.any(String),
+			details: changed
+		},
 		requests[1],
-		{ world, actor, action: 'get' }
+		privateGet
 	]);
 });
 
@@ -305,7 +315,7 @@ it('keeps unsaved text after conflict and asks before switching accounts', async
 	screen.component.resume();
 	await expect.element(about).toHaveValue('Private description');
 	await expect.element(save).toBeDisabled();
-	expect(requests.slice(2)).toEqual([{ world, actor, action: 'get' }]);
+	expect(requests.slice(2)).toEqual([privateGet]);
 });
 
 // A missing grant is not the same as a denied role. Neither may expose the editor.
@@ -342,6 +352,8 @@ function leaveTab() {
 // A CSS-only lock can leave a modal, frame and preview readable after the owner's grant is revoked.
 it('removes private Theme Creator immediately and never restores the preview after denial', async () => {
 	await page.viewport(1120, 800);
+	// Keep the real dialog and frame, without navigating to a separate app.
+	vi.spyOn(HTMLIFrameElement.prototype, 'src', 'set').mockImplementation(() => undefined);
 
 	const requests = replies(
 		Response.json(privateWorld),
@@ -353,6 +365,7 @@ it('removes private Theme Creator immediately and never restores the preview aft
 	await screen.getByRole('radio', { name: 'Fantasy' }).click();
 	await screen.getByRole('button', { name: 'Open Theme Creator' }).click();
 	const dialog = screen.getByRole('dialog', { name: 'Theme Creator' }).element();
+	expect(dialog.querySelector('iframe')).not.toBeNull();
 	const resume = leaveTab();
 	expect(dialog.isConnected).toBe(false);
 	expect(screen.container.querySelector('iframe, form')).toBeNull();
@@ -360,10 +373,7 @@ it('removes private Theme Creator immediately and never restores the preview aft
 	resume();
 	await expect.element(screen.getByRole('alert')).toBeVisible();
 	expect(screen.container.querySelector('iframe, form')).toBeNull();
-	expect(requests).toEqual([
-		{ world, actor, action: 'get' },
-		{ world, actor, action: 'get' }
-	]);
+	expect(requests).toEqual([privateGet, privateGet]);
 });
 
 // A failed refresh must neither expose nor discard a draft. Rebasing it could overwrite another tab's changes.
@@ -389,47 +399,63 @@ it('keeps unsaved owner text concealed until a successful recheck and blocks a s
 	await expect.element(about).toHaveValue('Secret harbour');
 	await expect.element(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
 	await expect.element(screen.getByRole('button', { name: 'Reload settings' })).toBeVisible();
-	const get = { world, actor, action: 'get' };
-	expect(requests).toEqual([get, get, get]);
+	expect(requests).toEqual([privateGet, privateGet, privateGet]);
 });
 
 // A save can commit before the tab hides. Neither a late response nor a new grant permits another write.
-it('requires an explicit identical retry after switching tabs during a private save', async () => {
-	await page.viewport(1120, 800);
-	replies(Response.json(privateWorld));
-	const screen = await render(WorldManager, { world, actor, membersOnly: true });
-	const about = screen.getByRole('textbox', { name: 'About' });
-	const changed = { ...details, description: 'First light' };
-	await about.fill(changed.description);
-	const pending = Promise.withResolvers<Response>();
-	const sent = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() => pending.promise);
-	vi.stubGlobal('fetch', sent);
-	await screen.getByRole('button', { name: 'Save changes' }).click();
-	expect(screen.component.isBusy()).toBe(true);
-	const write = sent.mock.calls[0][1];
-	const original = await new Request(location.href, write).json();
-	const resume = leaveTab();
-	expect(write.signal?.aborted).toBe(true);
-	const saved = { ...privateWorld, revision: 'second', details: changed };
-	const requests = replies(Response.json(saved), Response.json(saved), Response.json(saved));
-	resume();
-	pending.resolve(Response.json(saved));
-	const retry = screen.getByRole('button', { name: 'Retry save' });
-	await expect.element(retry).toBeVisible();
-	await expect.element(about).toHaveValue(changed.description);
-	const get = { world, actor, action: 'get' };
-	expect(requests).toEqual([get]);
-	await retry.click();
-	await expect.element(screen.getByText('World saved.')).toBeVisible();
-	expect(original).toMatchObject({
-		actor,
-		world,
-		op: expect.any(String),
-		revision: 'first',
-		details: changed
-	});
-	expect(requests).toEqual([get, original, get]);
-});
+it.each([
+	{ membersOnly: true, initial: privateWorld, get: privateGet },
+	{ membersOnly: false, initial: settings, get: { world, actor, action: 'get' } }
+])(
+	'requires an explicit identical retry after hiding a save (members only: $membersOnly)',
+	async ({ membersOnly, initial, get }) => {
+		await page.viewport(membersOnly ? 1120 : 390, 800);
+		replies(Response.json(initial));
+		const screen = await render(WorldManager, { world, actor, membersOnly });
+		const panel = screen.getByRole('button', { name: 'About and rules' });
+
+		if (!membersOnly) await panel.click();
+		const about = screen.getByRole('textbox', { name: 'About' });
+		const changed = { ...details, description: 'First light' };
+		await about.fill(changed.description);
+		const pending = Promise.withResolvers<Response>();
+
+		const sent = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+			() => pending.promise
+		);
+
+		vi.stubGlobal('fetch', sent);
+		await screen.getByRole('button', { name: 'Save changes' }).click();
+		expect(screen.component.isBusy()).toBe(true);
+		const write = sent.mock.calls[0][1];
+		const original = await new Request(location.href, write).json();
+
+		// Returning to Manage switches to the overview, which hides on a tab change.
+		if (!membersOnly) await screen.getByRole('button', { name: 'Manage', exact: true }).click();
+		const resume = leaveTab();
+		expect(write.signal?.aborted).toBe(true);
+		const saved = { ...initial, revision: 'second', details: changed };
+		const requests = replies(Response.json(saved), Response.json(saved), Response.json(saved));
+		resume();
+		pending.resolve(Response.json(saved));
+		const retry = screen.getByRole('button', { name: 'Retry save' });
+		await expect.element(retry).toBeVisible();
+
+		if (!membersOnly) await panel.click();
+		await expect.element(about).toHaveValue(changed.description);
+		expect(requests).toEqual([get]);
+		await retry.click();
+		await expect.element(screen.getByText('World saved.')).toBeVisible();
+		expect(original).toMatchObject({
+			...get,
+			action: 'save',
+			op: expect.any(String),
+			revision: 'first',
+			details: changed
+		});
+		expect(requests).toEqual([get, original, get]);
+	}
+);
 
 // Shared cookie changes can fail a save before another tab signals. A visibility event is not a new grant.
 it('rechecks account and owner after a refused private save before offering the exact retry', async () => {
@@ -468,13 +494,17 @@ it('rechecks account and owner after a refused private save before offering the 
 
 	screen.component.resume();
 	await expect.element(about).toHaveValue(changed.description);
-	const get = { world, actor, action: 'get' };
 	const original = requests[1];
-	expect(original).toMatchObject({ action: 'save', op: expect.any(String), details: changed });
-	expect(requests).toEqual([get, original, get, get]);
+	expect(original).toMatchObject({
+		...privateOwner,
+		action: 'save',
+		op: expect.any(String),
+		details: changed
+	});
+	expect(requests).toEqual([privateGet, original, privateGet, privateGet]);
 	await screen.getByRole('button', { name: 'Retry save' }).click();
 	await expect.element(screen.getByText('World saved.')).toBeVisible();
-	expect(requests).toEqual([get, original, get, get, original, get]);
+	expect(requests).toEqual([privateGet, original, privateGet, privateGet, original, privateGet]);
 });
 
 // Rebuilding a private table from the form could trim untouched rules or restore the classic sheet.
@@ -500,8 +530,7 @@ it('keeps the original table settings when saving a members-only theme', async (
 	await save.click();
 	await expect.element(screen.getByText('World saved.')).toBeVisible();
 	expect(requests.at(-1)).toEqual({
-		world,
-		actor,
+		...privateOwner,
 		action: 'save',
 		op: expect.any(String),
 		revision: 'first',
@@ -717,13 +746,12 @@ it('keeps unsaved rules across panels and requires explicit confirmation to arch
 	await button('About and rules').click();
 	await expect.element(rules).toBeEnabled();
 
-	const get = { world, actor, action: 'get' };
 	expect(requests).toEqual([
-		get,
-		{ world, actor, action: 'archive', revision: 'first', op: expect.any(String) },
-		get,
-		{ world, actor, action: 'reopen', revision: 'archived', op: expect.any(String) },
-		get
+		privateGet,
+		{ ...privateOwner, action: 'archive', revision: 'first', op: expect.any(String) },
+		privateGet,
+		{ ...privateOwner, action: 'reopen', revision: 'archived', op: expect.any(String) },
+		privateGet
 	]);
 });
 

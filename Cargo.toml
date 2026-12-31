@@ -14,6 +14,7 @@ repository = "https://github.com/Wieloswiat/motet-init"
 motet-dice = { path = "crates/dice" }
 motet-lexicons = { path = "crates/lexicons" }
 motet-log = { path = "crates/log" }
+motet-media = { path = "crates/media" }
 motet-net = { path = "crates/net" }
 motet-render = { path = "crates/render", default-features = false }
 motet-rules = { path = "crates/rules" }
@@ -50,6 +51,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 getrandom = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 object_store = { version = "0.14", features = ["aws"] }
 rand = "0.10"
 # 0.13, the version atproto-crates uses, so their clients can be handed

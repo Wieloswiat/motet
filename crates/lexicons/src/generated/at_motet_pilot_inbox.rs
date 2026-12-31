@@ -45,7 +45,7 @@ pub struct Item {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The latest 500 eligible public admissions in Worlds you follow or have posted in, including followed scenes. A reply is to your exact admitted post in that scene. Player means visible posting history, not membership. Counts are unread across filters. Requires X-Motet-Account.
+/// The latest 500 eligible public admissions in Worlds you follow or have posted in, including followed scenes. A reply is to your exact admitted post in that scene. Optional public mentions only highlight existing items. Replies take precedence. Both count under needs; needsUnread omits read items. Player means visible posting history, not membership. Counts are unread across filters. Requires X-Motet-Account.
 pub const NSID: &str = "at.motet.pilot.inbox";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

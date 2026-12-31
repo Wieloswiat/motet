@@ -44,6 +44,14 @@
 							"type": "string",
 							"maxLength": 8192
 						},
+						"portrait": {
+							"type": "ref",
+							"ref": "#portrait"
+						},
+						"removePortrait": {
+							"type": "boolean",
+							"description": "On update, set true instead of sending a portrait to remove it. Omit both to keep it."
+						},
 						"sheet": {
 							"type": "ref",
 							"ref": "at.motet.pilot.character#sheet"
@@ -90,6 +98,10 @@
 					},
 					"maxLength": 100
 				},
+				"superseded": {
+					"type": "boolean",
+					"description": "On a create or update retry, true if a later edit replaced the saved revision. The returned sheet is always current."
+				},
 				"sheetFields": {
 					"type": "array",
 					"items": {
@@ -107,6 +119,23 @@
 				"cursor": {
 					"type": "string",
 					"format": "tid"
+				}
+			}
+		},
+		"portrait": {
+			"type": "object",
+			"required": ["jpeg", "alt"],
+			"properties": {
+				"jpeg": {
+					"type": "string",
+					"maxLength": 128000,
+					"description": "Standard padded base64 JPEG, up to 96000 bytes and 512 pixels on each side."
+				},
+				"alt": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 480,
+					"description": "Nonblank description of the portrait."
 				}
 			}
 		},
@@ -134,6 +163,11 @@
 				"summary": {
 					"type": "string",
 					"maxLength": 8192
+				},
+				"portrait": {
+					"type": "ref",
+					"ref": "#portrait",
+					"description": "Only on a full sheet, never in the directory."
 				},
 				"sheet": {
 					"type": "ref",

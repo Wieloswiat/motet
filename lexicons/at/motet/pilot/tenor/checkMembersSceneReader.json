@@ -39,6 +39,10 @@
 						"archived": {
 							"type": "boolean",
 							"description": "True while this World is read-only."
+						},
+						"suspended": {
+							"type": "boolean",
+							"description": "True while this reader cannot post because the World suspended them. Reading remains available."
 						}
 					}
 				}

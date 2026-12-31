@@ -43,7 +43,7 @@
 							"description": "Ordered by numeric epoch and sequence, without record paths, record versions, or totals. Equal text at two places is still two entries.",
 							"items": {
 								"type": "unknown",
-								"description": "Exactly one of {kind: \"post\", place: #place, body: string, register: \"in-character\" | \"out-of-character\", author: DID, createdAt?: datetime, memberCharacter?: TID, roll?: at.motet.pilot.diceDefs#result} and {kind: \"withheld\", place: #place}. The author is the verified repository DID, not a claim in the post. The post’s timestamp is for display only and may be absent from older posts. A withheld place has no body, register, author, timestamp, character, or roll. This presentation uses kind, not $type; Lexicon unions require $type, so the two variants are checked by application code."
+								"description": "Exactly one of {kind: \"post\", place: #place, body: string, register: \"in-character\" | \"out-of-character\", author: DID, createdAt?: datetime, memberCharacter?: TID, npcName?: string, npcAuthor?: DID, roll?: at.motet.pilot.diceDefs#result, answeredRoll?: true} and {kind: \"withheld\", place: #place}. The author is the verified repository DID, not a claim in the post. The post’s timestamp is for display only and may be absent from older posts. Only a verified admission in this Space can supply the NPC name and card author or mark a roll as an answer. A withheld place has only its kind and position. This presentation uses kind, not $type; Lexicon unions require $type, so the two variants are checked by application code."
 							}
 						},
 						"next": {
@@ -58,7 +58,20 @@
 								"ref": "at.motet.pilot.worldDefs#memberRole"
 							},
 							"maxLength": 100,
-							"description": "Character names at opening. Only for a members-only scene."
+							"description": "Current character assignments. Each name is fixed at assignment."
+						},
+						"memberHistory": {
+							"type": "array",
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.worldDefs#memberRole"
+							},
+							"maxLength": 16,
+							"description": "After an edit, bylines for previous assignments used on this page. Never a posting choice. Even an empty list means the current assignments may differ from those at admission."
+						},
+						"closed": {
+							"type": "boolean",
+							"description": "True if the scene is closed to new posts. Omitted otherwise."
 						}
 					}
 				}

@@ -32,7 +32,6 @@ clap.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 hmac = "0.13"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
 lettre = { version = "0.11.24", default-features = false, features = [
   "builder",
   "smtp-transport",
@@ -40,6 +39,7 @@ lettre = { version = "0.11.24", default-features = false, features = [
 ] }
 motet-lexicons.workspace = true
 motet-log.workspace = true
+motet-media.workspace = true
 motet-net.workspace = true
 motet-render.workspace = true
 motet-rules.workspace = true
@@ -64,6 +64,7 @@ uuid.workspace = true
 zeroize = "1"
 
 [dev-dependencies]
+image.workspace = true
 axum = { workspace = true, features = ["ws"] }
 # Real tenor shards and routers exercise public Space reads in-process.
 motet-tenor.workspace = true

@@ -5,38 +5,42 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use motet_lexicons::at_motet_pilot_moderation::{ModerationInput, ModerationOutput, Report};
 use motet_lexicons::{Record as _, at_motet_pilot_post::Post};
+use motet_xrpc::XrpcError;
 use motet_xrpc::server::Input;
-use motet_xrpc::{Caller, XrpcError};
-use sqlx::PgPool;
+use sqlx::PgConnection;
 use unicode_segmentation::UnicodeSegmentation as _;
 use uuid::Uuid;
 
-use super::{Moderators, account, conflict, forbidden, invalid};
+use super::{Moderators, conflict, forbidden, invalid};
 use crate::{api, auth};
 
 const PAGE: usize = 25;
 
-pub(super) async fn handle(
-    pool: &PgPool,
-    moderators: &Moderators,
-    caller: &Caller,
-    input: &Input,
-) -> Result<Response, XrpcError> {
-    let actor = account(caller, input)?;
+pub(super) fn parse(moderators: &Moderators, actor: &str, input: &Input) -> Result<(ModerationInput, bool), XrpcError> {
     let request: ModerationInput = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
     if request.actor != actor {
         return Err(forbidden());
     }
     let moderator = moderators.0.contains(&request.actor);
-    let available = moderators.0.iter().any(|did| did != actor);
     validate(&request)?;
     if !moderator && !matches!(request.action.as_str(), "history" | "report") {
         return Err(forbidden());
     }
+    Ok((request, moderator))
+}
+
+pub(super) async fn handle(
+    conn: &mut PgConnection,
+    moderators: &Moderators,
+    actor: &str,
+    input: &Input,
+) -> Result<Response, XrpcError> {
+    let (request, moderator) = parse(moderators, actor, input)?;
+    let available = moderators.0.iter().any(|did| did != actor);
     let mut rows = match request.action.as_str() {
-        "report" => vec![submit(pool, moderators, &request).await?],
-        "history" | "list" => page(pool, &request).await?,
-        "read" | "dismiss" | "resolve" => vec![review(pool, &request).await?],
+        "report" => vec![submit(conn, moderators, &request).await?],
+        "history" | "list" => page(conn, &request).await?,
+        "read" | "dismiss" | "resolve" => vec![review(conn, &request).await?],
         _ => return Err(invalid()),
     };
     let cursor = if rows.len() > PAGE {
@@ -45,13 +49,46 @@ pub(super) async fn handle(
     } else {
         None
     };
+    api::lock_public_reads(conn).await.map_err(|_| XrpcError::Internal)?;
+    hide_restricted_pins(conn, &mut rows).await?;
     Ok(api::scene_response(ModerationOutput {
+        op: request.op,
         moderator,
         available,
         reports: rows.into_iter().map(Report::from).collect(),
         cursor,
         extra: serde_json::Map::new(),
     }))
+}
+
+// Check after deciding an exact retry. The case and the reporter's private
+// note survive a cutoff, but the case must not keep a link to hidden play.
+async fn hide_restricted_pins(conn: &mut PgConnection, rows: &mut [Row]) -> Result<(), XrpcError> {
+    let ids: Vec<_> = rows.iter().filter(|row| row.uri.is_some()).map(|row| row.id).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    // Use observed versions: replacing or deleting the author's record does
+    // not change which World the reported version belonged to.
+    let public: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT r.id FROM service.platform_reports r \
+         JOIN projection.observed_versions v ON v.uri = r.uri AND v.cid = r.cid \
+         WHERE r.id = ANY($1) AND jsonb_typeof(v.record->'world') = 'string' \
+           AND NOT EXISTS (SELECT FROM service.public_post_cutoff \
+                           WHERE world = v.record->>'world' AND reads_restricted)",
+        include_str!("../post_history/public_links.sql")
+    ))
+    .bind(ids)
+    .fetch_all(conn)
+    .await
+    .map_err(|_| XrpcError::Internal)?;
+    for row in rows {
+        if !public.contains(&row.id) {
+            row.uri = None;
+            row.cid = None;
+        }
+    }
+    Ok(())
 }
 
 fn uuid(value: &str) -> Result<Uuid, XrpcError> {
@@ -95,7 +132,7 @@ fn post_by(uri: &str, cid: &str, author: &str) -> bool {
         && cid.parse::<Cid>().is_ok_and(|value| value.to_string() == cid)
 }
 
-fn validate_subject(request: &ModerationInput) -> Result<&str, XrpcError> {
+pub(super) fn filing(request: &ModerationInput) -> Result<(&str, Uuid), XrpcError> {
     let subject = request.subject.as_deref().ok_or_else(invalid)?;
     if request.recipient.as_deref() != Some("motet") || subject == request.actor || !auth::valid_player_did(subject) {
         return Err(invalid());
@@ -117,25 +154,26 @@ fn validate_subject(request: &ModerationInput) -> Result<&str, XrpcError> {
     }) {
         return Err(invalid());
     }
-    Ok(subject)
+    let op = uuid(request.op.as_deref().ok_or_else(invalid)?)?;
+    Ok((subject, op))
 }
 
-async fn submit(pool: &PgPool, moderators: &Moderators, request: &ModerationInput) -> Result<Row, XrpcError> {
-    let subject = validate_subject(request)?;
-    let op = uuid(request.op.as_deref().ok_or_else(invalid)?)?;
+async fn submit(conn: &mut PgConnection, moderators: &Moderators, request: &ModerationInput) -> Result<Row, XrpcError> {
+    let (subject, op) = filing(request)?;
     let eligible = moderators.0.iter().any(|did| did != &request.actor && did != subject);
     // Test public visibility and insert in the same snapshot. A private Space
     // pin, unadmitted edit, deletion and cutoff all look like a missing post.
-    let inserted = sqlx::query_as(
+    let inserted = sqlx::query_as(concat!(
         "INSERT INTO service.platform_reports (id, reporter, op, subject, uri, cid, reason, note) \
          SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE $9 AND ($5::text IS NULL OR EXISTS ( \
-            SELECT 1 FROM projection.admitted_posts p JOIN projection.world_dids w ON w.did = p.world_did \
-            WHERE p.author = $4 AND p.post_uri = $5 AND p.post_cid = $6 AND NOT p.withheld \
+            SELECT 1 FROM projection.admitted_posts v JOIN projection.world_dids w ON w.did = v.world_did \
+            WHERE v.author = $4 AND v.post_uri = $5 AND v.post_cid = $6 AND NOT v.withheld \
               AND NOT EXISTS (SELECT 1 FROM service.public_post_cutoff c \
-                              WHERE c.world = p.world_did AND c.reads_restricted) \
-         )) ON CONFLICT (reporter, op) DO NOTHING \
-         RETURNING id, subject, uri, cid, reason, status, created_at, closed_at",
-    )
+                              WHERE c.world = v.world_did AND c.reads_restricted)",
+        include_str!("../post_history/public_links.sql"),
+        ")) ON CONFLICT (reporter, op) DO NOTHING \
+         RETURNING id, subject, uri, cid, reason, status, created_at, closed_at"
+    ))
     .bind(Uuid::now_v7())
     .bind(&request.actor)
     .bind(op)
@@ -145,7 +183,7 @@ async fn submit(pool: &PgPool, moderators: &Moderators, request: &ModerationInpu
     .bind(&request.reason)
     .bind(&request.note)
     .bind(eligible)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|_| XrpcError::Internal)?;
     if let Some(row) = inserted {
@@ -159,7 +197,7 @@ async fn submit(pool: &PgPool, moderators: &Moderators, request: &ModerationInpu
     )
     .bind(&request.actor)
     .bind(op)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await
     .map_err(|_| XrpcError::Internal)?;
     if let Some(row) = prior {
@@ -183,7 +221,7 @@ async fn submit(pool: &PgPool, moderators: &Moderators, request: &ModerationInpu
     Err(XrpcError::NotFound)
 }
 
-async fn page(pool: &PgPool, request: &ModerationInput) -> Result<Vec<Row>, XrpcError> {
+async fn page(conn: &mut PgConnection, request: &ModerationInput) -> Result<Vec<Row>, XrpcError> {
     let cursor = request
         .cursor
         .as_deref()
@@ -203,14 +241,13 @@ async fn page(pool: &PgPool, request: &ModerationInput) -> Result<Vec<Row>, Xrpc
     .bind(request.action == "history")
     .bind(&request.status)
     .bind(i64::try_from(PAGE + 1).map_err(|_| XrpcError::Internal)?)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await
     .map_err(|_| XrpcError::Internal)
 }
 
-async fn review(pool: &PgPool, request: &ModerationInput) -> Result<Row, XrpcError> {
+async fn review(conn: &mut PgConnection, request: &ModerationInput) -> Result<Row, XrpcError> {
     let id = uuid(request.id.as_deref().ok_or_else(invalid)?)?;
-    let mut tx = pool.begin().await.map_err(|_| XrpcError::Internal)?;
     // Never distinguish a conflicted case from an unknown id, even on a
     // decision retry. Reviewers cannot change each other's decisions.
     let row: Row = sqlx::query_as(
@@ -221,7 +258,7 @@ async fn review(pool: &PgPool, request: &ModerationInput) -> Result<Row, XrpcErr
     .bind(id)
     .bind(&request.actor)
     .bind(request.action == "read")
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|_| XrpcError::Internal)?
     .ok_or(XrpcError::NotFound)?;
@@ -238,18 +275,16 @@ async fn review(pool: &PgPool, request: &ModerationInput) -> Result<Row, XrpcErr
             Err(conflict())
         };
     }
-    let result = sqlx::query_as(
+    sqlx::query_as(
         "UPDATE service.platform_reports SET status = $2, reviewed_by = $3, closed_at = now() \
          WHERE id = $1 RETURNING id, subject, uri, cid, reason, status, created_at, closed_at",
     )
     .bind(id)
     .bind(status)
     .bind(&request.actor)
-    .fetch_one(&mut *tx)
+    .fetch_one(conn)
     .await
-    .map_err(|_| XrpcError::Internal)?;
-    tx.commit().await.map_err(|_| XrpcError::Internal)?;
-    Ok(result)
+    .map_err(|_| XrpcError::Internal)
 }
 
 #[derive(sqlx::FromRow)]

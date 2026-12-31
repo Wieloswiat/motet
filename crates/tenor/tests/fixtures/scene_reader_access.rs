@@ -3,6 +3,7 @@ use atproto_space::credential::create_space_credential;
 use atproto_space::http_signature::sign_credential_use;
 use axum::http::HeaderMap;
 use motet_lexicons::at_motet_pilot_play_manageworld::NSID as MANAGE;
+use motet_lexicons::at_motet_pilot_play_worldmoderation::NSID as MODERATE;
 use motet_lexicons::at_motet_pilot_space_membersscene::NSID as MEMBERS_SCENE;
 use motet_lexicons::at_motet_pilot_tenor_checkmembersscenereader::NSID;
 use motet_tenor::scenes::{MembersChanged, OPEN_MEMBERS};
@@ -17,14 +18,14 @@ use super::{
 const APP: &str = "https://motet.example.test/oauth/client-metadata.json";
 const OTHER_APP: &str = "https://other.example.test/oauth/client-metadata.json";
 
-async fn open_scene(f: &Fixture, op: &str) -> MembersChanged {
+async fn try_open(f: &Fixture, op: &str, cast: &[&str]) -> (StatusCode, Bytes) {
     let jti = Tid::new().to_string();
     let token = f.token(BOB, WORLD, OPEN_MEMBERS, Some(&jti), now() + 60);
     let request = Request::post(format!("/xrpc/{OPEN_MEMBERS}"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({"op":op,"world":WORLD,"title":"Fixture scene","cast":[]}).to_string(),
+            json!({"op":op,"world":WORLD,"title":"Fixture scene","cast":cast}).to_string(),
         ))
         .expect("valid fixture request");
     let response = f
@@ -37,6 +38,11 @@ async fn open_scene(f: &Fixture, op: &str) -> MembersChanged {
     let bytes = to_bytes(response.into_body(), 4096)
         .await
         .expect("bounded open receipt");
+    (status, bytes)
+}
+
+async fn open_scene(f: &Fixture, op: &str) -> MembersChanged {
+    let (status, bytes) = try_open(f, op, &[]).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -44,6 +50,15 @@ async fn open_scene(f: &Fixture, op: &str) -> MembersChanged {
         std::str::from_utf8(&bytes).unwrap_or("non-UTF-8 response")
     );
     serde_json::from_slice(&bytes).expect("valid tenor response JSON")
+}
+
+/// Both DIDs hold the same member role. Trusting that role alone would let
+/// another World join the cast even though it cannot act as a reader.
+#[tokio::test]
+async fn only_personal_readers_can_join_a_private_cast() {
+    let f = Fixture::configured(true, true).await;
+    assert_eq!(try_open(&f, "scene", &[OTHER_WORLD]).await.0, StatusCode::CONFLICT);
+    assert_eq!(try_open(&f, "scene", &[ALICE]).await.0, StatusCode::OK);
 }
 
 async fn space_info(f: &Fixture, space: &SpaceUri) -> SpaceInfo {
@@ -223,7 +238,7 @@ async fn reader_verdict_is_bound_to_the_holder_member_app_and_scene() {
     let encoded_method = "at.motet.pilot.tenor.checkMembersScene%52eader";
     assert_eq!(
         verdict(&f, encoded_method, request, alice.headers()).await,
-        (StatusCode::OK, json!({"generation":scene.generation}))
+        (StatusCode::OK, json!({"generation":scene.generation,"suspended":false}))
     );
     assert_eq!(
         f.shard.reader().get(keys::APPLIED).await.expect("read applied marker"),
@@ -231,17 +246,59 @@ async fn reader_verdict_is_bound_to_the_holder_member_app_and_scene() {
     );
 }
 
-async fn manage(f: &Fixture, body: Value) -> Value {
+async fn owner_request(f: &Fixture, method: &str, body: Value) -> Value {
     let jti = Tid::new().to_string();
-    let token = f.token(BOB, WORLD, MANAGE, Some(&jti), now() + 60);
+    let token = f.token(BOB, WORLD, method, Some(&jti), now() + 60);
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
         format!("Bearer {token}").parse().expect("valid service token header"),
     );
-    let (status, settings) = verdict(f, MANAGE, body, headers).await;
-    assert_eq!(status, StatusCode::OK);
-    settings
+    let (status, reply) = verdict(f, method, body, headers).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    reply
+}
+
+/// A held reader credential must follow a suspension and its reversal without
+/// losing read access or reporting another member's suspension.
+#[tokio::test]
+async fn suspension_follows_the_reader_not_the_credential_or_scene() {
+    let f = Fixture::configured(true, true).await;
+    let scene = open_scene(&f, "before-suspension").await;
+    let info = space_info(&f, &scene.space).await;
+    let alice = Credential::issued(&f, &info, Some(ALICE), Some(APP)).await;
+    let bob = Credential::issued(&f, &info, Some(BOB), Some(APP)).await;
+    let request = target(&scene.space, ALICE);
+    let live = verdict(&f, NSID, request.clone(), alice.headers()).await;
+    let mut roster = owner_request(
+        &f,
+        MODERATE,
+        json!({"world":WORLD,"membersOnly":true,"action":"status"}),
+    )
+    .await;
+    for (action, suspended) in [("suspend", true), ("reinstate", false)] {
+        let member = roster["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["member"] == ALICE)
+            .unwrap();
+        let edit = json!({"world":WORLD,"membersOnly":true,"action":action,"op":action,
+            "member":ALICE,"revision":member["revision"]});
+        roster = owner_request(&f, MODERATE, edit).await;
+        assert_eq!(
+            verdict(&f, NSID, request.clone(), alice.headers()).await,
+            (
+                StatusCode::OK,
+                json!({"generation":scene.generation,"suspended":suspended})
+            )
+        );
+        assert_eq!(verdict(&f, NSID, target(&scene.space, BOB), bob.headers()).await, live);
+        assert_eq!(
+            verdict(&f, NSID, request.clone(), bob.headers()).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
 }
 
 /// A cached verdict could miss the archive. A mismatched credential must not
@@ -255,22 +312,28 @@ async fn archive_changes_only_the_write_hint_for_the_authorized_reader() {
     let bob = Credential::issued(&f, &info, Some(BOB), Some(APP)).await;
     let request = target(&scene.space, ALICE);
     let live = verdict(&f, NSID, request.clone(), alice.headers()).await;
-    assert_eq!(live, (StatusCode::OK, json!({"generation":scene.generation})));
+    assert_eq!(
+        live,
+        (StatusCode::OK, json!({"generation":scene.generation,"suspended":false}))
+    );
     let miss = verdict(&f, NSID, request.clone(), bob.headers()).await;
     assert_eq!(miss.0, StatusCode::NOT_FOUND);
 
-    let settings = manage(&f, json!({"world":WORLD,"action":"get"})).await;
+    let settings = owner_request(&f, MANAGE, json!({"world":WORLD,"action":"get"})).await;
     let archive = json!({"world":WORLD,"action":"archive","op":"pause","revision":settings["revision"]});
-    let archived = manage(&f, archive).await;
+    let archived = owner_request(&f, MANAGE, archive).await;
     assert_eq!(verdict(&f, NSID, request.clone(), bob.headers()).await, miss);
     assert_eq!(
         verdict(&f, NSID, request.clone(), alice.headers()).await,
-        (StatusCode::OK, json!({"generation":scene.generation,"archived":true}))
+        (
+            StatusCode::OK,
+            json!({"generation":scene.generation,"archived":true,"suspended":false})
+        )
     );
     alice.sponsor_still_works(&f, &scene.space).await;
 
     let reopen = json!({"world":WORLD,"action":"reopen","op":"resume","revision":archived["revision"]});
-    manage(&f, reopen).await;
+    owner_request(&f, MANAGE, reopen).await;
     assert_eq!(verdict(&f, NSID, request, alice.headers()).await, live);
 }
 
@@ -291,7 +354,7 @@ async fn held_credentials_follow_generation_app_changes_and_member_removal() {
     let request = target(&scene.space, ALICE);
     assert_eq!(
         verdict(&f, NSID, request.clone(), alice.headers()).await,
-        (StatusCode::OK, json!({"generation":info.generation}))
+        (StatusCode::OK, json!({"generation":info.generation,"suspended":false}))
     );
     assert!(
         !verdict(&f, NSID, request.clone(), alice_old.headers())
@@ -325,7 +388,7 @@ async fn held_credentials_follow_generation_app_changes_and_member_removal() {
     bob.sponsor_still_works(&f, &scene.space).await;
     assert_eq!(
         verdict(&f, NSID, target(&scene.space, BOB), bob.headers()).await,
-        (StatusCode::OK, json!({"generation":info.generation}))
+        (StatusCode::OK, json!({"generation":info.generation,"suspended":false}))
     );
     assert_eq!(
         f.shard.reader().get(keys::APPLIED).await.expect("read applied marker"),

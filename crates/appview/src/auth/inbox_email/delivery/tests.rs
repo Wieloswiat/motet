@@ -205,7 +205,7 @@ async fn an_inactive_watcher_consumes_activity_silently() {
     assert_eq!(mail.attempts.load(Ordering::Relaxed), 0);
 }
 
-/// Changes during ranking cannot authorize mail for a now-read or muted post,
+/// Changes during ranking cannot authorize mail for a now-read, muted or blocked post,
 /// even if the enrollment and the public archive have not changed.
 #[tokio::test]
 #[ignore = "integration: PostgreSQL"]
@@ -222,6 +222,17 @@ async fn changes_to_the_readers_inbox_invalidate_the_ranked_candidate() {
             "INSERT INTO service.moderation_safety(actor, revision, muted, blocked, words, content, spoilers)
              VALUES ($1, gen_random_uuid(), '{}', '{}', '{arrival}', 'warn', 'warn')",
         )
+        .bind(READER),
+        sqlx::query(
+            "INSERT INTO service.moderation_safety(actor, revision, muted, blocked, words, content, spoilers)
+             VALUES ('did:plc:author', gen_random_uuid(), '{}', ARRAY[$1], '{}', 'warn', 'warn')",
+        )
+        .bind(READER),
+        sqlx::query(
+            "INSERT INTO service.moderation_safety(actor, revision, muted, blocked, words, content, spoilers)
+             VALUES ($1, gen_random_uuid(), '{}', ARRAY[$2], '{}', 'warn', 'warn')",
+        )
+        .bind(WORLD)
         .bind(READER),
         sqlx::query("INSERT INTO service.public_post_cutoff(world, started, reads_restricted) VALUES ($1, '{}', true)")
             .bind(WORLD),

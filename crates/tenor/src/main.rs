@@ -34,10 +34,8 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn serve(config: Config) -> anyhow::Result<()> {
-    let invited = config.validate_play()?;
-    let operators = config.operators()?;
-    let bucket = AmazonS3Builder::new()
+fn bucket(config: &Config) -> anyhow::Result<object_store::aws::AmazonS3> {
+    AmazonS3Builder::new()
         .with_endpoint(&config.s3_endpoint)
         .with_bucket_name(&config.s3_bucket)
         .with_access_key_id(&config.s3_access_key)
@@ -48,7 +46,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         // them for its manifest; one client serves both.
         .with_conditional_put(S3ConditionalPut::ETagMatch)
         .build()
-        .context("bucket configuration")?;
+        .context("bucket configuration")
+}
+
+async fn serve(config: Config) -> anyhow::Result<()> {
+    let invited = config.validate_play()?;
+    let conversion = config
+        .conversion_key_file
+        .as_deref()
+        .map(motet_net::protected::read_key)
+        .transpose()?;
+    let operators = config.operators()?;
+    let bucket = bucket(&config)?;
     let master = MasterKey::from_file(&config.master_key_file).context("master key")?;
     let shard = shard::Shard::open(Arc::new(bucket), &config.shard, Arc::new(master))
         .await
@@ -68,18 +77,20 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     }
     let fetcher = Fetcher::new(policy).context("HTTP client")?;
     let resolver = Arc::new(DidResolver::new(fetcher.clone(), config.plc_directory.clone()));
-    let hosting = Arc::new(
-        identity::Hosting::new(
-            &config.public_url,
-            config.handle_domains,
-            config.plc_directory,
-            fetcher.clone(),
-            config.relay_urls,
-        )
-        .context("identity configuration")?
-        .with_members_world_writes(config.members_world_writes)
-        .with_operators(operators),
-    );
+    let hosting = identity::Hosting::new(
+        &config.public_url,
+        config.handle_domains,
+        config.plc_directory,
+        fetcher.clone(),
+        config.relay_urls,
+    )
+    .context("identity configuration")?
+    .with_members_world_writes(config.members_world_writes)
+    .with_operators(operators);
+    let hosting = Arc::new(match conversion {
+        None => hosting,
+        Some(key) => hosting.with_conversion_key(*key),
+    });
     let state = Arc::new(api::State {
         shard: handle.clone(),
         records: pds::Pds::new(fetcher.clone(), Arc::<DidResolver>::clone(&resolver)),

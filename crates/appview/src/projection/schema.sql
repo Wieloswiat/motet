@@ -35,6 +35,9 @@ CREATE TABLE observed_versions (
     record jsonb NOT NULL,
     -- A redelivery or byte-identical recreation must not count as a new pin.
     first_seq bigint NOT NULL,
+    -- Repo order and archive arrival order are independent. Reissuing the same
+    -- admission must not move an old decision past a correction or a reply.
+    first_rev text COLLATE "C" NOT NULL,
     PRIMARY KEY (uri, cid)
 );
 
@@ -42,8 +45,9 @@ CREATE INDEX observed_versions_by_revision ON observed_versions (uri, rev DESC, 
 
 -- Reusing a deleted post, page or settings key must not restore its old history.
 CREATE TABLE version_deletions (
-    uri text PRIMARY KEY,
-    rev text COLLATE "C" NOT NULL
+    uri text NOT NULL,
+    rev text COLLATE "C" NOT NULL,
+    PRIMARY KEY (uri, rev)
 );
 
 -- Replies and scene admissions must agree on which versions are available.
@@ -132,26 +136,28 @@ WHERE r.collection = 'at.motet.pilot.post' AND r.cid IS NOT NULL;
 -- Lexicon validation is a separate ingestion stage. A bad place must not
 -- make every read of a scene fail or turn an invalid value into a position.
 CREATE VIEW admissions AS
-SELECT p.did AS world_did, p.uri, p.cid, p.rev,
+SELECT p.did AS world_did, p.uri, p.cid, p.first_rev AS rev,
        p.record->>'scene' AS scene,
        p.record#>>'{post,uri}' AS post_uri,
        p.record#>>'{post,cid}' AS post_cid,
        p.record->>'author' AS author,
-       p.epoch, p.place_seq, p.record ? 'labels' AS labeled
+       p.epoch, p.place_seq, p.record ? 'labels' AS labeled,
+       p.record->'replaces' AS replaced, p.record->'previousAdmission' AS predecessor,
+       p.live
 FROM (
-    SELECT r.*,
-           CASE WHEN jsonb_typeof(r.record#>'{place,epoch}') = 'number' THEN
-               CASE WHEN (r.record#>>'{place,epoch}')::numeric BETWEEN 0 AND 9223372036854775807
-                         AND trunc((r.record#>>'{place,epoch}')::numeric) = (r.record#>>'{place,epoch}')::numeric
-                    THEN (r.record#>>'{place,epoch}')::numeric::bigint END
+    SELECT r.did, v.*, r.cid IS NOT DISTINCT FROM v.cid AS live,
+           CASE WHEN jsonb_typeof(v.record#>'{place,epoch}') = 'number' THEN
+               CASE WHEN (v.record#>>'{place,epoch}')::numeric BETWEEN 0 AND 9223372036854775807
+                         AND trunc((v.record#>>'{place,epoch}')::numeric) = (v.record#>>'{place,epoch}')::numeric
+                    THEN (v.record#>>'{place,epoch}')::numeric::bigint END
            END AS epoch,
-           CASE WHEN jsonb_typeof(r.record#>'{place,seq}') = 'number' THEN
-               CASE WHEN (r.record#>>'{place,seq}')::numeric BETWEEN 0 AND 9223372036854775807
-                         AND trunc((r.record#>>'{place,seq}')::numeric) = (r.record#>>'{place,seq}')::numeric
-                    THEN (r.record#>>'{place,seq}')::numeric::bigint END
+           CASE WHEN jsonb_typeof(v.record#>'{place,seq}') = 'number' THEN
+               CASE WHEN (v.record#>>'{place,seq}')::numeric BETWEEN 0 AND 9223372036854775807
+                         AND trunc((v.record#>>'{place,seq}')::numeric) = (v.record#>>'{place,seq}')::numeric
+                    THEN (v.record#>>'{place,seq}')::numeric::bigint END
            END AS place_seq
-    FROM records r
-    WHERE r.collection = 'at.motet.pilot.admission' AND r.cid IS NOT NULL
+    FROM records r JOIN observed_versions v ON v.uri = r.uri
+    WHERE r.collection = 'at.motet.pilot.admission'
 ) p
 WHERE p.epoch IS NOT NULL AND p.place_seq IS NOT NULL
     AND jsonb_typeof(p.record->'scene') = 'string'
@@ -159,39 +165,65 @@ WHERE p.epoch IS NOT NULL AND p.place_seq IS NOT NULL
     AND jsonb_typeof(p.record#>'{post,uri}') = 'string'
     AND jsonb_typeof(p.record#>'{post,cid}') = 'string';
 
+-- Closings remain effective if a publisher later removes or reissues them.
 CREATE VIEW closings AS
-SELECT r.did AS world_did, r.record#>>'{admission,uri}' AS admission_uri,
-       r.record#>>'{admission,cid}' AS admission_cid,
-       r.record#>>'{post,uri}' AS post_uri, r.record#>>'{post,cid}' AS post_cid,
-       r.record->>'scene' AS scene, r.record->'place' AS place
-FROM records r
-WHERE r.collection = 'at.motet.pilot.closing' AND r.cid IS NOT NULL;
+SELECT r.did AS world_did, v.record#>>'{admission,uri}' AS admission_uri,
+       v.record#>>'{admission,cid}' AS admission_cid,
+       v.record#>>'{post,uri}' AS post_uri, v.record#>>'{post,cid}' AS post_cid,
+       v.record->>'scene' AS scene, v.record->'place' AS place, v.first_rev AS rev
+FROM records r JOIN observed_versions v ON v.uri = r.uri
+WHERE r.collection = 'at.motet.pilot.closing';
 
--- Select the newest admission before joining the post: an edit whose new
--- version has not arrived must not expose the superseded version again.
--- An admission pins a CID, not an author revision. Only a World closing
--- distinguishes a closed place from a byte-identical recreation.
+-- Keep the newest decision even if the body is missing or the World removed
+-- the decision. Filtering before ranking could reveal the preceding version.
+-- The first decision identifies one Inbox event and the only possible roll.
 CREATE VIEW admitted_posts AS
 WITH ranked AS (
-    SELECT a.*,
-           row_number() OVER (
-               PARTITION BY a.world_did, a.scene, a.epoch, a.place_seq
-               ORDER BY a.rev DESC, a.uri COLLATE "C" DESC
-           ) AS rank
+    SELECT a.*, row_number() OVER place AS rank,
+           last_value(uri) OVER place AS original_admission_uri,
+           last_value(cid) OVER place AS original_admission_cid,
+           last_value(post_cid) OVER place AS original_post_cid,
+           last_value(rev) OVER place AS original_rev,
+           bool_and(live AND NOT labeled) OVER place AS intact,
+           lead(uri) OVER place AS prior_uri, lead(cid) OVER place AS prior_cid,
+           lead(post_cid) OVER place AS prior_post_cid,
+           lead(post_uri) OVER place AS prior_post_uri, lead(author) OVER place AS prior_author
     FROM admissions a
+    WINDOW place AS (PARTITION BY world_did, scene, epoch, place_seq
+        ORDER BY rev DESC, uri COLLATE "C" DESC, cid COLLATE "C" DESC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+), checked AS (
+    SELECT a.*, bool_and((CASE WHEN prior_uri IS NULL THEN replaced IS NULL AND predecessor IS NULL
+        ELSE post_uri = prior_post_uri AND author = prior_author AND replaced = to_jsonb(prior_post_cid)
+            AND (predecessor IS NULL OR predecessor = jsonb_build_object('uri', prior_uri, 'cid', prior_cid))
+        END) IS TRUE) OVER (PARTITION BY world_did, scene, epoch, place_seq) AS linked
+    FROM ranked a
 )
 SELECT a.world_did, a.scene, a.uri AS admission_uri, a.cid AS admission_cid,
+       a.original_admission_uri, a.original_admission_cid, a.original_post_cid, a.intact,
        p.uri AS post_uri, p.cid AS post_cid, p.author,
        a.epoch, a.place_seq, p.record,
-       -- Keep labeled placements for the author's withdrawal and duplicate-roll
-       -- checks. Filtering before ranking could revive a superseded admission.
-       a.labeled OR s.record ? 'labels' AS withheld
-FROM ranked a
+       -- Keep withheld placements for author withdrawal and duplicate-roll checks.
+       NOT a.live OR a.labeled OR s.record ? 'labels' OR NOT a.linked
+       OR a.predecessor IS DISTINCT FROM p.record->'previousAdmission'
+       OR (deletions.n IS NOT NULL AND deletions.n > (
+           -- Author and World revisions are separate clocks. Every observed
+           -- withdrawal needs a distinct closed place before this new one.
+           SELECT count(DISTINCT (old.epoch, old.place_seq))
+           FROM closings c JOIN admissions old ON old.uri = c.admission_uri AND old.cid = c.admission_cid
+               AND old.post_uri = c.post_uri AND old.post_cid = c.post_cid
+               AND old.world_did = c.world_did AND old.scene = c.scene AND old.rev < c.rev
+               AND c.place->'epoch' = to_jsonb(old.epoch) AND c.place->'seq' = to_jsonb(old.place_seq)
+           WHERE c.world_did = a.world_did AND c.scene = a.scene AND c.post_uri = a.post_uri
+               AND c.rev < a.original_rev AND (old.epoch, old.place_seq) <> (a.epoch, a.place_seq)
+       )) AS withheld
+FROM checked a
 JOIN scenes s ON s.world_did = a.world_did AND s.rkey = a.scene
 JOIN posts p ON p.uri = a.post_uri AND p.cid = a.post_cid AND p.author = a.author
     AND jsonb_typeof(p.record->'world') = 'string'
     AND jsonb_typeof(p.record->'scene') = 'string'
     AND p.record->>'world' = a.world_did AND p.record->>'scene' = a.scene
+LEFT JOIN (SELECT uri, count(*) AS n FROM version_deletions GROUP BY uri) deletions ON deletions.uri = a.post_uri
 WHERE a.rank = 1
     AND NOT EXISTS (
         SELECT 1 FROM closings c
@@ -200,6 +232,40 @@ WHERE a.rank = 1
             AND c.post_uri = a.post_uri AND c.post_cid = a.post_cid
             AND c.scene = a.scene
             AND c.place->'epoch' = to_jsonb(a.epoch) AND c.place->'seq' = to_jsonb(a.place_seq)
+    );
+
+-- Only the original pair can attest a roll or an NPC. Count placements
+-- before pagination or withholding: hiding a second one cannot make a pin unique.
+CREATE VIEW scene_posts AS
+WITH placed AS (
+    SELECT p.*, count(*) OVER (PARTITION BY world_did, scene, post_uri) AS placements
+    FROM admitted_posts p
+)
+SELECT p.*,
+       CASE WHEN octet_length((d.record->'roll')::text) <= 512 AND octet_length((v.record->'roll')::text) <= 512
+            THEN d.record->'roll' END AS roll,
+       CASE WHEN d.record ? 'roll' AND octet_length((v.record->'roll')::text) <= 512
+            THEN jsonb_build_object('roll', v.record->'roll', 'body', v.record->'body') END AS requested_by,
+       CASE WHEN jsonb_typeof(d.record->'npcGrant') = 'string' AND d.record->'npcGrant' = v.record#>'{npc,grant}'
+            THEN d.record->>'npcGrant' END AS npc_grant,
+       CASE WHEN d.record ? 'roll' AND jsonb_typeof(d.record->'rollPrompt') = 'string'
+                 AND d.record->'rollPrompt' = v.record->'rollPrompt'
+            THEN d.record->>'rollPrompt' END AS roll_prompt
+FROM placed p
+LEFT JOIN records d ON d.uri = p.original_admission_uri AND d.cid = p.original_admission_cid
+LEFT JOIN record_versions v ON v.uri = p.post_uri AND v.cid = p.original_post_cid
+    AND d.record ?| ARRAY['roll', 'npcGrant'] AND d.record->>'$type' = d.collection
+    AND p.placements = 1 AND p.intact AND NOT p.withheld
+    AND p.record->>'$type' = 'at.motet.pilot.post'
+    AND v.record->>'$type' = 'at.motet.pilot.post' AND NOT (v.record ? 'labels')
+    AND v.record->'world' = to_jsonb(p.world_did) AND v.record->'scene' = to_jsonb(p.scene)
+    AND jsonb_typeof(v.record->'body') = 'string' AND octet_length(v.record->>'body') BETWEEN 1 AND 65536
+    AND (p.record - 'body' - 'roll' - 'previousAdmission') = (v.record - 'body' - 'roll' - 'previousAdmission')
+    AND NOT EXISTS (
+        SELECT FROM closings x WHERE x.world_did = p.world_did AND x.scene = p.scene
+          AND x.admission_uri = d.uri AND x.admission_cid = d.cid
+          AND x.post_uri = v.uri AND x.post_cid = v.cid
+          AND x.place->'epoch' = to_jsonb(p.epoch) AND x.place->'seq' = to_jsonb(p.place_seq)
     );
 
 -- Members-only projections store scoped pins, not record bodies or titles.

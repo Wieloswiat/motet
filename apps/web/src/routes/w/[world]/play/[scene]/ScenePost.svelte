@@ -30,7 +30,10 @@
 	import type { Snippet } from 'svelte';
 	import type { at_motet_pilot_querydefs as defs } from '@motet/lexicons';
 	import AccountSafety from '#lib/moderation/AccountSafety.svelte';
-	import type { ReportTarget } from '#lib/moderation/api.js';
+	import type { Filters, ReportTarget } from '#lib/moderation/api.js';
+	import { recordObject, visibility } from '#lib/moderation/reading.js';
+	import Gallery from '#lib/post-images/Gallery.svelte';
+	import { postDescriptions } from '#lib/post-images/images.js';
 	import ReportDialog from '#lib/moderation/ReportDialog.svelte';
 	import DeletePost from '#lib/components/DeletePost.svelte';
 	import ProsePreview from '#lib/components/ProsePreview.svelte';
@@ -39,11 +42,19 @@
 	import type { PostView } from '../records.js';
 	import type { Place } from '../reading.js';
 	import Actions from './Actions.svelte';
+	import PostHistory from './PostHistory.svelte';
+	import PostEdit from './PostEdit.svelte';
+	import { inScene, predecessor, validAdmission } from './post-version.js';
 
 	let {
 		post,
 		content,
 		actor,
+		filters,
+		safe,
+		editable,
+		worldDid,
+		sceneKey,
 		identity,
 		author,
 		path,
@@ -61,6 +72,11 @@
 		sources?: WeakMap<Element, string>;
 		content: PostView;
 		actor?: string;
+		filters?: Filters;
+		safe?: boolean;
+		editable?: boolean;
+		worldDid?: string;
+		sceneKey?: string;
 		identity: Snippet<[string]>;
 		author: string;
 		path: string;
@@ -74,13 +90,99 @@
 		reply?: (quote: boolean) => void;
 	} = $props();
 
+	const id = $props.id();
+
+	const quoteNote =
+		'Quoting copies text into your post. It stays if the original changes or is deleted.';
+
 	const lane = $derived(content.register === 'out-of-character' ? 'ooc' : 'ic');
 
-	const speaker = $derived(
-		content.characterKey ? post.characterName || 'Unavailable character' : post.authorName || author
+	const allowed = $derived((!actor || safe) && readable(post, content));
+
+	const npc = $derived(
+		allowed &&
+			content.npc &&
+			visibility(actor ? filters : null, { author: content.npc.author, text: content.npc.name }) ===
+				'show'
+			? content.npc.name
+			: undefined
 	);
 
-	const views = ['source', 'record'] as const;
+	const speaking = $derived(npc || content.characterKey);
+
+	const speaker = $derived(
+		npc ??
+			(content.characterKey
+				? post.characterName || 'Unavailable character'
+				: post.authorName || author)
+	);
+
+	const edited = $derived(worldDid && predecessor(post, worldDid));
+
+	// Revealing a warning lets the player read this post, not load other versions or images.
+	const actionable = $derived(safe && allowed);
+
+	const canReply = $derived(
+		actor && actionable && reply && worldDid && validAdmission(post.admission, worldDid)
+	);
+
+	const source = $derived(
+		actor &&
+			filters?.revision &&
+			actionable &&
+			worldDid &&
+			sceneKey &&
+			inScene(post, worldDid, sceneKey)
+			? { actor, world: worldDid, scene: sceneKey, post, revision: filters.revision }
+			: undefined
+	);
+
+	const version = $derived(
+		source &&
+			JSON.stringify([
+				actor,
+				worldDid,
+				sceneKey,
+				source.revision,
+				post.uri,
+				post.cid,
+				post.admission.uri,
+				post.admission.cid,
+				post.place.epoch,
+				post.place.seq
+			])
+	);
+
+	let editing = $state<string>();
+
+	function readable(previous: defs.AdmittedPost, value: PostView) {
+		const text = filters?.words.length
+			? [
+					previous.authorName,
+					value.characterKey && previous.characterName,
+					value.body,
+					postText(value.body, value.register),
+					...postDescriptions(previous.value)
+				].join(' ')
+			: '';
+
+		return (
+			visibility(actor ? filters : null, {
+				author: previous.author,
+				record: previous.value,
+				text
+			}) === 'show'
+		);
+	}
+
+	// Raw extensions can carry a withdrawn name or an unconfirmed claim. Never
+	// bypass the checked byline via the record dialog or alter the pinned bytes.
+	const views = $derived(
+		recordObject(post.value) && ('npc' in post.value || 'rollPrompt' in post.value)
+			? (['source'] as const)
+			: (['source', 'record'] as const)
+	);
+
 	let record: HTMLDialogElement;
 	let viewed = $state<'source' | 'record'>();
 	const dialogTitle = $derived(viewed === 'source' ? 'Post source' : 'Public post record');
@@ -99,21 +201,24 @@
 
 {#snippet answer(quote: boolean, close?: () => void)}
 	{@const label = quote ? 'Quote' : 'Reply'}
+	{@const noteId = `${id}-${close ? 'menu' : 'quick'}-quote`}
 	<button
 		class={close
 			? 'm-menu__item'
 			: 'm-icon-button m-icon-button--variant_standard m-icon-button--size_sm'}
 		type="button"
-		title={label}
+		title={quote ? undefined : label}
 		aria-label={label}
+		aria-describedby={quote ? noteId : undefined}
 		onclick={() => {
 			close?.();
-			reply?.(quote);
+			if (canReply && !document.hidden) reply?.(quote);
 		}}
 	>
 		<span class="m-icon" aria-hidden="true">{quote ? 'format_quote' : 'reply'}</span
 		>{#if close}{label}{/if}
 	</button>
+	{#if quote}<span id={noteId} class="m-field__help quote-note">{quoteNote}</span>{/if}
 {/snippet}
 
 <article
@@ -121,14 +226,16 @@
 		sources?.set(node, content.body);
 	}}
 	class="m-post__root m-post__root--lane_{lane} m-marked"
-	aria-label={content.characterKey ? `Post by ${author} as ${speaker}` : `Post by ${author}`}
+	aria-label={speaking ? `Post by ${author} as ${speaker}` : `Post by ${author}`}
 >
 	<div class="m-post__portrait m-post__portrait--lane_{lane}">{@render avatar(false)}</div>
 	<div class="m-post__main">
 		<header class="m-post__header m-post__header--lane_{lane}">
 			<div class="m-post__mini m-post__mini--lane_{lane}">{@render avatar(true)}</div>
 			<div class="m-post__speaker">
-				{#if post.characterName && content.characterKey}
+				{#if npc}
+					<bdi class="m-post__name m-post__name--lane_ic">{npc}</bdi>
+				{:else if post.characterName && content.characterKey}
 					<a
 						class="m-post__name m-post__name--lane_{lane}"
 						href={resolve('/w/[world]/characters/[author]/[rkey]', {
@@ -151,22 +258,24 @@
 			</div>
 			<div class="m-post__author">
 				<span class="m-icon" aria-hidden="true">{lane === 'ic' ? 'edit_note' : 'chat'}</span>
-				{#if content.characterKey && post.authorName}
+				{#if npc}<span>NPC</span>{/if}
+				{#if speaking && post.authorName}
 					<a href={resolve('/profile/[author]', { author: encodeURIComponent(post.author) })}
 						><bdi>{post.authorName}</bdi></a
 					>
 				{/if}
-				{#if post.authorName || content.characterKey}{@render identity(post.author)}{/if}
+				{#if post.authorName || speaking}{@render identity(post.author)}{/if}
 				<span>Place {post.place.seq + 1}</span>
+				{#if edited}<span>Edited</span>{/if}
 				{#if post.place.epoch > 0}<span>Epoch {post.place.epoch}</span>{/if}
 				<span>{lane === 'ic' ? 'In character' : 'Out of character'}</span>
 			</div>
 			<div class="m-post__meta">
 				<time datetime={content.createdAt}>{date}</time>
-				{#if reply}<span class="quick">{@render answer(false)}{@render answer(true)}</span>{/if}
+				{#if canReply}<span class="quick">{@render answer(false)}{@render answer(true)}</span>{/if}
 				<Actions label="Post actions" {path}>
 					{#snippet children(close)}
-						{#if reply}{@render answer(false, close)}{@render answer(true, close)}{/if}
+						{#if canReply}{@render answer(false, close)}{@render answer(true, close)}{/if}
 						{#if actor}
 							<button
 								type="button"
@@ -221,7 +330,11 @@
 						</p>{/if}{/each}
 			</div>
 		{/if}
-		{#if content.roll}<WorldRoll roll={content.roll} />{/if}
+		{#if source}<Gallery actor={source.actor} {post} {target} />{/if}
+		{#if content.roll}<WorldRoll
+				roll={content.roll}
+				requested={allowed && content.answeredRoll}
+			/>{/if}
 		{#if actor}
 			<div class="m-post__actions m-post__actions--lane_{lane}">
 				{#if !hasLinkSyntax(content.body)}
@@ -236,6 +349,26 @@
 					<span class="m-icon" aria-hidden="true">{marked ? 'bookmark_added' : 'bookmark_add'}</span
 					>{marked ? 'Place saved' : 'Save place'}
 				</button>
+				{#if source}
+					{#key version}
+						<PostHistory {source} body={content.body} {readable} />
+						{#if editable && actor === post.author}
+							{#if editing === version}
+								<PostEdit {source} original={content.body} dismiss={() => (editing = undefined)} />
+							{:else}
+								<button
+									class="m-button m-button--variant_text m-button--size_sm"
+									type="button"
+									onclick={() => {
+										if (!document.hidden) editing = version;
+									}}
+								>
+									<span class="m-icon" aria-hidden="true">edit</span>Edit post
+								</button>
+							{/if}
+						{/if}
+					{/key}
+				{/if}
 				{#if actor === post.author}<DeletePost {post} />{:else}
 					<ReportDialog
 						{actor}
@@ -260,7 +393,7 @@
 	>
 		<h2 class="m-dialog__title">{dialogTitle}</h2>
 		{#if viewed === 'source'}<pre class="m-dialog__body" dir="auto">{content.body}</pre>
-		{:else if viewed === 'record'}<pre class="m-dialog__body">{JSON.stringify(
+		{:else if viewed === 'record' && views.length === 2}<pre class="m-dialog__body">{JSON.stringify(
 					{ uri: post.uri, cid: post.cid, value: post.value },
 					null,
 					2
@@ -307,9 +440,25 @@
 		overflow-wrap: anywhere;
 	}
 	.quick {
+		position: relative;
 		display: flex;
 		opacity: 0;
 		transition: opacity var(--dur-effects-fast) var(--ease-effects-fast);
+	}
+	.quick .quote-note {
+		display: none;
+		position: absolute;
+		z-index: 1;
+		inset: 100% 0 auto auto;
+		width: 16rem;
+		white-space: normal;
+		background: var(--surface-raised);
+		border: 1px solid var(--line);
+		border-radius: var(--radius-md);
+	}
+	.quick button:is(:hover, :focus-visible) + .quote-note,
+	.quote-note {
+		display: block;
 	}
 	article:is(:hover, :focus-within) .quick {
 		opacity: 1;

@@ -43,13 +43,24 @@ export function reading() {
 		}
 	}
 
-	async function load(actor: string, selected: MemberSceneChoice, track: boolean, move: Move) {
+	async function load(
+		actor: string,
+		selected: MemberSceneChoice,
+		move: Move,
+		{ track, current }: { track: boolean; current: () => boolean }
+	) {
 		const visit = ++generation;
-		const next = cursorsFor(move);
-		const after = next.at(-1);
-		const fresh = await readMemberScene(selected.id, after);
+		const live = () => visit === generation && current();
+		// Another device may have advanced the mark since the last page or activity check.
+		// A failed check is not the same as a confirmed first visit.
+		const saved = move.kind === 'saved' ? await position(actor, selected.id) : undefined;
 
-		if (visit !== generation || document.hidden) return false;
+		if (!live()) return false;
+		const next = cursorsFor(move, saved);
+		const after = next.at(-1);
+		const fresh = await readMemberScene(selected.id, after, actor);
+
+		if (!live()) return false;
 
 		if (move.kind === 'published') {
 			const entry = fresh.places[0];
@@ -64,18 +75,21 @@ export function reading() {
 				throw new Error('Unconfirmed publication');
 			}
 		}
-		// Both operations use the same bounded refresh slot. Never advance on a read.
 
-		if (track) await update(actor, selected.id);
+		// The mark and page share a refresh slot. Read the mark only once, never advance it.
+		if (move.kind === 'saved') {
+			bookmark = saved;
+			warning = '';
+		} else if (track) await update(actor, selected.id);
 
-		if (visit !== generation || document.hidden) return false;
+		if (!live()) return false;
 		cursors = next;
 		page = fresh;
 
 		return true;
 	}
 
-	function cursorsFor(move: Move) {
+	function cursorsFor(move: Move, saved?: Place) {
 		switch (move.kind) {
 			case 'first':
 				return [undefined];
@@ -86,7 +100,11 @@ export function reading() {
 			case 'published':
 				return [before(move.place)];
 			case 'next':
-				return [...cursors.slice(-63), move.after];
+			case 'saved': {
+				const after = move.kind === 'next' ? move.after : saved;
+
+				return after ? [...cursors.slice(-63), after] : [undefined];
+			}
 		}
 	}
 
@@ -110,12 +128,12 @@ export function reading() {
 			return warning;
 		},
 		get beyondPage() {
-			return page?.next && bookmark && !laterThan(page.next, bookmark) ? bookmark : undefined;
+			return !!page?.next && !!bookmark && !laterThan(page.next, bookmark);
 		}
 	};
 }
 
 export type Move =
-	| { kind: 'first' | 'previous' | 'refresh' }
+	| { kind: 'first' | 'previous' | 'refresh' | 'saved' }
 	| { kind: 'next'; after: Place }
 	| { kind: 'published'; place: Place };

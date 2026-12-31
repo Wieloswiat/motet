@@ -92,6 +92,139 @@ shared public listeners during the router restart. Provision the independent
 invitation password once, then roll out `player-invited`. Confirm the private
 invitation endpoint rejects an unauthenticated request.
 
+## January playtest candidate
+
+This is a provisional upgrade plan from **projection v12 and SQLx 0021** to
+**v14 and 0025**, not a deployment record. No production change is included.
+Keep the [invited play](#upgrade-invited-play) prerequisites, owner notice
+and checks below. For January use this sequence, not the earlier v12
+rollout sequence. Do not mix revisions. Leave World conversion off.
+Only public posts support corrections and attachments. `memberSceneEdit`
+changes a private scene, not its posts.
+
+1. **Rehearse recovery first.** Follow the
+   [private play gates](../../docs/architecture/private-spaces-plan.md#release-gates),
+   including a disclosed backup lifetime and a test of owner export and restore.
+   During approved downtime, drain requests and stop all writers. Record
+   image digests and `projection.meta.archive_seq`. Encrypt a consistent
+   backup, store it off-node and test it in isolation. The
+   [state backup](state/README.md) covers PostgreSQL, the ordinary archive
+   and tenor storage, **not** the
+   [player PDS](player-pds/README.md) or the
+   [protected store](protected-store/README.md).
+   Capture those volumes and their Secrets separately. Preserve the AppView
+   signing and session keys, tenor master key, PDS keys and both protected
+   archive keys. Do not regenerate them. Keep `motet-invitations` and
+   `motet-player-pds-mail` separately. Hold the release until the restore
+   test includes reading a private post. A rebuild does not check bodies.
+   Verify the original account, repo, blob, signing identity, marks and
+   drafts. Keep the restored copy isolated from production, peers and mail.
+2. Restart PostgreSQL and SeaweedFS first. Keep player traffic off. Update
+   the invited PDS and invitation sidecar together, then tenor. Require the
+   candidate lexicons and the [scene consent patch](../../docs/adr/0041-player-scene-consent.md)
+   in the PDS image. Run the patch’s consent tests separately; the image
+   build skips them. Verify invite-only signup, email verification and
+   password recovery. Keep account migrations off.
+3. **Keep the old projection in place.** With Inbox read marks present,
+   `0024_original_inbox_marks.sql` requires v12, including its views. Stop
+   if it is missing or from another version. Recover matching v12 data
+   before migrating. Do not clear the marks or change the version number.
+   Allow space for both projections and time for migration and replay.
+   With ingestion stopped, run one candidate AppView `rebuild` against
+   the original archives with the protected sidecar running. Use a one-shot
+   Pod without the AppView HTTP probes or automatic restarts. `rebuild` and
+   `serve` both migrate first. `migrate` alone does not rebuild, and the
+   `serve` startup probe allows only about ten minutes.
+4. Check `_sqlx_migrations` through `0025_world_conversion.sql`. Stop on
+   a checksum mismatch. Verify these changes before starting `serve`:
+   - 0022 adds `service.player_notes`. 0023 adds
+     `service.inbox_preferences.mentions`, off by default.
+   - 0024 reconciles read marks on edited posts with the original admission.
+     Check two edited posts: one read and one marked unread on v12.
+   - 0025 extends `service.public_post_cutoff` and initializes the single
+     row in `service.public_read_epoch`. Require it even with conversion off.
+     Archive replay cannot recreate these choices or restrictions.
+   - Check `projection.meta` for version 14 and an archive sequence at least
+     as high as before. Verify `projection.observed_versions.first_rev`,
+     `original_admission_uri` and `original_admission_cid` in
+     `projection.admitted_posts`, and the `projection.scene_posts` view.
+     Stop the rebuild Pod before mounting its volume again.
+5. After a restore, [disable reminders](#inbox-reminders-on-ovh) and
+   reconcile pending writes **before** `serve` starts background workers.
+   Restart Tap, start only the new AppView and confirm acknowledgements.
+   In `/oauth/client-metadata.json`, also require
+   `rpc:at.motet.pilot.play.<method>?aud=*` for `gmRoles`, `characterReview`,
+   `worldModeration`, `campaign`, `memberActivity`, `memberSceneEdit`,
+   `sceneTools`, `rosterConsent`, `convertWorld` and `openMembersScene`.
+   The metadata is not the player's grant. Start web last. Renew older
+   grants for the same account. Update Inbox clients for `mention` items
+   and the `needsUnread` filter.
+6. In isolation, test **invited mode**, not just the loopback switches.
+   Require denial of private access after an account moves or becomes
+   inactive. Check that players on other hosts can still play publicly.
+   For a co-GM with the Scenes duty, require explicit
+   `openMembersScene` consent for one World’s `<DID>%23motet_tenor` and
+   a read of only its roster. Never widen that request to `aud=*`.
+   Check rejection for another World and after revocation, including an
+   exact retry. This approval must not grant ownership, scene reading or
+   posting.
+7. As a member, check the tenor’s `play.getSceneControls` directly.
+   Require `sceneTools: true` in both audiences. The AppView omits it.
+   Revoke a borrowed NPC, decline a roll request and confirm a retried
+   answer rolls only once. Simulate a lost private send reply: the OVH overlay
+   sets a 50-second HTTP timeout, below the 60-second send limit. Check status
+   in the same session and retry only the same attempt. Its claim can last
+   90 seconds. Require `published: true` before confirming publication.
+8. Require `exactPublicEdits: true` on the tenor before testing public edits,
+   mentions or images. New edits need `replaces`, `previousAdmission` and
+   `previousPost` in `play.submitAdmission`. Never retry as a create or
+   with only the previous post CID.
+   Restart the isolated tenor after a public edit. Verify one place, the
+   original roll, the exact version a reply answered and no second Inbox
+   alert. Recast a private scene and check older bylines. Restore a notebook
+   and check that another account cannot read it. Confirm former members
+   cannot fetch private portraits, announcements or members-only activity.
+
+**Fix forward.** Even a refused edit can leave `Command::Edit` in the shard
+log and World snapshot. An older tenor cannot replay it. A checkpoint does
+not make rollback safe. Older hosts also lack the new casting and approval
+checks. Older AppView workers cannot process replacement records or pending
+image uploads. On failure keep writes stopped. Preserve the outbox, original
+operation IDs, both archives and service state. Never restore only one
+store or erase migration history to restart an older binary.
+
+### World conversion is separate and off by default
+
+Do not enable [conversion](../../docs/architecture/overview.md#changing-a-public-world-to-members-only)
+as part of this upgrade. Leave `MOTET_WORLD_CONVERSION_KEY_FILE` unset
+on AppView and tenor. Leave `MOTET_WEB_WORLD_CONVERSION` unset on web.
+It only controls what the page shows. Removing a key cannot undo a conversion.
+Never run old or disconnected AppView workers against
+this data: every reader and sender must honor the same service database.
+
+For a **disposable local rehearsal only**, use the isolated members-play
+stack. Both servers need the same dedicated key in a private regular file
+(32 raw bytes, mode 0600). Set `MOTET_WORLD_CONVERSION_KEY_FILE` to its
+absolute path. Never reuse archive, session or signing keys. Keep the key
+and `X-Motet-Conversion` header out of logs. Run `tests-members-play` with
+`MOTET_TEST_WORLD_CONVERSION=true` to include `visibility.e2e.ts`. This test
+switch does not configure either service. Never run it against OVH.
+
+- Check refusal for a non-owner, a missing or revoked roster opt-in and an
+  archived World. Before confirmation, require the warning that anyone can
+  still download earlier public records, including from Motet hosts.
+- Lose a reply while earlier public decisions drain. Check status and
+  continue the **same operation** as the same owner. `closing` and `checking`
+  are not success. A pending start can block public sends even before the
+  tenor accepts it. Check account eligibility, tenor publication, Tap delivery
+  and matching history if progress stops. Do not resend uncertain posts,
+  disable the cutoff or edit the receipt. Only `membersOnly` confirms completion.
+- After restart and rebuild, check that only current members can read the
+  old scenes through Motet. Check search, Inbox, images and exact versions
+  as a nonmember. Verify that raw public records remain downloadable and
+  new private posts stay out of public repos. Never serve a restored copy
+  until every restriction agrees with the tenor, including pending changes.
+
 ## Upgrade invited play
 
 Render `ovh` and `player-invited` first. Use the same AppView digest for

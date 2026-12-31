@@ -3240,6 +3240,7 @@ dependencies = [
  "lettre",
  "motet-lexicons",
  "motet-log",
+ "motet-media",
  "motet-net",
  "motet-render",
  "motet-rules",
@@ -3317,6 +3318,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "motet-media"
+version = "0.0.0"
+dependencies = [
+ "image",
+]
+
+[[package]]
 name = "motet-net"
 version = "0.0.0"
 dependencies = [
@@ -3332,6 +3340,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -3396,9 +3405,11 @@ dependencies = [
  "clap",
  "futures",
  "getrandom 0.4.3",
+ "image",
  "motet-dice",
  "motet-lexicons",
  "motet-log",
+ "motet-media",
  "motet-net",
  "motet-rules",
  "motet-testkit",
@@ -3410,6 +3421,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "slatedb",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tower",

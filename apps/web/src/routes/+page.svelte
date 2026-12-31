@@ -4,6 +4,7 @@
 	import { readRecentWorlds, watchHistory, type RecentWorld } from '#lib/motet/recent-worlds.js';
 	import { world } from '#lib/motet/world.js';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
+	import { setActivityVisit } from '#lib/activity/automatic.svelte.js';
 	import { subscribeAccounts } from '#lib/components/accounts.js';
 	import { setCardReaders } from './HomeCard.svelte';
 	import HomeDiscover from './HomeDiscover.svelte';
@@ -28,6 +29,8 @@
 
 	let left = $state(false);
 
+	setActivityVisit({ fresh: true });
+
 	setCardReaders(() => data.worldReaders ?? []);
 
 	// Home can leave and return repeatedly, including from the back/forward cache.
@@ -39,12 +42,24 @@
 				left = true;
 			});
 
-		for (const event of ['motet:stale-account', 'motet:leaving-account', 'pagehide']) {
+		for (const event of [
+			'motet:changing-account',
+			'motet:account-check-failed',
+			'motet:stale-account',
+			'motet:leaving-account',
+			'pagehide'
+		]) {
 			window.addEventListener(event, leave, { signal: controller.signal });
 		}
 
 		const unsubscribe = subscribeAccounts((accounts) => {
-			if (!left || accounts[0]?.did !== data.session?.did) return;
+			if (accounts[0]?.did !== data.session?.did) {
+				leave();
+
+				return;
+			}
+
+			if (!left || document.hidden) return;
 			recentWorlds = readRecentWorlds();
 			left = false;
 		});
@@ -81,7 +96,7 @@
 		{#key account}
 			<SafetyReader actor={account}>
 				{#if account}
-					<Continue {account} reader={data.reader} />
+					<Continue {account} reader={data.reader} memberPlayEnabled={data.memberPlayEnabled} />
 					<section id="roles" aria-labelledby="yours-heading">
 						<div class="heading">
 							<h2 id="yours-heading">Your Worlds</h2>

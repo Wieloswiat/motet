@@ -13,6 +13,12 @@ pub struct SubmitAdmissionInput {
     /// Caller-chosen operation ID, unique for this author; a retry must use the same ID and input.
     pub op: String,
     pub post: super::com_atproto_repo_strongref::StrongRef,
+    /// On a public edit, the exact World admission this edit supersedes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_admission: Option<super::com_atproto_repo_strongref::StrongRef>,
+    /// For a public edit, supply this, previousAdmission and replaces together. This is the complete previous post, including $type and any unknown fields. Its CID must match replaces. Only the body can change. Omit any roll from the new post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_post: Option<serde_json::Value>,
     /// For an edit, the previously admitted version this replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,

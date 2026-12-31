@@ -35,6 +35,10 @@ pub struct Config {
     #[arg(long, env = "MOTET_MEMBERS_PLAY")]
     pub members_play: bool,
 
+    /// Dedicated AppView-to-tenor handoff key. Leave unset to disable conversion.
+    #[arg(long, env = "MOTET_WORLD_CONVERSION_KEY_FILE")]
+    pub conversion_key_file: Option<PathBuf>,
+
     /// Enable invited private play with accounts hosted at this HTTPS PDS origin.
     #[arg(long, env = "MOTET_INVITED_PLAYER_PDS")]
     pub invited_player_pds: Option<String>,
@@ -108,6 +112,10 @@ impl Config {
     pub fn validate_play(&self) -> anyhow::Result<Option<Url>> {
         let controlled = self.members_play || self.members_world_writes;
         let Some(provider) = &self.invited_player_pds else {
+            ensure!(
+                self.conversion_key_file.is_none() || (self.members_play && self.members_world_writes),
+                "World conversion needs members play and private World writes"
+            );
             ensure!(
                 !controlled || self.listen.ip().is_loopback(),
                 "controlled members play requires a loopback tenor listener"
@@ -183,6 +191,7 @@ mod tests {
             request_timeout_secs: 30,
             listen: "0.0.0.0:2584".parse().expect("pod listener"),
             members_play: false,
+            conversion_key_file: None,
             members_world_writes: false,
             invited_player_pds: Some("https://pds.motet.at".into()),
             public_url: "https://tenor.motet.at".parse().expect("tenor URL"),

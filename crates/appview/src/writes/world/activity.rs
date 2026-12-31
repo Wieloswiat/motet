@@ -14,7 +14,7 @@ use motet_lexicons::at_motet_pilot_play_listactivity::{self as tenor, Item};
 use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
 use serde_json::Value;
-use sqlx::{PgPool, types::Json};
+use sqlx::{PgConnection, types::Json};
 
 use super::{forbidden, invalid, management, service_token_error, turns, upstream};
 use crate::api::{State, scene_response};
@@ -47,6 +47,10 @@ pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> R
         .await
         .map_err(service_token_error)?;
     let body = serde_json::to_value(&request).map_err(|_| XrpcError::Internal)?;
+    state
+        .auth
+        .check_browser_rpc(&input.headers, did, target.audience(), tenor::NSID)
+        .await?;
     let reply = state
         .client
         .post(target, &token, tenor::NSID, &body)
@@ -57,12 +61,25 @@ pub(super) async fn handle(state: Arc<State>, caller: Caller, input: Input) -> R
             _ => upstream(),
         })?;
     let mut page = validated(reply, did, request.cursor.as_deref())?;
-    filter(&state.pool, &mut page).await?;
-    // The browser may have switched accounts or lost permission during either lookup.
+    // Re-evaluate the exact page under the cutoff instead of discarding it
+    // when an unrelated World converts. Do not fetch a replacement page.
+    let mut tx = state.pool.begin().await.map_err(|_| XrpcError::Internal)?;
+    crate::api::lock_public_reads(&mut tx)
+        .await
+        .map_err(|_| XrpcError::Internal)?;
+    filter(&mut tx, &mut page).await?;
     state
         .auth
-        .check_browser_rpc(&input.headers, did, target.audience(), tenor::NSID)
+        .lock_rpc(
+            &mut tx,
+            session.reference,
+            did,
+            Some(&input.headers),
+            target.audience(),
+            tenor::NSID,
+        )
         .await?;
+    tx.commit().await.map_err(|_| XrpcError::Internal)?;
     Ok(scene_response(page))
 }
 
@@ -172,14 +189,14 @@ fn validated(reply: Value, actor: &str, cursor: Option<&str>) -> Result<ListActi
 
 // Omit unconfirmed items until Tap and the public profile reader catch up.
 // Even a fully filtered page keeps its continuation. Never follow it here.
-async fn filter(pool: &PgPool, page: &mut ListActivityOutput) -> Result<(), XrpcError> {
+async fn filter(connection: &mut PgConnection, page: &mut ListActivityOutput) -> Result<(), XrpcError> {
     if page.items.is_empty() {
         return Ok(());
     }
     let visible = sqlx::query_scalar::<_, bool>(include_str!("activity/visible.sql"))
         .bind(&page.actor)
         .bind(Json(&page.items))
-        .fetch_all(pool)
+        .fetch_all(connection)
         .await
         .map_err(|_| XrpcError::Internal)?;
     if visible.len() != page.items.len() {

@@ -3,7 +3,7 @@
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import WordCount from '#lib/components/WordCount.svelte';
 	import RollPicker from '#lib/components/RollPicker.svelte';
-	import type { RollRequest } from '#lib/components/dice.js';
+	import { notation, type RollRequest } from '#lib/components/dice.js';
 	import { byteLength } from '#lib/text.js';
 	import type { MemberRole } from '../characters.js';
 	import { composerKeydown } from '../leave.js';
@@ -18,8 +18,10 @@
 		roll = $bindable(),
 		issue = $bindable(),
 		roles,
-		draft,
-		draftBusy = false,
+		npc,
+		requestedRoll,
+		writingTools,
+		postBlocked,
 		onsubmit
 	}: {
 		body: string;
@@ -28,8 +30,10 @@
 		roll: RollRequest | undefined;
 		issue: string;
 		roles: MemberRole[];
-		draft?: Snippet;
-		draftBusy?: boolean;
+		npc?: string;
+		requestedRoll?: RollRequest;
+		writingTools: Snippet;
+		postBlocked: boolean;
 		onsubmit: (event: SubmitEvent) => Promise<void>;
 	} = $props();
 
@@ -78,13 +82,7 @@
 			return;
 		}
 
-		issue = '';
-		editor.setSelectionRange(0, 0);
-
-		// Only insertText keeps the browser's undo stack. Keep the exact draft
-		// source even when the textarea's input event normalizes CRLF to LF.
-		if (!document.execCommand?.('insertText', false, prefix)) editor.setRangeText(prefix, 0, 0);
-		body = next;
+		insertText(prefix, 0, next);
 		editor.setSelectionRange(
 			selectionStart + prefix.length,
 			selectionEnd + prefix.length,
@@ -126,6 +124,49 @@
 		} else if (body !== before && before.endsWith(text)) {
 			body = body.slice(sourceOffset(before.length - text.length));
 		} else body = text;
+	}
+
+	export function insertName(name: string): void {
+		focus();
+
+		if (document.activeElement !== editor || editor.value !== textareaValue()) {
+			issue = 'The editor changed. Check your text and insert again.';
+
+			return;
+		}
+
+		// A reference adds to the selected words rather than replacing them.
+		const end = editor.selectionEnd;
+		const offset = sourceOffset(end);
+		const next = body.slice(0, offset) + name + body.slice(offset);
+
+		if (byteLength(next) > 65_536) {
+			issue = 'Not enough room for the name. Your text is unchanged.';
+
+			return;
+		}
+
+		if (
+			displayedProse(name) !== name ||
+			displayedProse(next).length !== displayedProse(body).length + name.length
+		) {
+			issue = 'This name wouldn’t read the same. Your text is unchanged.';
+
+			return;
+		}
+
+		insertText(name, end, next);
+	}
+
+	function insertText(text: string, offset: number, next: string): void {
+		issue = '';
+		editor.setSelectionRange(offset, offset);
+
+		// Only insertText keeps the browser's undo stack. Keep the exact draft
+		// source even when the textarea's input event normalizes CRLF to LF.
+		if (!document.execCommand?.('insertText', false, text))
+			editor.setRangeText(text, offset, offset, 'end');
+		body = next;
 	}
 
 	function format(mark: string): void {
@@ -197,7 +238,9 @@
 				<option value="in-character">In character</option>
 				<option value="out-of-character">Out of character</option>
 			</select>
-			{#if !ooc && roles.length === 1}
+			{#if !ooc && npc}
+				<bdi class="m-composer__speakerName">NPC · {npc}</bdi>
+			{:else if !ooc && roles.length === 1}
 				<bdi class="m-composer__speakerName">{roles[0].name}</bdi>
 			{:else if !ooc && roles.length}
 				<label class="m-visually-hidden" for="member-post-character">Character</label>
@@ -261,7 +304,12 @@
 					>
 				{/each}
 			</div>
-			<RollPicker bind:roll disabled={false} />
+			{#if requestedRoll}
+				<span class="m-field__help">Requested roll: <strong>{notation(requestedRoll)}</strong></span
+				>
+			{:else}
+				<RollPicker bind:roll disabled={false} />
+			{/if}
 			<button
 				type="button"
 				class="m-button m-button--variant_text m-button--size_sm"
@@ -274,11 +322,10 @@
 					language={prefs.writingLanguage}
 				/>{/if}
 			<div class="m-composer__submit">
-				{#if !draft}<span class="m-field__help" id="private-draft-note">Draft not saved</span>{/if}
 				<button
 					class="m-button m-button--variant_filled"
 					type="submit"
-					disabled={draftBusy}
+					disabled={postBlocked}
 					title="Post (Ctrl/⌘ + Enter)"
 					aria-keyshortcuts="Control+Enter Meta+Enter"
 					><span class="m-icon" aria-hidden="true">send</span>Post</button
@@ -286,7 +333,7 @@
 			</div>
 		</div>
 		{#if issue}<p role="alert">{issue}</p>{/if}
-		{@render draft?.()}
+		{@render writingTools()}
 		{#if preview}
 			<section class="preview" aria-label="Post preview">
 				<PrivateProse {body} {ooc} preview />

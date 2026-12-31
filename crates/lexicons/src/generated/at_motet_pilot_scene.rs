@@ -17,9 +17,15 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub characters: Option<Vec<String>>,
     pub created_at: String,
+    /// Changes on each members-only edit so returning to an earlier cast cannot revive a stale form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
-    /// Character names at opening. Only for a members-only scene.
+    /// Former members-only assignments retained for historical bylines. Not a grant to post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_history: Option<Vec<super::at_motet_pilot_worlddefs::MemberRole>>,
+    /// Names of currently assigned characters. Only for a members-only scene.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_roles: Option<Vec<super::at_motet_pilot_worlddefs::MemberRole>>,
     /// The member who opened the scene and must remain in its cast.

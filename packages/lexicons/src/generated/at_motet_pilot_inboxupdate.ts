@@ -10,6 +10,8 @@ export interface InboxUpdateInput {
   email?: string;
   following?: boolean;
   level?: string;
+  /** Show explicit public mentions under Needs you for posts already in Inbox. Off by default. Does not change replies-only subscriptions or email delivery. */
+  mentions?: boolean;
   player?: string;
   push?: boolean;
   quietEnd?: string;

@@ -1,0 +1,100 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.playerNotes",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Your personal notebook for one World. A save needs an active World. You can still load or delete your own text after leaving. After a lost reply, load the current copy and compare before changing it.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["get", "save", "delete"]
+						},
+						"membersOnly": {
+							"type": "boolean",
+							"description": "Required only for save. Check the current membership of a members-only World instead of its public profile."
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 36,
+							"maxLength": 36,
+							"description": "Required for save or delete. Use the exact UUID from the last read or change, even for an empty notebook."
+						},
+						"body": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 65536,
+							"description": "Required only for save. Nonblank text up to 65,536 UTF-8 bytes."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "action", "revision"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"action": {
+							"type": "string",
+							"enum": ["get", "save", "delete"]
+						},
+						"revision": {
+							"type": "string",
+							"minLength": 36,
+							"maxLength": 36,
+							"description": "The current UUID. The nil UUID means this player has never saved a notebook for this World. Deleting the text also changes the revision."
+						},
+						"body": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 65536,
+							"description": "Only on get when the notebook contains text."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest"
+				},
+				{
+					"name": "AuthRequired"
+				},
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

@@ -16,7 +16,20 @@ it('offers one choice at mount, with no restorable copy for Back or Reload', () 
 	const publicState = JSON.stringify([localStorage, sessionStorage, history.state, location.href]);
 	expect(publicState).not.toContain(world);
 	expect(publicState).not.toContain(encodeURIComponent(world));
-	expect(consumeWorld(actor)).toBe(world);
+	expect(consumeWorld(actor)?.world).toBe(world);
+	expect(consumeWorld(actor)).toBeUndefined();
+});
+
+it('passes the chosen page to one mount, not a restored navigation or another account', () => {
+	const scene = { choice: 'a'.repeat(64), cursor: 'sealed-page' };
+	prepareWorld(actor, world, scene)?.arrive();
+	const state = JSON.stringify([localStorage, sessionStorage, history.state, location.href]);
+	expect(state).not.toContain(scene.choice);
+	expect(state).not.toContain(scene.cursor);
+	expect(consumeWorld(actor)).toEqual({ world, scene });
+	expect(consumeWorld(actor)).toBeUndefined();
+	prepareWorld(actor, world, scene)?.arrive();
+	expect(consumeWorld('did:plc:other')).toBeUndefined();
 	expect(consumeWorld(actor)).toBeUndefined();
 });
 
@@ -34,7 +47,7 @@ it('lets a second click replace an abandoned navigation', () => {
 	prepareWorld(actor, 'did:plc:dawn')?.arrive();
 	original?.arrive();
 	original?.cancel();
-	expect(consumeWorld(actor)).toBe('did:plc:dawn');
+	expect(consumeWorld(actor)?.world).toBe('did:plc:dawn');
 });
 
 // The clock can advance while timers in a suspended page are stopped.
@@ -46,15 +59,18 @@ it('rejects a stale click even before its cleanup timer runs', () => {
 	expect(consumeWorld(actor)).toBeUndefined();
 });
 
-it.each(['motet:changing-account', 'motet:leaving-account', 'motet:stale-account', 'pagehide'])(
-	'cannot resume an in-flight or just committed selection after %s',
-	(event) => {
-		const loading = prepareWorld(actor, world);
-		window.dispatchEvent(new Event(event));
-		loading?.arrive();
-		expect(consumeWorld(actor)).toBeUndefined();
-		prepareWorld(actor, world)?.arrive();
-		window.dispatchEvent(new Event(event));
-		expect(consumeWorld(actor)).toBeUndefined();
-	}
-);
+it.each([
+	'motet:changing-account',
+	'motet:leaving-account',
+	'motet:stale-account',
+	'motet:account-check-failed',
+	'pagehide'
+])('cannot resume an in-flight or just committed selection after %s', (event) => {
+	const loading = prepareWorld(actor, world);
+	window.dispatchEvent(new Event(event));
+	loading?.arrive();
+	expect(consumeWorld(actor)).toBeUndefined();
+	prepareWorld(actor, world)?.arrive();
+	window.dispatchEvent(new Event(event));
+	expect(consumeWorld(actor)).toBeUndefined();
+});

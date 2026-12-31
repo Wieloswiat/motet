@@ -152,6 +152,11 @@ async fn ingest_tap(
 )]
 async fn serve(args: Serve) -> anyhow::Result<()> {
     let members_play = args.validate_members_play()?;
+    let conversion = args
+        .conversion_key_file
+        .as_deref()
+        .map(motet_net::protected::read_key)
+        .transpose()?;
     let moderators = Arc::new(motet_appview::moderation::Moderators::new(&args.moderator_dids)?);
     let invitations = if args.admin_dids.trim().is_empty() {
         None
@@ -172,10 +177,12 @@ async fn serve(args: Serve) -> anyhow::Result<()> {
     let fetcher = Fetcher::new(policy)?;
     let resolver: Arc<dyn motet_xrpc::IdentityResolver> =
         Arc::new(DidResolver::new(fetcher.clone(), args.config.plc_directory.clone()));
-    let client = Arc::new(
-        writes::client::Client::new(fetcher.clone(), Arc::clone(&resolver), &args.tenor_url, &args.tenor_did)
-            .context("tenor client")?,
-    );
+    let client = writes::client::Client::new(fetcher.clone(), Arc::clone(&resolver), &args.tenor_url, &args.tenor_did)
+        .context("tenor client")?;
+    let client = Arc::new(match conversion {
+        None => client,
+        Some(key) => client.with_conversion_key(*key)?,
+    });
     let space_client = public_space::Client::new(fetcher.clone(), Arc::clone(&resolver));
     // A cached PDS can still serve the old repository after an account move.
     let accounts = DidResolver::new(fetcher.clone(), args.config.plc_directory.clone()).without_cache();

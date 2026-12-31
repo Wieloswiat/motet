@@ -45,6 +45,9 @@ pub struct ModerationOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     pub moderator: bool,
+    /// Only on a successful report submission or its exact retry. Confirms the operation even when the World now hides the post reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
     pub reports: Vec<Report>,
     /// Fields this version of Motet doesn't know. Kept and written back unchanged.
     #[serde(flatten)]

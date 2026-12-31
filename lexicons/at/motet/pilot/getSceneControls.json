@@ -30,6 +30,14 @@
 						"characterCast": {
 							"type": "boolean",
 							"description": "The host supports public character roles. This does not grant permission to change the cast."
+						},
+						"exactPublicEdits": {
+							"type": "boolean",
+							"description": "The host checks the previous admission and post on edits. This is not permission to edit."
+						},
+						"moveScene": {
+							"type": "boolean",
+							"description": "The host supports changing an open public scene’s location and arc. This does not grant permission to move it."
 						}
 					}
 				}

@@ -43,6 +43,31 @@
 						"ref": "com.atproto.repo.strongRef",
 						"description": "The exact version this post answers."
 					},
+					"previousAdmission": {
+						"type": "ref",
+						"ref": "com.atproto.repo.strongRef",
+						"description": "On a public edit, the exact World admission this edit supersedes."
+					},
+					"images": {
+						"type": "array",
+						"minLength": 1,
+						"maxLength": 4,
+						"description": "Public JPEGs with descriptions. Edits keep them unchanged.",
+						"items": {
+							"type": "ref",
+							"ref": "at.motet.pilot.imageDefs#image"
+						}
+					},
+					"mentions": {
+						"type": "array",
+						"minLength": 1,
+						"maxLength": 8,
+						"description": "Other players explicitly named in the public scene’s cast. No duplicates. Edits keep this list unchanged.",
+						"items": {
+							"type": "string",
+							"format": "did"
+						}
+					},
 					"labels": {
 						"type": "unknown",
 						"description": "Self-labels (content notes, spoilers): com.atproto.label.defs#selfLabels."
@@ -60,6 +85,16 @@
 						"type": "string",
 						"format": "tid",
 						"description": "The author’s assigned role in a members-only scene. Only for in-character posts."
+					},
+					"npc": {
+						"type": "ref",
+						"ref": "at.motet.pilot.sceneToolDefs#grant",
+						"description": "The author’s exact NPC assignment instead of a character. In-character only. The post alone does not verify the assignment."
+					},
+					"rollPrompt": {
+						"type": "string",
+						"format": "tid",
+						"description": "Explicitly answer this request with its exact roll. Public edits keep the request ID without another roll."
 					}
 				}
 			}

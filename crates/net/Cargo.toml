@@ -15,6 +15,7 @@ reqwest.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }
+zeroize = "1"
 
 [dev-dependencies]
 atproto-oauth.workspace = true

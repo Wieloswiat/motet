@@ -111,6 +111,7 @@
 						<h2>Membership</h2>
 						{#if selected === key}
 							<Membership
+								privatePlay={data.conversionEnabled === true}
 								archived={data.world.config?.archived}
 								world={data.world.did}
 								actor={data.session.did}

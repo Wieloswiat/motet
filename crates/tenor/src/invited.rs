@@ -2,14 +2,14 @@
 //! account there. Anyone can put the operator's endpoint in their own DID.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use atproto_identity::model::Document;
 use atproto_identity::validation::is_valid_did_method_plc;
 use axum::http::{Extensions, StatusCode};
 use motet_net::Fetcher;
-use motet_xrpc::server::Authenticate;
+use motet_xrpc::server::{Authenticate, Revalidate};
 use motet_xrpc::{Caller, IdentityResolver, XrpcError, service_auth};
 use serde::Deserialize;
 use url::Url;
@@ -102,13 +102,25 @@ impl Players {
             let reader = reader.clone();
             Box::pin(async move {
                 let caller = verify(request).await?;
-                let Caller::Service { did, lxm, audience, .. } = &caller else {
+                let Caller::Service {
+                    did,
+                    lxm,
+                    audience,
+                    expires_at,
+                    ..
+                } = &caller
+                else {
                     return Ok(caller);
                 };
-                if lxm == crate::member_worlds::METHOD.nsid {
-                    issuer.authorize_directory(did, request.auth).await?;
-                } else if requires_invite(&reader, &caller, lxm, audience).await? {
-                    issuer.check_player(did).await?;
+                let directory = lxm == crate::member_worlds::METHOD.nsid;
+                if directory || requires_invite(&reader, &caller, lxm, audience).await? {
+                    match issuer.check_player(did).await {
+                        Ok(()) => issuer.mark_active(did, *expires_at, request.auth)?,
+                        // Foreign or inactive accounts still see their public
+                        // Worlds. A host outage must not look like a full list.
+                        Err(XrpcError::AuthRequired) if directory => (),
+                        Err(error) => return Err(error),
+                    }
                 }
                 Ok(caller)
             })
@@ -124,18 +136,28 @@ struct Issuer {
 }
 
 impl Issuer {
-    async fn authorize_directory(&self, did: &str, auth: &OnceLock<Extensions>) -> Result<(), XrpcError> {
-        // Foreign and inactive players still see their public Worlds.
-        // A host outage must not look like a complete directory.
-        match self.check_player(did).await {
-            Ok(()) => {
-                let mut facts = Extensions::new();
-                facts.insert(ActivePlayer);
-                auth.set(facts).map_err(|_| XrpcError::Internal)
-            }
-            Err(XrpcError::AuthRequired) => Ok(()),
-            Err(error) => Err(error),
-        }
+    fn mark_active(&self, did: &str, expires_at: u64, auth: &OnceLock<Extensions>) -> Result<(), XrpcError> {
+        let players = Arc::clone(&self.players);
+        let did = Arc::<str>::from(did);
+        let check: Revalidate = Arc::new(move || {
+            let players = Arc::clone(&players);
+            let did = Arc::clone(&did);
+            Box::pin(async move {
+                // The old PDS may still report active after a move.
+                players.check(&did).await?;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| XrpcError::Internal)?;
+                if now.as_secs() >= expires_at {
+                    return Err(XrpcError::AuthRequired);
+                }
+                Ok(())
+            })
+        });
+        let mut facts = Extensions::new();
+        facts.insert(ActivePlayer);
+        facts.insert(check);
+        auth.set(facts).map_err(|_| XrpcError::Internal)
     }
 
     async fn check_player(&self, did: &str) -> Result<(), XrpcError> {
@@ -172,6 +194,10 @@ async fn requires_invite(reader: &Reader, caller: &Caller, method: &str, audienc
     if method == api::RESERVE_MEMBERS_WORLD.nsid
         || method == api::CREATE_MEMBERS_WORLD.nsid
         || method == receipt::METHOD.nsid
+        || method == crate::conversion::METHOD.nsid
+        || method == crate::roster_consent::METHOD.nsid
+        || method == crate::member_activity::METHOD.nsid
+        || method == crate::scenes::member_edit::METHOD.nsid
         || method == crate::scenes::OPEN_MEMBERS
     {
         return Ok(true);

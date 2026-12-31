@@ -10,8 +10,8 @@ use object_store::memory::InMemory;
 use serde_json::{Value, json};
 
 use super::{
-    AUTHOR, SCENE, TIME, WORLD, admission, delete, inactive, ok, post, post_edit, post_value, query, record, scene,
-    setup_with, uri,
+    ADMISSION, AUTHOR, SCENE, TIME, WORLD, admission, delete, inactive, ok, post, post_edit, post_value, query, record,
+    rolled_admission, scene, scene_path, setup_with, uri,
 };
 
 const LISTING: &str = "at.motet.pilot.worldCharacter";
@@ -46,6 +46,80 @@ fn speaks_as(author: &str) -> Value {
         .expect("post")
         .insert("character".into(), json!(uri(author, CHARACTER, KEY)));
     value
+}
+
+/// An author can copy every field of a genuine grant. Only an exact World
+/// admission can confirm it, including after an edit or projection rebuild.
+#[tokio::test]
+#[ignore = "integration: PostgreSQL"]
+async fn npc_and_requested_roll_follow_the_original_pair_but_not_a_replacement_card() {
+    let (pool, archive, mut indexer, router) = setup_with(Archive::new(Arc::new(InMemory::new()), "archive")).await;
+    let owner = "did:web:keeper.test";
+    let current = card(owner, 1, "Keeper");
+    let Event::Record(record) = &current else {
+        unreachable!()
+    };
+    let grant = "3k5c5oqqa2224";
+    let prompt = "3k5c5oqqa2225";
+    let mut original = post_value(WORLD, SCENE, "The door opened.");
+    original["npc"] = json!({
+        "author":owner, "controller":AUTHOR, "name":"Keeper", "grant":grant, "card":KEY, "cid":record.cid
+    });
+    original["rollPrompt"] = json!(prompt);
+    original["roll"] = json!({"count":1, "sides":6, "modifier":0});
+    let result = json!({"count":1, "sides":6, "modifier":0, "faces":[2], "total":2});
+    let mut first = rolled_admission("a", "p", "A", 1, Some(result.clone()));
+    if let Event::Record(event) = &mut first {
+        let fields = event.record.as_mut().unwrap();
+        fields["npcGrant"] = json!(grant);
+        fields["rollPrompt"] = json!(prompt);
+    }
+    let mut revised = original.clone();
+    revised.as_object_mut().unwrap().remove("roll");
+    revised["body"] = json!("The door opens.");
+    revised["previousAdmission"] = json!({"uri":uri(WORLD, ADMISSION, "a"), "cid":"admit-a"});
+    let mut edit = admission("b", "p", "B", AUTHOR, SCENE, 1, 1);
+    if let Event::Record(event) = &mut edit {
+        event.rev = "3l00000000006".into();
+        let fields = event.record.as_mut().unwrap();
+        fields["previousAdmission"] = revised["previousAdmission"].clone();
+        fields["replaces"] = json!("A");
+    }
+    indexer
+        .ingest(&[
+            scene(SCENE),
+            current,
+            edit,
+            post_edit("p", 2, "B", revised),
+            first,
+            post("p", 1, "A", original.clone()),
+            post("q", 3, "Q", original),
+            rolled_admission("c", "q", "Q", 2, Some(result.clone())),
+        ])
+        .await
+        .unwrap();
+    let page = ok(&router, &scene_path("")).await;
+    let posts = &page["posts"];
+    assert_eq!(posts[0]["cid"], "B");
+    assert_eq!(posts[0]["author"], AUTHOR);
+    assert_eq!(posts[0]["npcName"], "Keeper");
+    assert_eq!(posts[0]["answeredRoll"], true);
+    assert_eq!(posts[0]["roll"], result);
+    assert_eq!(posts[1]["roll"], result);
+    assert!(posts[1].get("answeredRoll").is_none());
+    assert!(posts[1].get("npcName").is_none());
+    motet_appview::projection::rebuild(&pool, &archive).await.unwrap();
+    assert_eq!(ok(&router, &scene_path("")).await, page);
+    indexer.ingest(&[card(owner, 2, "Successor")]).await.unwrap();
+    let page = ok(&router, &scene_path("")).await;
+    assert!(page["posts"][0].get("npcName").is_none());
+    assert_eq!(page["posts"][0]["answeredRoll"], true);
+    indexer
+        .ingest(&[admission("d", "p", "A", AUTHOR, SCENE, 1, 3)])
+        .await
+        .unwrap();
+    let page = ok(&router, &scene_path("&limit=1")).await;
+    assert!(page["posts"][0].get("answeredRoll").is_none());
 }
 
 /// Joining the latest post would lose an appearance on an unadmitted edit. Matching

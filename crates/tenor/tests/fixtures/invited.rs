@@ -86,6 +86,71 @@ async fn invited_creation_checks_the_signing_document_and_the_pinned_host() {
     assert_eq!(reserve(STRANGER).await, StatusCode::OK);
 }
 
+async fn accept_request(f: &Fixture, body: Body) -> Response {
+    let token = f.token(STRANGER, WORLD, MEMBERSHIP);
+    let request = Request::post(format!("/xrpc/{MEMBERSHIP}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(body)
+        .expect("membership request");
+    f.router().oneshot(request).await.expect("router response")
+}
+
+/// A slow upload cannot spend the invitation on the strength of the account
+/// check before the body. A later, valid request must still be able to join.
+#[tokio::test]
+async fn a_delayed_acceptance_requires_a_current_hosted_account() {
+    let mut f = Fixture::with_scene_policy(true).await;
+    let active = invited(&mut f).await;
+    let offer = turns::succeed(&f, MEMBERSHIP, memberships::invite("invite"), OWNER).await;
+    let join = memberships::respond(&offer["invitations"][0]["revision"], "accept");
+    let payload = join.to_string();
+    let inactive = Arc::clone(&active);
+    let body = Body::from_stream(futures::stream::once(async move {
+        tokio::task::yield_now().await;
+        inactive.store(false, Ordering::SeqCst);
+        Ok::<_, axum::Error>(payload)
+    }));
+    let result = accept_request(&f, body).await;
+    assert_eq!(result.status(), StatusCode::UNAUTHORIZED);
+    active.store(true, Ordering::SeqCst);
+    let current = turns::succeed(&f, MEMBERSHIP, json!({"world":WORLD,"action":"status"}), OWNER).await;
+    assert_eq!(current["invitations"], offer["invitations"]);
+    assert_eq!(f.post(MEMBERSHIP, join, STRANGER).await.0, StatusCode::OK);
+}
+
+/// A service can report an account active after a move. Suppress the receipt,
+/// not the commit, and let the player confirm it on their return.
+#[tokio::test]
+async fn a_move_during_acceptance_withholds_the_receipt_without_claiming_rejection() {
+    let mut f = Fixture::with_scene_policy(true).await;
+    let _active = invited(&mut f).await;
+    let offer = turns::succeed(&f, MEMBERSHIP, memberships::invite("invite"), OWNER).await;
+    let join = memberships::respond(&offer["invitations"][0]["revision"], "accept");
+    let payload = join.to_string();
+    let (send, dispatched) = tokio::sync::oneshot::channel();
+    let body = Body::from_stream(futures::stream::once(async move {
+        send.send(()).expect("waiting for dispatch");
+        Ok::<_, axum::Error>(payload)
+    }));
+    // The complete body is ready on first poll. Drive the request to its
+    // shard wait before moving the account, without racing a sleep.
+    let mut request = std::pin::pin!(accept_request(&f, body));
+    tokio::select! {
+        biased;
+        result = &mut request => panic!("request returned before dispatch: {}", result.status()),
+        read = dispatched => read.expect("authenticated body read"),
+    }
+    document(&f, STRANGER, "https://elsewhere.test");
+    let (status, failure) = response(request.await).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failure}");
+    assert!(!failure.to_string().contains(WORLD));
+    let current = turns::succeed(&f, MEMBERSHIP, json!({"world":WORLD,"action":"status"}), OWNER).await;
+    assert_eq!(current["invitations"], json!([]));
+    document(&f, STRANGER, f.invited.as_ref().expect("hosted PDS").as_str());
+    assert_eq!(f.post(MEMBERSHIP, join, STRANGER).await.0, StatusCode::OK);
+}
+
 /// An old World invitation cannot admit an account that has left the player
 /// host. Refusals preserve the invitation and public Worlds remain federated.
 #[tokio::test]

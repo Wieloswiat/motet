@@ -51,6 +51,7 @@ const MEMBERS_POST_PURPOSE: &[u8; 28] = b"motet/members-post-attempt1\0";
 const DIRECTORY_PURPOSE: &[u8; 28] = b"motet/member-directory/v1\0\0\0";
 const PROGRESS_PURPOSE: &[u8; 28] = b"motet/member-scene-progress\0";
 const DRAFT_PURPOSE: &[u8; 28] = b"motet/member-scene-draft/v1\0";
+const NOTES_PURPOSE: &[u8; 28] = b"motet/appview/player-note/v1";
 const CONTACT_PURPOSE: &[u8; 28] = b"motet/appview/inbox/contact\0";
 const MAX_WAITERS_PER_SESSION: usize = 32;
 
@@ -257,6 +258,7 @@ pub struct SessionStore {
     contact_limit: hmac::Hmac<Sha256>,
     progress_lookup: hmac::Hmac<Sha256>,
     draft_lookup: hmac::Hmac<Sha256>,
+    notes_lookup: hmac::Hmac<Sha256>,
 }
 
 impl fmt::Debug for SessionStore {
@@ -299,6 +301,7 @@ impl SessionStore {
             cipher: XChaCha20Poly1305::new((&key).into()),
             contact_limit: lookup_mac(&key, b"motet/appview/inbox/rate-limit\0"),
             progress_lookup: lookup_mac(&key, b"motet/appview/member-progress/lookup/v1\0"),
+            notes_lookup: lookup_mac(&key, b"motet/appview/player-note/lookup/v1\0"),
             draft_lookup: lookup_mac(&key, b"motet/appview/member-draft/lookup/v1\0"),
         }
     }
@@ -1065,6 +1068,19 @@ impl SessionStore {
 
     pub(crate) fn open_directory<T: DeserializeOwned>(&self, id: &RowId, sealed: Vec<u8>) -> Result<T, StoreError> {
         self.open(DIRECTORY_PURPOSE, id, sealed)
+    }
+
+    pub(crate) fn notes_id(&self, actor: &str, world: &str) -> RowId {
+        // Unlike a scene draft, the player's notebook survives changes to the World roster.
+        personal_scene_id(self.notes_lookup.clone(), actor, world, 0)
+    }
+
+    pub(crate) fn seal_notes<T: Serialize>(&self, id: &RowId, value: &T) -> Result<Vec<u8>, StoreError> {
+        self.seal(NOTES_PURPOSE, id, value)
+    }
+
+    pub(crate) fn open_notes<T: DeserializeOwned>(&self, id: &RowId, sealed: Vec<u8>) -> Result<T, StoreError> {
+        self.open(NOTES_PURPOSE, id, sealed)
     }
 
     pub(crate) fn draft_id(&self, actor: &str, space: &str, generation: u64) -> RowId {

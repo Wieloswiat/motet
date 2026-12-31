@@ -3,8 +3,8 @@
 mod privacy;
 
 use privacy::MEMBERS_ONLY_V1;
+pub(crate) use privacy::{Activation, Conversion, SceneReadPolicy, conversion, converted, scene_read_policy};
 pub use privacy::{START_CLOSING, StartClosing, StartedClosing};
-pub(crate) use privacy::{SceneReadPolicy, scene_read_policy};
 
 use atproto_identity::model::Document;
 use atproto_identity::plc;

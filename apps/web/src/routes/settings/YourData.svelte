@@ -2,6 +2,7 @@
 	import { resolve } from '$app/paths';
 	import { flushSync, onMount } from 'svelte';
 	import { browserAccounts } from '#lib/components/accounts.js';
+	import PlayerNotes from '#lib/notes/PlayerNotes.svelte';
 	import { clearPlaces, type Place } from '../w/[world]/play/reading.js';
 	import { changeDraft, draftKey, DraftConflict } from '../w/[world]/play/[scene]/public-draft.js';
 	import { exportRecords, localRecords, type LocalRecords } from './local-records.js';
@@ -18,6 +19,7 @@
 	let status = $state('');
 	let pending: AbortController | undefined;
 	let generation = $state(0);
+	let notebook = $state('');
 
 	function reset() {
 		pending?.abort();
@@ -34,6 +36,7 @@
 		function clearAccount() {
 			flushSync(() => {
 				reset();
+				notebook = '';
 				generation++;
 			});
 		}
@@ -50,7 +53,10 @@
 		document.addEventListener(
 			'visibilitychange',
 			() => {
-				if (document.hidden) reset();
+				if (document.hidden) {
+					reset();
+					notebook = '';
+				}
 			},
 			{ signal }
 		);
@@ -160,6 +166,26 @@
 
 {#key `${did}:${generation}`}
 	<PublicRecords {did} {onremoving} />
+	<div class="copies recovery">
+		<strong>Personal notes</strong>
+		<p>Enter a World ID to copy or delete your own notes, even after leaving that World.</p>
+		<label class="m-field__root">
+			<span class="m-field__label">World ID</span>
+			<input
+				class="m-field__control"
+				placeholder="did:…"
+				type="text"
+				autocomplete="off"
+				autocorrect="off"
+				spellcheck="false"
+				maxlength="2048"
+				bind:value={notebook}
+			/>
+		</label>
+		{#if notebook.trim().startsWith('did:')}
+			<PlayerNotes actor={did} world={notebook.trim()} recovery />
+		{/if}
+	</div>
 {/key}
 
 <div class="copies" aria-busy={busy}>
@@ -243,6 +269,12 @@
 	.copies {
 		max-width: 640px;
 		overflow-wrap: anywhere;
+	}
+	.recovery {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 8px;
+		margin-block: 24px;
 	}
 	.row {
 		display: flex;

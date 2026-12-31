@@ -42,6 +42,18 @@
 						"memberOrderedTurns": {
 							"type": "boolean",
 							"description": "The host supports suggested turns in members-only scenes. This does not grant access."
+						},
+						"sceneTools": {
+							"type": "boolean",
+							"description": "The host checks NPC assignments and requested rolls on admission. This does not grant permission to post."
+						},
+						"exactPublicEdits": {
+							"type": "boolean",
+							"description": "The host checks the previous admission and post on edits. This is not permission to edit."
+						},
+						"moveScene": {
+							"type": "boolean",
+							"description": "The host supports changing an open public scene’s location and arc. This does not grant permission to move it."
 						}
 					}
 				}

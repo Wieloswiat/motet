@@ -1,8 +1,10 @@
 <script lang="ts">
-	import { flushSync, onDestroy, tick } from 'svelte';
+	import { flushSync, onDestroy, onMount, tick, untrack } from 'svelte';
 	import { XrpcError } from '#lib/api.js';
+	import ReviewDesk from '#lib/character-review/ReviewDesk.svelte';
+	import type { ReviewRequest } from '#lib/character-review/api.js';
 	import RenewSession from '#lib/components/RenewSession.svelte';
-	import { accountLabel, type Account } from '#lib/components/accounts.js';
+	import { accountLabel, subscribeAccounts, type Account } from '#lib/components/accounts.js';
 	import CardFields from '../../routes/characters/CardFields.svelte';
 	import SheetBody from '../../routes/characters/SheetBody.svelte';
 	import {
@@ -14,7 +16,14 @@
 		type Sheet
 	} from '../../routes/characters/card.js';
 	import CharacterList from './CharacterList.svelte';
-	import { memberCharacters, type Character, type CharacterRequest } from './characters.js';
+	import {
+		memberCharacters,
+		portraitIssue,
+		type Character,
+		type CharacterRequest,
+		type Portrait
+	} from './characters.js';
+	import PortraitEditor from './PortraitEditor.svelte';
 	import { guardProse } from './leave.js';
 
 	let {
@@ -28,6 +37,7 @@
 	} = $props();
 
 	const actor = $derived(player.did);
+	const scope = $derived({ actor, world });
 	let requests = new AbortController();
 	let paused = $state(false);
 	let renew = $state(false);
@@ -43,28 +53,81 @@
 	let name = $state('');
 	let summary = $state('');
 	let sheet = $state<Sheet>({});
+	let editor = $state<PortraitEditor>();
+	let portrait = $state.raw<Portrait>();
+
+	const portraitChanged = $derived(
+		portrait?.jpeg !== card?.portrait?.jpeg || portrait?.alt !== card?.portrait?.alt
+	);
+
 	let busy = $state(false);
 	let retry = $state.raw<CharacterRequest>();
 	let issue = $state('');
 	let notice = $state('');
-	const locked = $derived(busy || !!retry);
+	let desk = $state<ReviewDesk>();
+	let approval = $state.raw<ReviewRequest>();
+	const locked = $derived(busy || !!desk?.isBusy() || !!retry || !!approval);
+
+	const cannotSave = $derived(
+		locked ||
+			archived ||
+			conflict ||
+			!!editor?.preparing() ||
+			!!(portrait && portraitIssue(portrait.alt))
+	);
 
 	export const canLeave = guardProse(
 		() =>
 			!!retry ||
+			!!approval ||
 			(editing &&
 				(name !== (card?.name ?? '') ||
 					summary !== (card?.summary ?? '') ||
+					portraitChanged ||
 					(card ? changed(sheet, card.sheet) : filled(sheet))))
 	);
 
 	export function isBusy() {
-		return busy;
+		return busy || !!desk?.isBusy() || !!editor?.preparing();
 	}
+
+	$effect.pre(() => {
+		void scope;
+		untrack(() => {
+			requests.abort();
+			requests = new AbortController();
+			busy = false;
+			start = undefined;
+			reset();
+		});
+	});
 
 	onDestroy(() => requests.abort());
 
+	onMount(() => {
+		const events = new AbortController();
+		const conceal = () => flushSync(suspend);
+
+		for (const event of [
+			'motet:changing-account',
+			'motet:leaving-account',
+			'motet:stale-account',
+			'pagehide'
+		])
+			window.addEventListener(event, conceal, { signal: events.signal });
+
+		const unsubscribe = subscribeAccounts(([current]) => {
+			if (current?.did !== actor) conceal();
+		});
+
+		return () => {
+			events.abort();
+			unsubscribe();
+		};
+	});
+
 	function reset(current?: Character) {
+		if (!current || current.id !== approval?.id) approval = undefined;
 		card = current;
 		archived = false;
 		reopen = undefined;
@@ -76,6 +139,7 @@
 		name = '';
 		summary = '';
 		sheet = {};
+		portrait = undefined;
 		retry = undefined;
 		issue = '';
 		notice = '';
@@ -87,6 +151,7 @@
 		editing = true;
 		name = card?.name ?? '';
 		summary = card?.summary ?? '';
+		portrait = card?.portrait;
 		// An existing sheet keeps its own template when the World changes.
 		sheet = fields ? { fields, answers: [] } : publicSheet(card?.sheet ?? {});
 	}
@@ -107,7 +172,7 @@
 			removing = false;
 		}
 
-		return editing || !!retry;
+		return editing || !!retry || !!approval;
 	}
 
 	function resume() {
@@ -121,7 +186,8 @@
 	async function send(input: CharacterRequest) {
 		const { signal } = requests;
 
-		if (busy || signal.aborted || document.hidden) return;
+		if (busy || signal.aborted || document.hidden || input.actor !== actor || input.world !== world)
+			return;
 
 		if (input.action === 'get') reopen = input.id;
 		const writing = input.action !== 'get' && input.action !== 'list';
@@ -137,7 +203,8 @@
 		try {
 			const result = await memberCharacters(input, signal);
 
-			if (signal.aborted) return;
+			if (signal.aborted || document.hidden || input.actor !== actor || input.world !== world)
+				return;
 
 			if (input.action === 'list') {
 				archived = result.archived === true;
@@ -170,17 +237,22 @@
 			)
 				throw new Error('Unconfirmed sheet');
 
-			// A replay returns the current version, not necessarily what was written.
+			// A replay returns the current version. The host can re-encode a new
+			// portrait, so check supersession rather than comparing uploaded bytes.
 			if (
 				writing &&
-				(entry.name !== input.name ||
+				(result.superseded ||
+					entry.name !== input.name ||
 					(entry.summary ?? '') !== summary ||
+					entry.portrait?.alt !== portrait?.alt ||
+					(!input.portrait && entry.portrait?.jpeg !== portrait?.jpeg) ||
 					changed(sheet, entry.sheet))
 			) {
 				conflict = true;
 				retry = undefined;
-				issue =
-					'The saved sheet differs from this draft. Copy your edits before returning to the list.';
+				issue = result.superseded
+					? 'A newer version replaced your change. Copy your edits before returning to the list.'
+					: 'The saved sheet differs from this draft. Copy your edits before returning to the list.';
 
 				return;
 			}
@@ -229,7 +301,7 @@
 	function save(event: SubmitEvent) {
 		event.preventDefault();
 
-		if (locked || !editing || paused || archived || conflict) return;
+		if (cannotSave || !editing || paused) return;
 		issue = checkText(name.trim(), summary, sheet);
 
 		if (issue) return;
@@ -242,6 +314,8 @@
 			op: crypto.randomUUID(),
 			name: name.trim(),
 			summary: summary || undefined,
+			portrait: portraitChanged ? portrait : undefined,
+			removePortrait: portraitChanged && !portrait ? true : undefined,
 			sheet: changed(sheet) ? publicSheet(sheet) : undefined
 		});
 	}
@@ -257,7 +331,7 @@
 	<button
 		type="button"
 		class="m-button m-button--variant_text"
-		disabled={busy}
+		disabled={isBusy()}
 		onclick={() => {
 			if (!canLeave()) return;
 			if (editing || card || retry || reopen) reset();
@@ -276,6 +350,15 @@
 		sheets.
 	</p>
 	{#if notice}<p role="status">{notice}</p>{/if}
+	{#if editing}
+		<PortraitEditor
+			bind:this={editor}
+			bind:portrait
+			original={card?.portrait}
+			{paused}
+			locked={locked || archived || conflict}
+		/>
+	{/if}
 	{#if paused}
 		<button
 			class="m-button m-button--variant_outline"
@@ -288,10 +371,8 @@
 		<form method="post" autocomplete="off" onsubmit={save}>
 			<CardFields membersOnly bind:name bind:summary bind:sheet {player} {locked} />
 			<div class="actions">
-				<button
-					class="m-button m-button--variant_filled"
-					type="submit"
-					disabled={locked || conflict || archived}>Save character</button
+				<button class="m-button m-button--variant_filled" type="submit" disabled={cannotSave}
+					>Save character</button
 				>
 				<button
 					class="m-button m-button--variant_text"
@@ -309,11 +390,26 @@
 		<div class="sheet">
 			<SheetBody
 				membersOnly
-				card={{ name: card.name, summary: card.summary, sheet: card.sheet }}
+				{card}
 				player={actor === card.author ? accountLabel(player) : card.author}
 				author={card.author}
 			/>
 		</div>
+		{#if actor === card.author && !removing && !conflict}
+			<ReviewDesk
+				bind:this={desk}
+				bind:pending={approval}
+				{actor}
+				{world}
+				members
+				card={{ author: actor, id: card.id, revision: card.revision }}
+				onDenied={(_status, code) => {
+					suspend();
+					renew = code === 'OAuthSessionRequired';
+					issue = 'Couldn’t confirm character approval access.';
+				}}
+			/>
+		{/if}
 		{#if archived}
 			<p>This World is archived.</p>
 		{:else if conflict}
@@ -371,17 +467,19 @@
 	{:else if busy || retry}
 		{#if busy}<p role="status">Checking sheet…</p>{/if}
 	{:else}
-		<CharacterList
-			{actor}
-			{world}
-			disabled={busy}
-			{start}
-			oncreate={edit}
-			onselect={({ id, cursor }) => {
-				start = cursor;
-				void send({ world, actor, action: 'get', id });
-			}}
-		/>
+		{#key scope}
+			<CharacterList
+				{actor}
+				{world}
+				disabled={busy}
+				{start}
+				oncreate={edit}
+				onselect={({ id, cursor }) => {
+					start = cursor;
+					void send({ world, actor, action: 'get', id });
+				}}
+			/>
+		{/key}
 	{/if}
 	{#if issue}<p role="alert">{issue}</p>{/if}
 	{#if retry && !paused}

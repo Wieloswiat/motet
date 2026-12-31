@@ -16,7 +16,7 @@ use crate::auth::{
     unique_cookie,
 };
 
-const PUT_RECORD: &str = "com.atproto.repo.putRecord";
+pub(super) const PUT_RECORD: &str = "com.atproto.repo.putRecord";
 const DELETE_RECORD: &str = "com.atproto.repo.deleteRecord";
 
 // An OAuth renewal can replace a grant without changing the session ID.
@@ -33,7 +33,7 @@ enum Selection<'a> {
 }
 
 impl Server {
-    async fn check_account_host(&self, author: &str, host: &str) -> Result<(), PdsError> {
+    pub(crate) async fn check_account_host(&self, author: &str, host: &str) -> Result<(), PdsError> {
         let document = self.client.document(author).await.map_err(|_| PdsError::Endpoint)?;
         let endpoint = named_pds(&document).ok_or(PdsError::Endpoint)?;
         validate_endpoint(&self.pds.fetcher, endpoint)?;
@@ -322,7 +322,7 @@ fn current_record(response: XrpcResponse) -> Result<Option<Value>, PdsError> {
     successful_body(response).map(Some)
 }
 
-fn guarded_write(author: &str, collection: &str, rkey: &str, swap: &str) -> Result<Value, PdsError> {
+pub(super) fn guarded_write(author: &str, collection: &str, rkey: &str, swap: &str) -> Result<Value, PdsError> {
     swap.parse::<Cid>().map_err(|_| PdsError::InvalidRequest)?;
     Ok(json!({"repo": author, "collection": collection, "rkey": rkey, "swapRecord": swap}))
 }

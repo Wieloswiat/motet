@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct AdmittedPost {
     pub admission: StrongRef,
+    /// Present only as true when the admitted roll answers a verified request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_roll: Option<bool>,
     pub author: String,
     /// The author's latest indexed handle, not a historical attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -20,6 +23,9 @@ pub struct AdmittedPost {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_name: Option<String>,
     pub cid: String,
+    /// Name from the NPC assignment verified at admission. Never infer it from the post alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc_name: Option<String>,
     pub place: Place,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll: Option<super::at_motet_pilot_dicedefs::Result>,

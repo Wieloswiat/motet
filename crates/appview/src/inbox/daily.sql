@@ -2,7 +2,7 @@
 -- during ranking. Compare local clock readings to cover both occurrences of a
 -- repeated hour. An unknown time zone cannot authorize a check.
 , schedule AS MATERIALIZED (
-    SELECT m.archive_seq, a.active IS DISTINCT FROM false AS active,
+    SELECT m.tableoid AS projection_id, m.archive_seq, a.active IS DISTINCT FROM false AS active,
            p.quiet_start COLLATE "C" AS quiet_start, p.quiet_end COLLATE "C" AS quiet_end,
            to_char(coalesce($4::timestamptz, clock_timestamp()) AT TIME ZONE z.name,
                    'HH24:MI') COLLATE "C" AS local_time,
@@ -16,7 +16,8 @@
 ), ready AS (
     -- The reader has at most 100 subscriptions. Compare them and the safety
     -- revision instead of ranking the entire feed again to detect a mute.
-    SELECT archive_seq, active, sha256(convert_to(jsonb_build_array(player, watching,
+    SELECT archive_seq, active, sha256(convert_to(jsonb_build_array(projection_id, player, watching,
+        (SELECT epoch FROM service.public_read_epoch),
         (SELECT revision FROM service.moderation_safety WHERE actor = $1),
         (SELECT jsonb_agg(jsonb_build_array(world, scene, following, level)
                           ORDER BY world COLLATE "C", scene COLLATE "C")

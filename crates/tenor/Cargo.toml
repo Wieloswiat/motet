@@ -38,6 +38,7 @@ getrandom.workspace = true
 motet-dice.workspace = true
 motet-lexicons.workspace = true
 motet-log.workspace = true
+motet-media.workspace = true
 motet-net.workspace = true
 motet-rules.workspace = true
 motet-xrpc.workspace = true
@@ -46,6 +47,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 slatedb.workspace = true
+subtle = "2.6.1"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }
 tracing.workspace = true
@@ -54,6 +56,7 @@ unicode-segmentation.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 atproto-firehose = { git = "https://tangled.org/ngerakines.me/atproto-crates", rev = "4a8b9a4a94454b4a9816963de74c39266bc26b94", default-features = false }
 atproto-testkit.workspace = true
 motet-testkit = { workspace = true, features = ["services"] }

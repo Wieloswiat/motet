@@ -1,5 +1,6 @@
 //! The scene read policy is independent of World identity and its recovery epoch.
 
+use atproto_record::tid::Tid;
 use motet_rules::Did;
 use motet_xrpc::Caller;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use crate::store::keys;
 
 pub(super) const MEMBERS_ONLY_V1: &[u8] = b"v1";
 const CLOSING_V1: &[u8] = b"closing-v1:";
+const CONVERSION_V1: &[u8] = b"conversion-v1:";
 const PUBLIC_REVISION: u64 = 0;
 const CLOSING_REVISION: u64 = PUBLIC_REVISION + 1;
 
@@ -35,9 +37,94 @@ pub struct StartedClosing {
     pub initial_public_head: repo::Head,
     /// Exclusive shard-wide decision sequence. Only earlier intents can drain.
     pub publication_before: u64,
-    op: String,
-    actor: Did,
+    pub(crate) op: String,
+    pub(crate) actor: Did,
     expected_revision: u64,
+}
+
+/// A conversion owns its cutoff. An older standalone cutoff cannot be resumed
+/// as a conversion: it has neither staged settings nor a verified roster.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Conversion {
+    pub(crate) world: Did,
+    pub(crate) cutoff: StartedClosing,
+    pub(crate) settings_revision: String,
+    pub(crate) members_revision: String,
+    pub(crate) activation: Option<Activation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Activation {
+    pub(crate) final_cid: String,
+    /// Members get a current snapshot, never the older roster operations.
+    pub(crate) roster_since: String,
+}
+
+impl Conversion {
+    pub(crate) fn save(&self, txn: &mut Txn<'_>) -> Result<(), SpaceError> {
+        let mut encoded = CONVERSION_V1.to_vec();
+        serde_json::to_writer(&mut encoded, self)?;
+        txn.put(keys::members_only_scenes(&self.world), encoded.into());
+        Ok(())
+    }
+
+    fn decode(world: &Did, raw: &[u8]) -> Result<Self, SpaceError> {
+        let raw = raw.strip_prefix(CONVERSION_V1).ok_or(SpaceError::Conflict)?;
+        let receipt: Self = serde_json::from_slice(raw)?;
+        if receipt.world != *world
+            || receipt.cutoff.revision != CLOSING_REVISION
+            || receipt.cutoff.expected_revision != PUBLIC_REVISION
+            || receipt.settings_revision.len() != 43
+            || Tid::decode(&receipt.cutoff.op).is_err()
+            || Tid::decode(&receipt.members_revision).is_err()
+            || receipt.activation.as_ref().is_some_and(|active| {
+                active.final_cid.parse::<atproto_dasl::Cid>().is_err()
+                    || Tid::decode(&active.roster_since).is_err()
+                    || active.roster_since <= receipt.members_revision
+            })
+        {
+            return Err(SpaceError::Conflict);
+        }
+        Ok(receipt)
+    }
+}
+
+pub(crate) async fn conversion(txn: &Txn<'_>, world: &Did) -> Result<Option<Conversion>, SpaceError> {
+    let raw = txn.get(&keys::members_only_scenes(world)).await?;
+    match raw.as_deref() {
+        None | Some(MEMBERS_ONLY_V1) => Ok(None),
+        Some(value) if value.starts_with(CLOSING_V1) => Ok(None),
+        Some(value) => Conversion::decode(world, value).map(Some),
+    }
+}
+
+pub(crate) async fn converted(txn: &Txn<'_>, world: &Did) -> Result<bool, SpaceError> {
+    Ok(conversion(txn, world)
+        .await?
+        .is_some_and(|receipt| receipt.activation.is_some()))
+}
+
+impl StartedClosing {
+    pub(crate) async fn capture(txn: &Txn<'_>, actor: &Actor, op: String) -> Result<Self, SpaceError> {
+        let world = &actor.world;
+        if txn.world(world).is_none() {
+            return Err(SpaceError::NotFound);
+        }
+        let head = repo::head_txn(txn, world).await?.ok_or(SpaceError::NotFound)?;
+        let publication_before = crate::publication::next_sequence(txn)
+            .await
+            .map_err(|error| SpaceError::Invalid(format!("cannot establish a publication horizon: {error}")))?;
+        Ok(Self {
+            revision: CLOSING_REVISION,
+            op,
+            actor: actor.member.clone(),
+            expected_revision: PUBLIC_REVISION,
+            initial_public_head: head,
+            publication_before,
+        })
+    }
 }
 
 pub(crate) async fn scene_read_policy(txn: &Txn<'_>, world: &Did) -> Result<SceneReadPolicy, SpaceError> {
@@ -45,6 +132,14 @@ pub(crate) async fn scene_read_policy(txn: &Txn<'_>, world: &Did) -> Result<Scen
     Ok(match raw.as_deref() {
         None => SceneReadPolicy::Public,
         Some(MEMBERS_ONLY_V1) => SceneReadPolicy::MembersOnly,
+        Some(raw) if raw.starts_with(CONVERSION_V1) => {
+            let receipt = Conversion::decode(world, raw)?;
+            if receipt.activation.is_some() {
+                SceneReadPolicy::MembersOnly
+            } else {
+                SceneReadPolicy::Closing(Box::new(receipt.cutoff))
+            }
+        }
         Some(raw) => {
             let receipt = raw
                 .strip_prefix(CLOSING_V1)
@@ -102,21 +197,7 @@ impl Op for StartClosing {
             SceneReadPolicy::Public if self.expected_revision != PUBLIC_REVISION => return Err(SpaceError::Conflict),
             SceneReadPolicy::Public => {}
         }
-        if txn.world(world).is_none() {
-            return Err(SpaceError::NotFound);
-        }
-        let head = repo::head_txn(txn, world).await?.ok_or(SpaceError::NotFound)?;
-        let publication_before = crate::publication::next_sequence(txn)
-            .await
-            .map_err(|error| SpaceError::Invalid(format!("cannot establish a publication horizon: {error}")))?;
-        let receipt = StartedClosing {
-            revision: CLOSING_REVISION,
-            op: self.op,
-            actor: self.actor.member.clone(),
-            expected_revision: self.expected_revision,
-            initial_public_head: head,
-            publication_before,
-        };
+        let receipt = StartedClosing::capture(txn, &self.actor, self.op).await?;
         let mut encoded = CLOSING_V1.to_vec();
         serde_json::to_writer(&mut encoded, &receipt)?;
         txn.put(keys::members_only_scenes(world), encoded.into());

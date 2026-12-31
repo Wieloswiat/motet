@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { Snippet } from 'svelte';
 	import WorldRoll from '#lib/components/WorldRoll.svelte';
 	import type { MemberPlace } from '../api.js';
 	import { displayedProse, quotePrefix } from '../prose/format.js';
@@ -10,6 +11,8 @@
 		player,
 		date,
 		focus,
+		unmuted,
+		children,
 		onquote
 	}: {
 		entry: Extract<MemberPlace, { kind: 'post' }>;
@@ -17,6 +20,8 @@
 		player: string;
 		date?: string;
 		focus: boolean;
+		unmuted: boolean;
+		children?: Snippet;
 		onquote?: (text: string) => void;
 	} = $props();
 
@@ -68,6 +73,7 @@
 			</div>
 			<div class="m-post__author">
 				<span class="m-icon" aria-hidden="true">{ooc ? 'chat' : 'edit_note'}</span>
+				{#if character && entry.npcName}<span>NPC</span>{/if}
 				{#if character}{@render identity()}{/if}
 				<span>Place {entry.place.seq + 1}</span>
 				{#if entry.place.epoch > 0}<span>Epoch {entry.place.epoch}</span>{/if}
@@ -80,9 +86,9 @@
 		<div class="m-post__body m-post__body--lane_{lane}">
 			<PrivateProse body={entry.body} {ooc} bind:source />
 		</div>
-		{#if entry.roll}<WorldRoll roll={entry.roll} />{/if}
-		{#if onquote && quotable}
-			<div class="m-post__actions m-post__actions--lane_{lane}">
+		{#if entry.roll}<WorldRoll roll={entry.roll} requested={unmuted && entry.answeredRoll} />{/if}
+		<div class="m-post__actions m-post__actions--lane_{lane}">
+			{#if onquote && quotable}
 				<button
 					class="m-button m-button--variant_text m-button--size_sm"
 					type="button"
@@ -90,12 +96,19 @@
 						if (event.currentTarget.isConnected && quotable) onquote?.(quoteText);
 					}}><span class="m-icon" aria-hidden="true">format_quote</span>Quote</button
 				>
-			</div>
-		{/if}
+			{/if}
+			{@render children?.()}
+		</div>
 	</div>
 </article>
 
 <style>
+	.m-post__actions:empty {
+		display: none;
+	}
+	.m-post__actions {
+		flex-wrap: wrap;
+	}
 	.focus {
 		grid-template-columns: minmax(0, 1fr);
 	}

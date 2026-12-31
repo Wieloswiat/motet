@@ -32,7 +32,7 @@ pub(crate) const METHOD: Method = Method {
     max_body: 4096,
 };
 
-const MAX_ENTRIES: usize = 100;
+pub(crate) const MAX_ENTRIES: usize = 100;
 // Leave room for custom roles without scanning an unbounded legacy roster.
 const MAX_ROSTER: usize = 256;
 // Every live Space can carry an independent role grant. Refuse an incomplete
@@ -51,39 +51,41 @@ pub(crate) fn register<S: Clone + Send + Sync + 'static>(
         let shard = shard.clone();
         let players = players.clone();
         async move {
+            if !input.params.is_empty() {
+                return Err(invalid());
+            }
             let request: Request = serde_json::from_slice(&input.body).map_err(|_| invalid())?;
             request.validate()?;
             let actor = Actor::from_caller(caller, Did::new(request.world)).map_err(error)?;
-            if let Some(players) = players
-                && let Action::Invite { member } = &request.action
-                && shard
-                    .reader()
-                    .get(&keys::members_only_scenes(&actor.world))
-                    .await
-                    .map_err(|_| XrpcError::Internal)?
-                    .is_some()
-            {
-                // Check ownership before looking up another account. The shard
-                // checks the owner's current permissions again before writing.
-                let info = world::get(shard.reader(), &actor.world)
-                    .await
-                    .map_err(|_| XrpcError::Internal)?;
-                if !info.is_some_and(|info| info.did == actor.world && info.owner == actor.member) {
-                    return Err(error(SpaceError::NotAuthorized));
-                }
-                // The caller is signed in. An ineligible invitee is not a
-                // session failure. Leave transient host errors retryable.
-                players.check(member).await.map_err(|failure| match failure {
-                    XrpcError::AuthRequired => error(SpaceError::NotAuthorized),
-                    other => other,
-                })?;
-            }
-            let operation = Manage {
+            // Authentication may have seen a public World. In invited mode
+            // only a checked player may cross into a private transaction.
+            let mut operation = Manage {
                 actor,
                 action: request.action,
                 op: request.op,
-                members_play,
+                expected_private: request.members_only,
+                members_play: members_play
+                    && (players.is_none() || input.auth.get::<crate::invited::ActivePlayer>().is_some()),
             };
+            if let Some(players) = players
+                && operation.members_play
+                && matches!(operation.action, Action::Invite { .. })
+            {
+                operation = shard
+                    .run(CheckInvite(operation))
+                    .await
+                    .map_err(|_| XrpcError::Internal)?
+                    .map_err(error)?;
+                if let Action::Invite { member } = &operation.action
+                    && operation.expected_private == Some(true)
+                {
+                    // An ineligible invitee is not a session failure. Leave transient host errors retryable.
+                    players.check(member).await.map_err(|failure| match failure {
+                        XrpcError::AuthRequired => error(SpaceError::NotAuthorized),
+                        other => other,
+                    })?;
+                }
+            }
             let result = shard
                 .run(operation)
                 .await
@@ -116,8 +118,10 @@ fn error(error: SpaceError) -> XrpcError {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Request {
     world: String,
+    members_only: Option<bool>,
     op: Option<String>,
     #[serde(flatten)]
     action: Action,
@@ -195,7 +199,62 @@ struct Manage {
     actor: Actor,
     op: Option<String>,
     action: Action,
+    expected_private: Option<bool>,
     members_play: bool,
+}
+
+// Check the owner and audience before asking the player host about an invitee.
+// Don't spend the token or hold the writer while the host responds.
+struct CheckInvite(Manage);
+
+impl Op for CheckInvite {
+    type Output = Manage;
+    type Error = SpaceError;
+
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Manage, SpaceError> {
+        let mut operation = self.0;
+        operation.actor.check_unused(txn).await?;
+        let (roster, _) = operation.roster(txn).await?;
+        operation.expected_private = Some(roster.private);
+        Ok(operation)
+    }
+}
+
+impl Manage {
+    async fn roster(&self, txn: &Txn<'_>) -> Result<(Roster, bool), SpaceError> {
+        let actor = &self.actor;
+        let info = require_active_world(txn, &actor.world).await?;
+        let private = match world::scene_read_policy(txn, &actor.world).await? {
+            SceneReadPolicy::Public => false,
+            SceneReadPolicy::MembersOnly if self.members_play => true,
+            SceneReadPolicy::MembersOnly | SceneReadPolicy::Closing(_) => return Err(SpaceError::NotAuthorized),
+        };
+        let converted = private && world::converted(txn, &actor.world).await?;
+        // Play discovers both kinds of World. Only an unchanged audience
+        // permits a legacy client to omit its intent, even on an exact retry.
+        let allowed = match self.expected_private {
+            Some(true) => private || self.op.is_none(),
+            Some(false) => !private,
+            None => !converted,
+        };
+        if !allowed {
+            return Err(SpaceError::NotAuthorized);
+        }
+        let members = spaces::world_space(&actor.world, spaces::MEMBERS)?;
+        let roster = Roster { info, members, private };
+        if roster.info.owner == actor.member {
+            roster.policy(txn).await?;
+            if converted {
+                crate::member_overview::require_directory(txn, actor).await?;
+            }
+        } else if matches!(
+            self.action,
+            Action::Invite { .. } | Action::Cancel { .. } | Action::Remove { .. }
+        ) {
+            return Err(SpaceError::NotAuthorized);
+        }
+        Ok((roster, converted))
+    }
 }
 
 impl Op for Manage {
@@ -207,26 +266,16 @@ impl Op for Manage {
         // Status uses the same service method as a mutation. Spending that
         // token prevents a second request from changing the body to a write.
         actor.consume(txn).await?;
-        let info = require_active_world(txn, &actor.world).await?;
-        let private = match world::scene_read_policy(txn, &actor.world).await? {
-            SceneReadPolicy::Public => false,
-            SceneReadPolicy::MembersOnly if self.members_play => true,
-            SceneReadPolicy::MembersOnly | SceneReadPolicy::Closing(_) => return Err(SpaceError::NotAuthorized),
-        };
-        let members = spaces::world_space(&actor.world, spaces::MEMBERS)?;
-        let roster = Roster { info, members, private };
-        let owner = roster.info.owner == actor.member;
-        if owner {
-            roster.policy(txn).await?;
-        } else if matches!(
-            self.action,
-            Action::Invite { .. } | Action::Cancel { .. } | Action::Remove { .. }
-        ) {
-            return Err(SpaceError::NotAuthorized);
-        }
+        let (roster, converted) = self.roster(txn).await?;
         if let Some(op) = &self.op {
             let key = keys::membership_operation(&actor.world, &actor.member, op);
-            let intent = spaces::encode(&self.action)?;
+            // Keep existing receipt bytes until conversion. Relabelling an old
+            // public request as private must not recover a roster or a grant.
+            let intent = if converted {
+                spaces::encode(&("membersOnly", &self.action))?
+            } else {
+                spaces::encode(&self.action)?
+            };
             if let Some(previous) = txn.get(&key).await? {
                 if previous != intent {
                     return Err(SpaceError::Conflict);
@@ -237,7 +286,11 @@ impl Op for Manage {
             }
         }
         // Never replay an old roster or resurrect an expired relationship.
-        roster.status(txn, &actor.member).await
+        let status = roster.status(txn, &actor.member).await?;
+        if converted && matches!(status, Status::Member { .. }) {
+            crate::member_overview::require_directory(txn, actor).await?;
+        }
+        Ok(status)
     }
 }
 
@@ -265,14 +318,25 @@ impl Roster {
         if !matches!(world::scene_read_policy(txn, &info.did).await?, SceneReadPolicy::Public) {
             return Err(SpaceError::NotAuthorized);
         }
+        Self::checked(txn, info, false).await
+    }
+
+    pub(crate) async fn checked(txn: &Txn<'_>, info: WorldInfo, private: bool) -> Result<Self, SpaceError> {
         let members = spaces::world_space(&info.did, spaces::MEMBERS)?;
-        let roster = Self {
-            info,
-            members,
-            private: false,
-        };
+        let roster = Self { info, members, private };
         roster.require_private_rosters(txn).await?;
         Ok(roster)
+    }
+
+    pub(crate) const fn owner(&self) -> &Did {
+        &self.info.owner
+    }
+
+    pub(crate) async fn delegation_policy(&self, txn: &Txn<'_>) -> Result<Policy, SpaceError> {
+        let (policy, _) = self.policy(txn).await?;
+        policy.rpc(crate::gm_roles::METHOD.nsid)?;
+        policy.assign(spaces::GM_ROLE)?;
+        Ok(policy)
     }
 
     pub(crate) async fn authorize(&self, txn: &Txn<'_>, method: &str) -> Result<(), SpaceError> {
@@ -410,7 +474,7 @@ impl Roster {
         Ok(())
     }
 
-    async fn ordinary_members(&self, txn: &Txn<'_>) -> Result<Vec<Entry>, SpaceError> {
+    pub(crate) async fn ordinary_members(&self, txn: &Txn<'_>) -> Result<Vec<Entry>, SpaceError> {
         let mut result = Vec::new();
         for (_, raw) in roster_rows(txn, &self.info.did, &self.members).await? {
             let record = spaces::decode(&raw)?;
@@ -554,11 +618,7 @@ impl Roster {
             .iter_mut()
             .find(|grant| **grant == original)
             .ok_or(SpaceError::NotAuthorized)?;
-        let role = SpaceWrite::create(
-            Role::NSID,
-            WORLD_MEMBER_ROLE,
-            &spaces::bootstrap_role("World member", true),
-        )?;
+        let role = spaces::member_role()?;
         // The generic reactivation check below reads every membership and
         // Space, including retired ones. Bound both before calling it.
         self.ordinary_members(txn).await?;

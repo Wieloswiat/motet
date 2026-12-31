@@ -150,6 +150,34 @@ async fn retain_public_posts(state: &State, records: &mut Vec<AccountRecord>) ->
             .await
             .map_err(|_| XrpcError::Internal)?;
     records.retain(|record| post_world(record).is_some_and(|did| !restricted.iter().any(|world| world == did)));
+    // An unadmitted copy in a different World can still link to the old
+    // admission or reply target. Check those exact pins without sending prose.
+    let links: Vec<_> = records
+        .iter()
+        .filter(|record| record.value.get("reply").is_some() || record.value.get("previousAdmission").is_some())
+        .map(|record| {
+            (
+                &record.uri,
+                record.value.get("reply"),
+                record.value.get("previousAdmission"),
+            )
+        })
+        .collect();
+    if !links.is_empty() {
+        let public: Vec<String> = sqlx::query_scalar(concat!(
+            "SELECT item->>0 FROM jsonb_array_elements($1::jsonb) item \
+             CROSS JOIN LATERAL (SELECT jsonb_build_object('reply', item->1, 'previousAdmission', item->2)) v(record) \
+             WHERE true",
+            include_str!("../post_history/public_links.sql")
+        ))
+        .bind(sqlx::types::Json(links))
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|_| XrpcError::Internal)?;
+        records.retain(|r| {
+            (r.value.get("reply").is_none() && r.value.get("previousAdmission").is_none()) || public.contains(&r.uri)
+        });
+    }
     Ok(())
 }
 
@@ -201,13 +229,12 @@ fn check_current(
     Ok(())
 }
 
-async fn check_publication(state: &State, author: &str, key: &str) -> Result<(), XrpcError> {
-    // createPost reserves (account, op_id) before publishing at rkey = op_id.
-    // Even a paused job can resume and re-create a missing record. Jobs that
-    // reached admission only retry the World request, never publication.
+pub(super) async fn check_publication(state: &State, author: &str, key: &str) -> Result<(), XrpcError> {
+    // A paused write may still publish. An edit's key is not its operation ID.
+    // Jobs at admission retry only the World decision, never the PDS write.
     let pending: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM service.outbox \
-         WHERE account = $1 AND op_id = $2 AND kind = $3 AND state = 'queued' \
+         WHERE account = $1 AND coalesce(payload->>'rkey', op_id) = $2 AND kind = $3 AND state = 'queued' \
            AND payload->>'stage' IS DISTINCT FROM 'admission')",
     )
     .bind(author)

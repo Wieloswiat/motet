@@ -19,7 +19,7 @@
 						"author": {
 							"type": "string",
 							"format": "did",
-							"description": "Refuse a changed session before publishing a saved draft."
+							"description": "The expected author’s DID. For images, mentions, npc or rollPrompt, supply both author and X-Motet-Account matching the signed-in browser account."
 						},
 						"character": {
 							"type": "string",
@@ -51,6 +51,36 @@
 						"roll": {
 							"type": "ref",
 							"ref": "at.motet.pilot.diceDefs#request"
+						},
+						"mentions": {
+							"type": "array",
+							"description": "Up to eight other players in the cast to notify. Requires author and the matching X-Motet-Account header.",
+							"minLength": 1,
+							"maxLength": 8,
+							"items": {
+								"type": "string",
+								"format": "did"
+							}
+						},
+						"images": {
+							"type": "array",
+							"description": "Public JPEGs with descriptions. Requires author and the matching X-Motet-Account header.",
+							"minLength": 1,
+							"maxLength": 4,
+							"items": {
+								"type": "ref",
+								"ref": "at.motet.pilot.imageDefs#upload"
+							}
+						},
+						"npc": {
+							"type": "ref",
+							"ref": "at.motet.pilot.sceneToolDefs#grant",
+							"description": "The author’s exact NPC assignment instead of a character. In-character only. The post alone does not verify the assignment."
+						},
+						"rollPrompt": {
+							"type": "string",
+							"format": "tid",
+							"description": "Explicitly answer this request with its exact roll."
 						}
 					}
 				}
@@ -109,7 +139,11 @@
 				},
 				{
 					"name": "UpstreamFailure",
-					"description": "The post could not be published to the author's PDS."
+					"description": "The author’s PDS may already have published the post. Retry only with the same operation ID and unchanged input."
+				},
+				{
+					"name": "Conflict",
+					"description": "Motet could not confirm an NPC assignment or roll request with this World. Check the current scene before trying again."
 				},
 				{
 					"name": "InvalidCharacter",
@@ -117,7 +151,7 @@
 				},
 				{
 					"name": "CharacterNotSent",
-					"description": "The cast changed before this queued post was sent. Choose a current speaker and use a new operation."
+					"description": "This operation ended without sending the post. Check the current speaker and any requested roll before starting a new operation."
 				}
 			]
 		}

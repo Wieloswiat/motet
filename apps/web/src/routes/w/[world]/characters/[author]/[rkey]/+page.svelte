@@ -6,6 +6,7 @@
 	import { publicMember } from '../../../../../characters/listing.js';
 	import WorldListing from '../../WorldListing.svelte';
 	import { query, XrpcError } from '#lib/api.js';
+	import ReviewDesk from '#lib/character-review/ReviewDesk.svelte';
 	import RenewSession from '#lib/components/RenewSession.svelte';
 	import type { Filters } from '#lib/moderation/api.js';
 	import SafePost from '#lib/moderation/SafePost.svelte';
@@ -301,6 +302,16 @@
 				</div>
 			{/snippet}
 		</SheetBody>
+		{#if actor && mine && entry.listingCid}
+			{#key entry.card.cid}
+				<ReviewDesk
+					{actor}
+					world={data.world.did}
+					members={false}
+					card={{ author: actor, id: entry.card.rkey, cid: entry.card.cid }}
+				/>
+			{/key}
+		{/if}
 	</SafePost>
 	{#if active && actor && !mine && entry.listingCid && filters?.blocked.includes(entry.author)}
 		{#key entry.listingCid}

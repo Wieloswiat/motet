@@ -45,7 +45,14 @@ export async function readOverview(actor: string, target: Target, signal: AbortS
 		!hostedWorld(reply.world) ||
 		(target.world && reply.world !== target.world) ||
 		![true, false].includes(reply.archived) ||
+		(reply.converted !== undefined && reply.converted !== true) ||
 		![true, false].includes(reply.owner) ||
+		(reply.duties !== undefined &&
+			(!Array.isArray(reply.duties) ||
+				new Set(reply.duties).size !== reply.duties.length ||
+				reply.duties.some(
+					(duty) => !['scenes', 'characters', 'lore', 'moderation'].includes(duty)
+				))) ||
 		reply.details?.joinPolicy !== 'invite' ||
 		!isString(reply.details.displayName) ||
 		!reply.details.displayName.trim()
@@ -65,10 +72,21 @@ export async function sceneDirectory(
 	const reply = await directoryRequest({ actor, world, action: 'list', cursor }, signal);
 	const { choices, cursor: next } = reply;
 
+	if (reply.pending !== undefined) throw new Error('Unexpected scene choice');
+	checkDirectoryPage(choices, cursor, next, 16);
+
+	return { entries: choices, cursor, next };
+}
+
+export function checkDirectoryPage(
+	choices: directory.DirectoryEntry[] | undefined,
+	cursor: string | undefined,
+	next: string | undefined,
+	limit: number
+): asserts choices is directory.DirectoryEntry[] {
 	if (
-		reply.pending ||
 		!Array.isArray(choices) ||
-		choices.length > 16 ||
+		choices.length > limit ||
 		(next !== undefined &&
 			(!isString(next) || !/^[a-zA-Z0-9_-]{1,512}$/.test(next) || next === cursor)) ||
 		new Set(choices.map((entry) => entry.choice)).size !== choices.length ||
@@ -83,8 +101,6 @@ export async function sceneDirectory(
 	) {
 		throw new Error('Unconfirmed directory');
 	}
-
-	return { entries: choices, cursor, next };
 }
 
 export async function chooseScene(
@@ -101,16 +117,15 @@ export async function chooseScene(
 		signal
 	);
 
-	const pending = reply.pending;
+	if (reply.choices !== undefined || reply.cursor !== undefined)
+		throw new Error('Unexpected scene list');
 
-	if (
-		reply.choices ||
-		reply.cursor ||
-		pending?.status !== 'selected' ||
-		pending.purpose !== 'read'
-	) {
+	return selectedScene(reply.pending);
+}
+
+export function selectedScene(pending: directory.MemberSceneDirectoryOutput['pending']) {
+	if (pending?.status !== 'selected' || pending.purpose !== 'read' || !isString(pending.id))
 		throw new Error('Unconfirmed scene choice');
-	}
 
 	const selected = decodeMemberSceneStatus({
 		pending: { id: pending.id, purpose: pending.purpose, status: pending.status }

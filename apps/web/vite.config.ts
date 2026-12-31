@@ -67,6 +67,8 @@ export default defineConfig(({ command }) => ({
 					},
 					browser: {
 						enabled: true,
+						// Browser projects schedule contexts separately from Vitest’s worker pool.
+						fileParallelism: false,
 						provider: playwright({ launchOptions: { executablePath: chromium } }),
 						instances: [{ browser: 'chromium', headless: true }],
 						ui: false

@@ -26,7 +26,13 @@ pub struct ReadMemberSceneOutput {
     /// True when the World was archived at the reader check. Omitted otherwise. Posting requires a separate check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
-    /// Character names at opening. Only for a members-only scene.
+    /// True if the scene is closed to new posts. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
+    /// After an edit, bylines for previous assignments used on this page. Never a posting choice. Even an empty list means the current assignments may differ from those at admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_history: Option<Vec<super::at_motet_pilot_worlddefs::MemberRole>>,
+    /// Current character assignments. Each name is fixed at assignment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_roles: Option<Vec<super::at_motet_pilot_worlddefs::MemberRole>>,
     /// Position to send as after on the same read choice. Omitted when this page has no continuation; never null.

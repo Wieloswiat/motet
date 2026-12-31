@@ -45,6 +45,11 @@
 							},
 							"maxLength": 100,
 							"description": "Public character URIs belonging to cast players. When assigned, in-character posts must use one of that player’s roles. Omit to keep the roles of remaining players. An empty array removes all roles."
+						},
+						"moveTo": {
+							"type": "ref",
+							"ref": "#placement",
+							"description": "Optionally move this scene at the same time. Omit to keep its location and arc."
 						}
 					}
 				}
@@ -94,8 +99,26 @@
 				{
 					"name": "CharacterCastUnavailable",
 					"description": "The host did not confirm support for character roles."
+				},
+				{
+					"name": "SceneMoveUnavailable",
+					"description": "The World host did not confirm support for moving scenes."
 				}
 			]
+		},
+		"placement": {
+			"type": "object",
+			"description": "Specify a location, arc or both. Use an active World catalogue ID to set a value or an empty string to clear it. An omitted field stays unchanged.",
+			"properties": {
+				"location": {
+					"type": "string",
+					"maxLength": 512
+				},
+				"arc": {
+					"type": "string",
+					"maxLength": 512
+				}
+			}
 		}
 	}
 }

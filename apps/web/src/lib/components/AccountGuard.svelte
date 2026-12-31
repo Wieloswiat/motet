@@ -59,7 +59,7 @@
 		try {
 			const accounts = await browserAccounts(signal);
 
-			if (signal.aborted) return;
+			if (signal.aborted || document.hidden) return;
 
 			if (expected !== active || accounts[0]?.did !== expected) {
 				issue = accounts.length ? 'This tab belongs to another account.' : 'You’re signed out.';
@@ -80,6 +80,7 @@
 				return;
 			}
 
+			window.dispatchEvent(new Event('motet:account-check-failed'));
 			issue = failure
 				? 'Could not confirm the change. Check your connection.'
 				: 'Could not verify your account. Check your connection.';

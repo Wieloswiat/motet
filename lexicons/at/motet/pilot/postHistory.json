@@ -1,0 +1,68 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.postHistory",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Read one earlier version of a visible public post, or the exact version a reply answered. Browser sessions only. Send X-Motet-Account matching actor. Missing and hidden versions both give NotFound.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "scene", "admission", "mode"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"admission": {
+							"type": "ref",
+							"ref": "at.motet.pilot.queryDefs#strongRef",
+							"description": "The current admission on screen, for the reply itself when asking what it answered."
+						},
+						"mode": {
+							"type": "string",
+							"enum": ["earlier", "reply"]
+						},
+						"before": {
+							"type": "ref",
+							"ref": "at.motet.pilot.queryDefs#strongRef",
+							"description": "For earlier versions only, the admission cursor from the preceding response."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["post"],
+					"properties": {
+						"post": {
+							"type": "ref",
+							"ref": "at.motet.pilot.queryDefs#admittedPost"
+						},
+						"before": {
+							"type": "ref",
+							"ref": "at.motet.pilot.queryDefs#strongRef",
+							"description": "Pass this with the same current admission to read the next earlier version."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "NotFound"
+				}
+			]
+		}
+	}
+}

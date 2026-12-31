@@ -5,6 +5,8 @@ import type * as at_motet_pilot_worlddefs from './at_motet_pilot_worlddefs.js';
 /** A public post version admitted to this scene. */
 export interface AdmittedPost {
   admission: StrongRef;
+  /** Present only as true when the admitted roll answers a verified request. */
+  answeredRoll?: boolean;
   author: string;
   /** The author's latest indexed handle, not a historical attribution. */
   authorHandle?: string;
@@ -13,6 +15,8 @@ export interface AdmittedPost {
   /** Current public name, only for a character record in this author’s own repository. */
   characterName?: string;
   cid: string;
+  /** Name from the NPC assignment verified at admission. Never infer it from the post alone. */
+  npcName?: string;
   place: Place;
   roll?: at_motet_pilot_dicedefs.Result;
   uri: string;

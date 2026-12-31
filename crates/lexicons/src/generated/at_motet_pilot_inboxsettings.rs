@@ -12,6 +12,9 @@ pub const NSID: &str = "at.motet.pilot.inboxSettings";
 pub struct InboxSettingsOutput {
     pub actor: String,
     pub email: String,
+    /// Show explicit public mentions under Needs you for posts already in Inbox. Off by default. Does not change replies-only subscriptions or email delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<bool>,
     pub player: String,
     pub push: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -131,6 +131,7 @@ struct AuthorRepo(Option<RollRequest>);
 impl Records for AuthorRepo {
     fn fetch(&self, post: &StrongRef) -> impl Future<Output = Result<Option<Fetched>, FetchError>> + Send {
         std::future::ready(Ok(Some(Fetched {
+            public: motet_tenor::admission::PublicFields::default(),
             register: "in-character".into(),
             character: None,
             member_character: None,
@@ -141,6 +142,20 @@ impl Records for AuthorRepo {
             scene: SceneId::new("scene"),
         })))
     }
+}
+
+// Legacy queues can contain CID-only edits decided before the original
+// publication. Recreate those commands, not a new unprotected submission.
+async fn legacy_edit(handle: &Handle, op: &str, version: &StrongRef, replaces: &Cid) {
+    let command = Command::Admit {
+        post: ReadBack {
+            post: version.clone(),
+            author: Did::new(AUTHOR),
+            scene: SceneId::new("scene"),
+        },
+        replaces: Some(replaces.clone()),
+    };
+    assert!(matches!(apply(handle, op, command).await, Outcome::Admitted(_)));
 }
 
 async fn admit(handle: &Handle, op: &str, version: &StrongRef, replaces: Option<Cid>) -> Decision {
@@ -309,7 +324,7 @@ async fn racing_requests_and_replay_publish_the_one_committed_roll() {
     };
     assert!(matches!(
         admission::admit(&handle, &author, edit).await,
-        Err(admission::AdmitError::Queue(publication::QueueError::InvalidRoll))
+        Err(admission::AdmitError::InvalidPost)
     ));
     assert_eq!(publication::drain(&handle).await.unwrap().published, 1);
     let signed = records(&handle, AdmissionRecord::NSID).await;
@@ -367,7 +382,7 @@ async fn edits_publish_both_versions_at_the_same_place_with_replaces() {
     let original = post(b"original");
     let edited = post(b"edited");
     admitted(admit(&handle, "first", &original, None).await);
-    admitted(admit(&handle, "edit", &edited, Some(original.cid.clone())).await);
+    legacy_edit(&handle, "edit", &edited, &original.cid).await;
     drop(handle);
     let handle = open(store).await;
     assert_eq!(publication::drain(&handle).await.unwrap().published, 2);
@@ -673,7 +688,7 @@ async fn publication_follows_decision_order_not_post_cid_order() {
     let [original, edited] = versions;
     assert!(edited.cid < original.cid);
     admitted(admit(&handle, "original", &original, None).await);
-    admitted(admit(&handle, "edit", &edited, Some(original.cid.clone())).await);
+    legacy_edit(&handle, "edit", &edited, &original.cid).await;
     apply(
         &handle,
         "delete",
@@ -710,11 +725,11 @@ async fn byte_identical_reversions_publish_new_admissions_but_retries_do_not() {
         if eager {
             publication::drain(&handle).await.unwrap();
         }
-        admitted(admit(&handle, "edit", &b, Some(a.cid.clone())).await);
+        legacy_edit(&handle, "edit", &b, &a.cid).await;
         if eager {
             publication::drain(&handle).await.unwrap();
         }
-        admitted(admit(&handle, "revert", &a, Some(b.cid.clone())).await);
+        legacy_edit(&handle, "revert", &a, &b.cid).await;
         drop(handle);
         let handle = open(store).await;
         assert_eq!(publication::drain(&handle).await.unwrap().failed, 0);

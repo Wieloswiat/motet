@@ -14,7 +14,8 @@ export async function attachRoll(page: Page, request: dice.Request): Promise<voi
 export async function expectWorldRoll(
 	article: Locator,
 	request: dice.Request,
-	result: dice.Result | undefined
+	result: dice.Result | undefined,
+	label: 'World roll' | 'Requested roll' = 'World roll'
 ): Promise<void> {
 	if (!result) throw new Error('Missing World roll');
 	const { faces, total } = result;
@@ -31,7 +32,7 @@ export async function expectWorldRoll(
 
 	expect(total).toBe(sum);
 
-	const roll = article.getByRole('figure', { name: 'World roll' });
+	const roll = article.getByRole('figure', { name: label });
 	await expect(roll).toBeVisible();
 	await expect(roll.getByRole('listitem')).toHaveText(faces.map(String));
 	await expect(roll.getByText(new RegExp(`^Total\\s*${total}$`))).toBeVisible();

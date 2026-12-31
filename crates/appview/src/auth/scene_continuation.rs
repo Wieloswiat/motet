@@ -82,7 +82,10 @@ impl Stamp {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SceneUse {
     Read,
+    /// Posting consent also covers saving a draft without publishing it.
     Post,
+    /// A new author record additionally requires a live suspension check.
+    Publish,
 }
 
 #[derive(Clone, Copy)]
@@ -576,7 +579,7 @@ impl Server {
             .ok_or(ContinuationError::Gone)?;
         let stamp = slot.stamp;
         let selection = slot.into_selection(browser.session)?;
-        let intent = Intent::for_scene_selection(&selection, id, matches!(usage, SceneUse::Post))
+        let intent = Intent::for_scene_selection(&selection, id, !matches!(usage, SceneUse::Read))
             .ok_or(ContinuationError::Gone)?;
         // A writer can outlast the access token. Never renew a grant to release
         // work staged under an earlier one. The PDS may narrow the replacement.

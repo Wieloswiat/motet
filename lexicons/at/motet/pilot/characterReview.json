@@ -1,0 +1,92 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.characterReview",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check character approval or change it as the active player. Use the current review version on each change. An approval applies only to the exact card in new assignments. Disabling review clears every decision.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world", "membersOnly", "action"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"membersOnly": {
+							"type": "boolean"
+						},
+						"action": {
+							"type": "string",
+							"enum": [
+								"list",
+								"enable",
+								"disable",
+								"request",
+								"withdraw",
+								"approve",
+								"decline",
+								"retire",
+								"reinstate"
+							]
+						},
+						"op": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"version": {
+							"type": "string",
+							"format": "tid"
+						},
+						"author": {
+							"type": "string",
+							"format": "did"
+						},
+						"id": {
+							"type": "string",
+							"format": "tid"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid"
+						},
+						"revision": {
+							"type": "string",
+							"format": "tid"
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "ref",
+					"ref": "at.motet.pilot.play.characterReview#result"
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "Conflict"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "UpstreamFailure"
+				}
+			]
+		}
+	}
+}

@@ -7,10 +7,10 @@ use atproto_dasl::Cid;
 use atproto_identity::resolve::{InputType, parse_input};
 use atproto_record::datetime::Datetime;
 use atproto_record::tid::Tid;
-use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use motet_lexicons::at_motet_pilot_dicedefs::Request as RollRequest;
+use motet_lexicons::at_motet_pilot_scenetooldefs::Grant;
 use motet_lexicons::com_atproto_repo_strongref::StrongRef;
 use motet_xrpc::server::Input;
 use motet_xrpc::{Access, Caller, Kind, Method, XrpcError};
@@ -19,14 +19,19 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::State;
-use crate::auth::{
-    self,
-    pds::PdsError,
-    store::{SessionRef, StoreError},
-};
-use crate::outbox::{self, DispatchPermission, EnqueuePost, Job};
-use crate::writes::client::{Client, ClientError, PublicPosting};
+pub(super) mod choices;
+mod dispatch;
+mod edits;
+
+use choices::{decode_npc, decode_tid};
+pub use edits::{EDIT_POST, edit_post};
+
+use crate::api::{State, scene_response};
+use crate::auth::{self, pds::PdsError, store::SessionRef};
+use crate::outbox::{self, DispatchPermission, EnqueuePost, Enqueued, Job};
+use crate::post_images::{Uploads, decode_uploads};
+use crate::writes::client::{Client, ClientError, PublicPosting, Speaker};
+use crate::writes::world::scene_tools;
 
 const POST: &str = "at.motet.pilot.post";
 const SUBMIT: &str = "at.motet.pilot.play.submitAdmission";
@@ -38,8 +43,8 @@ pub const CREATE_POST: Method = Method {
     nsid: "at.motet.pilot.createPost",
     kind: Kind::Procedure,
     access: Access::AppviewSession,
-    // JSON escapes can take six bytes per source character.
-    max_body: 512 * 1024,
+    // Escaped prose plus four bounded JPEGs in base64.
+    max_body: 2 * 1024 * 1024,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -76,6 +81,14 @@ struct CreatePost {
     reply: Option<StrongRef>,
     #[serde(default, deserialize_with = "decode_roll")]
     roll: Option<RollRequest>,
+    #[serde(default, deserialize_with = "decode_npc")]
+    npc: Option<Box<Grant>>,
+    #[serde(default, rename = "rollPrompt", deserialize_with = "decode_tid")]
+    roll_prompt: Option<String>,
+    #[serde(default, deserialize_with = "super::mentions::decode")]
+    mentions: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "decode_uploads")]
+    images: Option<Uploads>,
 }
 
 pub(crate) fn decode_input<T: serde::de::DeserializeOwned>(
@@ -124,6 +137,8 @@ pub(super) fn content(
     body: &str,
     register: Register,
     roll: Option<&RollRequest>,
+    npc: Option<&Grant>,
+    roll_prompt: Option<&str>,
 ) -> Map<String, Value> {
     let mut fields = Map::from_iter([
         ("world".into(), json!(world)),
@@ -133,6 +148,12 @@ pub(super) fn content(
     ]);
     if let Some(roll) = roll {
         fields.insert("roll".into(), json!(roll));
+    }
+    if let Some(grant) = npc {
+        fields.insert("npc".into(), json!(grant));
+    }
+    if let Some(prompt) = roll_prompt {
+        fields.insert("rollPrompt".into(), json!(prompt));
     }
     fields
 }
@@ -154,11 +175,7 @@ enum Stage<'a> {
         rkey: &'a str,
         pds: Option<&'a str>,
     },
-    Admission {
-        world: &'a str,
-        uri: &'a str,
-        cid: &'a str,
-    },
+    Admission(#[serde(borrow)] Published<'a>),
 }
 
 #[derive(Deserialize)]
@@ -178,10 +195,30 @@ struct PublicSend<'a> {
     pds: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
 struct Published<'a> {
     world: &'a str,
     uri: &'a str,
     cid: &'a str,
+    tools_scene: Option<&'a str>,
+}
+
+impl Published<'_> {
+    fn payload(&self, job: &Job) -> Value {
+        let mut data = Map::from_iter([
+            ("stage".into(), json!("admission")),
+            ("world".into(), json!(self.world)),
+            ("uri".into(), json!(self.uri)),
+            ("cid".into(), json!(self.cid)),
+        ]);
+        if let Some(scene) = self.tools_scene {
+            data.insert("tools_scene".into(), json!(scene));
+        }
+        if let Some(edit) = job.payload.get("edit") {
+            data.insert("edit".into(), edit.clone());
+        }
+        Value::Object(data)
+    }
 }
 
 fn upstream_failure() -> XrpcError {
@@ -237,6 +274,26 @@ fn internal(error: sqlx::Error) -> XrpcError {
     XrpcError::Internal
 }
 
+fn validate(op: &str, did: &str, scene: &str, body: &str) -> Result<(), XrpcError> {
+    if Tid::decode(op).is_err() {
+        return Err(XrpcError::InvalidRequest("operation must be a TID".into()));
+    }
+    match parse_input(did) {
+        Ok(InputType::Plc(world) | InputType::Web(world)) if world == did => {}
+        _ => return Err(XrpcError::InvalidRequest("invalid World DID".into())),
+    }
+    if !atproto_record::record_key::is_valid_record_key(scene) {
+        return Err(XrpcError::InvalidRequest("invalid scene record key".into()));
+    }
+    if body.len() > 65_536 {
+        return Err(XrpcError::InvalidRequest("post body is too long".into()));
+    }
+    if body.trim().is_empty() {
+        return Err(XrpcError::InvalidRequest("post body cannot be blank".into()));
+    }
+    Ok(())
+}
+
 /// Queues a create-only PDS write and returns its first admission outcome.
 ///
 /// Posts reach their author's PDS in order, even while earlier admissions
@@ -244,31 +301,35 @@ fn internal(error: sqlx::Error) -> XrpcError {
 pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Result<Response, XrpcError> {
     let (did, session) = state.auth.delegated_session(&caller, &input.headers).await?;
     let request: CreatePost = decode_input(&input, "invalid post request")?;
-    if request.author.as_deref().is_some_and(|expected| expected != did) {
+    if request.author.as_deref().is_some_and(|expected| expected != did)
+        || request.npc.as_ref().is_some_and(|grant| grant.controller != did)
+    {
         return Err(forbidden());
     }
-    if Tid::decode(&request.op).is_err() {
-        return Err(XrpcError::InvalidRequest("operation must be a TID".into()));
+    choices::validate(
+        request.register,
+        request.character.as_deref(),
+        request.npc.as_deref(),
+        request.roll.as_ref(),
+        request.roll_prompt.as_deref(),
+        false,
+    )?;
+    let rich = request.images.is_some()
+        || request.mentions.is_some()
+        || request.npc.is_some()
+        || request.roll_prompt.is_some();
+    if rich && request.author.as_deref() != Some(super::records::author(&caller, &input)?) {
+        return Err(forbidden());
     }
-    match parse_input(&request.world) {
-        Ok(InputType::Plc(world) | InputType::Web(world)) if world == request.world => {}
-        _ => return Err(XrpcError::InvalidRequest("invalid World DID".into())),
-    }
-    if !atproto_record::record_key::is_valid_record_key(&request.scene) {
-        return Err(XrpcError::InvalidRequest("invalid scene record key".into()));
-    }
-    if request.body.len() > 65_536 {
-        return Err(XrpcError::InvalidRequest("post body is too long".into()));
-    }
-    if request.body.trim().is_empty() {
-        return Err(XrpcError::InvalidRequest("post body cannot be blank".into()));
-    }
+    validate(&request.op, &request.world, &request.scene, &request.body)?;
     let mut identity = content(
         &request.world,
         &request.scene,
         &request.body,
         request.register,
         request.roll.as_ref(),
+        request.npc.as_deref(),
+        request.roll_prompt.as_deref(),
     );
     if let Some(character) = &request.character {
         if request.register != Register::InCharacter {
@@ -281,15 +342,126 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
     if let Some(reply) = &request.reply {
         identity.insert("reply".into(), json!(reply));
     }
-    let identity = Value::Object(identity);
-    let id = match outbox::existing_post(&state.pool, &did, &request.op, &identity)
-        .await
-        .map_err(internal)?
-    {
-        Some((id, true)) => id,
-        Some((_, false)) => return Err(operation_reused()),
-        None => enqueue_public(&state, &caller, &input.headers, &did, &session, &request, &identity).await?,
+    if let Some(mentions) = &request.mentions {
+        identity.insert("mentions".into(), json!(mentions));
+    }
+    let uploads = if let Some(images) = &request.images {
+        let prepared = images.prepare().await?;
+        identity.insert("images".into(), prepared.images);
+        Some(prepared.uploads)
+    } else {
+        None
     };
+    let identity = Value::Object(identity);
+    let intent = Intent {
+        caller: &caller,
+        headers: &input.headers,
+        session,
+        author: &did,
+        world: &request.world,
+        op: &request.op,
+        identity: &identity,
+    };
+    let queued = intent
+        .queue(&state, || {
+            create_payload(&state, &did, &session, &request, &identity, uploads)
+        })
+        .await?;
+    receipt(&state, queued, &caller, &input.headers, session, &request.world).await
+}
+
+async fn receipt(
+    state: &State,
+    queued: Enqueued,
+    caller: &Caller,
+    headers: &HeaderMap,
+    session: SessionRef,
+    world: &str,
+) -> Result<Response, XrpcError> {
+    let delivery = wait(state, queued.id).await?;
+    match check_receipt(state, caller, headers, session, world).await {
+        Ok(()) => delivery.response(),
+        // Do not turn a lost receipt into permission to start a second post.
+        // A lookup of an earlier operation still gets the normal denial.
+        Err(_) if queued.inserted && delivery.needs_confirmation() => Err(XrpcError::Protocol {
+            status: StatusCode::BAD_GATEWAY,
+            name: "UpstreamFailure",
+            message: "The post may already be public. Retry only with the same operation ID and unchanged post.".into(),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+async fn check_receipt(
+    state: &State,
+    caller: &Caller,
+    headers: &HeaderMap,
+    session: SessionRef,
+    world: &str,
+) -> Result<(), XrpcError> {
+    // Sign-out can overtake a conversion, even if it rolls back. Check the
+    // original session after that wait and only this World's restriction.
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    crate::api::lock_public_reads(&mut tx).await.map_err(internal)?;
+    state
+        .auth
+        .lock_write_session_in(&mut tx, caller, headers, session)
+        .await?;
+    let restricted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world=$1 AND reads_restricted)",
+    )
+    .bind(world)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(internal)?;
+    if restricted {
+        return Err(XrpcError::NotFound);
+    }
+    tx.commit().await.map_err(internal)
+}
+
+#[derive(sqlx::FromRow)]
+struct Delivery {
+    state: String,
+    published: Option<Value>,
+    outcome: Option<Value>,
+    first_pause: bool,
+}
+
+impl Delivery {
+    fn needs_confirmation(&self) -> bool {
+        // A first pause precedes admission dispatch. A later one cannot
+        // rule out an earlier decision whose reply was lost.
+        !self.first_pause && (self.published.is_some() || self.state != "failed")
+    }
+
+    fn response(self) -> Result<Response, XrpcError> {
+        let Some(published) = self.published else {
+            // A deadline does not tell us whether the PDS saw the write.
+            return response(self.outcome.ok_or_else(publication_uncertain)?);
+        };
+        let Ok(Stage::Admission(Published { uri, cid, .. })) = Stage::deserialize(&published) else {
+            return Err(XrpcError::Internal);
+        };
+        match self.state.as_str() {
+            "failed" => {
+                let reason = self
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Admission failed");
+                Ok(scene_response(
+                    json!({ "uri": uri, "cid": cid, "status": "failed", "reason": reason }),
+                ))
+            }
+            "done" => Ok(scene_response(self.outcome.ok_or(XrpcError::Internal)?)),
+            _ => Ok(scene_response(json!({ "uri": uri, "cid": cid, "status": "pending" }))),
+        }
+    }
+}
+
+async fn wait(state: &State, id: Uuid) -> Result<Delivery, XrpcError> {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let owner = Uuid::now_v7().to_string();
@@ -301,76 +473,107 @@ pub async fn create_post(state: Arc<State>, caller: Caller, input: Input) -> Res
                 .await
                 .map_err(internal)?;
         }
-        let current: (String, Value, Option<Value>) =
-            sqlx::query_as("SELECT state, payload, outcome FROM service.outbox WHERE id = $1")
-                .bind(id)
-                .fetch_one(&state.pool)
-                .await
-                .map_err(internal)?;
-        if let Ok(Stage::Admission { uri, cid, .. }) = Stage::deserialize(&current.1) {
-            if current.0 == "failed" {
-                let reason = current
-                    .2
-                    .as_ref()
-                    .and_then(|outcome| outcome.get("error"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Admission failed");
-                return Ok(
-                    Json(json!({ "uri": uri, "cid": cid, "status": "failed", "reason": reason })).into_response(),
-                );
-            }
-            if current.0 == "done" {
-                return Ok(Json(current.2.ok_or(XrpcError::Internal)?).into_response());
-            }
-            if current.2.is_some() || tokio::time::Instant::now() >= deadline {
-                return Ok(Json(json!({ "uri": uri, "cid": cid, "status": "pending" })).into_response());
-            }
-        } else if let Some(outcome) = current.2 {
-            return response(outcome);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            // The request deadline does not tell us whether the PDS saw a create.
-            return Err(publication_uncertain());
+        let current: Delivery = sqlx::query_as(
+            "SELECT state, CASE WHEN payload->>'stage' = 'admission' THEN payload - 'edit' END AS published,
+                    outcome, paused AND attempts = 1 AS first_pause
+             FROM service.outbox WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal)?;
+        if current.outcome.is_some() || current.state != "queued" || tokio::time::Instant::now() >= deadline {
+            return Ok(current);
         }
         tokio::time::sleep(POLL).await;
     }
 }
 
-// Only the currently admitted pin counts, even when a newer edit exists at that URI.
-async fn reply_available(pool: &PgPool, world: &str, scene: &str, record: &Value) -> sqlx::Result<bool> {
+// A reply cannot be based on a superseded, ambiguous or hidden version.
+async fn targets_available(pool: &PgPool, actor: &str, world: &str, scene: &str, record: &Value) -> sqlx::Result<bool> {
+    if let Some(mentions) = record.get("mentions")
+        && !super::mentions::allowed(pool, actor, world, scene, mentions).await?
+    {
+        return Ok(false);
+    }
     let Some(reply) = record.get("reply") else {
         return Ok(true);
     };
-    let (Some(uri), Some(cid)) = (
-        reply.get("uri").and_then(Value::as_str),
-        reply.get("cid").and_then(Value::as_str),
-    ) else {
+    let Ok(pin) = StrongRef::deserialize(reply) else {
         return Ok(false);
     };
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM projection.admitted_posts p \
-         JOIN projection.world_dids w ON w.did = p.world_did \
-         WHERE p.world_did = $1 AND p.scene = $2 AND p.post_uri = $3 AND p.post_cid = $4 AND NOT p.withheld \
-           AND p.record->>'$type' = 'at.motet.pilot.post' \
-           AND NOT EXISTS (SELECT 1 FROM service.public_post_cutoff WHERE world = $1 AND reads_restricted))",
-    )
-    .bind(world)
-    .bind(scene)
-    .bind(uri)
-    .bind(cid)
-    .fetch_one(pool)
-    .await
+    Ok(crate::post_history::visible(pool, actor, world, scene, &pin, None)
+        .await?
+        .is_some())
 }
 
-async fn enqueue_public(
+fn extended(record: &Value) -> bool {
+    needs_edits(record) || choices::present(record)
+}
+
+fn needs_edits(record: &Value) -> bool {
+    ["previousAdmission", "images", "mentions"]
+        .iter()
+        .any(|key| record.get(*key).is_some())
+}
+
+async fn posting(
+    pool: &PgPool,
+    auth: &auth::Server,
+    client: &Client,
+    session: &SessionRef,
+    author: &str,
+    world: &str,
+    record: &Value,
+) -> Result<PublicPosting, XrpcError> {
+    let scene = record.get("scene").and_then(Value::as_str).ok_or(XrpcError::NotFound)?;
+    if !extended(record) {
+        return client
+            .public_posting(world, scene, author, record)
+            .await
+            .map_err(|_| scene_unavailable());
+    }
+    let target = client.world_target(world).await.map_err(|_| scene_unavailable())?;
+    if needs_edits(record) {
+        super::world::require_edits(auth, client, session, &target, world).await?;
+    }
+    let speaker = if record.get("npc").is_some() {
+        Speaker::NpcSubjectToCheck
+    } else {
+        Speaker::Player
+    };
+    let permission = client
+        .public_posting_at(&target, world, scene, author, record, speaker)
+        .await
+        .map_err(|_| scene_unavailable())?;
+    if matches!(permission, PublicPosting::Open) && choices::present(record) {
+        // A correction must still have a current NPC assignment, but cannot
+        // spend the original roll prompt again.
+        scene_tools::check(pool, auth, client, session, &target, author, record, false).await?;
+    }
+    Ok(permission)
+}
+
+async fn origin(auth: &auth::Server, session: &SessionRef, author: &str, world: &str) -> Result<String, XrpcError> {
+    let pds = auth
+        .pds()
+        .public_post_origin(session, author, &format!("{world}#motet_tenor"))
+        .await
+        .map_err(|e| super::records::pds_error(&e))?;
+    auth.check_account_host(author, &pds)
+        .await
+        .map_err(|e| super::records::pds_error(&e))?;
+    Ok(pds)
+}
+
+async fn create_payload(
     state: &State,
-    caller: &Caller,
-    headers: &HeaderMap,
     author: &str,
     session: &SessionRef,
     request: &CreatePost,
     identity: &Value,
-) -> Result<Uuid, XrpcError> {
+    uploads: Option<Value>,
+) -> Result<Value, XrpcError> {
     let character = request
         .character
         .as_deref()
@@ -381,31 +584,33 @@ async fn enqueue_public(
             uri.rsplit('/').next().ok_or(XrpcError::Internal)
         })
         .transpose()?;
-    let proof = state
-        .client
-        .public_posting(&request.world, &request.scene, author, identity)
-        .await;
-    if !matches!(proof, Ok(PublicPosting::Open))
-        || !reply_available(&state.pool, &request.world, &request.scene, identity)
-            .await
-            .map_err(internal)?
+    match posting(
+        &state.pool,
+        &state.auth,
+        &state.client,
+        session,
+        author,
+        &request.world,
+        identity,
+    )
+    .await?
     {
-        // A concurrent request can win insertion while this one checks visibility.
-        return match outbox::existing_post(&state.pool, author, &request.op, identity)
-            .await
-            .map_err(internal)?
-        {
-            Some((id, true)) => Ok(id),
-            Some((_, false)) => Err(operation_reused()),
-            None if proof.is_err() => Err(scene_unavailable()),
-            None if matches!(proof, Ok(PublicPosting::Archived)) => Err(public_closed()),
-            None if matches!(proof, Ok(PublicPosting::InvalidCharacter)) => Err(XrpcError::Protocol {
+        PublicPosting::Open => {}
+        PublicPosting::Archived => return Err(public_closed()),
+        PublicPosting::InvalidCharacter => {
+            return Err(XrpcError::Protocol {
                 status: StatusCode::BAD_REQUEST,
                 name: "InvalidCharacter",
                 message: "Choose one of your characters in this scene.".into(),
-            }),
-            None => Err(XrpcError::NotFound),
-        };
+            });
+        }
+        PublicPosting::InvalidMention | PublicPosting::SceneMissing => return Err(XrpcError::NotFound),
+    }
+    if !targets_available(&state.pool, author, &request.world, &request.scene, identity)
+        .await
+        .map_err(internal)?
+    {
+        return Err(XrpcError::NotFound);
     }
     // A retry of an existing post must not depend on the character still being available.
     if let Some(key) = character {
@@ -418,14 +623,77 @@ async fn enqueue_public(
         .ok_or(XrpcError::Internal)?;
     record.insert("$type".into(), json!(POST));
     record.insert("createdAt".into(), json!(Datetime::now().to_string()));
-    let tx = state.auth.lock_write_session(caller, headers, *session).await?;
-    match outbox::enqueue_public_post(tx, author, &request.op, &payload, identity, session, &request.world)
+    if extended(identity) {
+        let pds = origin(&state.auth, session, author, &request.world).await?;
+        payload
+            .as_object_mut()
+            .ok_or(XrpcError::Internal)?
+            .insert("pds".into(), Value::String(pds));
+    }
+    if let Some(uploads) = uploads {
+        payload
+            .as_object_mut()
+            .ok_or(XrpcError::Internal)?
+            .insert("uploads".into(), uploads);
+    }
+    Ok(payload)
+}
+
+struct Intent<'a> {
+    caller: &'a Caller,
+    headers: &'a HeaderMap,
+    session: SessionRef,
+    author: &'a str,
+    op: &'a str,
+    world: &'a str,
+    identity: &'a Value,
+}
+
+impl Intent<'_> {
+    async fn existing(&self, pool: &PgPool) -> Result<Option<Enqueued>, XrpcError> {
+        match outbox::existing_post(pool, self.author, self.op, self.identity)
+            .await
+            .map_err(internal)?
+        {
+            Some((_, false)) => Err(operation_reused()),
+            Some((id, true)) => Ok(Some(Enqueued { id, inserted: false })),
+            None => Ok(None),
+        }
+    }
+
+    async fn queue<F>(&self, state: &State, prepare: impl FnOnce() -> F) -> Result<Enqueued, XrpcError>
+    where
+        F: Future<Output = Result<Value, XrpcError>>,
+    {
+        // A completed retry must not depend on the scene or predecessor still
+        // being current. A concurrent request can win insertion during checks.
+        if let Some(queued) = self.existing(&state.pool).await? {
+            return Ok(queued);
+        }
+        let payload = match prepare().await {
+            Ok(payload) => payload,
+            Err(error) => return self.existing(&state.pool).await?.ok_or(error),
+        };
+        let tx = state
+            .auth
+            .lock_write_session(self.caller, self.headers, self.session)
+            .await?;
+        match outbox::enqueue_public_post(
+            tx,
+            self.author,
+            self.op,
+            &payload,
+            self.identity,
+            &self.session,
+            self.world,
+        )
         .await
         .map_err(internal)?
-    {
-        EnqueuePost::Ready(id) => Ok(id),
-        EnqueuePost::Conflict => Err(operation_reused()),
-        EnqueuePost::Closed => Err(public_closed()),
+        {
+            EnqueuePost::Ready(queued) => Ok(queued),
+            EnqueuePost::Conflict => Err(operation_reused()),
+            EnqueuePost::Closed => Err(public_closed()),
+        }
     }
 }
 
@@ -433,9 +701,15 @@ fn response(outcome: Value) -> Result<Response, XrpcError> {
     if outcome.get("error").is_some() {
         return Err(match outcome.get("error").and_then(Value::as_str) {
             Some("forbidden") => forbidden(),
+            Some("edit_unavailable") => edits::unavailable(),
             Some("scene_not_public" | "reply_not_found") => XrpcError::NotFound,
             // Only a terminal outbox receipt rules out a send by this operation.
             // A pre-enqueue refusal can race another request for the same key.
+            Some("choice_not_sent") => XrpcError::Protocol {
+                status: StatusCode::CONFLICT,
+                name: "CharacterNotSent",
+                message: "Motet could not confirm the speaker or requested roll. This attempt has ended.".into(),
+            },
             Some("invalid_character") => XrpcError::Protocol {
                 status: StatusCode::CONFLICT,
                 name: "CharacterNotSent",
@@ -456,10 +730,18 @@ fn response(outcome: Value) -> Result<Response, XrpcError> {
             _ => upstream_failure(),
         });
     }
-    Ok(Json(outcome).into_response())
+    Ok(scene_response(outcome))
 }
 
-/// One fenced attempt. A create-only key and read-back recover uncertain PDS
+fn queued_record(job: &Job) -> Option<&Value> {
+    if job.payload.get("edit").is_some() {
+        job.payload.get("replacement")
+    } else {
+        job.payload.get("record")
+    }
+}
+
+/// One fenced attempt. Conditional writes and read-back recover uncertain PDS
 /// writes; tenor submissions reuse the same durable operation and strong ref.
 pub(crate) async fn process(
     pool: &PgPool,
@@ -477,7 +759,7 @@ pub(crate) async fn process(
         Stage::Publish { world, .. }
         | Stage::Publishing { world, .. }
         | Stage::ReadBack { world, .. }
-        | Stage::Admission { world, .. } => world,
+        | Stage::Admission(Published { world, .. }) => world,
     };
     if outbox::cutoff::is_closed(pool, world).await? {
         return reconcile_closed(pool, auth, job, owner, session.as_ref(), stage).await;
@@ -488,13 +770,13 @@ pub(crate) async fn process(
     };
     let (recovering, pds) = match stage {
         Stage::Publishing { pds, .. } | Stage::ReadBack { pds, .. } => (true, pds),
-        _ => (false, None),
+        _ => (false, job.payload.get("pds").and_then(Value::as_str)),
     };
     match stage {
         Stage::Publish { world, rkey }
         | Stage::Publishing { world, rkey, .. }
         | Stage::ReadBack { world, rkey, .. } => {
-            let Some(record) = job.payload.get("record") else {
+            let Some(record) = queued_record(job) else {
                 outbox::finish(pool, job, owner, true, &json!({"error": "upstream"})).await?;
                 return Ok(());
             };
@@ -506,61 +788,51 @@ pub(crate) async fn process(
                 outbox::finish(pool, job, owner, true, &json!({"error": "upstream"})).await?;
                 return Ok(());
             };
-            let existing = if recovering {
-                match read_back(auth, &session, &job.account, rkey, pds).await {
-                    Ok(None) if matches!(stage, Stage::ReadBack { .. }) => return uncertain(pool, job, owner).await,
-                    Ok(value) => value,
-                    Err(
-                        PdsError::Session
-                        | PdsError::Refresh
-                        | PdsError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
-                    ) => {
-                        outbox::pause(pool, job, owner, &json!({"error": "forbidden"})).await?;
-                        return Ok(());
-                    }
-                    Err(_) => return uncertain(pool, job, owner).await,
-                }
-            } else {
-                None
+            let send = PublicSend {
+                world,
+                scene,
+                rkey,
+                record,
+                recovering,
+                pds,
             };
-            let published = if let Some(value) = existing {
-                Some((value, true))
-            } else {
-                let send = PublicSend {
-                    world,
-                    scene,
-                    rkey,
-                    record,
-                    recovering,
-                    pds,
-                };
-                send_public_record(pool, auth, client, job, owner, &session, send).await?
+            let attempt = dispatch::Attempt {
+                pool,
+                auth,
+                client,
+                job,
+                owner,
+                session: &session,
             };
+            let published = attempt.publish(&send, matches!(stage, Stage::ReadBack { .. })).await?;
             let Some((value, read_back)) = published else {
                 return Ok(());
             };
             let expected = format!("at://{}/{POST}/{rkey}", job.account);
             let cid = match published_cid(&value, &expected, record, read_back) {
                 Ok(cid) => cid,
-                Err(error) => {
-                    outbox::finish(pool, job, owner, true, &json!({"error": error})).await?;
+                Err(PublicationError::Unconfirmed) => {
+                    // A broken acknowledgement can follow a committed write.
+                    // Only the original record can settle it, never another send.
+                    return outbox::read_back_only(pool, job, owner).await;
+                }
+                Err(PublicationError::Conflict) => {
+                    outbox::finish(pool, job, owner, true, &json!({"error":"conflict"})).await?;
                     return Ok(());
                 }
             };
-            let admission = json!({ "stage": "admission", "world": world, "uri": expected, "cid": cid });
-            if !outbox::advance(pool, job, owner, &admission).await? {
-                return Ok(());
-            }
             let post = Published {
                 world,
                 uri: &expected,
                 cid,
+                tools_scene: choices::present(record).then_some(scene),
             };
+            if !outbox::advance(pool, job, owner, &post.payload(job)).await? {
+                return Ok(());
+            }
             submit(pool, auth, client, job, owner, &session, post).await
         }
-        Stage::Admission { world, uri, cid } => {
-            submit(pool, auth, client, job, owner, &session, Published { world, uri, cid }).await
-        }
+        Stage::Admission(post) => submit(pool, auth, client, job, owner, &session, post).await,
     }
 }
 
@@ -577,16 +849,38 @@ async fn read_back(
     }
 }
 
-fn published_cid<'a>(value: &'a Value, uri: &str, record: &Value, read_back: bool) -> Result<&'a str, &'static str> {
+enum PublicationError {
+    Unconfirmed,
+    Conflict,
+}
+
+fn published_cid<'a>(
+    value: &'a Value,
+    uri: &str,
+    record: &Value,
+    read_back: bool,
+) -> Result<&'a str, PublicationError> {
     if value.get("uri").and_then(Value::as_str) != Some(uri) {
-        return Err("upstream");
+        return Err(PublicationError::Unconfirmed);
     }
-    if read_back && value.get("value") != Some(record) {
-        return Err("conflict");
+    let actual = if read_back {
+        value
+            .get("value")
+            .filter(|body| body.is_object())
+            .ok_or(PublicationError::Unconfirmed)?
+    } else {
+        record
+    };
+    let cid = value
+        .get("cid")
+        .and_then(Value::as_str)
+        .ok_or(PublicationError::Unconfirmed)?;
+    let computed = atproto_dasl::compute_cid_from_json(actual).map_err(|_| PublicationError::Unconfirmed)?;
+    if cid.parse().ok() != Some(computed) {
+        return Err(PublicationError::Unconfirmed);
     }
-    let cid = value.get("cid").and_then(Value::as_str).ok_or("upstream")?;
-    if cid.parse().ok() != Some(atproto_dasl::compute_cid_from_json(record).map_err(|_| "upstream")?) {
-        return Err("upstream");
+    if read_back && actual != record {
+        return Err(PublicationError::Conflict);
     }
     Ok(cid)
 }
@@ -620,10 +914,10 @@ async fn reconcile_closed(
 ) -> sqlx::Result<()> {
     let (world, rkey, pds) = match stage {
         Stage::Publish { .. } => return cancel_unsent(pool, job, owner).await,
-        Stage::Admission { .. } => return published_at_cutoff(pool, job, owner).await,
+        Stage::Admission(_) => return published_at_cutoff(pool, job, owner).await,
         Stage::Publishing { world, rkey, pds } | Stage::ReadBack { world, rkey, pds } => (world, rkey, pds),
     };
-    let (Some(session), Some(pds), Some(record)) = (session, pds, job.payload.get("record")) else {
+    let (Some(session), Some(pds), Some(record)) = (session, pds, queued_record(job)) else {
         // Missing original origin in a legacy job does not establish absence.
         return uncertain(pool, job, owner).await;
     };
@@ -645,158 +939,6 @@ async fn reconcile_closed(
     Ok(())
 }
 
-async fn grant_failure(
-    pool: &PgPool,
-    job: &Job,
-    owner: &str,
-    send: &PublicSend<'_>,
-    error: &PdsError,
-) -> sqlx::Result<()> {
-    match error {
-        PdsError::Store(StoreError::Busy) if !send.recovering => {
-            outbox::retry_publication(pool, job, owner).await?;
-        }
-        PdsError::Session | PdsError::Refresh => {
-            outbox::pause(pool, job, owner, &json!({"error":"forbidden"})).await?;
-        }
-        _ => uncertain(pool, job, owner).await?,
-    }
-    Ok(())
-}
-
-async fn send_public_record(
-    pool: &PgPool,
-    auth: &auth::Server,
-    client: &Client,
-    job: &Job,
-    owner: &str,
-    session: &SessionRef,
-    send: PublicSend<'_>,
-) -> sqlx::Result<Option<(Value, bool)>> {
-    let prepared = match auth
-        .pds()
-        .prepare_public_post(session, &job.account, send.rkey, send.record)
-        .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            grant_failure(pool, job, owner, &send, &error).await?;
-            return Ok(None);
-        }
-    };
-    let origin = prepared.pds();
-    if send.pds.is_some_and(|pds| pds != origin) {
-        uncertain(pool, job, owner).await?;
-        return Ok(None);
-    }
-    // The World can archive while we refresh. No remote check can recall
-    // a create already in flight; admission still checks the World writer.
-    if !confirm_posting(pool, client, job, owner, &send).await? {
-        return Ok(None);
-    }
-    // Do not dispatch a prepared grant revoked during the host checks.
-    let session_error = match auth.pds().live_session_did(session).await {
-        Ok(did) if did == job.account => None,
-        Ok(_) => Some(PdsError::Session),
-        Err(error) => Some(error),
-    };
-    if let Some(error) = session_error {
-        grant_failure(pool, job, owner, &send, &error).await?;
-        return Ok(None);
-    }
-    // An admission can disappear while the post waits in the queue or refreshes its grant.
-    if !reply_available(pool, send.world, send.scene, send.record).await? {
-        if send.recovering {
-            uncertain(pool, job, owner).await?;
-        } else {
-            outbox::finish(pool, job, owner, true, &json!({"error": "reply_not_found"})).await?;
-        }
-        return Ok(None);
-    }
-    match outbox::mark_publishing(pool, job, owner, send.world, origin).await? {
-        DispatchPermission::Open(()) => {}
-        DispatchPermission::Closed if send.recovering => {
-            uncertain(pool, job, owner).await?;
-            return Ok(None);
-        }
-        DispatchPermission::Closed => {
-            cancel_unsent(pool, job, owner).await?;
-            return Ok(None);
-        }
-        DispatchPermission::Stale => return Ok(None),
-    }
-    let origin = origin.to_owned();
-    let permit = match outbox::dispatch_permission(pool, job, owner, send.world, "publishing").await? {
-        DispatchPermission::Open(permit) => permit,
-        DispatchPermission::Closed => {
-            // The durable attempt marker preceded the permit but no request
-            // started under it. A previous attempt can still have committed.
-            if send.recovering {
-                uncertain(pool, job, owner).await?;
-            } else {
-                cancel_unsent(pool, job, owner).await?;
-            }
-            return Ok(None);
-        }
-        DispatchPermission::Stale => return Ok(None),
-    };
-    let written = auth.pds().dispatch_public_post(prepared).await;
-    permit.rollback().await?;
-    match written {
-        Ok(value) => Ok(Some((value, false))),
-        Err(PdsError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => {
-            outbox::pause(pool, job, owner, &json!({"error": "forbidden"})).await?;
-            Ok(None)
-        }
-        Err(_) => {
-            if let Ok(Some(value)) = auth
-                .pds()
-                .get_pinned_public_post(session, &job.account, &origin, send.rkey)
-                .await
-            {
-                Ok(Some((value, true)))
-            } else {
-                uncertain(pool, job, owner).await?;
-                Ok(None)
-            }
-        }
-    }
-}
-
-async fn confirm_posting(
-    pool: &PgPool,
-    client: &Client,
-    job: &Job,
-    owner: &str,
-    send: &PublicSend<'_>,
-) -> sqlx::Result<bool> {
-    match client
-        .public_posting(send.world, send.scene, &job.account, send.record)
-        .await
-    {
-        Ok(PublicPosting::Open) => return Ok(true),
-        // The original create may still land, but a cast change ends permission
-        // to send it again. Keep checking its key without blocking later posts.
-        Ok(PublicPosting::InvalidCharacter) if send.recovering => {
-            outbox::read_back_only(pool, job, owner, &json!({"error": "publication_uncertain"})).await?;
-        }
-        // A prior create may still land. Unlike a permanent cutoff, archive
-        // can end, so the retry keeps its place in the author's queue.
-        _ if send.recovering => uncertain(pool, job, owner).await?,
-        Ok(PublicPosting::Archived) => cancel_unsent(pool, job, owner).await?,
-        Ok(PublicPosting::InvalidCharacter) => {
-            outbox::finish(pool, job, owner, true, &json!({"error": "invalid_character"})).await?;
-        }
-        Ok(PublicPosting::SceneMissing) => {
-            outbox::finish(pool, job, owner, true, &json!({"error": "scene_not_public"})).await?;
-        }
-        Err(_) => {
-            outbox::reschedule(pool, job, owner, &json!({"error": "scene_unavailable"})).await?;
-        }
-    }
-    Ok(false)
-}
-
 async fn submit(
     pool: &PgPool,
     auth: &auth::Server,
@@ -806,7 +948,12 @@ async fn submit(
     session: &SessionRef,
     post: Published<'_>,
 ) -> sqlx::Result<()> {
-    let Published { world, uri, cid } = post;
+    let Published {
+        world,
+        uri,
+        cid,
+        tools_scene,
+    } = post;
     let pending = json!({"uri": uri, "cid": cid, "status": "pending"});
     if !outbox::may_submit(pool, job, owner).await? {
         outbox::reschedule(pool, job, owner, &pending).await?;
@@ -823,29 +970,73 @@ async fn submit(
             return Ok(());
         }
     };
-    let token = match auth
-        .pds()
-        .service_token_by_ref(session, target.audience(), SUBMIT)
-        .await
-    {
-        Ok(token) => token,
+    // A replacement host must not silently admit a plain post or an unrelated roll.
+    let edit = job.payload.get("edit");
+    let support = async {
+        if tools_scene.is_some() {
+            scene_tools::require_support(auth, client, session, &target, &job.account, false).await?;
+        }
+        if edit.is_some() {
+            super::world::require_edits(auth, client, session, &target, world).await?;
+        }
+        Ok::<_, XrpcError>(())
+    };
+    let pause = || async {
+        let blocked = json!({"uri": uri, "cid": cid, "status": "pending", "error": "forbidden"});
+        outbox::pause(pool, job, owner, &blocked).await?;
+        Ok(())
+    };
+    match support.await {
+        Ok(()) => {}
         Err(
-            PdsError::Session | PdsError::Refresh | PdsError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
-        ) => {
-            let blocked = json!({"uri": uri, "cid": cid, "status": "pending", "error": "forbidden"});
-            outbox::pause(pool, job, owner, &blocked).await?;
+            XrpcError::AuthRequired
+            | XrpcError::Protocol {
+                name: "OAuthSessionRequired",
+                ..
+            },
+        ) => return pause().await,
+        Err(_) => {
+            outbox::retry_admission(
+                pool,
+                job,
+                owner,
+                &pending,
+                "The World host could not confirm support for this post.",
+            )
+            .await?;
             return Ok(());
         }
+    }
+    let (token, generation) = match auth
+        .pds()
+        .public_admission_token(session, &job.account, target.audience())
+        .await
+    {
+        Ok(issued) => issued,
+        Err(
+            PdsError::Session | PdsError::Refresh | PdsError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        ) => return pause().await,
         Err(_) => {
             outbox::retry_admission(pool, job, owner, &pending, "PDS service token could not be obtained").await?;
             return Ok(());
         }
     };
-    let request = json!({"op": job.op_id, "world": world, "post": {"uri": uri, "cid": cid}});
-    let permit = match outbox::dispatch_permission(pool, job, owner, world, "admission").await? {
+    let mut request = json!({"op": job.op_id, "world": world, "post": {"uri": uri, "cid": cid}});
+    if let Some(edit) = edit {
+        if let (Some(data), Some(fields)) = (request.as_object_mut(), edit.as_object()) {
+            data.extend(fields.clone());
+        } else {
+            outbox::finish(pool, job, owner, true, &json!({"error":"upstream"})).await?;
+            return Ok(());
+        }
+    }
+    if !matches!(auth.pds().live_session_did(session).await, Ok(did) if did == job.account) {
+        return pause().await;
+    }
+    let permit = match outbox::dispatch_permission(pool, job, owner, world, "admission", generation).await? {
         DispatchPermission::Open(permit) => permit,
         DispatchPermission::Closed => return published_at_cutoff(pool, job, owner).await,
-        DispatchPermission::Stale => return Ok(()),
+        DispatchPermission::Stale => return pause().await,
     };
     let answer = client.post(&target, &token, SUBMIT, &request).await;
     permit.rollback().await?;

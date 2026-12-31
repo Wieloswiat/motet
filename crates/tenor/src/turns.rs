@@ -24,6 +24,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::authorization::{Actor, require_active_world};
 use crate::away::PlayerStatus;
+use crate::gm_roles::{self, Duty};
 use crate::membership::Roster;
 use crate::publication::{Destination, QueueError};
 use crate::scenes::{MembersChanged, current, read_block};
@@ -43,13 +44,17 @@ struct Schedule {
     turn_days: Option<u8>,
 }
 
-/// The signed scene is the source of the order, not a second copy in each
-/// shard log entry. The previous CID also locates the order before a cast edit.
+/// The signed scene supplies the order. The previous CID locates the old
+/// order for a public cast edit.
 #[derive(Deserialize, Serialize)]
 struct Queue {
     cid: String,
     generation: u64,
     turn: Option<Turn>,
+    // Only a private scene can be recast repeatedly while closed. The latest
+    // signed cast no longer tells us who followed the removed player.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_from: Option<Vec<Did>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -64,6 +69,7 @@ impl Queue {
             cid,
             generation: 0,
             turn: None,
+            removed_from: None,
         }
     }
 
@@ -206,19 +212,7 @@ impl<'a> Table<'a> {
         if member == self.world || rules.check_cast(self.scene, member).is_err() {
             return Ok(false);
         }
-        let active = if let Some(space) = self.space {
-            crate::reader_access::eligible_reader(txn, self.world, member).await?
-                && crate::member_overview::reader_roles(txn, self.world, member.as_str())
-                    .await?
-                    .is_some()
-                && spaces::access::granted_access_txn(txn, space, member.as_str())
-                    .await?
-                    .read
-        } else {
-            !spaces::access::roles_txn(txn, self.world, member.as_str())
-                .await?
-                .is_empty()
-        };
+        let active = scene_member(txn, self.world, self.space, member).await?;
         Ok(active && !crate::away::is_away(txn, self.world, member, now).await?)
     }
 
@@ -266,6 +260,83 @@ impl<'a> Table<'a> {
         }
         Ok((cid, record))
     }
+}
+
+pub(crate) async fn scene_member(
+    txn: &Txn<'_>,
+    world: &Did,
+    space: Option<&SpaceUri>,
+    member: &Did,
+) -> Result<bool, SpaceError> {
+    if let Some(space) = space {
+        return Ok(crate::reader_access::eligible_reader(txn, world, member).await?
+            && crate::member_overview::reader_roles(txn, world, member.as_str())
+                .await?
+                .is_some()
+            && spaces::access::granted_access_txn(txn, space, member.as_str())
+                .await?
+                .read);
+    }
+    Ok(member != world && !spaces::access::roles_txn(txn, world, member.as_str()).await?.is_empty())
+}
+
+/// The signed scene sets the cast even when players do not take turns.
+pub(crate) async fn open_cast(
+    txn: &Txn<'_>,
+    world: &Did,
+    scene: &SceneId,
+    space: Option<&SpaceUri>,
+) -> Result<(String, Vec<Did>), SpaceError> {
+    let (cid, record) = Table { world, scene, space }.open(txn).await?;
+    Ok((cid, record.cast))
+}
+
+/// Inbox has checked this exact Space. Reconcile only an unavailable player,
+/// and never return another player's identity or deadline.
+pub(crate) async fn member_due(
+    txn: &mut Txn<'_>,
+    actor: &Actor,
+    space: &SpaceUri,
+    archived: bool,
+) -> Result<Option<String>, SpaceError> {
+    let scene = SceneId::new(space.space_key.as_str());
+    let table = Table {
+        world: &actor.world,
+        scene: &scene,
+        space: Some(space),
+    };
+    let (cid, record) = match table.open(txn).await {
+        Ok(pair) => pair,
+        Err(SpaceError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(days) = record.turn_days else {
+        return Ok(None);
+    };
+    if archived || !record.cast.contains(&actor.member) {
+        return Ok(None);
+    }
+    let key = table.queue_key();
+    let raw = table.read(txn, &key).await?.ok_or(SpaceError::Conflict)?;
+    let mut queue = Queue::load(&raw, &cid)?;
+    let now = Utc::now();
+    let rules = txn.world(&actor.world).ok_or(SpaceError::Conflict)?;
+    let keep = match queue.current() {
+        Some(player) if record.cast.contains(player) => table.can_take_turn(txn, rules, player, now).await?,
+        _ => false,
+    };
+    if !keep {
+        let before = queue.generation;
+        queue.reconcile_live(txn, table, &record.cast, days, now).await?;
+        if queue.generation != before {
+            table.put(txn, key, spaces::encode(&queue)?)?;
+        }
+    }
+    let Some(turn) = queue.turn.filter(|turn| turn.player == actor.member) else {
+        return Ok(None);
+    };
+    validate_datetime(&turn.due_at, ValidateFlags::empty()).map_err(|_| SpaceError::Conflict)?;
+    Ok(Some(turn.due_at))
 }
 
 pub(crate) struct Suggestion {
@@ -389,8 +460,63 @@ async fn update(
     Ok(())
 }
 
-/// Members-only scenes have no cast edits. Start the turn once, in the
-/// transaction which created the private scene and its grants.
+/// Keep a private queue bound to the exact signed scene. Closed scenes keep
+/// their place in the rotation, but nobody takes a turn until they reopen.
+pub(crate) async fn changed_members(
+    txn: &mut Txn<'_>,
+    actor: &Actor,
+    space: &SpaceUri,
+    old_cid: &str,
+    old_cast: &[String],
+    new_cid: &str,
+    new: &Scene,
+) -> Result<(), SpaceError> {
+    let scene = SceneId::new(space.space_key.as_str());
+    let table = Table {
+        world: &actor.world,
+        scene: &scene,
+        space: Some(space),
+    };
+    crate::scene_tools::scene_changed(txn, &actor.world, scene.as_str()).await?;
+    if old_cid == new_cid {
+        return Err(SpaceError::Conflict);
+    }
+    let key = table.queue_key();
+    let Some(days) = new.turn_days else {
+        return if txn.get(&key).await?.is_none() {
+            Ok(())
+        } else {
+            Err(SpaceError::Conflict)
+        };
+    };
+    let days @ (3 | 7 | 14) = u8::try_from(days).map_err(|_| SpaceError::Conflict)? else {
+        return Err(SpaceError::Conflict);
+    };
+    let raw = table.read(txn, &key).await?.ok_or(SpaceError::Conflict)?;
+    let mut queue = Queue::load(&raw, old_cid)?;
+    new_cid.clone_into(&mut queue.cid);
+    queue.bump()?;
+    if queue
+        .current()
+        .is_some_and(|player| !new.cast.iter().any(|did| did == player.as_str()))
+    {
+        queue
+            .removed_from
+            .get_or_insert_with(|| old_cast.iter().map(Did::new).collect());
+    } else {
+        queue.removed_from = None;
+    }
+    if new.state == "open" {
+        let now = Utc::now();
+        let cast: Vec<_> = new.cast.iter().map(Did::new).collect();
+        let eligible = table.eligible(txn, &cast, now).await?;
+        let previous = queue.removed_from.take();
+        queue.reconcile(previous.as_deref().unwrap_or(&cast), &eligible, days, now)?;
+    }
+    table.put(txn, key, spaces::encode(&queue)?)
+}
+
+/// Start the turn once, in the transaction which creates the private scene and its grants.
 pub(crate) async fn opened_members(
     txn: &mut Txn<'_>,
     actor: &Actor,
@@ -646,7 +772,7 @@ impl Request {
                 return Err(SpaceError::NotAuthorized);
             }
             actor.check_space_read(txn, space).await?;
-            return Ok(info.owner == actor.member && actor.member_can_rpc(txn, spaces::OWNER_ROLE, SET_CAST).await?);
+            return gm_roles::can_rpc(txn, actor, Duty::Scenes, SET_CAST).await;
         }
         let role = if info.owner == actor.member {
             spaces::OWNER_ROLE
@@ -654,7 +780,8 @@ impl Request {
             spaces::GM_ROLE
         };
         Roster::public(txn, info).await?;
-        actor.member_can_rpc(txn, role, SET_CAST).await
+        Ok(actor.member_can_rpc(txn, role, SET_CAST).await?
+            || gm_roles::can_rpc(txn, actor, Duty::Scenes, SET_CAST).await?)
     }
 }
 

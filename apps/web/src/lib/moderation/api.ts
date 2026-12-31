@@ -45,7 +45,8 @@ export function reports(input: Submission, signal: AbortSignal) {
 	return procedure<Submission, moderation.ModerationOutput>(
 		moderation.ModerationNsid,
 		input,
-		AbortSignal.any([signal, AbortSignal.timeout(20000)])
+		AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+		input.actor
 	);
 }
 
@@ -53,7 +54,8 @@ export async function filters(input: safety.ModerationSafetyInput, signal: Abort
 	const result = await procedure<safety.ModerationSafetyInput, Filters>(
 		safety.ModerationSafetyNsid,
 		input,
-		AbortSignal.any([signal, AbortSignal.timeout(20000)])
+		AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+		input.actor
 	);
 
 	if (

@@ -521,16 +521,22 @@ in
     };
 
     tests-members-play = {
-      description = "Run the enabled members-only read and author browser journeys against a validated isolated stack";
+      description = "Run the enabled members-only reading, writing and co-GM journeys against a validated isolated stack";
       exec = ''
         set -euo pipefail
         node apps/web/e2e/member-play-preflight.mts ${lib.getExe pkgs.curl}
         umask 077
         output=$(mktemp -d)
         trap 'rm -rf -- "$output"' EXIT
+        extra=()
+        export MOTET_WEB_WORLD_CONVERSION=false
+        if [ "''${MOTET_TEST_WORLD_CONVERSION:-}" = true ]; then
+          export MOTET_WEB_WORLD_CONVERSION=true
+          extra+=(e2e/visibility.e2e.ts)
+        fi
         MOTET_WEB_MEMBERS_WORLD_CREATION=true MOTET_WEB_MEMBERS_PLAY=true \
           MOTET_E2E_MEMBERS_PLAY=enabled MOTET_E2E_MEMBERS_POST=enabled \
-          pnpm --filter @motet/web exec playwright test e2e/member-play.e2e.ts e2e/member-post.e2e.ts \
+          pnpm --filter @motet/web exec playwright test e2e/member-play.e2e.ts e2e/member-post.e2e.ts e2e/member-duties.e2e.ts "''${extra[@]}" \
           --grep-invert 'member play off' --workers=1 --retries=0 --output="$output" \
           --reporter=./e2e/member-play-reporter.ts
       '';

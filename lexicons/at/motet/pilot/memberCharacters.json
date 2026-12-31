@@ -48,6 +48,14 @@
 							"type": "string",
 							"maxLength": 8192
 						},
+						"portrait": {
+							"type": "ref",
+							"ref": "at.motet.pilot.play.memberCharacters#portrait"
+						},
+						"removePortrait": {
+							"type": "boolean",
+							"description": "On update, set true instead of sending a portrait to remove it. Omit both to keep it."
+						},
 						"sheet": {
 							"type": "ref",
 							"ref": "at.motet.pilot.character#sheet"

@@ -3,6 +3,7 @@ import { createRawSnippet } from 'svelte';
 import { expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 import '../../../../../app.css';
+import { decodePost } from '../records.js';
 import ScenePost from './ScenePost.svelte';
 
 function readPost(body: string, register: string) {
@@ -39,6 +40,65 @@ function readPost(body: string, register: string) {
 		}
 	});
 }
+
+// A raw grant or prompt is not a byline or a requested roll. A blocked card
+// owner must not reappear in the record dialog or replace the writing player.
+it('shows the admitted NPC and request only after the byline passes safety', async () => {
+	const author = 'did:plc:alice';
+	const owner = 'did:web:owner.test';
+	const name = 'Lighthouse keeper';
+	const screen = await readPost('Come in.', 'in-character');
+
+	const raw = {
+		admission: { uri: 'at://did:plc:world/at.motet.pilot.admission/1', cid: 'a1' },
+		uri: `at://${author}/at.motet.pilot.post/1`,
+		cid: 'p1',
+		author,
+		authorName: 'Alice',
+		place: { epoch: 0, seq: 1 },
+		value: {
+			$type: 'at.motet.pilot.post',
+			body: 'Come in.',
+			register: 'in-character',
+			createdAt: '2026-01-02T00:00:00Z',
+			npc: { author: owner, controller: author, name },
+			npcName: name,
+			rollPrompt: '3lkpm73o53k42',
+			answeredRoll: true
+		},
+		roll: { count: 1, sides: 6, modifier: 0, faces: [4], total: 4 }
+	};
+
+	const confirmed = { ...raw, npcName: name, answeredRoll: true };
+
+	const show = async (post: typeof raw, blocked: string[]) => {
+		const content = decodePost(post);
+
+		if (!content) throw new Error('Expected readable post');
+		await screen.rerender({
+			post,
+			content,
+			actor: author,
+			safe: true,
+			filters: { blocked, revision: 'v1', words: [], muted: [], content: 'show', spoilers: 'warn' }
+		});
+	};
+
+	await show(raw, []);
+	await expect.element(screen.getByText(name)).not.toBeInTheDocument();
+	await expect.element(screen.getByText('Requested roll')).not.toBeInTheDocument();
+	await show(confirmed, []);
+	await expect.element(screen.getByText(name)).toBeVisible();
+	await expect.element(screen.getByText('NPC')).toBeVisible();
+	await expect
+		.element(screen.getByRole('link', { name: 'Alice' }))
+		.toHaveAttribute('href', '/profile/did%3Aplc%3Aalice');
+	await expect.element(screen.getByRole('figure', { name: 'Requested roll' })).toBeVisible();
+	await show(confirmed, [owner]);
+	await expect.element(screen.getByText(name)).not.toBeInTheDocument();
+	await screen.getByRole('button', { name: 'Post actions' }).click();
+	await expect.element(screen.getByRole('button', { name: 'View record' })).not.toBeInTheDocument();
+});
 
 // A link inheriting page ink or the log accent can disappear on a filled name plate.
 it.each([

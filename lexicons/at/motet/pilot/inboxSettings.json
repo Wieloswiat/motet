@@ -23,6 +23,10 @@
 							"type": "string",
 							"enum": ["all", "replies", "mute"]
 						},
+						"mentions": {
+							"type": "boolean",
+							"description": "Show explicit public mentions under Needs you for posts already in Inbox. Off by default. Does not change replies-only subscriptions or email delivery."
+						},
 						"email": {
 							"type": "string",
 							"enum": ["off", "now", "daily", "weekly"]

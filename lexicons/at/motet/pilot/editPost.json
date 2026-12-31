@@ -1,0 +1,124 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.editPost",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Change only the prose of your current admitted public post. Send X-Motet-Account matching actor. Earlier versions remain readable. Retry with the same operation and original pins, even after publication.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["op", "actor", "world", "scene", "post", "previousAdmission", "body"],
+					"properties": {
+						"op": {
+							"type": "string",
+							"format": "tid",
+							"description": "A new operation ID, not the original post key."
+						},
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"scene": {
+							"type": "string",
+							"format": "record-key"
+						},
+						"post": {
+							"type": "ref",
+							"ref": "com.atproto.repo.strongRef",
+							"description": "Your reviewed public post."
+						},
+						"previousAdmission": {
+							"type": "ref",
+							"ref": "com.atproto.repo.strongRef",
+							"description": "The exact current World admission of the reviewed post."
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 65536,
+							"description": "Typst source."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["uri", "cid", "status"],
+					"properties": {
+						"uri": {
+							"type": "string",
+							"format": "at-uri"
+						},
+						"cid": {
+							"type": "string",
+							"format": "cid"
+						},
+						"status": {
+							"type": "string",
+							"knownValues": ["admitted", "refused", "pending", "failed"]
+						},
+						"reason": {
+							"type": "string",
+							"description": "The reason when admission is refused or has failed."
+						},
+						"epoch": {
+							"type": "integer",
+							"minimum": 0,
+							"description": "Recovery epoch when admitted."
+						},
+						"seq": {
+							"type": "integer",
+							"minimum": 0,
+							"description": "Scene place when admitted."
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "Forbidden",
+					"description": "The signed-in author is not authorized to publish."
+				},
+				{
+					"name": "PublicPostingClosed",
+					"description": "The World is not accepting public posts. Keep the same operation when retrying."
+				},
+				{
+					"name": "PublicPostQueued",
+					"description": "This post is still queued. Motet will retry it. Keep the same operation when checking it."
+				},
+				{
+					"name": "PublicPostNotSent",
+					"description": "This queued operation ended without sending the post. A new attempt requires a new operation after posting reopens."
+				},
+				{
+					"name": "UpstreamFailure",
+					"description": "The author’s PDS may already have published the edit. Retry only with the same operation ID and unchanged input."
+				},
+				{
+					"name": "Conflict",
+					"description": "Motet could not confirm the original NPC assignment or support for requested rolls with this World. Check the current scene before trying again."
+				},
+				{
+					"name": "InvalidCharacter",
+					"description": "The chosen character does not match the scene cast."
+				},
+				{
+					"name": "CharacterNotSent",
+					"description": "This operation ended without sending the edit. Check the original speaker’s eligibility before starting a new operation."
+				},
+				{
+					"name": "EditUnavailable",
+					"description": "The reviewed version is no longer available to edit."
+				}
+			]
+		}
+	}
+}

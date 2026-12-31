@@ -1,10 +1,15 @@
 <script lang="ts">
-	import { at_motet_pilot_membership as membership } from '@motet/lexicons';
-	import { flushSync, untrack } from 'svelte';
+	import {
+		at_motet_pilot_membership as membership,
+		type at_motet_pilot_rosterconsent as sharing
+	} from '@motet/lexicons';
+	import { flushSync, onMount, untrack } from 'svelte';
 	import { clearOnLeave } from '#lib/moderation/api.js';
 	import { procedure, XrpcError } from '#lib/api.js';
 	import AccountPicker from './AccountPicker.svelte';
 	import RenewSession from './RenewSession.svelte';
+	import ShareMembership from './ShareMembership.svelte';
+	import { subscribeAccounts } from './accounts.js';
 	import { playerLabels } from './players.js';
 	import Reviewers from '#lib/world-management/Reviewers.svelte';
 
@@ -13,6 +18,7 @@
 		actor,
 		onstatus,
 		privatePortal = false,
+		privatePlay = privatePortal,
 		archived = false,
 		disabled = false
 	}: {
@@ -20,6 +26,7 @@
 		actor: string;
 		onstatus?: (status: string, membersOnly?: boolean, archived?: boolean) => void;
 		privatePortal?: boolean;
+		privatePlay?: boolean;
 		archived?: boolean;
 		disabled?: boolean;
 	} = $props();
@@ -31,6 +38,9 @@
 
 	let result = $state.raw<membership.MembershipOutput | null>(null);
 	let retry = $state.raw<membership.MembershipInput | null>(null);
+
+	// The sharing controls unmount on hide, even if a choice could still commit.
+	let sharingRetry = $state.raw<sharing.RosterConsentInput>();
 	let target = $state('');
 	let input = $state('');
 	let labels = $state.raw<Map<string, string>>(new Map());
@@ -52,7 +62,11 @@
 	let left = $state(false);
 	let leaveDialog = $state<HTMLDialogElement>();
 	const id = $props.id();
-	let visit: { actor: string; world: string; privatePortal: boolean } | undefined;
+	const privateLookup = $derived(privatePortal && privatePlay);
+
+	let visit:
+		{ actor: string; world: string; privatePortal: boolean; privateLookup: boolean } | undefined;
+
 	let access = $state<'hidden' | 'waiting' | 'unverified' | 'ready'>('hidden');
 	let request: AbortController | undefined;
 
@@ -62,6 +76,7 @@
 	const session = clearOnLeave(() => {
 		closed = true;
 		retry = null;
+		sharingRetry = undefined;
 		suspend();
 
 		if (!privatePortal) onstatus?.('');
@@ -80,14 +95,42 @@
 		return () => controller.abort();
 	});
 
+	onMount(() => {
+		const changing = () => {
+			flushSync(() => {
+				suspend();
+
+				if (!privatePortal) onstatus?.('');
+			});
+		};
+
+		window.addEventListener('motet:changing-account', changing, { signal: session });
+
+		return subscribeAccounts(([current]) => {
+			if (closed || document.hidden) return;
+
+			if (current?.did !== actor) changing();
+			else if (access === 'hidden') access = 'waiting';
+		});
+	});
+
+	function sameVisit() {
+		return (
+			visit?.actor === actor &&
+			visit.world === world &&
+			visit.privatePortal === privatePortal &&
+			visit.privateLookup === privateLookup
+		);
+	}
+
 	$effect.pre(() => {
-		if (visit?.actor === actor && visit.world === world && visit.privatePortal === privatePortal)
-			return;
-		visit = { actor, world, privatePortal };
+		if (sameVisit()) return;
+		visit = { actor, world, privatePortal, privateLookup };
 		retry = null;
+		sharingRetry = undefined;
 		untrack(suspend);
 
-		if (!privatePortal || !document.hidden) access = 'waiting';
+		if (!document.hidden) access = 'waiting';
 	});
 
 	// A failed check can close the parent's scene editor. Wait until setup ends.
@@ -115,7 +158,7 @@
 	}
 
 	function visibilityChanged() {
-		if (!privatePortal || closed) return;
+		if (closed) return;
 
 		if (document.hidden) flushSync(suspend);
 		else if (access === 'hidden') access = 'waiting';
@@ -126,17 +169,22 @@
 	}
 
 	function refresh() {
-		return send({ world, actor, action: 'status' });
+		return send({ world, actor, action: 'status', membersOnly: privateLookup });
 	}
 
 	function change(input: Change) {
 		if (intakeClosed && (input.action === 'invite' || input.action === 'accept')) return;
 
-		return send({ world, actor, ...input, op: crypto.randomUUID() });
+		if (!result) return;
+		// Play also discovers public invitations. Pin changes to what was shown,
+		// never to a later directory row or the page the player used to get here.
+		const membersOnly = result.membersOnly ?? privateLookup;
+
+		return send({ world, actor, membersOnly, ...input, op: crypto.randomUUID() });
 	}
 
 	async function send(input: membership.MembershipInput): Promise<void> {
-		if (locked || session.aborted || (privatePortal && document.hidden)) return;
+		if (locked || session.aborted || document.hidden || !sameVisit()) return;
 
 		if (input.actor !== actor || input.world !== world || (input.op && access !== 'ready')) return;
 		const pageAtStart = pageStatus;
@@ -145,7 +193,7 @@
 		const signal = AbortSignal.any([session, request.signal]);
 
 		const current = () =>
-			!signal.aborted && started === visit && (!privatePortal || (!disabled && !document.hidden));
+			!signal.aborted && started === visit && sameVisit() && !document.hidden && !disabled;
 
 		// Hiding a tab may interrupt a write after it commits. Only an explicit
 		// refresh, not the status check on return, abandons the original request.
@@ -167,11 +215,24 @@
 			);
 
 			if (!current()) return;
+
+			if (reply.membersOnly === true && !input.membersOnly)
+				throw new Error('Unexpected private result');
+
+			if (input.op && reply.membersOnly === false && input.membersOnly)
+				throw new Error('Unexpected public result');
+
+			if (reply.status !== 'member' || reply.membersOnly !== false) sharingRetry = undefined;
 			access = 'ready';
 			checkedPage = pageAtStart;
 			left = retry?.action === 'leave' && reply.status === 'outside';
 
-			if (input.op || left) retry = null;
+			if (
+				input.op ||
+				left ||
+				(reply.membersOnly !== undefined && retry?.membersOnly !== reply.membersOnly)
+			)
+				retry = null;
 
 			if (retry) issue = unconfirmed;
 			result = retry ? null : reply;
@@ -188,11 +249,12 @@
 			clearTarget();
 			onstatus?.('');
 			const code = error instanceof XrpcError ? error.error : '';
+			const status = error instanceof XrpcError ? error.status : undefined;
 
 			if (code === 'OAuthSessionRequired') {
 				renew = true;
-			} else if (code === 'AuthRequired') {
-				issue = 'Reload this page to check which account is signed in.';
+			} else if (code === 'AuthRequired' || status === 401) {
+				window.dispatchEvent(new Event('motet:stale-account'));
 			} else if (code === 'Conflict') {
 				issue =
 					input.action === 'invite'
@@ -203,9 +265,9 @@
 			} else if (code === 'Forbidden' && input.action === 'invite') {
 				issue =
 					'We couldn’t invite this player. For members-only play, choose an active Motet account.';
-			} else if (code === 'Forbidden') {
+			} else if (code === 'Forbidden' || status === 403) {
 				issue = 'This account doesn’t have permission to do that in this World.';
-			} else if (code === 'NotFound') {
+			} else if (code === 'NotFound' || status === 404) {
 				issue = 'We couldn’t find membership for this World. Check the World ID.';
 			} else if (input.action === 'status') {
 				issue = 'We couldn’t check membership. Try again later.';
@@ -251,7 +313,7 @@
 	</span>
 {/snippet}
 
-{#if !closed && (!privatePortal || access === 'unverified' || access === 'ready')}
+{#if !closed && (access === 'unverified' || access === 'ready')}
 	<section class="membership" aria-label="World membership" aria-busy={busy}>
 		{#if result?.status === 'owner' && result.invitations && result.members}
 			{#if !intakeClosed}
@@ -335,7 +397,14 @@
 		{:else if result?.status === 'invited' && result.revision}
 			{@const revision = result.revision}
 			{#if intakeClosed}<p>This World is archived. You can join when it reopens.</p>
-			{:else}<p>The owner invited you to join this World.</p>{/if}
+			{:else}
+				<p>The owner invited you to join this World.</p>
+				{#if result.membersOnly}
+					<p>
+						If you join, all current and future members can see your account ID (DID) on the roster.
+					</p>
+				{/if}
+			{/if}
 			<div class="choices">
 				{#if !intakeClosed}<button
 						class="m-button m-button--variant_filled"
@@ -352,6 +421,15 @@
 			</div>
 		{:else if result?.status === 'member'}
 			<p role="status">You’re a member of this World.</p>
+			{#if !privatePortal && privatePlay && result.membersOnly === false}
+				<ShareMembership
+					{actor}
+					{world}
+					disabled={locked}
+					archived={intakeClosed}
+					bind:retry={sharingRetry}
+				/>
+			{/if}
 			{#if result.revision}
 				{@const revision = result.revision}
 				<div class="choices">
@@ -424,7 +502,7 @@
 				<span class="m-icon" aria-hidden="true">refresh</span>Refresh membership
 			</button>
 		</div>
-		{#if !privatePortal || result}
+		{#if result}
 			<details class="identity">
 				<summary>World and player IDs</summary>
 				<p>World DID: <strong>{world}</strong></p>

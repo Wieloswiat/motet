@@ -63,11 +63,35 @@ pub(crate) fn register(service: Service<Arc<State>>, moderators: Arc<Moderators>
     service
         .method(REPORTS, move |state, caller, input| {
             let moderators = Arc::clone(&moderators);
-            async move { reports::handle(&state.pool, &moderators, &caller, &input).await }
+            async move { dispatch(&state, &caller, &input, Some(&moderators)).await }
         })
         .method(SAFETY, |state, caller, input| async move {
-            safety::handle(&state.pool, &caller, &input).await
+            dispatch(&state, &caller, &input, None).await
         })
+}
+
+async fn dispatch(
+    state: &State,
+    caller: &Caller,
+    input: &Input,
+    moderators: Option<&Moderators>,
+) -> Result<axum::response::Response, XrpcError> {
+    let actor = account(caller, input)?;
+    let (_, session) = state.auth.delegated_session(caller, &input.headers).await?;
+    let mut tx = state.pool.begin().await.map_err(|_| XrpcError::Internal)?;
+    let response = match moderators {
+        Some(reviewers) => reports::handle(&mut tx, reviewers, actor, input).await,
+        None => safety::handle(&mut tx, actor, input).await,
+    };
+    // Let sign-out overtake a slow query. Recheck even on a conflict, and
+    // roll back any pending decision or safety change if the account changed.
+    state
+        .auth
+        .lock_write_session_in(&mut tx, caller, &input.headers, session)
+        .await?;
+    let response = response?;
+    tx.commit().await.map_err(|_| XrpcError::Internal)?;
+    Ok(response)
 }
 
 fn account<'a>(caller: &'a Caller, input: &Input) -> Result<&'a str, XrpcError> {

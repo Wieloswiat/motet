@@ -62,18 +62,12 @@ impl Directory<'_> {
         if credential.member != self.actor || credential.space.space_did != self.world {
             return Err(RosterError::Refused);
         }
-        let scope: [u8; 32] = Sha256::new_with_prefix(b"motet/member-directory/v1\0")
-            .chain_update(self.session.as_bytes())
-            .chain_update(self.actor)
-            .chain_update([0])
-            .chain_update(self.world)
-            .finalize()
-            .into();
+        let scope = DirectoryScope::new(self.session, self.actor, self.world);
         let after: Option<Cursor> = cursor
             .map(|token| {
                 let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| RosterError::Refused)?;
                 self.store
-                    .open_directory(&scope, bytes)
+                    .open_directory(&scope.0, bytes)
                     .map_err(|_| RosterError::Refused)
             })
             .transpose()?;
@@ -88,17 +82,7 @@ impl Directory<'_> {
         {
             return Err(RosterError::Refused);
         }
-        let identify = |key: &str| {
-            let digest = Sha256::new_with_prefix(scope)
-                .chain_update(page.fingerprint)
-                .chain_update(key)
-                .finalize();
-            let mut choice = String::with_capacity(64);
-            for byte in digest {
-                write!(choice, "{byte:02x}").expect("writing to a string cannot fail");
-            }
-            choice
-        };
+        let identify = |key: &str| scope.choice(&page.fingerprint, key);
         if let Some(requested) = choice {
             let (key, _) = page
                 .hints
@@ -114,7 +98,7 @@ impl Directory<'_> {
             .next
             .map(|next| {
                 self.store
-                    .seal_directory(&scope, &next)
+                    .seal_directory(&scope.0, &next)
                     .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
                     .map_err(|_| RosterError::failed("directory_cursor", "seal_failed"))
             })
@@ -124,7 +108,7 @@ impl Directory<'_> {
             .into_iter()
             .map(|(key, label)| DirectoryEntry {
                 choice: identify(&key),
-                code: display_code(&scope, &key),
+                code: scope.display_code(&key),
                 label,
                 extra: serde_json::Map::new(),
             })
@@ -133,13 +117,38 @@ impl Directory<'_> {
     }
 }
 
-// A new scene changes the page fingerprint, but not how this visitor recognizes
-// a previously listed scene. Never use the short code to select a target.
-fn display_code(scope: &[u8; 32], key: &str) -> String {
-    let digest = Sha256::new_with_prefix(scope).chain_update(key).finalize();
-    let mut code = String::with_capacity(10);
-    for byte in digest.iter().take(5) {
-        write!(code, "{byte:02X}").expect("writing to a string cannot fail");
+pub(crate) struct DirectoryScope([u8; 32]);
+
+impl DirectoryScope {
+    pub(crate) fn new(session: &SessionRef, actor: &str, world: &str) -> Self {
+        let scope = Sha256::new_with_prefix(b"motet/member-directory/v1\0")
+            .chain_update(session.as_bytes())
+            .chain_update(actor)
+            .chain_update([0])
+            .chain_update(world)
+            .finalize();
+        Self(scope.into())
     }
-    code
+
+    pub(crate) fn choice(&self, fingerprint: &[u8; 32], key: &str) -> String {
+        let digest = Sha256::new_with_prefix(self.0)
+            .chain_update(fingerprint)
+            .chain_update(key)
+            .finalize();
+        let mut choice = String::with_capacity(64);
+        for byte in digest {
+            write!(choice, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        choice
+    }
+
+    // Keep a scene recognizable across the directory and Inbox. Never select by code.
+    pub(crate) fn display_code(&self, key: &str) -> String {
+        let digest = Sha256::new_with_prefix(self.0).chain_update(key).finalize();
+        let mut code = String::with_capacity(10);
+        for byte in digest.iter().take(5) {
+            write!(code, "{byte:02X}").expect("writing to a string cannot fail");
+        }
+        code
+    }
 }

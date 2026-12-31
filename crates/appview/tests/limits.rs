@@ -42,7 +42,9 @@ fn router(authenticate: Authenticate, timeout: Duration) -> axum::Router {
     .expect("served AppView router")
 }
 
-fn authenticated() -> Authenticate {
+// Authentication can finish after the browser session has disappeared.
+// A real, current cookie goes through this router in auth_http.rs.
+fn initial_identity() -> Authenticate {
     Arc::new(|_| {
         Box::pin(async {
             Ok(Caller::AppviewSession {
@@ -120,7 +122,7 @@ async fn pending_authentication_sheds_all_routes_without_waiting_for_a_free_slot
     released.notify_one();
     assert_eq!(
         pending.await.expect("request task").expect("router response").status(),
-        StatusCode::OK
+        StatusCode::UNAUTHORIZED
     );
     assert_eq!(
         router
@@ -138,7 +140,7 @@ async fn pending_authentication_sheds_all_routes_without_waiting_for_a_free_slot
 async fn pending_oauth_form_sheds_all_routes_and_body_completion_restores_capacity() {
     let entered = Arc::new(Notify::new());
     let released = Arc::new(Notify::new());
-    let router = router(authenticated(), Duration::from_secs(60));
+    let router = router(initial_identity(), Duration::from_secs(60));
     let pending = tokio::spawn(
         router
             .clone()
@@ -169,7 +171,7 @@ async fn deadline_covers_authentication_and_oauth_body_and_returns_capacity() {
         let entered = Arc::new(Notify::new());
         let released = Arc::new(Notify::new());
         let authenticate: Authenticate = if oauth_body {
-            authenticated()
+            initial_identity()
         } else {
             let entered = Arc::clone(&entered);
             Arc::new(move |_| {
@@ -206,11 +208,11 @@ async fn deadline_covers_authentication_and_oauth_body_and_returns_capacity() {
     }
 }
 
-/// Admission below capacity must preserve real health, OAuth metadata and authenticated API behavior.
-/// Catches an outer limiter that rejects healthy requests or alters successful responses.
+/// Below capacity the limiter must preserve health, metadata and the
+/// session check. A stale identity alone must not disclose the account.
 #[tokio::test]
-async fn requests_under_capacity_keep_health_oauth_and_session_responses() {
-    let router = router(authenticated(), Duration::from_secs(60));
+async fn requests_under_capacity_keep_health_oauth_and_session_denials() {
+    let router = router(initial_identity(), Duration::from_secs(60));
     let health = router
         .clone()
         .oneshot(request("/_health"))
@@ -231,8 +233,13 @@ async fn requests_under_capacity_keep_health_oauth_and_session_responses() {
         Some("https://motet.example/oauth/client-metadata.json")
     );
     let session = router.oneshot(request(SESSION)).await.expect("session response");
-    assert_eq!(session.status(), StatusCode::OK);
-    let session: Value = serde_json::from_slice(&to_bytes(session.into_body(), 4096).await.expect("session body"))
-        .expect("session is JSON");
-    assert_eq!(session.get("did").and_then(Value::as_str), Some("did:plc:reader"));
+    assert_eq!(session.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        session.headers().get(header::CACHE_CONTROL).expect("session caching"),
+        "private, no-store"
+    );
+    let error: Value = serde_json::from_slice(&to_bytes(session.into_body(), 4096).await.expect("session body"))
+        .expect("session error is JSON");
+    assert_eq!(error.get("error").and_then(Value::as_str), Some("AuthRequired"));
+    assert!(error.get("did").is_none());
 }

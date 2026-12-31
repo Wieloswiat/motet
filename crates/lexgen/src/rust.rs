@@ -164,6 +164,15 @@ fn object(out: &mut String, doc: &Doc, ty: &str, description: Option<&str>, o: &
     doc_comment(out, "", description);
     let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]");
     let _ = writeln!(out, "#[serde(rename_all = \"camelCase\")]");
+    let flags = o
+        .required
+        .iter()
+        .filter(|name| matches!(o.properties.get(*name), Some(Field::Boolean { .. })));
+    if flags.count() > 3 {
+        out.push_str(
+            "#[expect(clippy::struct_excessive_bools, reason = \"the lexicon requires separate boolean fields\")]\n",
+        );
+    }
     let _ = writeln!(out, "pub struct {ty} {{");
     let mut nested = String::new();
     let struct_name = snake(ty);

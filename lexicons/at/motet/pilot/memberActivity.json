@@ -1,0 +1,143 @@
+{
+	"lexicon": 1,
+	"id": "at.motet.pilot.memberActivity",
+	"defs": {
+		"main": {
+			"type": "procedure",
+			"description": "Check activity in one members-only World for the active browser account, or select a readable scene for separate consent. Neither action updates reading progress.",
+			"input": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["action", "actor", "world"],
+					"properties": {
+						"action": {
+							"type": "string",
+							"enum": ["list", "select"]
+						},
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Cursor used to list this page. Omit for the first page, including when selecting."
+						},
+						"choice": {
+							"type": "string",
+							"minLength": 64,
+							"maxLength": 64,
+							"description": "Required only for select. Identifies a displayed entry on this page."
+						}
+					}
+				}
+			},
+			"output": {
+				"encoding": "application/json",
+				"schema": {
+					"type": "object",
+					"required": ["actor", "world"],
+					"properties": {
+						"actor": {
+							"type": "string",
+							"format": "did"
+						},
+						"world": {
+							"type": "string",
+							"format": "did"
+						},
+						"entries": {
+							"type": "array",
+							"maxLength": 12,
+							"items": {
+								"type": "ref",
+								"ref": "#entry"
+							}
+						},
+						"cursor": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Next page, if any. Even an empty page can have a cursor."
+						},
+						"pending": {
+							"type": "ref",
+							"ref": "at.motet.pilot.memberSceneContinuation#pending"
+						}
+					}
+				}
+			},
+			"errors": [
+				{
+					"name": "InvalidRequest"
+				},
+				{
+					"name": "AuthRequired"
+				},
+				{
+					"name": "OAuthSessionRequired"
+				},
+				{
+					"name": "Forbidden"
+				},
+				{
+					"name": "NotFound"
+				},
+				{
+					"name": "NotSupported"
+				},
+				{
+					"name": "UpstreamFailure"
+				},
+				{
+					"name": "Unavailable"
+				},
+				{
+					"name": "ContinuationInUse"
+				}
+			]
+		},
+		"entry": {
+			"type": "object",
+			"required": ["choice", "code", "unread", "yourTurn"],
+			"properties": {
+				"choice": {
+					"type": "string",
+					"minLength": 64,
+					"maxLength": 64
+				},
+				"code": {
+					"type": "string",
+					"minLength": 10,
+					"maxLength": 10,
+					"description": "Short display code for distinguishing entries in this session. Not a scene key."
+				},
+				"label": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 320,
+					"maxGraphemes": 80,
+					"description": "Optional separate label shared with all current World members in the signed roster index. Never inferred from the scene title."
+				},
+				"unread": {
+					"type": "boolean",
+					"description": "The World has published a place after the saved mark, or any place if there is no mark."
+				},
+				"yourTurn": {
+					"type": "boolean"
+				},
+				"dueAt": {
+					"type": "string",
+					"format": "datetime",
+					"description": "Present only when it is this player’s turn."
+				}
+			}
+		}
+	}
+}

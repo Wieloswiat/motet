@@ -47,6 +47,8 @@ function replies(...pages: (Response | Promise<Response>)[]) {
 			});
 
 		if (url.endsWith('.inboxSettings')) return Response.json({ actor, subscriptions: [] });
+
+		if (url.includes('.inbox?')) return Response.json({ actor, items: [], counts: { needs: 0 } });
 		reads.push(new Request(new URL(url, location.origin), init));
 
 		return pages.shift() ?? Response.error();

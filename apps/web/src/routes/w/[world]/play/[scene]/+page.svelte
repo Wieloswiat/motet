@@ -2,6 +2,7 @@
 	import { localPreferences } from '#lib/motet/local-preferences.svelte.js';
 	import SafetyReader from '#lib/moderation/SafetyReader.svelte';
 	import SafePost from '#lib/moderation/SafePost.svelte';
+	import { postDescriptions } from '#lib/post-images/images.js';
 	import Actions from './Actions.svelte';
 	import SceneTurn from './SceneTurn.svelte';
 	import ScenePost, { postText } from './ScenePost.svelte';
@@ -19,6 +20,7 @@
 	import {
 		at_motet_pilot_createpost,
 		at_motet_pilot_post,
+		at_motet_pilot_scene,
 		at_motet_pilot_setscenecast,
 		at_motet_pilot_closescene,
 		at_motet_pilot_getscene,
@@ -42,9 +44,11 @@
 	} from '../records.js';
 	import { subscribeAccounts } from '#lib/components/accounts.js';
 	import { playerLabels } from '#lib/components/players.js';
+	import { selection as toolSelection } from '#lib/scene-tools/api.js';
 	import { sceneControls, type SceneControls } from '../scene-controls.js';
 	import SceneCast from '../SceneCast.svelte';
 	import PublicComposer from './PublicComposer.svelte';
+	import ScenePlacement, { placement, stillAvailable } from './ScenePlacement.svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -84,12 +88,25 @@
 				hideTurns = true;
 			});
 
-		for (const event of ['motet:stale-account', 'motet:leaving-account', 'pagehide']) {
+		document.addEventListener(
+			'visibilitychange',
+			() => {
+				if (document.hidden) hide();
+			},
+			{ signal: controller.signal }
+		);
+
+		for (const event of [
+			'motet:stale-account',
+			'motet:leaving-account',
+			'motet:account-check-failed',
+			'pagehide'
+		]) {
 			window.addEventListener(event, hide, { signal: controller.signal });
 		}
 
 		const unsubscribe = subscribeAccounts((accounts) => {
-			if (data.session && accounts[0]?.did === data.session.did) hideTurns = false;
+			if (data.session) hideTurns = document.hidden || accounts[0]?.did !== data.session.did;
 		});
 
 		return () => {
@@ -166,6 +183,13 @@
 	onDestroy(() => controlController?.abort());
 
 	let castVersion = $state<string>();
+
+	const fields = $derived(
+		scene && scenePage?.world.did === data.world.did ? placement(scene, scenePage.world.config) : []
+	);
+
+	let editFields = $state.raw<typeof fields>([]);
+	let moveTo = $state.raw<at_motet_pilot_setscenecast.Placement>();
 	let cast = $state<string[]>([]);
 	let characters = $state<CastCharacter[]>([]);
 	let picker = $state<SceneCast>();
@@ -199,6 +223,17 @@
 	let access = $state.raw<{ visit: typeof visit; grants: SceneControls | null }>();
 	const grants = $derived(visit && access?.visit === visit ? access.grants : undefined);
 
+	const canMove = $derived(
+		grants?.setCast === true && grants.moveScene === true && fields.some((field) => field.editable)
+	);
+
+	const staleMove = $derived(
+		!!moveTo &&
+			(!canMove ||
+				castVersion !== scenePage?.scene.cid ||
+				!stillAvailable(editFields, scenePage?.world.config, moveTo))
+	);
+
 	$effect(() => {
 		const request = visit;
 
@@ -216,7 +251,12 @@
 	});
 
 	let controlOperation = $state<
-		| { kind: 'cast'; input: at_motet_pilot_setscenecast.SetSceneCastInput; cid?: string }
+		| {
+				kind: 'cast';
+				input: at_motet_pilot_setscenecast.SetSceneCastInput;
+				recast: boolean;
+				cid?: string;
+		  }
 		| { kind: 'close'; input: at_motet_pilot_closescene.CloseSceneInput; cid?: string }
 		| undefined
 	>();
@@ -288,6 +328,8 @@
 			controlScope = scope;
 			controlController?.abort();
 			castVersion = undefined;
+			moveTo = undefined;
+			editFields = [];
 			cast = [];
 			characters = [];
 			controlPending = false;
@@ -392,7 +434,8 @@
 		sceneKey: string,
 		pageCursor: string | undefined,
 		signal: AbortSignal,
-		deadline: number
+		deadline: number,
+		limit = 100
 	): Promise<at_motet_pilot_getscene.GetSceneOutput> {
 		const boundedFetch: typeof fetch = (input, init) =>
 			fetch(input, {
@@ -403,7 +446,7 @@
 		const result = await query<at_motet_pilot_getscene.GetSceneOutput>(
 			boundedFetch,
 			at_motet_pilot_getscene.GetSceneNsid,
-			{ actor, scene: sceneKey, limit: 100, cursor: pageCursor ?? cursorBefore(data.from) }
+			{ actor, scene: sceneKey, limit, cursor: pageCursor ?? cursorBefore(data.from) }
 		);
 
 		if (!signal.aborted && result.world?.did === actor && result.world.config?.archived)
@@ -488,7 +531,7 @@
 
 	function refusal(reason?: string) {
 		return reason === 'InvalidCharacter'
-			? 'The World refused this character. The post may still be public on your account.'
+			? 'The World refused the speaker or requested roll. The post may still be public on your account.'
 			: `Refused: ${reason ?? 'No reason was provided.'}`;
 	}
 
@@ -499,6 +542,7 @@
 		cid: string,
 		admitted: boolean,
 		onadmitted: () => void,
+		ondenied: () => void,
 		signal: AbortSignal
 	): Promise<void> {
 		const deadline = Date.now() + pollBudget;
@@ -528,12 +572,14 @@
 						throw new Error('Post status refers to a different version.');
 
 					if (status.status === 'refused') {
+						ondenied();
 						postStatus = refusal(status.reason);
 
 						return;
 					}
 
 					if (status.status === 'failed') {
+						ondenied();
 						postStatus = `Admission failed: ${status.reason ?? 'No reason was provided.'}`;
 
 						return;
@@ -576,6 +622,15 @@
 				lastError = '';
 			} catch (cause) {
 				if (signal.aborted) return;
+
+				if (cause instanceof XrpcError && cause.status === 401) {
+					window.dispatchEvent(new Event('motet:stale-account'));
+					postStatus = 'Check your account and the scene before posting again.';
+
+					return;
+				}
+
+				if (cause instanceof XrpcError && [403, 404].includes(cause.status)) ondenied();
 				lastError = cause instanceof Error ? cause.message : 'Could not check the scene.';
 			}
 
@@ -630,8 +685,12 @@
 
 	const roles = $derived(Map.groupBy(scene?.characters ?? [], (role) => role.author));
 
+	// Even an empty scene can have NPCs and roll requests. Don't wait for
+	// edit permissions to start checking what this player can see.
 	const safetyActor = $derived(
 		posts.length ||
+			(visit && toolSelection(visit.actor, visit.world, data.sceneKey)) ||
+			(!readOnly && grants?.exactPublicEdits) ||
 			(castVersion && grants?.characterCast) ||
 			scene?.characters?.some((role) => role.author !== data.session?.did)
 			? data.session?.did
@@ -649,18 +708,24 @@
 
 	const prefs = localPreferences();
 
-	function editCast(): void {
+	function editCast(moving: boolean): void {
 		if (!scene || !scenePage) return;
 		// Posting can refresh the scene while the editor still shows the previous cast.
 		castVersion = scenePage.scene.cid;
+		moveTo = undefined;
+		editFields = fields;
 		cast = [...new Set(scene.cast)];
 		characters = scene.characters ?? [];
-		void tick().then(() => editForm?.querySelector('input')?.focus());
+		void tick().then(() =>
+			editForm?.querySelector<HTMLElement>(moving ? 'select' : 'input')?.focus()
+		);
 	}
 
 	function cancelCastEdit(): void {
 		castVersion = undefined;
+		moveTo = undefined;
 		controlError = '';
+		controlStatus = '';
 		void tick().then(() => editCastButton?.focus());
 	}
 
@@ -670,19 +735,39 @@
 		if (
 			readOnly ||
 			!castVersion ||
+			staleMove ||
 			!grants?.setCast ||
 			controlOperation ||
 			controlPending ||
+			!canLeaveEditor() ||
 			!picker?.includePlayer()
 		)
 			return;
+
+		// A move alone must not clear a selected NPC or roll from the composer.
+		const recast =
+			castVersion !== scenePage?.scene.cid ||
+			!scene ||
+			cast.length !== scene.cast.length ||
+			cast.some((did, i) => did !== scene?.cast[i]) ||
+			characters.length !== (scene.characters?.length ?? 0) ||
+			characters.some(({ uri }, i) => uri !== scene?.characters?.[i].uri);
+
+		if (!recast && !moveTo) {
+			controlStatus = 'No changes to save.';
+
+			return;
+		}
+
 		controlOperation = {
 			kind: 'cast',
+			recast,
 			input: {
 				world: data.world.did,
 				scene: data.sceneKey,
 				op: crypto.randomUUID(),
 				swapRecord: castVersion,
+				moveTo,
 				cast: [...cast],
 				characters: grants.characterCast === true ? characters.map(({ uri }) => uri) : undefined
 			}
@@ -690,10 +775,14 @@
 		void runControl();
 	}
 
+	function canLeaveEditor() {
+		return window.dispatchEvent(new Event('motet:changing-lanes', { cancelable: true }));
+	}
+
 	function confirmCloseScene(): void {
 		closeDialogOpen = false;
 
-		if (readOnly) return;
+		if (readOnly || !canLeaveEditor() || (composer && !composer.canLeaveNotes())) return;
 
 		if (
 			composer?.hasText() &&
@@ -729,10 +818,49 @@
 		);
 	}
 
+	async function checkMove(
+		input: at_motet_pilot_setscenecast.SetSceneCastInput,
+		retry: boolean,
+		signal: AbortSignal
+	) {
+		const request = visit;
+
+		if (!request || document.hidden || !input.moveTo) return false;
+
+		// An earlier write with a lost reply may itself have advanced the scene.
+		// Only the first send needs a matching projection. The host checks every swap.
+		const [fresh, page] = await Promise.all([
+			sceneControls(request.actor, request.world, signal),
+			retry
+				? undefined
+				: getPage(input.world, input.scene, undefined, signal, Date.now() + pollBudget, 1)
+		]);
+
+		if (signal.aborted || request !== visit || document.hidden) return false;
+		access = { visit: request, grants: fresh };
+
+		if (
+			!fresh.setCast ||
+			fresh.moveScene !== true ||
+			(input.characters && fresh.characterCast !== true)
+		)
+			return false;
+
+		return (
+			retry ||
+			(!!page &&
+				!staleMove &&
+				page.world.did === input.world &&
+				page.scene.uri === scenePage?.scene.uri &&
+				page.scene.cid === input.swapRecord &&
+				stillAvailable(editFields, page.world.config, input.moveTo))
+		);
+	}
+
 	async function runControl(retry = false): Promise<void> {
 		const operation = controlOperation;
 
-		if (!operation || controlPending) return;
+		if (!operation || controlPending || (retry && !canLeaveEditor())) return;
 		controlController?.abort();
 		const controller = new AbortController();
 		controlController = controller;
@@ -742,8 +870,31 @@
 			? 'Waiting for the scene update to appear…'
 			: 'Saving scene changes…';
 
+		const move = operation.kind === 'cast' ? operation.input.moveTo : undefined;
+		const uri = `at://${operation.input.world}/${at_motet_pilot_scene.SceneNsid}/${operation.input.scene}`;
+		let dispatched = false;
+
 		try {
 			if (!operation.cid) {
+				if (operation.kind === 'cast' && move) {
+					const request = visit;
+
+					const signal = AbortSignal.any([
+						controller.signal,
+						pageSignal,
+						AbortSignal.timeout(pollBudget)
+					]);
+
+					if (
+						!(await checkMove(operation.input, retry, signal)) ||
+						signal.aborted ||
+						request !== visit
+					)
+						throw new Error('Could not confirm the move. Check the scene and your permissions.');
+				}
+
+				dispatched = true;
+
 				const result = await saveControl(
 					operation.kind === 'cast'
 						? at_motet_pilot_setscenecast.SetSceneCastNsid
@@ -753,6 +904,9 @@
 				);
 
 				if (controller.signal.aborted) return;
+
+				if (move && (result.scene !== operation.input.scene || result.uri !== uri || !result.cid))
+					throw new Error('Could not confirm the move.');
 				operation.cid = result.cid;
 
 				if (operation.kind === 'close') closeAcknowledged = true;
@@ -783,11 +937,27 @@
 				if (signal.aborted) continue;
 
 				if (result.scene.cid === operation.cid) {
+					if (move) {
+						const updated = decodeScene(result.scene, operation.input.world);
+
+						if (
+							result.world.did !== operation.input.world ||
+							result.scene.uri !== uri ||
+							!updated ||
+							editFields.some(
+								({ axis, assigned }) => (move[axis] ?? assigned ?? '') !== (updated[axis] ?? '')
+							)
+						)
+							throw new Error('The saved scene does not match your move.');
+					}
+
 					// A cast edit or close must not rewind posts loaded beyond the first page.
 					scenePage = result;
 					controlOperation = undefined;
 					castVersion = undefined;
-					controlStatus = operation.kind === 'close' ? 'Scene closed.' : 'Cast updated.';
+					moveTo = undefined;
+					controlStatus =
+						operation.kind === 'close' ? 'Scene closed.' : move ? 'Scene moved.' : 'Cast updated.';
 
 					return;
 				}
@@ -802,7 +972,24 @@
 		} catch (cause) {
 			if (!controller.signal.aborted) {
 				controlStatus = '';
+
+				if (cause instanceof XrpcError && cause.status === 401)
+					window.dispatchEvent(new Event('motet:stale-account'));
+
 				// A refusal after a lost reply can't settle the original attempt.
+				if (
+					move &&
+					!retry &&
+					!operation.cid &&
+					(!dispatched || (cause instanceof XrpcError && cause.error === 'SceneMoveUnavailable'))
+				) {
+					controlOperation = undefined;
+					controlError = dispatched
+						? 'Move not sent. This World does not support moving scenes.'
+						: 'Move not sent. Check the scene and your permissions.';
+
+					return;
+				}
 
 				if (
 					!retry &&
@@ -828,7 +1015,8 @@
 	async function createPost(
 		draft: at_motet_pilot_createpost.CreatePostInput,
 		onadmitted: () => void,
-		onunsent: (character?: boolean) => void
+		onunsent: (character?: boolean) => void,
+		ondenied: () => void
 	): Promise<void> {
 		if (
 			!data.session ||
@@ -859,12 +1047,14 @@
 			if (controller.signal.aborted) return;
 
 			if (result.status === 'refused') {
+				ondenied();
 				postStatus = refusal(result.reason);
 
 				return;
 			}
 
 			if (result.status === 'failed') {
+				ondenied();
 				postStatus = `Admission failed: ${result.reason ?? 'No reason was provided.'}`;
 
 				return;
@@ -901,12 +1091,16 @@
 				result.cid,
 				result.status === 'admitted',
 				admitted,
+				ondenied,
 				controller.signal
 			);
 		} catch (cause) {
 			if (controller.signal.aborted) return;
 
 			const error = cause instanceof XrpcError ? cause : undefined;
+
+			if (error?.status === 401) window.dispatchEvent(new Event('motet:stale-account'));
+			else if (error && [400, 403, 404, 409].includes(error.status)) ondenied();
 
 			if (
 				error?.status === 409 &&
@@ -915,7 +1109,9 @@
 				onunsent(error.error === 'CharacterNotSent');
 			} else if (error?.status === 400 && error.error === 'InvalidCharacter') {
 				postStatus =
-					'The cast changed. Check for an earlier post before choosing an assigned character.';
+					draft.npc || draft.rollPrompt
+						? 'Check for an earlier post, then review the speaker and any requested roll.'
+						: 'The cast changed. Check for an earlier post before choosing an assigned character.';
 			} else if (error?.status === 503 && error.error === 'PublicPostQueued') {
 				postStatus =
 					'Your post is still queued. Motet will retry automatically. Don’t post it again.';
@@ -959,7 +1155,9 @@
 				aria-pressed={laneFilter === 'both' || laneFilter === lane.id}
 				aria-label={lane.label}
 				title={lane.label}
-				onclick={() => (laneFilter = nextLane(laneFilter, lane.id))}
+				onclick={() => {
+					if (canLeaveEditor()) laneFilter = nextLane(laneFilter, lane.id);
+				}}
 			>
 				<span class="m-icon" aria-hidden="true">{lane.icon}</span>
 			</button>
@@ -982,7 +1180,7 @@
 		{#key data.session?.did}
 			<SafetyReader
 				actor={safetyActor}
-				page={data.scenePage}
+				page={data}
 				items={posts}
 				onfailure={closeReport}
 				{children}
@@ -1053,6 +1251,15 @@
 						{/snippet}
 					</Actions>
 				</div>
+				{#each fields as { axis, assigned, label, current } (axis)}
+					{#if assigned}
+						<p class="status-note assignment">
+							{label} · <bdi>{current?.name ?? 'Name unavailable'}</bdi>{current?.archived
+								? ' (archived)'
+								: ''}
+						</p>
+					{/if}
+				{/each}
 				<div class="m-world__sceneFields">
 					<span class="m-meta"
 						><span class="m-icon m-icon--sm" aria-hidden="true">public</span>Public · {closed
@@ -1142,7 +1349,15 @@
 								>
 									<SafePost
 										author={post.author}
-										text={`${post.authorName ?? ''} ${content?.characterKey && post.characterName ? post.characterName : ''} ${content?.body ?? ''} ${content && filters?.words.length ? postText(content.body, content.register) : ''}`}
+										text={filters?.words.length
+											? [
+													post.authorName,
+													content?.characterKey && post.characterName,
+													content?.body,
+													content && postText(content.body, content.register),
+													...postDescriptions(post.value)
+												].join(' ')
+											: ''}
 										record={post.value}
 									>
 										{#if atPlace(saved, post.place)}
@@ -1160,6 +1375,13 @@
 												{content}
 												actor={data.session?.did}
 												{identity}
+												{filters}
+												safe={!hideTurns && turnPage === data && !!filters}
+												worldDid={data.world.did}
+												sceneKey={data.sceneKey}
+												editable={!!writable &&
+													grants?.exactPublicEdits === true &&
+													!controlPending}
 												author={playerName(post.author)}
 												date={prefs.dateLabel(content.createdAt)}
 												marked={atPlace(saved, post.place)}
@@ -1243,11 +1465,20 @@
 									requestedCharacter={data.requestedCharacter}
 									player={playerName(data.session.did)}
 									closed={!writable}
+									{archived}
+									managementOnly={!readOnly && !writable}
 									author={data.session.did}
 									world={data.world.did}
 									scene={data.sceneKey}
-									castPending={controlOperation?.kind === 'cast'}
-									blocked={submitting || moreLoading || controlPending}
+									castPending={controlOperation?.kind === 'cast' && controlOperation.recast}
+									blocked={submitting ||
+										moreLoading ||
+										controlPending ||
+										(controlOperation?.kind === 'cast' && !controlOperation.recast)}
+									filters={visit && checked === posts ? filters : undefined}
+									exactPublicEdits={grants?.exactPublicEdits === true}
+									mentionCast={scene.cast}
+									mentionName={playerName}
 									onpost={createPost}
 								/>
 							{/key}
@@ -1337,6 +1568,17 @@
 							{#if data.session && grants.setCast}
 								{#if castVersion}
 									<form class="control-form" bind:this={editForm} onsubmit={saveCast}>
+										{#if staleMove && !controlOperation}
+											<p role="alert" class="m-field__help">
+												The scene or its choices changed. Cancel this edit and review the scene.
+											</p>
+										{:else if canMove && (controlOperation || castVersion === scenePage.scene.cid)}
+											<ScenePlacement
+												fields={controlOperation ? editFields : fields}
+												bind:move={moveTo}
+												disabled={!!controlOperation || controlPending || submitting}
+											/>
+										{/if}
 										<SceneCast
 											actor={data.session.did}
 											world={focusMode || hideTurns ? undefined : data.world.did}
@@ -1353,8 +1595,8 @@
 											<button
 												type="submit"
 												class="m-button m-button--variant_filled m-button--size_sm"
-												disabled={!!controlOperation || controlPending || submitting}
-												>Save cast</button
+												disabled={staleMove || !!controlOperation || controlPending || submitting}
+												>{moveTo ? 'Save scene changes' : 'Save cast'}</button
 											>
 											<button
 												type="button"
@@ -1369,9 +1611,18 @@
 										bind:this={editCastButton}
 										type="button"
 										class="m-button m-button--variant_outline m-button--size_sm"
-										onclick={editCast}
+										onclick={() => editCast(false)}
 										disabled={!!controlOperation || controlPending || submitting}>Edit cast</button
 									>
+									{#if canMove}
+										<button
+											type="button"
+											class="m-button m-button--variant_outline m-button--size_sm"
+											onclick={() => editCast(true)}
+											disabled={!!controlOperation || controlPending || submitting}
+											>Move scene</button
+										>
+									{/if}
 								{/if}
 							{/if}
 							{#if grants.close}
@@ -1434,7 +1685,7 @@
 							{#if controlOperation}
 								Reloading does not cancel a request already sent.
 							{:else}
-								Reload to see the current cast before making a new change.
+								Reload to see the current scene before making a new change.
 							{/if}
 						</p>
 						<div class="control-actions">
@@ -1472,6 +1723,9 @@
 	}
 	.scene-heading {
 		align-items: start;
+	}
+	.assignment {
+		overflow-wrap: anywhere;
 	}
 	.scene-heading h1 {
 		flex: 1;

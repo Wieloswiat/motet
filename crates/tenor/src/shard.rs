@@ -487,7 +487,8 @@ impl Txn<'_> {
         op: OperationId,
         command: Command,
     ) -> Result<Applied, crate::publication::QueueError> {
-        self.command_with_post(world, op, command, None, None).await
+        self.command_with_post(world, op, command, crate::publication::PostEffects::default())
+            .await
     }
 
     async fn scene_write_blocked(&self, world: &Did, command: &Command) -> Result<bool, crate::spaces::SpaceError> {
@@ -497,6 +498,7 @@ impl Txn<'_> {
             | Command::SetSceneCast { .. }
             | Command::JoinCast { .. }
             | Command::Admit { .. }
+            | Command::Edit { .. }
             | Command::RefuseCharacter { .. } => true,
             // Only a public cutoff freezes departures and deletion observations.
             Command::LeaveCast { .. } | Command::ObserveDeletion { .. } => false,
@@ -514,8 +516,7 @@ impl Txn<'_> {
         world: Did,
         op: OperationId,
         command: Command,
-        roll: Option<&motet_lexicons::at_motet_pilot_dicedefs::Request>,
-        register: Option<&str>,
+        effects: crate::publication::PostEffects,
     ) -> Result<Applied, crate::publication::QueueError> {
         if self.scene_write_blocked(&world, &command).await? {
             return Ok(self
@@ -532,7 +533,7 @@ impl Txn<'_> {
             command,
         });
         if let Ok(outcome) = &applied {
-            crate::publication::enqueue(self, &world, &op, outcome, roll, register).await?;
+            crate::publication::enqueue(self, &world, &op, outcome, effects).await?;
         }
         Ok(applied)
     }

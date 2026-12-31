@@ -42,6 +42,18 @@ function summary(page: lore.Summary) {
 	);
 }
 
+function validEntry(entry: Entry) {
+	return (
+		summary(entry) &&
+		(entry.keepVersion === undefined || entry.keepVersion === true) &&
+		isString(entry.body) &&
+		byteLength(entry.body) <= 16384 &&
+		Array.isArray(entry.info) &&
+		entry.info.length <= 8 &&
+		entry.info.every((fact) => isString(fact.label) && isString(fact.value))
+	);
+}
+
 function confirmed(input: Change, result: Library) {
 	const { pages, current } = result;
 
@@ -49,6 +61,9 @@ function confirmed(input: Change, result: Library) {
 		result.actor !== input.actor ||
 		result.world !== input.world ||
 		(result.canEdit !== true && result.canEdit !== false) ||
+		(result.archived !== undefined && (result.archived !== true || result.canEdit)) ||
+		(input.op && !result.canEdit) ||
+		(input.action !== 'history' && (result.previous !== undefined || result.more !== undefined)) ||
 		!Array.isArray(pages) ||
 		pages.length > pageLimit ||
 		!pages.every(summary) ||
@@ -60,21 +75,49 @@ function confirmed(input: Change, result: Library) {
 
 	if (input.action === 'delete') return !current && !pages.some((page) => page.page === input.page);
 
-	if (
-		!current ||
-		(input.page && current.page !== input.page) ||
-		!summary(current) ||
-		!isString(current.body) ||
-		byteLength(current.body) > 16384 ||
-		!Array.isArray(current.info) ||
-		current.info.length > 8 ||
-		!current.info.every((fact) => isString(fact.label) && isString(fact.value))
-	)
-		return false;
+	if (!current || (input.page && current.page !== input.page) || !validEntry(current)) return false;
 
 	const item = pages.find((page) => page.page === current.page);
 
-	if (!item || item.revision !== current.revision || item.title !== current.title) return false;
+	if (
+		!item ||
+		item.revision !== current.revision ||
+		item.title !== current.title ||
+		item.updatedAt !== current.updatedAt
+	)
+		return false;
+
+	if (input.action === 'history') {
+		const { previous, more } = result;
+
+		if (
+			current.revision !== input.revision ||
+			!isString(current.updatedAt) ||
+			!Number.isFinite(Date.parse(current.updatedAt)) ||
+			(more !== true && more !== false)
+		)
+			return false;
+
+		if (previous === undefined) return !input.before && !more;
+
+		return (
+			validEntry(previous) &&
+			isString(previous.updatedAt) &&
+			Number.isFinite(Date.parse(previous.updatedAt)) &&
+			previous.keepVersion === true &&
+			previous.page === current.page &&
+			previous.revision >= current.page &&
+			previous.revision < current.revision &&
+			(!input.before || previous.revision < input.before)
+		);
+	}
+
+	if (
+		input.op &&
+		(input.keepVersion !== current.keepVersion ||
+			(input.revision && current.revision <= input.revision))
+	)
+		return false;
 
 	return (
 		!input.content || JSON.stringify(content(current)) === JSON.stringify(content(input.content))

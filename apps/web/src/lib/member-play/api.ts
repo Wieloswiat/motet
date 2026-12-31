@@ -120,7 +120,8 @@ export function selectMemberRoster(world: string, choice?: string) {
 
 export function changeMemberChoice(
 	action: 'consent' | 'cancel' | 'preparePost',
-	choice: MemberSceneChoice
+	choice: MemberSceneChoice,
+	actor: string
 ) {
 	// Echo the phase that the user acted on, not a later status from another tab.
 	const { id, purpose, status } = choice;
@@ -130,7 +131,7 @@ export function changeMemberChoice(
 		MemberSceneStatus & {
 			authorizeUrl?: string;
 		}
-	>(continuationMethod, { action, id, purpose, status });
+	>(continuationMethod, { action, id, purpose, status }, undefined, actor);
 }
 
 export function startRosterConsent(world: string) {
@@ -172,13 +173,12 @@ export function openMemberScene(actor: string, attempt: string, continuationId?:
 	);
 }
 
-export async function readMemberScene(id: string, after?: Place) {
-	const reply = await procedure<{ id: string; after?: Place }, JsonValue>(
+export async function readMemberScene(id: string, after: Place | undefined, actor: string) {
+	const reply = await procedure<read.ReadMemberSceneInput, JsonValue>(
 		read.ReadMemberSceneNsid,
-		{
-			id,
-			after
-		}
+		{ id, after },
+		undefined,
+		actor
 	);
 
 	const page = decodeMemberScenePage(reply, after);

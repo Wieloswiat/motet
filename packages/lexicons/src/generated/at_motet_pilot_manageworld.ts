@@ -8,6 +8,8 @@ export interface ManageWorldInput {
   action: string;
   actor: string;
   details?: at_motet_pilot_worlddefs.Details;
+  /** The owner opened the private management panel. Required after conversion. */
+  membersOnly?: boolean;
   op?: string;
   revision?: string;
   world: string;

@@ -6,13 +6,13 @@
     SELECT DISTINCT ON (p.post_uri, p.post_cid)
            p.author, p.record->>'character' AS uri, p.scene, p.epoch, p.place_seq,
            (p.record->>'createdAt')::timestamptz AS played_at
-    FROM projection.admitted_posts p
+    FROM readable_admissions p
     JOIN public_world w ON w.did = p.world_did
     JOIN projection.scenes s ON s.world_did = w.did AND s.rkey = p.scene
     JOIN projection.records d ON d.uri = p.admission_uri AND d.cid = p.admission_cid
     WHERE p.world_did = $1 AND ($2::text IS NULL OR p.author = $2)
       AND ($3::text IS NULL OR p.record->>'character' = $3)
-      AND d.record->>'$type' = d.collection AND NOT p.withheld
+      AND d.record->>'$type' = d.collection
       AND s.record->>'$type' = 'at.motet.pilot.scene' AND NOT (s.record ? 'labels')
       AND s.record->>'state' IN ('planned', 'open', 'closed')
       AND jsonb_typeof(s.record->'title') = 'string' AND octet_length(s.record->>'title') BETWEEN 1 AND 1200

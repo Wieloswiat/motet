@@ -13,7 +13,11 @@ export interface MemberOverviewInput {
 export interface MemberOverviewOutput {
   actor: string;
   archived: boolean;
+  /** The World changed to members-only. Earlier scenes require a separate access check. */
+  converted?: boolean;
   details: at_motet_pilot_worlddefs.Details;
+  /** Your current co-GM appointments. Each action checks your permissions again. */
+  duties?: string[];
   owner: boolean;
   world: string;
   /** Fields this version of Motet doesn't know. Kept and written back unchanged. */

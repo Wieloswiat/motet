@@ -334,6 +334,20 @@ fn legacy_rpc_method(nsid: &str) -> bool {
                 | motet_lexicons::at_motet_pilot_play_membercharacters::NSID
                 | motet_lexicons::at_motet_pilot_play_memberaway::NSID
                 | motet_lexicons::at_motet_pilot_memberaway::NSID
+                | motet_lexicons::at_motet_pilot_play_campaign::NSID
+                | motet_lexicons::at_motet_pilot_campaign::NSID
+                | motet_lexicons::at_motet_pilot_play_worldmoderation::NSID
+                | motet_lexicons::at_motet_pilot_worldmoderation::NSID
+                | motet_lexicons::at_motet_pilot_play_memberactivity::NSID
+                | motet_lexicons::at_motet_pilot_memberactivity::NSID
+                | motet_lexicons::at_motet_pilot_play_membersceneedit::NSID
+                | motet_lexicons::at_motet_pilot_membersceneedit::NSID
+                | motet_lexicons::at_motet_pilot_play_scenetools::NSID
+                | motet_lexicons::at_motet_pilot_scenetools::NSID
+                | motet_lexicons::at_motet_pilot_play_gmroles::NSID
+                | motet_lexicons::at_motet_pilot_gmroles::NSID
+                | motet_lexicons::at_motet_pilot_play_characterreview::NSID
+                | motet_lexicons::at_motet_pilot_characterreview::NSID
                 | motet_lexicons::at_motet_pilot_play_memberlore::NSID
                 | motet_lexicons::at_motet_pilot_memberlore::NSID
                 | motet_lexicons::at_motet_pilot_play_memberoverview::NSID
@@ -344,6 +358,11 @@ fn legacy_rpc_method(nsid: &str) -> bool {
                 | motet_lexicons::at_motet_pilot_memberdraft::NSID
                 | motet_lexicons::at_motet_pilot_memberscenedirectory::NSID
                 | motet_lexicons::at_motet_pilot_resumememberroster::NSID
+                | motet_lexicons::at_motet_pilot_play_convertworld::NSID
+                | motet_lexicons::at_motet_pilot_convertworld::NSID
+                | motet_lexicons::at_motet_pilot_memberhistory::NSID
+                | motet_lexicons::at_motet_pilot_rosterconsent::NSID
+                | motet_lexicons::at_motet_pilot_play_rosterconsent::NSID
                 | motet_lexicons::at_motet_pilot_play_manageworld::NSID
                 | motet_lexicons::at_motet_pilot_manageworld::NSID
                 | motet_lexicons::at_motet_pilot_play_deleteworld::NSID

@@ -1,7 +1,10 @@
 //! Scene records share a shard transaction with their rules and attribution.
 
+pub(crate) mod member_edit;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::sync::Arc;
 
 use atproto_dasl::{BlockStorage, Cid};
 use atproto_record::{datetime::Datetime, tid::Tid};
@@ -11,6 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use motet_lexicons::at_motet_pilot_play_getscenecontrols::{GetSceneControlsOutput as SceneControls, NSID as CONTROLS};
+use motet_lexicons::at_motet_pilot_setscenecast::Placement;
 use motet_lexicons::at_motet_pilot_worlddefs::{MemberSelection, Place};
 use motet_rules::world::{Command, Outcome};
 use motet_rules::{Did, OperationId, SceneId};
@@ -21,6 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::authorization::Actor;
+use crate::character_review::{self, Checked, Interrupt};
+use crate::gm_roles::SceneGrants;
+use crate::pds::Pds;
 use crate::repo::{self, RepoError, Write};
 use crate::shard::{Handle, Op, Rejected, Txn};
 use crate::spaces::{self, SpaceError, SpaceWrite};
@@ -67,12 +74,14 @@ pub(crate) fn register<S: Clone + Send + Sync + 'static>(
     mut service: Service<S>,
     shard: &Handle,
     member_opening: bool,
+    pds: &Arc<Pds>,
 ) -> Service<S> {
     for method in METHODS {
         let shard = shard.clone();
         let nsid = method.nsid;
+        let pds = Arc::clone(pds);
         service = service.method(method, move |_, caller, input| {
-            dispatch(shard.clone(), nsid, caller, input, member_opening)
+            dispatch(shard.clone(), nsid, caller, input, member_opening, Arc::clone(&pds))
         });
     }
     service
@@ -253,7 +262,10 @@ impl Op for OpenMembersScene {
                 .map_err(space_error)?;
         }
         let receipt_key = request.receipt_key();
-        if let Some(result) = request.replay::<MembersChanged>(txn, &receipt_key).await? {
+        if let Some(result) = request
+            .replay_or_require_writable::<MembersChanged>(txn, &receipt_key)
+            .await?
+        {
             if ordered {
                 request
                     .actor
@@ -261,22 +273,23 @@ impl Op for OpenMembersScene {
                     .await
                     .map_err(space_error)?;
             }
+            request.actor.check_fresh(txn).await.map_err(space_error)?;
             return Ok(result);
         }
-        let (scene, _, encoded, _) = request.prepare(change, txn).await?;
-        let result = write_members(txn, &request.actor.world, scene, encoded, directory_label).await?;
+        let result = write_members(txn, &request, change, directory_label).await?;
         if ordered {
             crate::turns::opened_members(txn, &request.actor, &result)
                 .await
                 .map_err(space_error)?;
         }
+        request.actor.check_fresh(txn).await.map_err(space_error)?;
         request.finish(txn, receipt_key, &result.uri, &result).await?;
         Ok(result)
     }
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CastInput {
     op: String,
     world: String,
@@ -288,6 +301,12 @@ struct CastInput {
         skip_serializing_if = "Option::is_none"
     )]
     characters: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "motet_lexicons::scene_placement",
+        skip_serializing_if = "Option::is_none"
+    )]
+    move_to: Option<Placement>,
     swap_record: String,
 }
 
@@ -337,6 +356,7 @@ enum Change {
         scene: String,
         cast: Vec<Did>,
         characters: Option<Vec<String>>,
+        move_to: Option<Placement>,
         swap: Cid,
     },
     Close {
@@ -452,6 +472,7 @@ async fn dispatch(
     caller: Caller,
     input: Input,
     member_opening: bool,
+    pds: Arc<Pds>,
 ) -> Result<Response, XrpcError> {
     if method == CONTROLS {
         let [(name, target)] = input.params.as_slice() else {
@@ -476,7 +497,10 @@ async fn dispatch(
             parse_open(body.scene, body.turn_days, body.characters, None)?
         }
         SET_CAST => {
-            let body: CastInput = serde_json::from_slice(&input.body).map_err(invalid)?;
+            if !request.is_object() || !input.params.is_empty() {
+                return Err(invalid("invalid cast change"));
+            }
+            let body: CastInput = serde_json::from_slice(&input.body).map_err(|_| invalid("invalid cast change"))?;
             key(&body.op)?;
             key(&body.scene)?;
             let swap = body.swap_record.parse().map_err(invalid)?;
@@ -487,6 +511,7 @@ async fn dispatch(
                     scene: body.scene,
                     cast: cast(body.cast)?,
                     characters: body.characters,
+                    move_to: body.move_to,
                     swap,
                 },
             )
@@ -508,18 +533,16 @@ async fn dispatch(
         _ => return Err(XrpcError::MethodNotImplemented),
     };
     let actor = Actor::from_caller(caller, world).map_err(space_error)?;
-    let changed = shard
-        .run(Mutate {
-            request: MutationRequest {
-                actor,
-                method,
-                op,
-                request,
-            },
-            change,
-        })
-        .await
-        .map_err(internal)??;
+    let mutation = Mutate {
+        request: MutationRequest {
+            actor,
+            method,
+            op,
+            request,
+        },
+        change,
+    };
+    let changed = character_review::run_checked(&shard, &pds, mutation).await?;
     Ok(Json(changed).into_response())
 }
 
@@ -531,19 +554,19 @@ impl Op for Controls {
 
     async fn run(self, txn: &mut Txn<'_>) -> Result<SceneControls, XrpcError> {
         self.0.check_fresh(txn).await.map_err(space_error)?;
-        let policy = self.0.policy(txn).await.map_err(space_error)?;
+        let grants = SceneGrants::current(txn, &self.0).await.map_err(space_error)?;
         let writable = !crate::world::archived(txn, &self.0.world).await.map_err(internal)?;
-        let allowed = |method| match policy.rpc(method) {
-            Ok(()) => Ok(true),
-            Err(SpaceError::NotAuthorized) => Ok(false),
-            Err(error) => Err(space_error(error)),
-        };
+        self.0.check_fresh(txn).await.map_err(space_error)?;
+        let allowed = |method| grants.allows(method).map_err(space_error);
         // Cast and close grants are checked again on each write.
         Ok(SceneControls {
             set_cast: writable && allowed(SET_CAST)?,
             close: writable && allowed(CLOSE)?,
             // Advertise support independently of this member's grants.
             ordered_turns: Some(true),
+            exact_public_edits: Some(true),
+            scene_tools: Some(true),
+            move_scene: Some(true),
             character_cast: Some(true),
             member_character_cast: None,
             member_ordered_turns: None,
@@ -629,8 +652,33 @@ async fn check_places(txn: &Txn<'_>, world: &Did, location: Option<&str>, arc: O
     Err(invalid("choose an active location and story arc from this World"))
 }
 
+async fn move_scene(txn: &Txn<'_>, world: &Did, record: &mut Value, placement: Placement) -> Result<(), XrpcError> {
+    check_places(
+        txn,
+        world,
+        placement.location.as_deref().filter(|id| !id.is_empty()),
+        placement.arc.as_deref().filter(|id| !id.is_empty()),
+    )
+    .await?;
+    let fields = record.as_object_mut().ok_or(XrpcError::Internal)?;
+    let mut moved = false;
+    for (field, id) in [("location", placement.location), ("arc", placement.arc)] {
+        let Some(id) = id else { continue };
+        if id.is_empty() {
+            moved |= fields.remove(field).is_some();
+        } else if fields.get(field).and_then(Value::as_str) != Some(&id) {
+            fields.insert(field.into(), id.into());
+            moved = true;
+        }
+    }
+    if !moved {
+        return Err(invalid("choose a different location or story arc"));
+    }
+    Ok(())
+}
+
 // Only the signed array carries a turn order. Admission always uses the same players as a set.
-fn set_cast(record: &mut Value, mut cast: Vec<Did>) -> Result<BTreeSet<Did>, XrpcError> {
+fn set_cast(record: &mut Value, mut cast: Vec<Did>) -> Result<(BTreeSet<Did>, bool), XrpcError> {
     let opener = record
         .get("openedBy")
         .and_then(Value::as_str)
@@ -662,11 +710,10 @@ fn set_cast(record: &mut Value, mut cast: Vec<Did>) -> Result<BTreeSet<Did>, Xrp
     if players.len() != count {
         return Err(invalid("ordered cast members must be unique"));
     }
-    record
-        .as_object_mut()
-        .ok_or_else(|| internal("scene record must be an object"))?
-        .insert("cast".into(), signed);
-    Ok(players)
+    let fields = record.as_object_mut().ok_or(XrpcError::Internal)?;
+    let changed = fields.get("cast") != Some(&signed);
+    fields.insert("cast".into(), signed);
+    Ok((players, changed))
 }
 
 // An older client can remove a player but cannot silently clear everyone else's roles.
@@ -674,7 +721,7 @@ fn set_characters(
     record: &mut Value,
     players: &BTreeSet<Did>,
     characters: Option<Vec<String>>,
-) -> Result<(), XrpcError> {
+) -> Result<bool, XrpcError> {
     let in_cast = |uri: &str| {
         motet_lexicons::character_owner(uri).is_some_and(|author| players.iter().any(|did| did.as_str() == author))
     };
@@ -682,17 +729,30 @@ fn set_characters(
         if !characters.iter().all(|uri| in_cast(uri)) {
             return Err(invalid("choose public characters belonging to cast members"));
         }
-        record
-            .as_object_mut()
-            .ok_or(XrpcError::Internal)?
-            .insert("characters".into(), characters.into());
-    } else if let Some(previous) = record.get_mut("characters") {
-        previous
-            .as_array_mut()
-            .ok_or(XrpcError::Internal)?
-            .retain(|uri| uri.as_str().is_some_and(in_cast));
+        let fields = record.as_object_mut().ok_or(XrpcError::Internal)?;
+        let signed = Value::from(characters);
+        let changed = fields.get("characters") != Some(&signed);
+        fields.insert("characters".into(), signed);
+        return Ok(changed);
     }
-    Ok(())
+    if let Some(previous) = record.get_mut("characters") {
+        let roles = previous.as_array_mut().ok_or(XrpcError::Internal)?;
+        let count = roles.len();
+        roles.retain(|uri| uri.as_str().is_some_and(in_cast));
+        return Ok(roles.len() != count);
+    }
+    Ok(false)
+}
+
+fn cast_error(error: SpaceError) -> XrpcError {
+    match error {
+        SpaceError::Conflict => XrpcError::Protocol {
+            status: StatusCode::CONFLICT,
+            name: "Conflict",
+            message: "Check the cast and selected characters before opening a scene.".into(),
+        },
+        other => space_error(other),
+    }
 }
 
 async fn set_member_characters(
@@ -704,20 +764,16 @@ async fn set_member_characters(
 ) -> Result<(), XrpcError> {
     let roles = crate::member_characters::resolve(txn, actor, choices)
         .await
-        .map_err(|error| match error {
-            SpaceError::Conflict => XrpcError::Protocol {
-                status: StatusCode::CONFLICT,
-                name: "Conflict",
-                message: "The selected characters changed. Reload the cast before opening a scene.".into(),
-            },
-            other => space_error(other),
-        })?;
+        .map_err(cast_error)?;
     if roles
         .iter()
         .any(|role| !cast.iter().any(|did| did.as_str() == role.author))
     {
         return Err(invalid("choose characters belonging to cast members"));
     }
+    character_review::require_approved(txn, &actor.world, &roles, choices)
+        .await
+        .map_err(character_review::error)?;
     record
         .as_object_mut()
         .ok_or(XrpcError::Internal)?
@@ -725,11 +781,18 @@ async fn set_member_characters(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum SceneWrite {
+    Create,
+    Replace(Cid),
+    MoveOnly(Cid),
+}
+
 async fn prepare(
     change: Change,
     actor: &Actor,
     txn: &Txn<'_>,
-) -> Result<(String, Value, Command, Option<Cid>), XrpcError> {
+) -> Result<(String, Value, Command, SceneWrite), XrpcError> {
     let world = &actor.world;
     Ok(match change {
         Change::Open {
@@ -759,7 +822,7 @@ async fn prepare(
             if let Some(days) = turn_days {
                 fields.insert("turnDays".into(), days.into());
             }
-            let cast = set_cast(&mut record, cast)?;
+            let (cast, _) = set_cast(&mut record, cast)?;
             set_characters(&mut record, &cast, characters)?;
             if let Some(choices) = member_characters {
                 set_member_characters(txn, actor, &cast, &choices, &mut record).await?;
@@ -768,23 +831,35 @@ async fn prepare(
                 scene: SceneId::new(&scene),
                 cast,
             };
-            (scene, record, command, None)
+            (scene, record, command, SceneWrite::Create)
         }
         Change::Cast {
             scene,
             cast,
             characters,
+            move_to,
             swap,
         } => {
             let mut record = existing(txn, world, &scene, swap).await?;
             require_open(&record)?;
-            let cast = set_cast(&mut record, cast)?;
-            set_characters(&mut record, &cast, characters)?;
+            let (cast, players_changed) = set_cast(&mut record, cast)?;
+            // The editor sends [] even for older scenes with no roles field.
+            // Preserve that absence on a move: it is not a recast.
+            let characters =
+                characters.filter(|roles| move_to.is_none() || !roles.is_empty() || record.get("characters").is_some());
+            let roles_changed = set_characters(&mut record, &cast, characters)?;
+            let mut write = SceneWrite::Replace(swap);
+            if let Some(placement) = move_to {
+                move_scene(txn, world, &mut record, placement).await?;
+                if !players_changed && !roles_changed {
+                    write = SceneWrite::MoveOnly(swap);
+                }
+            }
             let command = Command::SetSceneCast {
                 scene: SceneId::new(&scene),
                 cast,
             };
-            (scene, record, command, Some(swap))
+            (scene, record, command, write)
         }
         Change::Close { scene, swap } => {
             let mut record = existing(txn, world, &scene, swap).await?;
@@ -796,7 +871,7 @@ async fn prepare(
             let command = Command::CloseScene {
                 scene: SceneId::new(&scene),
             };
-            (scene, record, command, Some(swap))
+            (scene, record, command, SceneWrite::Replace(swap))
         }
     })
 }
@@ -806,22 +881,21 @@ async fn write_public(
     world: &Did,
     scene: &str,
     record: Bytes,
-    swap: Option<Cid>,
+    change: SceneWrite,
 ) -> Result<(String, String), XrpcError> {
     let collection = repo::Nsid::new(SCENE).map_err(repo_error)?;
-    let write = if let Some(swap) = swap {
-        Write::Update {
+    let write = match change {
+        SceneWrite::Replace(swap) | SceneWrite::MoveOnly(swap) => Write::Update {
             collection,
             rkey: scene.into(),
             record,
             swap: Some(swap),
-        }
-    } else {
-        Write::Create {
+        },
+        SceneWrite::Create => Write::Create {
             collection,
             rkey: scene.into(),
             record,
-        }
+        },
     };
     let committed = repo::commit(txn, world, vec![write], None).await.map_err(repo_error)?;
     let (uri, cid) = committed
@@ -832,13 +906,54 @@ async fn write_public(
     Ok((uri, cid.ok_or_else(|| internal("scene write has no CID"))?.to_string()))
 }
 
+async fn can_join_cast(
+    txn: &Txn<'_>,
+    world: &Did,
+    space: &atproto_space::SpaceUri,
+    player: &Did,
+) -> Result<bool, SpaceError> {
+    Ok(crate::reader_access::eligible_reader(txn, world, player).await?
+        && crate::member_overview::reader_roles(txn, world, player.as_str())
+            .await?
+            .is_some()
+        && spaces::access::granted_access_txn(txn, space, player.as_str())
+            .await?
+            .read)
+}
+
+async fn check_opening_cast(
+    txn: &Txn<'_>,
+    actor: &Actor,
+    space: &atproto_space::SpaceUri,
+    cast: &BTreeSet<Did>,
+) -> Result<(), SpaceError> {
+    // Legacy openers can start free scenes without roster access. They still
+    // need the member role and the scene's own read grant.
+    if !crate::reader_access::eligible_reader(txn, &actor.world, &actor.member).await? {
+        return Err(SpaceError::NotAuthorized);
+    }
+    actor.require_role(txn, spaces::WORLD_MEMBER_ROLE).await?;
+    actor.check_space_read(txn, space).await?;
+    for player in cast {
+        if player != &actor.member && !can_join_cast(txn, &actor.world, space, player).await? {
+            return Err(SpaceError::Conflict);
+        }
+    }
+    Ok(())
+}
+
 async fn write_members(
     txn: &mut Txn<'_>,
-    world: &Did,
-    scene: String,
-    record: Bytes,
+    request: &MutationRequest,
+    change: Change,
     directory_label: Option<String>,
 ) -> Result<MembersChanged, XrpcError> {
+    let actor = &request.actor;
+    let world = &actor.world;
+    let (scene, record, command, _) = prepare(change, actor, txn).await?;
+    let Command::OpenScene { cast, .. } = &command else {
+        return Err(XrpcError::Internal);
+    };
     if txn
         .get(&keys::repo_record(world, SCENE, &scene))
         .await
@@ -851,6 +966,10 @@ async fn write_members(
     let info = spaces::create_members_scene(txn, world, &tid, directory_label)
         .await
         .map_err(space_error)?;
+    check_opening_cast(txn, actor, &info.space, cast)
+        .await
+        .map_err(cast_error)?;
+    let encoded = request.apply(txn, &record, command).await?;
     let committed = spaces::write_as_world(
         txn,
         &info.space,
@@ -858,7 +977,7 @@ async fn write_members(
             action: OpAction::Create,
             collection: SCENE.into(),
             rkey: scene.clone(),
-            value: Some(record.into()),
+            value: Some(encoded.into()),
             swap: None,
         }],
     )
@@ -888,12 +1007,10 @@ fn scene_write_forbidden() -> XrpcError {
 
 impl MutationRequest {
     async fn authorize(&self, txn: &mut Txn<'_>) -> Result<crate::world::SceneReadPolicy, XrpcError> {
-        self.actor
-            .policy(txn)
-            .await
-            .map_err(space_error)?
-            .rpc(self.method)
-            .map_err(space_error)?;
+        let grants = SceneGrants::current(txn, &self.actor).await.map_err(space_error)?;
+        if !grants.allows(self.method).map_err(space_error)? {
+            return Err(space_error(SpaceError::NotAuthorized));
+        }
         self.actor.consume(txn).await.map_err(space_error)?;
         let world = &self.actor.world;
         if txn.world(world).is_none() {
@@ -906,8 +1023,15 @@ impl MutationRequest {
         keys::scene_operation(&self.actor.world, &self.actor.member, &self.op)
     }
 
-    async fn replay<T: DeserializeOwned>(&self, txn: &Txn<'_>, key: &[u8]) -> Result<Option<T>, XrpcError> {
+    async fn replay_or_require_writable<T: DeserializeOwned>(
+        &self,
+        txn: &Txn<'_>,
+        key: &[u8],
+    ) -> Result<Option<T>, XrpcError> {
         let Some(raw) = txn.get(key).await.map_err(internal)? else {
+            if crate::world::archived(txn, &self.actor.world).await.map_err(internal)? {
+                return Err(scene_write_forbidden());
+            }
             return Ok(None);
         };
         // Older private openings stored a JSON object just like public ones.
@@ -925,23 +1049,15 @@ impl MutationRequest {
             .map_err(|_| XrpcError::Internal)
     }
 
-    async fn prepare(
-        &self,
-        change: Change,
-        txn: &mut Txn<'_>,
-    ) -> Result<(String, Value, Bytes, Option<Cid>), XrpcError> {
-        if crate::world::archived(txn, &self.actor.world).await.map_err(internal)? {
-            return Err(scene_write_forbidden());
-        }
-        let (scene, record, command, swap) = prepare(change, &self.actor, txn).await?;
-        let encoded = repo::record_from_json(&record).map_err(repo_error)?;
+    async fn apply(&self, txn: &mut Txn<'_>, record: &Value, command: Command) -> Result<Bytes, XrpcError> {
+        let encoded = repo::record_from_json(record).map_err(repo_error)?;
         let operation = OperationId::new(format!("scene/{}/{}", self.actor.member, self.op));
         match txn
             .command(self.actor.world.clone(), operation, command)
             .await
             .map_err(internal)?
         {
-            Ok(Outcome::AuthorityChanged { .. }) => Ok((scene, record, encoded, swap)),
+            Ok(Outcome::AuthorityChanged { .. }) => Ok(encoded),
             Err(Rejected::UnknownWorld(_)) | Ok(Outcome::Refused(_)) => Err(XrpcError::NotFound),
             Err(Rejected::SceneWritesClosing(_)) => Err(scene_write_forbidden()),
             other => Err(internal(format!("unexpected rules outcome: {other:?}"))),
@@ -972,28 +1088,57 @@ impl MutationRequest {
     }
 }
 
-impl Op for Mutate {
+impl Op for Checked<Mutate> {
     type Output = Changed;
-    type Error = XrpcError;
+    type Error = Interrupt<Mutate>;
 
-    async fn run(self, txn: &mut Txn<'_>) -> Result<Changed, XrpcError> {
-        let Self { request, change } = self;
+    async fn run(self, txn: &mut Txn<'_>) -> Result<Changed, Self::Error> {
+        let Mutate { request, change } = &self.task;
         let mode = request.authorize(txn).await?;
         if !matches!(mode, Public | Closing(_)) {
-            return Err(scene_write_forbidden());
+            return Err(scene_write_forbidden().into());
         }
         let receipt_key = request.receipt_key();
-        if let Some(result) = request.replay(txn, &receipt_key).await? {
+        if let Some(result) = request.replay_or_require_writable(txn, &receipt_key).await? {
+            request.actor.check_fresh(txn).await.map_err(space_error)?;
             return Ok(result);
         }
+        let world = &request.actor.world;
         if matches!(mode, Closing(_)) {
-            return Err(scene_write_forbidden());
+            return Err(scene_write_forbidden().into());
         }
-        let (scene, record, encoded, swap) = request.prepare(change, txn).await?;
-        let (uri, cid) = write_public(txn, &request.actor.world, &scene, encoded, swap).await?;
+        let cards = match change {
+            Change::Open {
+                characters: Some(roles),
+                ..
+            } => character_review::public_assignments(txn, world, roles, None).await,
+            Change::Cast {
+                scene,
+                characters: Some(roles),
+                swap,
+                ..
+            } => {
+                let old = existing(txn, world, scene, *swap).await?;
+                require_open(&old)?;
+                character_review::public_assignments(txn, world, roles, Some(&old)).await
+            }
+            _ => Ok(Vec::new()),
+        }
+        .map_err(character_review::error)?;
+        let Mutate { request, change } = self.confirm(cards)?;
+        let world = &request.actor.world;
+        let (scene, record, command, write) = prepare(change, &request.actor, txn).await?;
+        let encoded = request.apply(txn, &record, command).await?;
+        let (uri, cid) = write_public(txn, world, &scene, encoded, write).await?;
+        match write {
+            SceneWrite::MoveOnly(previous) => crate::scene_tools::scene_moved(txn, world, &scene, previous, &cid).await,
+            SceneWrite::Create | SceneWrite::Replace(_) => crate::scene_tools::scene_changed(txn, world, &scene).await,
+        }
+        .map_err(space_error)?;
         if record.get("turnDays").is_some() {
-            crate::turns::changed(txn, &request.actor.world, &scene, &cid, &record).await?;
+            crate::turns::changed(txn, world, &scene, &cid, &record).await?;
         }
+        request.actor.check_fresh(txn).await.map_err(space_error)?;
         let result = Changed { scene, uri, cid };
         request.finish(txn, receipt_key, &result.uri, &result).await?;
         Ok(result)
@@ -1026,7 +1171,7 @@ mod tests {
             if reverse {
                 input.reverse();
             }
-            let rules = set_cast(&mut record, input).unwrap();
+            let (rules, _) = set_cast(&mut record, input).unwrap();
 
             replacement.insert(16);
             let retained = original.iter().rev().filter(|&id| replacement.contains(id));
@@ -1044,7 +1189,7 @@ mod tests {
         assert!(set_cast(&mut ordered, (1..=100).map(player).collect()).is_err());
         assert!(set_cast(&mut ordered, vec![player(0), player(0)]).is_err());
         assert_eq!(
-            set_cast(&mut ordered, (0..100).map(player).collect()).unwrap().len(),
+            set_cast(&mut ordered, (0..100).map(player).collect()).unwrap().0.len(),
             100
         );
 

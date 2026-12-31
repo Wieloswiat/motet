@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { sceneRoute } from '../HomeCard.svelte';
 	import { Menu } from '@ark-ui/svelte/menu';
 	import SafePost from '#lib/moderation/SafePost.svelte';
-	import { levels, type Item, type Change } from '#lib/inbox/client.js';
+	import { levels, postKind, type Item, type Change } from '#lib/inbox/client.js';
 
 	let {
 		item,
@@ -19,7 +20,7 @@
 	} = $props();
 
 	const player = $derived(item.role === 'player');
-	const reply = $derived(item.kind === 'reply');
+	const kind = $derived(postKind(item));
 	let trigger = $state<Element | null>(null);
 	const watchLabel = $derived(item.following ? 'Stop watching scene' : 'Watch scene');
 	const readLabel = $derived(item.read ? 'Mark as unread' : 'Mark as read');
@@ -62,10 +63,7 @@
 	<a
 		class="m-inbox-item__root m-inbox-item__root--unread_{!item.read}"
 		data-sveltekit-preload-data="false"
-		href={resolve(`/w/[world]/play/[scene]?from=${item.epoch}:${item.seq}`, {
-			world: encodeURIComponent(item.world),
-			scene: encodeURIComponent(item.scene)
-		})}
+		href={resolve(...sceneRoute(item.world, item.scene, item))}
 	>
 		<span class="m-inbox-item__world"
 			><span class="m-avatar m-avatar--kind_world m-avatar--size_sm" aria-hidden="true"
@@ -73,9 +71,9 @@
 			></span
 		>
 		<span class="m-inbox-item__main">
-			<span class="m-inbox-item__kind" class:reply>
-				<span class="m-icon" aria-hidden="true">{reply ? 'reply' : 'forum'}</span>
-				{reply ? 'Reply to you' : 'Post'}
+			<span class="m-inbox-item__kind" class:direct={item.kind !== 'post'}>
+				<span class="m-icon" aria-hidden="true">{kind.icon}</span>
+				{kind.label}
 				<span class="m-inbox-item__in"><bdi>{item.worldName}</bdi></span>
 			</span>
 			<span class="m-inbox-item__title m-inbox-item__title--unread_{!item.read}">
@@ -202,7 +200,7 @@
 		background-image: none;
 		overflow-wrap: anywhere;
 	}
-	.reply {
+	.direct {
 		color: var(--accent-ink);
 	}
 	.controls {

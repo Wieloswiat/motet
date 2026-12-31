@@ -102,6 +102,10 @@ export class UnreadableDraft extends Error {
 	}
 }
 
+function transient(draft: Partial<Draft>): boolean {
+	return 'images' in draft || 'mentions' in draft || 'npc' in draft || 'rollPrompt' in draft;
+}
+
 // Storage is untrusted. Do not copy arbitrary fields into the post procedure.
 export function readDraft(destination: Destination): SavedDraft | null {
 	const raw = localStorage.getItem(draftKey(destination));
@@ -122,6 +126,7 @@ export function readDraft(destination: Destination): SavedDraft | null {
 		value.author !== destination.author ||
 		value.world !== destination.world ||
 		value.scene !== destination.scene ||
+		transient(value) ||
 		typeof value.op !== 'string' ||
 		!tid.test(value.op) ||
 		typeof value.body !== 'string' ||
@@ -172,6 +177,9 @@ export function changeDraft(
 			return null;
 		}
 
+		// Stripping these fields but keeping the operation ID would change its retry.
+		if (transient(next)) throw new Error('Not a text draft.');
+
 		if (next.body.length > 65536 || !next.body.trim()) throw new Error('Invalid draft length.');
 
 		if (!expected) {
@@ -185,7 +193,8 @@ export function changeDraft(
 		}
 
 		// A later save of identical prose still belongs to the tab that made it.
-		const raw = JSON.stringify({ ...destination, ...next, revision: crypto.randomUUID() });
+		const { author, world, scene } = destination;
+		const raw = JSON.stringify({ author, world, scene, ...next, revision: crypto.randomUUID() });
 		localStorage.setItem(key, raw);
 
 		return { draft: next, raw };
