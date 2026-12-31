@@ -1735,6 +1735,8 @@
 						onclick={goBack}>Back to member access</button
 					>{/if}
 			{:else}
+				<!-- Installing the account clears the form. Don't accept input before then. -->
+				{@const entryDisabled = busy || writer !== data.session.did}
 				{#if !privatePlay}
 					<p>
 						{data.memberPlay === 'off'
@@ -1751,7 +1753,7 @@
 					>
 				{/if}
 				{#key `${data.session.did}/${data.memberPlay}`}
-					<MemberWorlds actor={data.session.did} disabled={busy} onselect={selectWorld} />
+					<MemberWorlds actor={data.session.did} disabled={entryDisabled} onselect={selectWorld} />
 				{/key}
 				<h2 class="direct">Have a World ID?</h2>
 				<form
@@ -1777,11 +1779,11 @@
 								spellcheck="false"
 								maxlength="32"
 								required
-								disabled={busy}
+								disabled={entryDisabled}
 							/>
 						</div>
 					</div>
-					<button class="m-button m-button--variant_outline" type="submit" disabled={busy}
+					<button class="m-button m-button--variant_outline" type="submit" disabled={entryDisabled}
 						>Check invitations</button
 					>
 					{#if privatePlay}
@@ -1793,7 +1795,7 @@
 							type="submit"
 							value="scenes"
 							aria-describedby="scene-help"
-							disabled={busy}>Check member access</button
+							disabled={entryDisabled}>Check member access</button
 						>
 					{/if}
 				</form>

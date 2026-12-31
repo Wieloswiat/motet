@@ -656,7 +656,24 @@ test('an owner opens a scene and a different member can find and explicitly read
 		// Sharing one label must not strand the original, unlabeled scene. The
 		// directory itself cannot disclose either title or grant read access.
 		memberPlayStage(info, 'Return to the first scene through the full directory');
-		await bob.goto(play);
+		await bob.bringToFront();
+		// A fast paste used to vanish when the server-rendered form became interactive.
+		const scripts = Promise.withResolvers<void>();
+		await bob.route('**/*.js', async (route) => {
+			await scripts.promise;
+			await route.continue();
+		});
+
+		try {
+			await bob.goto(play, { waitUntil: 'commit' });
+			await expect(bob.getByLabel('World DID', { exact: true })).toBeDisabled();
+			await expect(bob.getByRole('button', { name: 'Check invitations' })).toBeDisabled();
+			await expect(bob.getByRole('button', { name: 'Check member access' })).toBeDisabled();
+		} finally {
+			scripts.resolve();
+			await bob.unrouteAll({ behavior: 'wait' });
+		}
+
 		await checkKnownWorld(bob, world, 'consent-required');
 		await continueToScenes(bob, bobAccount, world, bobRequests);
 		const unnamed = bob.getByRole('button', { name: /Unnamed scene · [A-F0-9]{10}/ });
